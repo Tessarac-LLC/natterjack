@@ -856,6 +856,7 @@ func (d *Dataplane) removeGateway() error {
 		}
 	}
 	d.closeResponder()
+	d.closeXlat()
 	if d.gw == nil {
 		return nil
 	}
@@ -871,7 +872,8 @@ func (d *Dataplane) removeGateway() error {
 	for _, l := range links {
 		// Only an Ethernet device with a real address can be the slot; the
 		// kernel's fallback tunnel devices (tunl0, gre0, ...) have none.
-		if mac := l.Attrs().HardwareAddr; l.Attrs().Name != VethGateway && len(mac) == 6 && !bytes.Equal(mac, make([]byte, 6)) {
+		// The translator device is the agent's own.
+		if mac := l.Attrs().HardwareAddr; l.Attrs().Name != VethGateway && l.Attrs().Name != XlatLink && len(mac) == 6 && !bytes.Equal(mac, make([]byte, 6)) {
 			d.log.Info("gateway namespace still holds the slot interface; waiting for it to be detached", "link", l.Attrs().Name)
 			return nil
 		}

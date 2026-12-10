@@ -128,7 +128,16 @@ func (d *Dataplane) configureSlot6(nh *netlink.Handle, slot netlink.Link, g *age
 		}
 		want6 = append(want6, netlink.Route{Dst: ipNet(d.cfg.NodePrefix6), LinkIndex: peer.Attrs().Index, Gw: net.IP(hostLL.AsSlice())})
 		if g.Router6.IsValid() {
-			want6 = append(want6, netlink.Route{Table: d.cfg.TableBase, Dst: defaultDst6(), LinkIndex: slot.Attrs().Index, Gw: net.IP(g.Router6.AsSlice())})
+			// Routed flows carry the routed mark, which picks this table both
+			// ways: requests into the translator, replies back out of the
+			// slot to the subnet's router.
+			xlat, err := nh.LinkByName(XlatLink)
+			if err != nil {
+				return fmt.Errorf("find %s: %w", XlatLink, err)
+			}
+			want6 = append(want6,
+				netlink.Route{Table: d.cfg.TableBase, Dst: ipNet(g.NAT64), LinkIndex: xlat.Attrs().Index, Src: net.IP(d.cfg.Xlat6.AsSlice())},
+				netlink.Route{Table: d.cfg.TableBase, Dst: defaultDst6(), LinkIndex: slot.Attrs().Index, Gw: net.IP(g.Router6.AsSlice())})
 			mask := uint32(routedMark)
 			rule := netlink.NewRule()
 			rule.Priority, rule.Table, rule.Mark, rule.Mask, rule.Family = d.cfg.RulePriority, d.cfg.TableBase, routedMark, &mask, unix.AF_INET6
@@ -146,8 +155,8 @@ func (d *Dataplane) configureSlot6(nh *netlink.Handle, slot netlink.Link, g *age
 	}
 	for i := range routes {
 		r := &routes[i]
-		if r.Gw == nil || r.Protocol == unix.RTPROT_KERNEL {
-			continue
+		if r.Protocol == unix.RTPROT_KERNEL || (r.Gw == nil && r.Table != d.cfg.TableBase) {
+			continue // connected routes, and the translator's own
 		}
 		keep := slices.ContainsFunc(want6, func(w netlink.Route) bool {
 			sameTable := w.Table == r.Table || (w.Table == 0 && r.Table == unix.RT_TABLE_MAIN)

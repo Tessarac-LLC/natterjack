@@ -31,6 +31,23 @@ import (
 // Dialer opens a connection to an IP address and port.
 type Dialer func(ctx context.Context, network, addr string) (net.Conn, error)
 
+// NAT64Dialer dials through NAT64: an IPv4 address is reached at its
+// address in prefix, over IPv6, so the connection goes through the gateway's
+// translator.
+func NAT64Dialer(dial Dialer, prefix netip.Prefix) Dialer {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		ap, err := netip.ParseAddrPort(addr)
+		if err != nil || !ap.Addr().Is4() {
+			return nil, fmt.Errorf("NAT64 self-test address %q is not an IPv4 address and port", addr)
+		}
+		b := prefix.Addr().As16()
+		v4 := ap.Addr().As4()
+		copy(b[12:], v4[:])
+		network = strings.Replace(network, "4", "6", 1)
+		return dial(ctx, network, netip.AddrPortFrom(netip.AddrFrom16(b), ap.Port()).String())
+	}
+}
+
 // SelfTest fetches url through dial, which leaves through the slot, and
 // checks that the service saw want, the slot's public IP. Names resolve in
 // the host namespace; only the connection uses the slot.

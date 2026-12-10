@@ -1,0 +1,384 @@
+/*
+Copyright 2026 Tessarac, LLC.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package dataplane
+
+import (
+	"net"
+	"net/netip"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/go-logr/logr/testr"
+	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netns"
+	"golang.org/x/sys/unix"
+
+	"github.com/Tessarac-LLC/natterjack/internal/agent"
+)
+
+const (
+	pod6IP      = "fd00:44::5"
+	pod6GW      = "fd00:44::1"
+	vpcNode6IP  = "fd00:20::5"
+	worldLL     = "fe80::a"
+	slotLL      = "fe80::ff:fe00:90a" // EUI-64 of slotMAC
+	privateNode = "10.0.20.5"
+)
+
+var wkp = netip.MustParsePrefix("64:ff9b::/96")
+
+// synth64 is an IPv4 address's NAT64 address in the well-known prefix.
+func synth64(v4 string) string { return embed(wkp, netip.MustParseAddr(v4)).String() }
+
+// pod6 builds an IPv6-only pod network namespace routed through the host.
+func pod6(t *testing.T) netns.NsHandle {
+	t.Helper()
+	p := newNS(t)
+	must(t, netlink.LinkAdd(&netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "vpod6"}, PeerName: "eth0", PeerNamespace: netlink.NsFd(p)}))
+	t.Cleanup(func() {
+		if l, err := netlink.LinkByName("vpod6"); err == nil {
+			_ = netlink.LinkDel(l)
+		}
+	})
+	host, _ := netlink.LinkByName("vpod6")
+	must(t, writeSysctl("net/ipv6/conf/vpod6/disable_ipv6", "0"))
+	a := ipnet(pod6GW + "/64")
+	a.Flags = unix.IFA_F_NODAD
+	must(t, netlink.AddrAdd(host, a))
+	must(t, netlink.LinkSetUp(host))
+	inNS(t, p, func() error {
+		if err := writeSysctl("net/ipv6/conf/all/disable_ipv6", "0"); err != nil {
+			return err
+		}
+		eth, err := netlink.LinkByName("eth0")
+		if err != nil {
+			return err
+		}
+		a := ipnet(pod6IP + "/64")
+		a.Flags = unix.IFA_F_NODAD
+		if err := netlink.AddrAdd(eth, a); err != nil {
+			return err
+		}
+		if err := netlink.LinkSetUp(eth); err != nil {
+			return err
+		}
+		return netlink.RouteAdd(&netlink.Route{LinkIndex: eth.Attrs().Index, Dst: defaultDst6(), Gw: net.ParseIP(pod6GW)})
+	})
+	return p
+}
+
+// hostIPv6 gives the host IPv6 forwarding and a default IPv6 route, as an
+// IPv6 cluster's node has, through a device that leads nowhere.
+func hostIPv6(t *testing.T) {
+	t.Helper()
+	for k, v := range map[string]string{
+		"net/ipv6/conf/all/disable_ipv6":     "0",
+		"net/ipv6/conf/default/disable_ipv6": "0",
+		"net/ipv6/conf/all/forwarding":       "1",
+	} {
+		must(t, writeSysctl(k, v))
+	}
+	must(t, netlink.LinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "vpcv6"}}))
+	t.Cleanup(func() {
+		if l, err := netlink.LinkByName("vpcv6"); err == nil {
+			_ = netlink.LinkDel(l)
+		}
+	})
+	l, _ := netlink.LinkByName("vpcv6")
+	a := ipnet("2001:db8:1::1/64")
+	a.Flags = unix.IFA_F_NODAD
+	must(t, netlink.AddrAdd(l, a))
+	must(t, netlink.LinkSetUp(l))
+	must(t, netlink.RouteAdd(&netlink.Route{LinkIndex: l.Attrs().Index, Dst: defaultDst6(), Gw: net.ParseIP("2001:db8:1::2")}))
+}
+
+// worldIPv6 makes the world's router route IPv6 too: the VPC's IPv6 node
+// sends the NAT64 prefix to the slot, as a route table naming the slot ENI
+// does, and the router answers on worldLL, as the AWS VPC router answers on
+// fe80:ec2::1.
+func worldIPv6(t *testing.T, w netns.NsHandle) netns.NsHandle {
+	t.Helper()
+	v := newNS(t)
+	inNS(t, w, func() error {
+		for k, val := range map[string]string{
+			"net/ipv6/conf/all/disable_ipv6": "0", "net/ipv6/conf/default/disable_ipv6": "0", "net/ipv6/conf/all/forwarding": "1",
+		} {
+			if err := writeSysctl(k, val); err != nil {
+				return err
+			}
+		}
+		if err := netlink.LinkAdd(&netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "vpc6"}, PeerName: "eth0", PeerNamespace: netlink.NsFd(v)}); err != nil {
+			return err
+		}
+		rtr, err := netlink.LinkByName("rtr0")
+		if err != nil {
+			return err
+		}
+		vpc, err := netlink.LinkByName("vpc6")
+		if err != nil {
+			return err
+		}
+		for _, step := range []func() error{
+			func() error { return writeSysctl("net/ipv6/conf/rtr0/disable_ipv6", "0") },
+			func() error {
+				a := ipnet(worldLL + "/64")
+				a.Flags = unix.IFA_F_NODAD
+				return netlink.AddrAdd(rtr, a)
+			},
+			func() error {
+				a := ipnet("fd00:20::1/64")
+				a.Flags = unix.IFA_F_NODAD
+				return netlink.AddrAdd(vpc, a)
+			},
+			func() error { return netlink.LinkSetUp(vpc) },
+			func() error {
+				_, dst, _ := net.ParseCIDR(wkp.String())
+				return netlink.RouteAdd(&netlink.Route{Dst: dst, LinkIndex: rtr.Attrs().Index, Gw: net.ParseIP(slotLL)})
+			},
+		} {
+			if err := step(); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	inNS(t, v, func() error {
+		if err := writeSysctl("net/ipv6/conf/all/disable_ipv6", "0"); err != nil {
+			return err
+		}
+		eth, err := netlink.LinkByName("eth0")
+		if err != nil {
+			return err
+		}
+		a := ipnet(vpcNode6IP + "/64")
+		a.Flags = unix.IFA_F_NODAD
+		if err := netlink.AddrAdd(eth, a); err != nil {
+			return err
+		}
+		if err := netlink.LinkSetUp(eth); err != nil {
+			return err
+		}
+		return netlink.RouteAdd(&netlink.Route{LinkIndex: eth.Attrs().Index, Dst: defaultDst6(), Gw: net.ParseIP("fd00:20::1")})
+	})
+	return v
+}
+
+// echo6 sends payload to dst over IPv6 and returns what the internet host
+// replied (the source address it saw), or why there was no reply.
+func echo6(t *testing.T, seen <-chan string, dst, payload string) string {
+	t.Helper()
+	c, err := (&net.Dialer{Timeout: time.Second}).DialContext(t.Context(), "udp6", net.JoinHostPort(dst, strconv.Itoa(echoPort)))
+	if err != nil {
+		return "dial: " + err.Error()
+	}
+	defer func() { _ = c.Close() }()
+	_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := c.Write([]byte(payload)); err != nil {
+		return "write: " + err.Error()
+	}
+	buf := make([]byte, 64)
+	n, err := c.Read(buf)
+	if err != nil {
+		return "no reply: " + err.Error()
+	}
+	if seen != nil {
+		<-seen
+	}
+	return string(buf[:n])
+}
+
+func desired64(node netip.Addr) *agent.Desired {
+	want := desired(node)
+	want.NAT64 = map[string]netip.Prefix{poolName: wkp}
+	want.Steers[0].Sources6 = []netip.Addr{netip.MustParseAddr(pod6IP)}
+	g := *want.Gateway
+	g.NAT64 = wkp
+	g.Router6 = netip.MustParseAddr(worldLL)
+	want.Gateway = &g
+	return want
+}
+
+func TestSingleNodeNAT64(t *testing.T) {
+	privileged(t)
+	must(t, writeSysctl("net/ipv4/ip_forward", "1"))
+	must(t, writeSysctl("net/ipv4/conf/all/rp_filter", "2"))
+	hostIPv6(t)
+	cfg := DefaultConfig()
+	cfg.StateDir = t.TempDir()
+	seen, w := world(t)
+	p := pod6(t)
+	node := nodeAddr(t)
+	want := desired64(node)
+
+	dp, err := New(cfg, testr.New(t))
+	must(t, err)
+	t.Cleanup(func() { _ = dp.Teardown() })
+	for i := range 2 {
+		st, err := dp.Apply(want)
+		must(t, err)
+		if !st.Serving {
+			t.Fatalf("apply %d: not serving: %s", i, st.Reason)
+		}
+	}
+
+	target := synth64(internet)
+	var fromPod string
+	inNS(t, p, func() error { fromPod = echo6(t, seen, target, "hi"); return nil })
+	if fromPod != slotIP {
+		t.Fatalf("an IPv6 pod reached the internet through NAT64 from %q, want %s\nhost:\n%s\ngateway namespace:\n%s", fromPod, slotIP, nftDump(), nsDump(t, dp.gw.ns))
+	}
+	if got := echo6(t, seen, target, "hi"); got != slotIP {
+		t.Fatalf("the node's own IPv6 traffic reached the internet from %q, want %s", got, slotIP)
+	}
+	// IPv4 egress is untouched by NAT64 being on.
+	if got := echo(t, seen); got != slotIP {
+		t.Fatalf("IPv4 node traffic reached the internet from %q, want %s", got, slotIP)
+	}
+
+	// The NAT64 self-test, from the gateway namespace through the
+	// translator, sees the slot.
+	must(t, agent.SelfTest(t.Context(), agent.NAT64Dialer(dp.DialGateway, wkp), "http://"+internet+"/", netip.MustParseAddr(slotIP)))
+	st, err := dp.Apply(want)
+	must(t, err)
+	if st.NAT64.SixToFour == 0 || st.NAT64.FourToSix == 0 {
+		t.Fatalf("translator counters %+v after traffic both ways", st.NAT64)
+	}
+
+	// RFC 6052: a NAT64 address embedding a private address is never
+	// steered, and is never translated even when it reaches the gateway.
+	for len(seen) > 0 {
+		<-seen
+	}
+	inNS(t, p, func() error {
+		got := echo6(t, nil, synth64(privateNode), "private")
+		if !strings.HasPrefix(got, "no reply") && !strings.HasPrefix(got, "write") {
+			t.Errorf("a NAT64 address of a private node answered: %q", got)
+		}
+		return nil
+	})
+
+	// The gateway namespace takes nothing from outside over IPv6.
+	gwDo(t, dp, func() error {
+		for _, k := range []string{"all/accept_ra", "default/accept_ra", "all/autoconf", EgressLink + "/accept_ra", EgressLink + "/autoconf", "all/accept_redirects"} {
+			v, err := readSysctl("net/ipv6/conf/" + k)
+			if err != nil {
+				return err
+			}
+			if v != "0" {
+				t.Errorf("gateway namespace net.ipv6.conf.%s = %s, want 0", k, v)
+			}
+		}
+		return nil
+	})
+
+	// A node on the IPv6 route to the slot reaches the internet through it
+	// before any agent steers it; a source outside the routed blocks does not.
+	v := worldIPv6(t, w)
+	routed := *want
+	role := *want.Gateway
+	role.Routed = []netip.Prefix{netip.MustParsePrefix("10.0.0.0/16"), netip.MustParsePrefix("fd00:20::/64")}
+	routed.Gateway = &role
+	_, err = dp.Apply(&routed)
+	must(t, err)
+	var got string
+	inNS(t, v, func() error { got = echo6(t, seen, target, "routed"); return nil })
+	if got != slotIP {
+		t.Fatalf("a node on the IPv6 route to the slot reached the internet from %q, want %s\ngateway namespace:\n%s\nworld:\n%s", got, slotIP, nsDump(t, dp.gw.ns), nsDump(t, w))
+	}
+	role.Routed = []netip.Prefix{netip.MustParsePrefix("10.0.0.0/16"), netip.MustParsePrefix("fd00:99::/64")}
+	_, err = dp.Apply(&routed)
+	must(t, err)
+	for len(seen) > 0 {
+		<-seen
+	}
+	inNS(t, v, func() error { got = echo6(t, nil, target, "forged"); return nil })
+	select {
+	case leaked := <-seen:
+		t.Fatalf("an IPv6 source outside the routed blocks left through the slot: the internet saw %q", leaked)
+	default:
+	}
+
+	// Turning NAT64 off takes IPv6 out of the gateway namespace and the
+	// host's ip6 table away.
+	off := *want
+	off.NAT64 = nil
+	off.Steers = []agent.Steer{want.Steers[0]}
+	g := *want.Gateway
+	g.NAT64 = netip.Prefix{}
+	off.Gateway = &g
+	_, err = dp.Apply(&off)
+	must(t, err)
+	gwDo(t, dp, func() error {
+		if v, _ := readSysctl("net/ipv6/conf/all/disable_ipv6"); v != "1" {
+			t.Errorf("IPv6 is still on in the gateway namespace of a pool without NAT64")
+		}
+		if _, err := netlink.LinkByName(XlatLink); err == nil {
+			t.Errorf("%s is still there", XlatLink)
+		}
+		return nil
+	})
+	if strings.Contains(nftDump(), "table ip6 "+TableName) {
+		t.Errorf("the host's ip6 table is still there without NAT64")
+	}
+	if rules, _ := netlink.RuleList(netlink.FAMILY_V6); len(ownRules(cfg, rules)) != 0 {
+		t.Errorf("IPv6 rules left: %v", ownRules(cfg, rules))
+	}
+	if got := echo(t, seen); got != slotIP {
+		t.Fatalf("IPv4 node traffic after NAT64 went off reached the internet from %q", got)
+	}
+
+	// Teardown leaves nothing behind in either family once the cloud has
+	// detached the slot.
+	_, err = dp.Apply(want)
+	must(t, err)
+	gwDo(t, dp, func() error {
+		l, err := netlink.LinkByName(EgressLink)
+		if err != nil {
+			return err
+		}
+		return netlink.LinkDel(l)
+	})
+	must(t, dp.Teardown())
+	if dp.Gateway() != nil {
+		t.Fatal("teardown kept the gateway namespace after the slot was detached")
+	}
+	if flows, err := netlink.ConntrackTableList(netlink.ConntrackTable, netlink.FAMILY_V6); err == nil {
+		for _, f := range flows {
+			if f.Mark&cfg.MarkMask != 0 {
+				t.Fatalf("teardown left a steered NAT64 flow: %s", f)
+			}
+		}
+	}
+	if out := nftDump(); strings.Contains(out, TableName) {
+		t.Fatalf("tables left after teardown:\n%s", out)
+	}
+	if rules, _ := netlink.RuleList(netlink.FAMILY_V6); len(ownRules(cfg, rules)) != 0 {
+		t.Fatalf("IPv6 rules left after teardown: %v", ownRules(cfg, rules))
+	}
+}
+
+func ownRules(cfg Config, rules []netlink.Rule) []netlink.Rule {
+	var out []netlink.Rule
+	for _, r := range rules {
+		if r.Priority >= cfg.RulePriority && r.Priority <= cfg.RulePriority+2 {
+			out = append(out, r)
+		}
+	}
+	return out
+}

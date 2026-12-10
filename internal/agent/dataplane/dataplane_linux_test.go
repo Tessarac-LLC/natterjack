@@ -395,14 +395,16 @@ func nsDump(t *testing.T, ns netns.NsHandle) string {
 	t.Helper()
 	var b strings.Builder
 	inNS(t, ns, func() error {
-		for _, c := range [][]string{{"nft", "list", "ruleset"}, {"ip", "rule"}, {"ip", "route", "show", "table", "all"}, {"ip", "-s", "link"}, {"cat", "/proc/net/netstat", "/proc/net/snmp"}} {
+		for _, c := range [][]string{{"nft", "list", "ruleset"}, {"ip", "rule"}, {"ip", "route", "show", "table", "all"}, {"ip", "-6", "rule"}, {"ip", "-6", "route", "show", "table", "all"}, {"ip", "-6", "neigh"}, {"ip", "-6", "addr"}, {"ip", "-s", "link"}, {"cat", "/proc/net/netstat", "/proc/net/snmp", "/proc/net/snmp6"}} {
 			out, _ := exec.CommandContext(context.Background(), c[0], c[1:]...).CombinedOutput()
 			fmt.Fprintf(&b, "$ %s\n%s", strings.Join(c, " "), out)
 		}
-		flows, err := netlink.ConntrackTableList(netlink.ConntrackTable, netlink.FAMILY_V4)
-		fmt.Fprintf(&b, "conntrack (%v):\n", err)
-		for _, f := range flows {
-			fmt.Fprintf(&b, "  %s\n", f)
+		for _, fam := range []netlink.InetFamily{netlink.FAMILY_V4, netlink.FAMILY_V6} {
+			flows, err := netlink.ConntrackTableList(netlink.ConntrackTable, fam)
+			fmt.Fprintf(&b, "conntrack family %d (%v):\n", fam, err)
+			for _, f := range flows {
+				fmt.Fprintf(&b, "  %s\n", f)
+			}
 		}
 		return nil
 	})
