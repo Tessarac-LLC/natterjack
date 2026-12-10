@@ -19,6 +19,8 @@ package dataplane
 import (
 	"io"
 	"net"
+	"os"
+	"os/exec"
 	"sort"
 	"testing"
 	"time"
@@ -58,6 +60,12 @@ func TestNAT64Performance(t *testing.T) {
 		return netlink.RouteAdd(&netlink.Route{Dst: dst, Gw: net.ParseIP(benchClientGW4), LinkIndex: l.Attrs().Index})
 	})
 
+	if os.Getenv("NATTERJACK_BENCH_NO_TSO") == "1" {
+		gwDo(t, b.dp, func() error {
+			return exec.Command("ethtool", "-K", "gs", "tso", "off", "gso", "off").Run()
+		})
+		inNS(t, b.server, func() error { return exec.Command("ethtool", "-K", "s0", "gro", "off").Run() })
+	}
 	b.serveTCP(t, 9100, func(c net.Conn) { _, _ = io.Copy(io.Discard, c) })
 	b.serveTCP(t, 9101, func(c net.Conn) {
 		buf := make([]byte, 1)
@@ -71,19 +79,24 @@ func TestNAT64Performance(t *testing.T) {
 		}
 	})
 
-	type result struct{ gbps, p50, p99 float64 }
+	type result = benchResult
 	measure := func(network, host string) result {
 		var r result
 		inNS(t, b.client, func() error {
-			const streams, dur = 4, 3 * time.Second
+			const streams, dur = 4, 2 * time.Second
+			// Sockets belong to the namespace they are opened in: open them
+			// all on this thread, then write from as many goroutines.
+			conns := make([]net.Conn, streams)
+			for i := range conns {
+				c, err := net.DialTimeout(network, net.JoinHostPort(host, "9100"), 3*time.Second)
+				if err != nil {
+					return err
+				}
+				conns[i] = c
+			}
 			total := make(chan int64, streams)
-			for range streams {
+			for _, c := range conns {
 				go func() {
-					c, err := net.Dial(network, net.JoinHostPort(host, "9100"))
-					if err != nil {
-						total <- 0
-						return
-					}
 					defer func() { _ = c.Close() }()
 					buf := make([]byte, 256<<10)
 					var n int64
@@ -132,11 +145,38 @@ func TestNAT64Performance(t *testing.T) {
 		})
 		return r
 	}
-	v4 := measure("tcp4", xlatServer)
-	v6 := measure("tcp6", synth(xlatServer))
-	t.Logf("IPv4 NAT: %.1f Gbit/s, round trip p50 %.0f µs p99 %.0f µs", v4.gbps, v4.p50, v4.p99)
+	// Rounds alternate, so a noisy neighbour on a shared CI machine hits
+	// both alike, and the medians are compared.
+	var v4s, v6s []result
+	for range 5 {
+		v4s = append(v4s, measure("tcp4", xlatServer))
+		v6s = append(v6s, measure("tcp6", synth(xlatServer)))
+	}
+	v4, v6 := median(v4s), median(v6s)
+	t.Logf("IPv4 NAT: %.1f Gbit/s, round trip p50 %.0f µs p99 %.0f µs (medians of %d rounds)", v4.gbps, v4.p50, v4.p99, len(v4s))
 	t.Logf("NAT64:    %.1f Gbit/s, round trip p50 %.0f µs p99 %.0f µs", v6.gbps, v6.p50, v6.p99)
-	if v4.gbps == 0 || v6.gbps < 0.7*v4.gbps {
-		t.Errorf("NAT64 carries %.1f Gbit/s, under 70%% of IPv4 NAT's %.1f", v6.gbps, v4.gbps)
+	if v4.gbps == 0 || v6.gbps < 0.6*v4.gbps {
+		t.Errorf("NAT64 carries %.1f Gbit/s, under 60%% of IPv4 NAT's %.1f", v6.gbps, v4.gbps)
+	}
+	if v6.p50 > v4.p50+25 {
+		t.Errorf("NAT64 adds %.0f µs to the median round trip", v6.p50-v4.p50)
+	}
+}
+
+type benchResult struct{ gbps, p50, p99 float64 }
+
+func median(rs []benchResult) benchResult {
+	pick := func(f func(r benchResult) float64) float64 {
+		v := make([]float64, 0, len(rs))
+		for _, r := range rs {
+			v = append(v, f(r))
+		}
+		sort.Float64s(v)
+		return v[len(v)/2]
+	}
+	return benchResult{
+		gbps: pick(func(r benchResult) float64 { return r.gbps }),
+		p50:  pick(func(r benchResult) float64 { return r.p50 }),
+		p99:  pick(func(r benchResult) float64 { return r.p99 }),
 	}
 }

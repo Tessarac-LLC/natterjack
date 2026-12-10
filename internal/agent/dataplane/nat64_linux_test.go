@@ -199,7 +199,10 @@ func (b *xlatBed) serveTCP(t *testing.T, port int, handle func(net.Conn)) <-chan
 			if err != nil {
 				return
 			}
-			seen <- c.RemoteAddr().(*net.TCPAddr).IP.String()
+			select {
+			case seen <- c.RemoteAddr().(*net.TCPAddr).IP.String():
+			default: // nobody is reading: never stall the accept loop
+			}
 			go func() {
 				defer func() { _ = c.Close() }()
 				handle(c)
