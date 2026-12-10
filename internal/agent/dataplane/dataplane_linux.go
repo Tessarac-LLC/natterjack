@@ -187,6 +187,34 @@ func (d *Dataplane) Apply(want *agent.Desired) (Status, error) {
 	return st, d.checkMarks(c)
 }
 
+// NodeIPv4 finds the node's IPv4 address on the host: internal itself when
+// it is IPv4, otherwise the primary IPv4 address of the interface that holds
+// it (on AWS, the primary ENI's private IPv4 address, which the cloud assigns
+// to every instance in a dual-stack subnet).
+func (*Dataplane) NodeIPv4(internal netip.Addr) (netip.Addr, error) {
+	if internal.Is4() {
+		return internal, nil
+	}
+	l, err := linkWithAddr(internal)
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	addrs, err := netlink.AddrList(l, netlink.FAMILY_V4)
+	if err != nil {
+		return netip.Addr{}, fmt.Errorf("list addresses of %s: %w", l.Attrs().Name, err)
+	}
+	for _, a := range addrs {
+		ip, ok := netip.AddrFromSlice(a.IP)
+		if !ok || a.Flags&unix.IFA_F_SECONDARY != 0 || a.Scope != unix.RT_SCOPE_UNIVERSE {
+			continue
+		}
+		if ip = ip.Unmap(); ip.IsGlobalUnicast() {
+			return ip, nil
+		}
+	}
+	return netip.Addr{}, fmt.Errorf("%s, which holds the node address %s, has no IPv4 address", l.Attrs().Name, internal)
+}
+
 // checkHost refuses hosts where replies from the tunnel would be dropped by
 // strict reverse path filtering on every interface.
 func (d *Dataplane) checkHost() error {
@@ -204,7 +232,11 @@ func (d *Dataplane) checkHost() error {
 }
 
 func linkWithAddr(ip netip.Addr) (netlink.Link, error) {
-	addrs, err := netlink.AddrList(nil, netlink.FAMILY_V4)
+	family := netlink.FAMILY_V4
+	if ip.Is6() {
+		family = netlink.FAMILY_V6
+	}
+	addrs, err := netlink.AddrList(nil, family)
 	if err != nil {
 		return nil, fmt.Errorf("list addresses: %w", err)
 	}

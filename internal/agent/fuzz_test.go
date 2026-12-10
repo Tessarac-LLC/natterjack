@@ -92,7 +92,7 @@ func FuzzGatewayRole(f *testing.F) {
 			t.Fatalf("accepted invalid public address")
 		}
 		for _, s := range r.Routed {
-			if !s.Addr().Is4() || s != s.Masked() {
+			if s.Addr().Is4In6() || s.Addr().Zone() != "" || s != s.Masked() {
 				t.Fatalf("accepted routed source %s", s)
 			}
 		}

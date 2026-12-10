@@ -104,6 +104,13 @@ func (f *fakeDataplane) Apply(want *agent.Desired) (dataplane.Status, error) {
 
 func (*fakeDataplane) WireGuardKey() string { return "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=" }
 
+func (*fakeDataplane) NodeIPv4(internal netip.Addr) (netip.Addr, error) {
+	if internal.Is4() {
+		return internal, nil
+	}
+	return netip.MustParseAddr("10.99.0.195"), nil
+}
+
 func (*fakeDataplane) DialGateway(context.Context, string, string) (net.Conn, error) {
 	return nil, errors.New("not used")
 }

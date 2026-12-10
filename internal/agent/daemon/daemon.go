@@ -60,6 +60,9 @@ type Dataplane interface {
 	DialGateway(ctx context.Context, network, addr string) (net.Conn, error)
 	// WireGuardKey is the node's WireGuard public key.
 	WireGuardKey() string
+	// NodeIPv4 finds the node's IPv4 address on the host, given its
+	// InternalIP.
+	NodeIPv4(internal netip.Addr) (netip.Addr, error)
 }
 
 // SelfTester checks that traffic dialed through dial leaves from want.
@@ -194,6 +197,9 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 	// Publish the key first: gateways of an encrypted pool accept this
 	// node's traffic only once they know it.
 	a.setCondition(ctx, s.Self, v1.ConditionWireGuardKey, true, corev1.ConditionTrue, "Published", a.Dataplane.WireGuardKey())
+	// Other agents know a node whose InternalIP is IPv6 by the IPv4 address
+	// its own agent publishes.
+	s.NodeIPv4 = a.nodeIPv4(ctx, s)
 	s.Self = a.inherit(s.Self)
 	a.hold.For = gatewayHold
 	requeue := a.Resync
@@ -230,6 +236,35 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 	status, reason, msg := a.gatewayCondition(d.Gateway, st)
 	a.setCondition(ctx, s.Self, v1.ConditionGatewayReady, d.Gateway != nil, status, reason, msg)
 	return reconcile.Result{RequeueAfter: requeue}, nil
+}
+
+// nodeIPv4 finds the node's IPv4 address and publishes it.
+func (a *Agent) nodeIPv4(ctx context.Context, s *agent.Snapshot) netip.Addr {
+	var internal netip.Addr
+	for _, addr := range s.Node.Status.Addresses {
+		ip, err := netip.ParseAddr(addr.Address)
+		if addr.Type != corev1.NodeInternalIP || err != nil {
+			continue
+		}
+		if ip.Is4() {
+			internal = ip
+			break
+		}
+		if !internal.IsValid() {
+			internal = ip
+		}
+	}
+	if !internal.IsValid() {
+		a.setCondition(ctx, s.Self, v1.ConditionNodeIPv4, true, corev1.ConditionFalse, "NoInternalIP", "the node has no InternalIP")
+		return netip.Addr{}
+	}
+	ip, err := a.Dataplane.NodeIPv4(internal)
+	if err != nil {
+		a.setCondition(ctx, s.Self, v1.ConditionNodeIPv4, true, corev1.ConditionFalse, "NotFound", err.Error())
+		return netip.Addr{}
+	}
+	a.setCondition(ctx, s.Self, v1.ConditionNodeIPv4, true, corev1.ConditionTrue, "Published", ip.String())
+	return ip
 }
 
 // inherit returns self carrying the inherited assignment while this pod has
@@ -353,12 +388,7 @@ func (a *Agent) targets(s *agent.Snapshot, d *agent.Desired, pools []v1.EgressPo
 	for i := range pools {
 		byName[pools[i].Name] = &pools[i]
 	}
-	ipOf := map[string]netip.Addr{}
-	for i := range s.Nodes {
-		if ip, ok := agent.NodeIP(&s.Nodes[i]); ok {
-			ipOf[s.Nodes[i].Name] = ip
-		}
-	}
+	ipOf := agent.NodeAddrs(s.Nodes, s.Agents)
 	poolOf := map[netip.Addr]string{}
 	for i := range s.Gateways {
 		if ip, ok := ipOf[s.Gateways[i].Spec.NodeName]; ok {
