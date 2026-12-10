@@ -61,10 +61,10 @@ token allowed to read them, checked with `TokenReview` and
 ## The data path
 
 - **Slots take no connections from the internet.** A slot's security group
-  admits at most the VPC's own IPv4 blocks, which a bootstrap route needs;
-  the controller quarantines a slot whose group admits any other source
-  (another CIDR, IPv6, a prefix list or a security group), or whose
-  source/destination check is turned back on.
+  admits at most the VPC's own IPv4 and IPv6 blocks, which a bootstrap route
+  (and, for NAT64, a `64:ff9b::/96` route) needs; the controller quarantines
+  a slot whose group admits any other source (another CIDR, a prefix list or
+  a security group), or whose source/destination check is turned back on.
 - **The slot lives in its own network namespace.** The node's processes, CNI
   and firewall never see it. In that namespace, nftables drops everything
   except replies to flows that left, Natterjack's own probes from cluster
@@ -76,7 +76,21 @@ token allowed to read them, checked with `TokenReview` and
   WireGuard packets from any other address, and forwards a tunnel's new flows
   only into its own gateway namespace.
 - **Cluster, VPC and private ranges are never steered**, whatever a policy
-  says, so a policy cannot send internal traffic to the internet.
+  says, so a policy cannot send internal traffic to the internet. The same
+  holds through NAT64: a NAT64 address that embeds one of those IPv4 ranges
+  (such as `64:ff9b::a00:1`, which embeds `10.0.0.1`) is never steered and,
+  should it reach a gateway, never translated (RFC 6052 section 3.1).
+- **NAT64 adds no way in.** A pool without NAT64 leaves IPv6 off in its
+  gateway namespace. With it, the namespace's IPv6 firewall drops everything
+  but replies, neighbour discovery on its own links, and new flows to the
+  NAT64 prefix from cluster nodes over the tunnel or from the VPC's IPv6
+  blocks over the route table. It accepts no router advertisements,
+  autoconfiguration or redirects, and the translator drops any packet that
+  is not a translated flow.
+- **A node's IPv4 address on an IPv6 cluster comes from the node.** Where
+  a node's InternalIP is IPv6, its agent publishes the node's IPv4 address
+  in its own pod's status, which only that agent can write: the same trust
+  as an InternalIP, which only the node's kubelet can write.
 - **Encryption between nodes is a choice.** GENEVE runs unencrypted inside
   the VPC. A pool with `tunnel: WireGuard` encrypts the hop from each node to
   its gateway. Each agent makes its own key, keeps the private half in

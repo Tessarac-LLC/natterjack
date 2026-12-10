@@ -39,9 +39,10 @@ Goals:
 
 Non-goals:
 
-- IPv6 egress. IPv6 needs no NAT (for example, the AWS egress-only internet
-  gateway has no charge). Natterjack leaves IPv6 traffic untouched and works in
-  dual-stack clusters.
+- IPv6 to IPv6 egress. IPv6 needs no NAT (for example, the AWS egress-only
+  internet gateway has no charge), and Natterjack leaves it untouched. IPv6
+  workloads reaching IPv4-only destinations need NAT64, which Natterjack
+  provides per pool: see the [NAT64 design](2026-12-10-nat64-design.md).
 - Inbound traffic of any kind. Natterjack never configures destination NAT.
 - Layer-7 egress policy (hostname allowlists, TLS origination). That belongs to
   a service mesh egress gateway, which Natterjack sits underneath (section 9).

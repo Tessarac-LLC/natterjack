@@ -18,6 +18,9 @@ highly available, zone-aware egress gateways running on nodes you already have.
 - **Your IaC stays in charge.** Natterjack finds egress interfaces by tag and
   only moves their attachment. It never creates, edits or deletes cloud
   resources or tags.
+- **NAT64 for IPv6 clusters.** IPv6-only pods reach IPv4-only services
+  through the same gateways, translated in the kernel (RFC 6146 and RFC 7915),
+  instead of through a managed NAT gateway.
 - **Works with your CNI and service mesh.**
 
 Natterjack v1.0.0 supports AWS (EKS and self-managed Kubernetes on EC2).
