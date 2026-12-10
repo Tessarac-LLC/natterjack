@@ -43,12 +43,14 @@ type EgressPolicySpec struct {
 	ServiceAccountNames []string `json:"serviceAccountNames,omitempty"`
 
 	// ExcludedCIDRs are destinations that are never steered, in addition to
-	// the cluster, VPC and private ranges that are always excluded.
+	// the cluster, VPC and private ranges that are always excluded. IPv6
+	// entries exclude NAT64 destinations, such as 64:ff9b::a00:0/104 for
+	// every address in 10.0.0.0/8 (which is excluded already).
 	// +optional
 	// +listType=set
 	// +kubebuilder:validation:MaxItems=256
-	// +kubebuilder:validation:items:MaxLength=18
-	// +kubebuilder:validation:items:XValidation:rule="isCIDR(self) && cidr(self).ip().family() == 4",message="every entry must be an IPv4 CIDR"
+	// +kubebuilder:validation:items:MaxLength=43
+	// +kubebuilder:validation:items:XValidation:rule="isCIDR(self)",message="every entry must be an IPv4 or IPv6 CIDR"
 	ExcludedCIDRs []string `json:"excludedCIDRs,omitempty"`
 }
 
@@ -118,12 +120,14 @@ type ClusterEgressPolicySpec struct {
 	NodeTraffic bool `json:"nodeTraffic,omitempty"`
 
 	// ExcludedCIDRs are destinations that are never steered, in addition to
-	// the cluster, VPC and private ranges that are always excluded.
+	// the cluster, VPC and private ranges that are always excluded. IPv6
+	// entries exclude NAT64 destinations, such as 64:ff9b::a00:0/104 for
+	// every address in 10.0.0.0/8 (which is excluded already).
 	// +optional
 	// +listType=set
 	// +kubebuilder:validation:MaxItems=256
-	// +kubebuilder:validation:items:MaxLength=18
-	// +kubebuilder:validation:items:XValidation:rule="isCIDR(self) && cidr(self).ip().family() == 4",message="every entry must be an IPv4 CIDR"
+	// +kubebuilder:validation:items:MaxLength=43
+	// +kubebuilder:validation:items:XValidation:rule="isCIDR(self)",message="every entry must be an IPv4 or IPv6 CIDR"
 	ExcludedCIDRs []string `json:"excludedCIDRs,omitempty"`
 }
 

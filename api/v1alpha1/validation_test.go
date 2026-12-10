@@ -102,6 +102,12 @@ func TestEgressPoolValidation(t *testing.T) {
 		{name: "warn mode", obj: pool(v1.EgressPoolSpec{SafetyChecks: v1.SafetyChecksWarn})},
 		{name: "unknown safety mode", obj: pool(v1.EgressPoolSpec{SafetyChecks: "Off"}), wantErr: "spec.safetyChecks"},
 		{name: "drain too long", obj: pool(v1.EgressPoolSpec{DrainSeconds: 3601}), wantErr: "spec.drainSeconds"},
+		{name: "nat64 default prefix", obj: pool(v1.EgressPoolSpec{NAT64: v1.NAT64{Enabled: true}})},
+		{name: "nat64 local-use prefix", obj: pool(v1.EgressPoolSpec{NAT64: v1.NAT64{Enabled: true, Prefix: "64:ff9b:1:aa::/96"}})},
+		{name: "nat64 /64", obj: pool(v1.EgressPoolSpec{NAT64: v1.NAT64{Enabled: true, Prefix: "64:ff9b::/64"}}), wantErr: "prefix must be an IPv6 /96 network"},
+		{name: "nat64 host bits", obj: pool(v1.EgressPoolSpec{NAT64: v1.NAT64{Enabled: true, Prefix: "64:ff9b::1/96"}}), wantErr: "prefix must be an IPv6 /96 network"},
+		{name: "nat64 ipv4", obj: pool(v1.EgressPoolSpec{NAT64: v1.NAT64{Enabled: true, Prefix: "10.0.0.0/8"}}), wantErr: "prefix must be an IPv6 /96 network"},
+		{name: "nat64 garbage", obj: pool(v1.EgressPoolSpec{NAT64: v1.NAT64{Prefix: "nope"}}), wantErr: "prefix must be an IPv6 /96 network"},
 	})
 }
 
@@ -130,8 +136,9 @@ func TestEgressPolicyValidation(t *testing.T) {
 		{name: "no selection", obj: policy(v1.EgressPolicySpec{PoolName: "p"}), wantErr: "set podSelector or serviceAccountNames"},
 		{name: "no pool", obj: policy(v1.EgressPolicySpec{PodSelector: all}), wantErr: "spec.poolName"},
 		{name: "ipv4 cidrs", obj: policy(v1.EgressPolicySpec{PoolName: "p", PodSelector: all, ExcludedCIDRs: []string{"203.0.113.0/24", "198.51.100.7/32"}})},
-		{name: "bad cidr", obj: policy(v1.EgressPolicySpec{PoolName: "p", PodSelector: all, ExcludedCIDRs: []string{"203.0.113.0"}}), wantErr: "every entry must be an IPv4 CIDR"},
-		{name: "ipv6 cidr", obj: policy(v1.EgressPolicySpec{PoolName: "p", PodSelector: all, ExcludedCIDRs: []string{"2001:db8::/32"}}), wantErr: "every entry must be an IPv4 CIDR"},
+		{name: "bad cidr", obj: policy(v1.EgressPolicySpec{PoolName: "p", PodSelector: all, ExcludedCIDRs: []string{"203.0.113.0"}}), wantErr: "every entry must be an IPv4 or IPv6 CIDR"},
+		{name: "ipv6 cidr", obj: policy(v1.EgressPolicySpec{PoolName: "p", PodSelector: all, ExcludedCIDRs: []string{"64:ff9b::a00:0/104"}})},
+		{name: "longest ipv6 cidr", obj: policy(v1.EgressPolicySpec{PoolName: "p", PodSelector: all, ExcludedCIDRs: []string{"ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128"}})},
 	})
 }
 
@@ -144,6 +151,6 @@ func TestClusterEgressPolicyValidation(t *testing.T) {
 		{name: "node traffic only", obj: clusterPolicy(v1.ClusterEgressPolicySpec{PoolName: "p", NodeTraffic: true})},
 		{name: "all namespaces", obj: clusterPolicy(v1.ClusterEgressPolicySpec{PoolName: "p", NamespaceSelector: &metav1.LabelSelector{}})},
 		{name: "selects nothing", obj: clusterPolicy(v1.ClusterEgressPolicySpec{PoolName: "p"}), wantErr: "set namespaceSelector, nodeTraffic, or both"},
-		{name: "bad cidr", obj: clusterPolicy(v1.ClusterEgressPolicySpec{PoolName: "p", NodeTraffic: true, ExcludedCIDRs: []string{"nope"}}), wantErr: "every entry must be an IPv4 CIDR"},
+		{name: "bad cidr", obj: clusterPolicy(v1.ClusterEgressPolicySpec{PoolName: "p", NodeTraffic: true, ExcludedCIDRs: []string{"nope"}}), wantErr: "every entry must be an IPv4 or IPv6 CIDR"},
 	})
 }
