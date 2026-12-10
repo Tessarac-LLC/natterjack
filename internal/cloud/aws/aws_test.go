@@ -120,7 +120,8 @@ func (f *fakeEC2) DescribeSubnets(_ context.Context, in *ec2.DescribeSubnetsInpu
 	return out, nil
 }
 
-// vpc-1 holds 10.0.0.0/16 and 100.64.0.0/16; 172.20.0.0/16 was removed.
+// vpc-1 holds 10.0.0.0/16, 100.64.0.0/16 and 2600:1f18:29d5:1300::/56;
+// 172.20.0.0/16 and 2600:1f18:dead::/56 were removed.
 func (f *fakeEC2) DescribeVpcs(_ context.Context, in *ec2.DescribeVpcsInput, _ ...func(*ec2.Options)) (*ec2.DescribeVpcsOutput, error) {
 	f.vpcCalls++
 	out := &ec2.DescribeVpcsOutput{}
@@ -131,10 +132,16 @@ func (f *fakeEC2) DescribeVpcs(_ context.Context, in *ec2.DescribeVpcsInput, _ .
 		assoc := func(c string, st types.VpcCidrBlockStateCode) types.VpcCidrBlockAssociation {
 			return types.VpcCidrBlockAssociation{CidrBlock: aws.String(c), CidrBlockState: &types.VpcCidrBlockState{State: st}}
 		}
+		assoc6 := func(c string, st types.VpcCidrBlockStateCode) types.VpcIpv6CidrBlockAssociation {
+			return types.VpcIpv6CidrBlockAssociation{Ipv6CidrBlock: aws.String(c), Ipv6CidrBlockState: &types.VpcCidrBlockState{State: st}}
+		}
 		out.Vpcs = append(out.Vpcs, types.Vpc{VpcId: aws.String(id), CidrBlock: aws.String("10.0.0.0/16"), CidrBlockAssociationSet: []types.VpcCidrBlockAssociation{
 			assoc("10.0.0.0/16", types.VpcCidrBlockStateCodeAssociated),
 			assoc("100.64.0.0/16", types.VpcCidrBlockStateCodeAssociated),
 			assoc("172.20.0.0/16", types.VpcCidrBlockStateCodeDisassociated),
+		}, Ipv6CidrBlockAssociationSet: []types.VpcIpv6CidrBlockAssociation{
+			assoc6("2600:1f18:29d5:1300::/56", types.VpcCidrBlockStateCodeAssociated),
+			assoc6("2600:1f18:dead::/56", types.VpcCidrBlockStateCodeDisassociated),
 		}})
 	}
 	return out, nil
@@ -226,8 +233,16 @@ func newFake(enis ...*types.NetworkInterface) *fakeEC2 {
 			"sg-wider":     inbound("sg-wider", types.IpPermission{IpRanges: []types.IpRange{{CidrIp: aws.String("10.0.0.0/8")}}}),
 			"sg-removed":   inbound("sg-removed", types.IpPermission{IpRanges: []types.IpRange{{CidrIp: aws.String("172.20.0.0/24")}}}),
 			"sg-v6":        inbound("sg-v6", types.IpPermission{Ipv6Ranges: []types.Ipv6Range{{CidrIpv6: aws.String("::/0")}}}),
-			"sg-group":     inbound("sg-group", types.IpPermission{UserIdGroupPairs: []types.UserIdGroupPair{{GroupId: aws.String("sg-egress")}}}),
-			"sg-prefix":    inbound("sg-prefix", types.IpPermission{PrefixListIds: []types.PrefixListId{{PrefixListId: aws.String("pl-1")}}}),
+			// What the Terraform module adds for an IPv6 (NAT64) route.
+			"sg-vpc6": inbound("sg-vpc6", types.IpPermission{
+				IpRanges: []types.IpRange{{CidrIp: aws.String("10.0.0.0/16")}}, Ipv6Ranges: []types.Ipv6Range{{CidrIpv6: aws.String("2600:1f18:29d5:1300::/56")}},
+			}),
+			"sg-v6-subnet":  inbound("sg-v6-subnet", types.IpPermission{Ipv6Ranges: []types.Ipv6Range{{CidrIpv6: aws.String("2600:1f18:29d5:1301::/64")}}}),
+			"sg-v6-wider":   inbound("sg-v6-wider", types.IpPermission{Ipv6Ranges: []types.Ipv6Range{{CidrIpv6: aws.String("2600:1f18::/32")}}}),
+			"sg-v6-removed": inbound("sg-v6-removed", types.IpPermission{Ipv6Ranges: []types.Ipv6Range{{CidrIpv6: aws.String("2600:1f18:dead::/64")}}}),
+			"sg-v4-as-v6":   inbound("sg-v4-as-v6", types.IpPermission{Ipv6Ranges: []types.Ipv6Range{{CidrIpv6: aws.String("::ffff:10.0.0.0/112")}}}),
+			"sg-group":      inbound("sg-group", types.IpPermission{UserIdGroupPairs: []types.UserIdGroupPair{{GroupId: aws.String("sg-egress")}}}),
+			"sg-prefix":     inbound("sg-prefix", types.IpPermission{PrefixListIds: []types.PrefixListId{{PrefixListId: aws.String("pl-1")}}}),
 			"sg-mixed": inbound("sg-mixed",
 				types.IpPermission{IpRanges: []types.IpRange{{CidrIp: aws.String("10.0.0.0/16")}}},
 				types.IpPermission{IpRanges: []types.IpRange{{CidrIp: aws.String("203.0.113.0/24")}}}),
@@ -364,6 +379,9 @@ func TestSafetyChecks(t *testing.T) {
 		{"inbound from the whole private range", group("sg-wider"), "sg-wider allows inbound"},
 		{"inbound from a removed vpc block", group("sg-removed"), "sg-removed allows inbound"},
 		{"inbound over ipv6", group("sg-v6"), "sg-v6 allows inbound"},
+		{"inbound over ipv6 from wider than the vpc", group("sg-v6-wider"), "sg-v6-wider allows inbound"},
+		{"inbound over ipv6 from a removed vpc block", group("sg-v6-removed"), "sg-v6-removed allows inbound"},
+		{"inbound over ipv6 from mapped ipv4", group("sg-v4-as-v6"), "sg-v4-as-v6 allows inbound"},
 		{"inbound from a security group", group("sg-group"), "sg-group allows inbound"},
 		{"inbound from a prefix list", group("sg-prefix"), "sg-prefix allows inbound"},
 		{"inbound from the vpc and outside it", group("sg-mixed"), "sg-mixed allows inbound"},
@@ -402,7 +420,7 @@ func group(id string) func(*types.NetworkInterface) {
 // applies the slot's security groups to it: inbound rules from the VPC's own
 // IPv4 blocks keep the slot usable.
 func TestInboundFromTheVPCIsAllowed(t *testing.T) {
-	for _, id := range []string{"sg-vpc", "sg-secondary"} {
+	for _, id := range []string{"sg-vpc", "sg-secondary", "sg-vpc6", "sg-v6-subnet"} {
 		t.Run(id, func(t *testing.T) {
 			e := goodENI("eni-a", "us-east-2a")
 			group(id)(e)
@@ -412,8 +430,11 @@ func TestInboundFromTheVPCIsAllowed(t *testing.T) {
 			}
 			// The gateway forwards routed traffic only from these, so a
 			// packet spoofing any other source is dropped.
-			if want := []string{"10.0.0.0/16", "100.64.0.0/16"}; !slices.Equal(s.RoutedSources, want) {
+			if want := []string{"10.0.0.0/16", "100.64.0.0/16", "2600:1f18:29d5:1300::/56"}; !slices.Equal(s.RoutedSources, want) {
 				t.Fatalf("RoutedSources = %v, want the VPC's associated blocks %v", s.RoutedSources, want)
+			}
+			if s.Router6 != "fe80:ec2::1" {
+				t.Fatalf("Router6 = %q", s.Router6)
 			}
 		})
 	}

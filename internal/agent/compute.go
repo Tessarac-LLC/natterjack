@@ -326,7 +326,7 @@ func gatewayRole(p *corev1.Pod) (*GatewayRole, error) {
 	var router6 netip.Addr
 	if g.Router6 != "" {
 		r, err := netip.ParseAddr(g.Router6)
-		if err != nil || !r.Is6() || r.Is4In6() || r.Zone() != "" || !(r.IsLinkLocalUnicast() || r.IsGlobalUnicast() || r.IsPrivate()) {
+		if err != nil || !r.Is6() || r.Is4In6() || r.Zone() != "" || (!r.IsLinkLocalUnicast() && !r.IsGlobalUnicast()) {
 			return nil, fmt.Errorf("gateway assignment for %s has an invalid IPv6 router %q", g.SlotID, g.Router6)
 		}
 		router6 = r

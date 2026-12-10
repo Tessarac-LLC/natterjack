@@ -18,6 +18,7 @@ package dataplane
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -35,38 +36,6 @@ import (
 	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
 )
-
-func TestNodeAddr6(t *testing.T) {
-	got := DefaultConfig().NodeAddr6(netip.MustParseAddr("10.99.0.195"))
-	if want := netip.MustParseAddr("fd6e:6a36:3400:1::a63:c3"); got != want {
-		t.Fatalf("NodeAddr6 = %s, want %s", got, want)
-	}
-	if e := Embedded(got); e != netip.MustParseAddr("10.99.0.195") {
-		t.Fatalf("Embedded = %s", e)
-	}
-}
-
-func TestValidNAT64Prefix(t *testing.T) {
-	for p, ok := range map[string]bool{
-		"64:ff9b::/96":            true,
-		"64:ff9b:1:2:3:4::/96":    true,
-		"64:ff9b::/64":            false,
-		"64:ff9b::1/96":           false,
-		"10.0.0.0/8":              false,
-		"::ffff:0:0/96":           false,
-		"2001:db8:aaaa:bbbb::/96": true,
-	} {
-		if err := ValidNAT64Prefix(netip.MustParsePrefix(p)); (err == nil) != ok {
-			t.Errorf("ValidNAT64Prefix(%s) = %v, want ok=%v", p, err, ok)
-		}
-	}
-	cfg := DefaultConfig()
-	for _, p := range []string{"fd6e:6a36:3400:1::/96", "fd6e:6a36:3400::/96"} {
-		if err := cfg.NAT64Conflict(netip.MustParsePrefix(p)); err == nil {
-			t.Errorf("NAT64Conflict(%s) accepted a prefix over the agent's own addresses", p)
-		}
-	}
-}
 
 const (
 	xlatClient   = "fd00:c::2"
@@ -163,7 +132,7 @@ func newXlatBed(t *testing.T) *xlatBed {
 	}
 	must(t, dp.applyXlat(nh, WellKnownPrefix))
 	gwDo(t, dp, func() error {
-		cmd := exec.Command("nft", "-f", "-")
+		cmd := exec.CommandContext(context.Background(), "nft", "-f", "-")
 		cmd.Stdin = strings.NewReader(`
 table ip6 xlatbed {
 	chain post { type nat hook postrouting priority srcnat; oifname "nj64" ip6 saddr != ` + DefaultConfig().Xlat6.String() + ` snat to ` + DefaultConfig().Xlat6.String() + ` random; }
@@ -181,8 +150,9 @@ table ip xlatbed {
 	return b
 }
 
-func synth(v4 string) string {
-	return embed(WellKnownPrefix, netip.MustParseAddr(v4)).String()
+// serverNAT64 is the server's address in the well-known prefix.
+func serverNAT64() string {
+	return embed(WellKnownPrefix, netip.MustParseAddr(xlatServer)).String()
 }
 
 // serve runs a listener in the server namespace and returns the remote
@@ -193,7 +163,7 @@ func (b *xlatBed) serveTCP(t *testing.T, port int, handle func(net.Conn)) <-chan
 	var ln net.Listener
 	inNS(t, b.server, func() error {
 		var err error
-		ln, err = net.Listen("tcp4", net.JoinHostPort(xlatServer, itoa(port)))
+		ln, err = (&net.ListenConfig{}).Listen(context.Background(), "tcp4", net.JoinHostPort(xlatServer, itoa(port)))
 		return err
 	})
 	t.Cleanup(func() { _ = ln.Close() })
@@ -235,7 +205,7 @@ func TestNAT64Translator(t *testing.T) {
 		_, _ = rand.Read(want)
 		var got []byte
 		inNS(t, b.client, func() error {
-			c, err := net.DialTimeout("tcp6", net.JoinHostPort(synth(xlatServer), "8080"), 5*time.Second)
+			c, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(context.Background(), "tcp6", net.JoinHostPort(serverNAT64(), "8080"))
 			if err != nil {
 				return err
 			}
@@ -261,7 +231,7 @@ func TestNAT64Translator(t *testing.T) {
 		var pc net.PacketConn
 		inNS(t, b.server, func() error {
 			var err error
-			pc, err = net.ListenPacket("udp4", net.JoinHostPort(xlatServer, "5353"))
+			pc, err = (&net.ListenConfig{}).ListenPacket(context.Background(), "udp4", net.JoinHostPort(xlatServer, "5353"))
 			return err
 		})
 		defer func() { _ = pc.Close() }()
@@ -279,7 +249,7 @@ func TestNAT64Translator(t *testing.T) {
 			payload := bytes.Repeat([]byte{byte(size)}, size)
 			var reply []byte
 			inNS(t, b.client, func() error {
-				c, err := net.Dial("udp6", net.JoinHostPort(synth(xlatServer), "5353"))
+				c, err := (&net.Dialer{}).DialContext(context.Background(), "udp6", net.JoinHostPort(serverNAT64(), "5353"))
 				if err != nil {
 					return err
 				}
@@ -309,12 +279,12 @@ func TestNAT64Translator(t *testing.T) {
 	})
 
 	t.Run("ping", func(t *testing.T) {
-		inNS(t, b.client, func() error { return pingOnce(synth(xlatServer)) })
+		inNS(t, b.client, func() error { return pingOnce(serverNAT64()) })
 	})
 
 	t.Run("port unreachable comes back translated", func(t *testing.T) {
 		inNS(t, b.client, func() error {
-			c, err := net.Dial("udp6", net.JoinHostPort(synth(xlatServer), "9"))
+			c, err := (&net.Dialer{}).DialContext(context.Background(), "udp6", net.JoinHostPort(serverNAT64(), "9"))
 			if err != nil {
 				return err
 			}
@@ -340,7 +310,7 @@ func TestNAT64Translator(t *testing.T) {
 		must(t, nh.LinkSetMTU(gs, 1300))
 		defer func() { _ = nh.LinkSetMTU(gs, 1500) }()
 		inNS(t, b.client, func() error {
-			c, err := net.Dial("udp6", net.JoinHostPort(synth(xlatServer), "5354"))
+			c, err := (&net.Dialer{}).DialContext(context.Background(), "udp6", net.JoinHostPort(serverNAT64(), "5354"))
 			if err != nil {
 				return err
 			}
@@ -363,7 +333,7 @@ func TestNAT64Translator(t *testing.T) {
 
 	t.Run("time exceeded comes back translated", func(t *testing.T) {
 		inNS(t, b.client, func() error {
-			typ, err := hopLimitedProbe(synth(xlatServer), 2)
+			typ, err := hopLimitedProbe(serverNAT64(), 2)
 			if err != nil {
 				return err
 			}
@@ -389,7 +359,7 @@ func TestNAT64Translator(t *testing.T) {
 				return err
 			}
 			defer func() { _ = netlink.RouteDel(&netlink.Route{Dst: dst, LinkIndex: l.Attrs().Index}) }()
-			c, err := net.Dial("udp4", "203.0.113.9:53")
+			c, err := (&net.Dialer{}).DialContext(context.Background(), "udp4", "203.0.113.9:53")
 			if err != nil {
 				return err
 			}

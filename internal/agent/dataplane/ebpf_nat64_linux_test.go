@@ -41,7 +41,7 @@ func TestEBPFFastPathNAT64(t *testing.T) {
 	node := nodeAddr(t)
 	want := desired64(node)
 
-	// Static neighbours, so no neighbour discovery crosses the bypass.
+	// Static neighbors, so no neighbor discovery crosses the bypass.
 	vpod, err := netlink.LinkByName("vpod6")
 	must(t, err)
 	var podMAC net.HardwareAddr

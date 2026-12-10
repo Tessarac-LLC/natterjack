@@ -184,7 +184,7 @@ func loadXlat(l netlink.Link, p xlatParams, cfg Config) (*ebpf.Collection, error
 	if err != nil {
 		var ve *ebpf.VerifierError
 		if errors.As(err, &ve) {
-			return nil, fmt.Errorf("load the NAT64 translator: %w\n%+v", err, ve)
+			return nil, fmt.Errorf("load the NAT64 translator: %w\n%s", err, fmt.Sprintf("%+v", ve))
 		}
 		return nil, fmt.Errorf("load the NAT64 translator: %w", err)
 	}

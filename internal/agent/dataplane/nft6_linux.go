@@ -174,7 +174,7 @@ func flowHash6(ring *nftables.Set) []expr.Any {
 	}
 }
 
-// ndOnLink accepts neighbour discovery that can only come from the link
+// ndOnLink accepts neighbor discovery that can only come from the link
 // itself: solicitations and advertisements with a hop limit of 255.
 func ndOnLink(iif string) [][]expr.Any {
 	var out [][]expr.Any

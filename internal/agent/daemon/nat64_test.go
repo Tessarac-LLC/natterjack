@@ -59,7 +59,7 @@ func TestIPv6ClusterNAT64Gateway(t *testing.T) {
 		Dataplane: dp, Marks: marks, Prober: prober,
 		Node: "v6-gw", Namespace: ns, Pod: self.Name,
 		Excluded: agent.DefaultExcluded, SelfTestURL: "https://checkip.example", SelfTestInterval: 20 * time.Millisecond,
-		SelfTest: func(ctx context.Context, dial agent.Dialer, url string, want netip.Addr) error {
+		SelfTest: func(ctx context.Context, dial agent.Dialer, _ string, _ netip.Addr) error {
 			// Tell the two self-tests apart by the address they dial.
 			_, _ = dial(ctx, "tcp4", "192.0.2.1:443")
 			dp.mu.Lock()
