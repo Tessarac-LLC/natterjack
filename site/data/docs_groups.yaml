@@ -1,0 +1,30 @@
+# Groups on the documentation home page (content/docs/_index.md, drawn by
+# layouts/_shortcodes/docs-groups.html). Each entry names a page by its path
+# under content/; an entry whose page does not exist yet is skipped, so a page
+# can be listed here before it lands.
+- title: Get started
+  icon: fa-solid fa-rocket
+  text: What Natterjack does, and how to put it into a cluster.
+  pages: [/docs/overview, /docs/install, /docs/migrate]
+- title: Plan
+  icon: fa-solid fa-compass-drafting
+  text: Requirements, capacity and what it costs.
+  pages: [/docs/compatibility, /docs/sizing, /docs/cost]
+- title: Understand
+  icon: fa-solid fa-diagram-project
+  text: The objects Natterjack reads and how traffic finds its way out.
+  # Reserved: the IPv6 and NAT64 concepts page lands at
+  # content/docs/concepts/ipv6-nat64/ and appears here once it exists.
+  pages: [/docs/concepts, /docs/concepts/ipv6-nat64, /docs/mesh]
+- title: Operate
+  icon: fa-solid fa-stethoscope
+  text: Check an installation and fix what it reports.
+  pages: [/docs/doctor, /docs/troubleshooting]
+- title: Security
+  icon: fa-solid fa-shield-halved
+  text: What each part can do, and how to verify what you install.
+  pages: [/docs/security, /docs/security/verify]
+- title: Reference
+  icon: fa-solid fa-book
+  text: Every setting Natterjack reads.
+  pages: [/docs/reference/helm-values]

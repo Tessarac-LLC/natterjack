@@ -1,0 +1,169 @@
+{{/* The landing page. Copy and figures come from content/_index.md. */ -}}
+{{ define "main" -}}
+{{ $p := .Params -}}
+<div class="nj-home">
+
+<section class="nj-hero" aria-labelledby="nj-hero-title">
+  <div class="nj-hero__bg" aria-hidden="true"></div>
+  <div class="container-lg nj-hero__inner">
+    <div class="nj-hero__copy">
+      {{ with $p.hero.eyebrow }}<p class="nj-eyebrow nj-eyebrow--on-dark">{{ . }}</p>{{ end }}
+      <h1 id="nj-hero-title" class="nj-hero__title">{{ $p.hero.title }}</h1>
+      <p class="nj-hero__lead">{{ $p.hero.lead }}</p>
+      <div class="nj-actions">
+        {{ with $p.hero.primary }}<a class="btn btn-lg nj-btn-primary" href="{{ partial "nj/ref" .page }}">{{ .label }} <i class="fa-solid fa-arrow-right ms-1" aria-hidden="true"></i></a>{{ end }}
+        {{ with $p.hero.secondary }}<a class="btn btn-lg nj-btn-ghost" href="{{ partial "nj/ref" .page }}">{{ .label }}</a>{{ end }}
+        <a class="btn btn-lg nj-btn-ghost" href="{{ site.Params.github_repo }}" rel="noopener"><i class="fa-brands fa-github me-1" aria-hidden="true"></i> GitHub</a>
+      </div>
+    </div>
+    {{ with $p.hero.terminal -}}
+    <figure class="nj-terminal" aria-label="{{ .title }}">
+      <div class="nj-terminal__bar" aria-hidden="true">
+        <span></span><span></span><span></span>
+        <figcaption>{{ .title }}</figcaption>
+      </div>
+      <pre class="nj-terminal__body"><code>
+        {{- range .lines -}}
+          {{- with .comment }}<span class="nj-t-comment"># {{ . }}</span>{{ "\n" }}{{ end -}}
+          {{- with .command }}<span class="nj-t-prompt" aria-hidden="true">$ </span>{{ . }}{{ "\n" }}{{ end -}}
+          {{- with .cont }}    {{ . }}{{ "\n" }}{{ end -}}
+        {{- end -}}
+      </code></pre>
+    </figure>
+    {{- end }}
+  </div>
+</section>
+
+{{ with $p.stats -}}
+<section class="nj-stats" aria-label="Key figures">
+  <div class="container-lg">
+    <dl class="nj-stats__grid">
+      {{ range . }}<div class="nj-stat"><dt>{{ .label }}</dt><dd>{{ .value }}</dd></div>{{ end }}
+    </dl>
+  </div>
+</section>
+{{- end }}
+
+{{ with $p.features -}}
+<section class="nj-section" aria-labelledby="nj-features">
+  <div class="container-lg">
+    <header class="nj-section__head">
+      <h2 id="nj-features">{{ .title }}</h2>
+      <p>{{ .lead }}</p>
+    </header>
+    <div class="nj-grid nj-grid--3">
+      {{ range .items -}}
+      <article class="nj-card">
+        <span class="nj-card__icon" aria-hidden="true"><i class="{{ .icon }}"></i></span>
+        <h3>{{ .title }}</h3>
+        <p>{{ .text | markdownify }}</p>
+      </article>
+      {{- end }}
+    </div>
+  </div>
+</section>
+{{- end }}
+
+{{ with $p.how -}}
+<section class="nj-section nj-section--tint" aria-labelledby="nj-how">
+  <div class="container-lg">
+    <header class="nj-section__head">
+      <h2 id="nj-how">{{ .title }}</h2>
+      <p>{{ .lead }}</p>
+    </header>
+    <div class="nj-how">
+      <div class="nj-how__diagram">{{ partial "nj/egress-diagram.html" . }}</div>
+      <ol class="nj-steps">
+        {{ range $i, $s := .steps -}}
+        <li class="nj-step">
+          <span class="nj-step__num" aria-hidden="true">{{ add $i 1 }}</span>
+          <div>
+            <h3><a href="{{ partial "nj/ref" $s.page }}">{{ $s.title }}</a></h3>
+            <p>{{ $s.text | markdownify }}</p>
+          </div>
+        </li>
+        {{- end }}
+      </ol>
+    </div>
+  </div>
+</section>
+{{- end }}
+
+<section class="nj-section" aria-labelledby="nj-compare">
+  <div class="container-lg">
+    {{ with $p.compare -}}
+    <header class="nj-section__head">
+      <h2 id="nj-compare">{{ .title }}</h2>
+      <p>{{ .lead }}</p>
+    </header>
+    <div class="nj-compare">
+      <div class="nj-table-wrap">
+        <table class="nj-table">
+          <thead>
+            <tr><td></td>{{ range $i, $c := .columns }}<th scope="col"{{ if eq $i 1 }} class="nj-col-us"{{ end }}>{{ $c }}</th>{{ end }}</tr>
+          </thead>
+          <tbody>
+            {{ range .rows }}<tr><th scope="row">{{ .label }}</th><td>{{ .a }}</td><td class="nj-col-us">{{ .b }}</td></tr>{{ end }}
+          </tbody>
+        </table>
+      </div>
+      {{ with .note }}<p class="nj-note">{{ . }}</p>{{ end }}
+    </div>
+    {{- end }}
+    {{ with $p.cost -}}
+    <div class="nj-cost">
+      <div class="nj-cost__copy">
+        <h3>{{ .title }}</h3>
+        <p>{{ .lead }}</p>
+        {{ with .link }}<a class="nj-link-arrow" href="{{ partial "nj/ref" .page }}">{{ .label }} <i class="fa-solid fa-arrow-right" aria-hidden="true"></i></a>{{ end }}
+      </div>
+      <table class="nj-table nj-table--cost">
+        <caption class="visually-hidden">{{ .title }}</caption>
+        <thead><tr><th scope="col">Leaving the VPC</th><th scope="col">NAT gateways</th><th scope="col" class="nj-col-us">Natterjack</th></tr></thead>
+        <tbody>
+          {{ range .rows }}<tr><th scope="row">{{ .traffic }}</th><td>{{ .nat }}</td><td class="nj-col-us">{{ .nj }}</td></tr>{{ end }}
+        </tbody>
+      </table>
+    </div>
+    {{- end }}
+    {{ with $p.compare.link }}<p class="nj-center"><a class="nj-link-arrow" href="{{ partial "nj/ref" .page }}">{{ .label }} <i class="fa-solid fa-arrow-right" aria-hidden="true"></i></a></p>{{ end }}
+  </div>
+</section>
+
+{{ with $p.security -}}
+<section class="nj-section nj-section--dark" aria-labelledby="nj-security">
+  <div class="container-lg">
+    <div class="nj-security">
+      <header class="nj-security__head">
+        <p class="nj-eyebrow nj-eyebrow--on-dark">Security</p>
+        <h2 id="nj-security">{{ .title }}</h2>
+        <p>{{ .lead }}</p>
+        <div class="nj-actions">
+          {{ range $i, $l := .links }}<a class="btn {{ if eq $i 0 }}nj-btn-primary{{ else }}nj-btn-ghost{{ end }}" href="{{ partial "nj/ref" $l.page }}">{{ $l.label }}</a>{{ end }}
+        </div>
+      </header>
+      <ul class="nj-security__list">
+        {{ range .items }}<li><i class="fa-solid fa-circle-check" aria-hidden="true"></i><div><h3>{{ .title }}</h3><p>{{ .text }}</p></div></li>{{ end }}
+      </ul>
+    </div>
+  </div>
+</section>
+{{- end }}
+
+{{ with $p.cta -}}
+<section class="nj-section nj-cta" aria-labelledby="nj-cta">
+  <div class="container-lg">
+    <div class="nj-cta__box">
+      <h2 id="nj-cta">{{ .title }}</h2>
+      <p>{{ .lead }}</p>
+      <div class="nj-actions nj-actions--center">
+        {{ with .primary }}<a class="btn btn-lg nj-btn-primary" href="{{ partial "nj/ref" .page }}">{{ .label }} <i class="fa-solid fa-arrow-right ms-1" aria-hidden="true"></i></a>{{ end }}
+        <a class="btn btn-lg nj-btn-outline" href="{{ site.Params.github_repo }}" rel="noopener"><i class="fa-brands fa-github me-1" aria-hidden="true"></i> Star on GitHub</a>
+      </div>
+    </div>
+  </div>
+</section>
+{{- end }}
+
+</div>
+{{ end -}}

@@ -1,0 +1,19 @@
+{{/* The documentation home's grouped table of contents, from
+     data/docs_groups.yaml. Pages that do not exist yet are skipped. */ -}}
+<div class="nj-docs-groups">
+{{ range $g := hugo.Data.docs_groups -}}
+  {{ $pages := slice -}}
+  {{ range $g.pages }}{{ with site.GetPage . }}{{ $pages = $pages | append . }}{{ end }}{{ end -}}
+  {{ with $pages -}}
+  <section class="nj-docs-group">
+    <h2><i class="{{ $g.icon }}" aria-hidden="true"></i> {{ $g.title }}</h2>
+    <p>{{ $g.text }}</p>
+    <ul>
+      {{ range . -}}
+      <li><a href="{{ .RelPermalink }}">{{ .LinkTitle }}</a>{{ with .Description }}<span>{{ . }}</span>{{ end }}</li>
+      {{- end }}
+    </ul>
+  </section>
+  {{- end }}
+{{ end -}}
+</div>

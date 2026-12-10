@@ -1,0 +1,16 @@
+{{/* Child pages listed at the end of a docs section page, as cards under an
+     h2 so heading levels never skip. Replaces Docsy's h5 list. Honours the
+     page's no_list and each child's hide_summary, like Docsy's. */ -}}
+{{ $page := .Page -}}
+{{ $pages := where (where .Pages "Type" "!=" "search") ".Params.hide_summary" "!=" true -}}
+{{ if and (not $page.Params.no_list) $pages -}}
+<section class="section-index nj-section-index" aria-labelledby="nj-in-section">
+  <h2 id="nj-in-section">In this section</h2>
+  {{ range $pages.ByWeight -}}
+  <a class="nj-section-index__card" href="{{ .RelPermalink }}">
+    <span class="nj-section-index__title">{{ .Title }}</span>
+    {{ with .Description }}<span class="nj-section-index__desc">{{ . | markdownify }}</span>{{ end }}
+  </a>
+  {{- end }}
+</section>
+{{- end -}}

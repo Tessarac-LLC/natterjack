@@ -1,0 +1,11 @@
+{{/* Links beside each docs page: edit it, or report a problem with it.
+     Replaces Docsy's list, which also offered "create child page". */ -}}
+{{ if .File -}}
+{{ $repo := $.Param "github_repo" -}}
+{{ $path := strings.TrimPrefix (add hugo.WorkingDir "/") $.File.Filename -}}
+{{ $repoPath := replaceRE "//+" "/" (printf "%s/%s/%s" ($.Param "github_branch" | default "main") ($.Param "github_subdir" | default "") $path) -}}
+<div class="td-page-meta nj-page-meta">
+  <a href="{{ $repo }}/edit/{{ $repoPath }}" target="_blank" rel="noopener"><i class="fa-solid fa-pen-to-square" aria-hidden="true"></i> Edit this page</a>
+  <a href="{{ $repo }}/issues/new?title={{ printf "Docs: %s" $.Title | urlquery }}" target="_blank" rel="noopener"><i class="fa-solid fa-flag" aria-hidden="true"></i> Report a problem</a>
+</div>
+{{ end -}}
