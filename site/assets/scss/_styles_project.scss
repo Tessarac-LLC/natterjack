@@ -334,7 +334,7 @@ pre {
     gap: 3.5rem;
     align-items: center;
 
-    @include media-breakpoint-down(lg) {
+    @include media-breakpoint-down(xl) {
       grid-template-columns: minmax(0, 1fr);
       gap: 2.5rem;
     }
@@ -563,7 +563,7 @@ pre {
   gap: 3.5rem;
   align-items: center;
 
-  @include media-breakpoint-down(lg) {
+  @include media-breakpoint-down(xl) {
     grid-template-columns: minmax(0, 1fr);
     gap: 2.5rem;
   }
@@ -1216,7 +1216,6 @@ nav[aria-label='breadcrumb'] {
       background: var(--nj-surface);
       font-weight: 650;
       color: var(--nj-fg);
-      white-space: nowrap;
     }
 
     tbody tr:last-child > * {
@@ -1520,12 +1519,11 @@ nav[aria-label='breadcrumb'] {
   }
 }
 
-// Phones: commands wrap rather than scroll, so the block needs no tab stop.
-@include media-breakpoint-down(md) {
-  .nj-terminal__body {
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-  }
+// Commands wrap rather than scroll at any width, so the block never hides
+// text and needs no tab stop.
+.nj-terminal__body {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .nj-cost__caveat {
@@ -1655,4 +1653,22 @@ nav[aria-label='breadcrumb'] {
 // break anywhere; keys and types keep whole words.
 .nj-helm-values .td-content table td:nth-child(3) code {
   overflow-wrap: anywhere;
+}
+
+// One-column layouts below xl: keep the diagram at a drawing size, and give
+// the home page wider side gutters than Bootstrap's 0.75rem.
+@include media-breakpoint-down(xl) {
+  .nj-how__diagram {
+    width: 100%;
+    max-width: 40rem;
+    margin-inline: auto;
+  }
+}
+
+.nj-home .container-lg {
+  padding-inline: 1.5rem;
+
+  @include media-breakpoint-down(sm) {
+    padding-inline: 1rem;
+  }
 }

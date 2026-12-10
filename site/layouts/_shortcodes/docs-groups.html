@@ -6,7 +6,10 @@
   {{ $pages := slice -}}
   {{ range $g.pages -}}
     {{ $path := . }}{{ $reserved := false -}}
-    {{ if reflect.IsMap . }}{{ $path = .page }}{{ $reserved = .reserved }}{{ end -}}
+    {{ if reflect.IsMap . -}}
+      {{ $path = .page | default "" }}{{ $reserved = .reserved -}}
+      {{ if not $path }}{{ errorf "data/docs_groups.yaml: an entry in %q has no page key" $g.title }}{{ end -}}
+    {{ end -}}
     {{ $p := site.GetPage $path -}}
     {{ if $p }}{{ $pages = $pages | append $p }}{{ else if not $reserved }}{{ errorf "data/docs_groups.yaml: no page at %q" $path }}{{ end -}}
   {{ end -}}
