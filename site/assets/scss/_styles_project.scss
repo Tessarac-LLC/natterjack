@@ -1523,7 +1523,14 @@ nav[aria-label='breadcrumb'] {
 // text and needs no tab stop.
 .nj-terminal__body {
   white-space: pre-wrap;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
+}
+
+@include media-breakpoint-down(sm) {
+  .nj-terminal__body {
+    font-size: 0.7rem;
+    padding-inline: 1rem;
+  }
 }
 
 .nj-cost__caveat {
@@ -1560,9 +1567,6 @@ nav[aria-label='breadcrumb'] {
     }
   }
 
-  .nj-compare .nj-table {
-    min-width: 34rem;
-  }
 }
 
 // Syntax highlighting in the brand palette (Chroma classes), both modes.

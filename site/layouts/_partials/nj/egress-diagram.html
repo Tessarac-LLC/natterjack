@@ -7,7 +7,7 @@
      labels below a readable size. */ -}}
 {{ $n := .zones -}}
 {{ $id := .id -}}
-{{ $w := add 20 (mul $n 260) -}}
+{{ $w := cond (eq $n 2) 560 280 -}}
 {{ $mid := div $w 2 -}}
 {{ $x0 := cond (eq $n 2) 30 20 -}}
 <svg class="nj-diagram" viewBox="0 0 {{ $w }} 430" role="img" aria-labelledby="{{ $id }}-title {{ $id }}-desc" xmlns="http://www.w3.org/2000/svg">

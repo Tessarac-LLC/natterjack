@@ -19,13 +19,16 @@ hero:
       - {comment: "Slots come from your Terraform; then:"}
       - {command: "helm install natterjack \\"}
       - {cont: "oci://ghcr.io/tessarac-llc/charts/natterjack \\"}
-      - {cont: "--version 1.0.0 --namespace natterjack --create-namespace \\"}
+      - {cont: "--version 1.0.0 \\"}
+      - {cont: "--namespace natterjack \\"}
+      - {cont: "--create-namespace \\"}
       - {cont: "--set clusterName=prod-east \\"}
       - {cont: "--set controller.aws.region=us-east-1"}
       - {comment: "Create an EgressPool, then wait for Ready:"}
       - {command: "kubectl get egresspool default"}
       - {comment: "natterjack doctor must report GO:"}
-      - {command: "helm test natterjack --namespace natterjack --logs"}
+      - {command: "helm test natterjack \\"}
+      - {cont: "--namespace natterjack --logs"}
 stats:
   - {value: "$0", label: per-gigabyte processing charge}
   - {value: "< 1 s", label: failover when a gateway dies}
