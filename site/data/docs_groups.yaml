@@ -16,8 +16,8 @@
   text: The objects Natterjack reads and how traffic finds its way out.
   pages:
     - /docs/concepts
-    # The IPv6 and NAT64 concepts page, content/docs/concepts/ipv6-nat64/.
-    - {page: /docs/concepts/ipv6-nat64, reserved: true}
+    # The IPv6 and NAT64 page, content/docs/nat64/ (lands with NAT64 support).
+    - {page: /docs/nat64, reserved: true}
     - /docs/mesh
 - title: Operate
   icon: fa-solid fa-stethoscope
