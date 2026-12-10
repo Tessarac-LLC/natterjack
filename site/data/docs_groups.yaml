@@ -1,7 +1,8 @@
 # Groups on the documentation home page (content/docs/_index.md, drawn by
 # layouts/_shortcodes/docs-groups.html). Each entry names a page by its path
-# under content/, and a missing page fails the build. "reserved" names pages
-# that have not landed yet: each is shown once it exists and skipped until then.
+# under content/, and a missing page fails the build. An entry written as
+# {page: <path>, reserved: true} is a page that has not landed yet: it is
+# shown, in its place, once it exists and skipped until then.
 - title: Get started
   icon: fa-solid fa-rocket
   text: What Natterjack does, and how to put it into a cluster.
@@ -13,9 +14,11 @@
 - title: Understand
   icon: fa-solid fa-diagram-project
   text: The objects Natterjack reads and how traffic finds its way out.
-  pages: [/docs/concepts, /docs/mesh]
-  # The IPv6 and NAT64 concepts page, content/docs/concepts/ipv6-nat64/.
-  reserved: [/docs/concepts/ipv6-nat64]
+  pages:
+    - /docs/concepts
+    # The IPv6 and NAT64 concepts page, content/docs/concepts/ipv6-nat64/.
+    - {page: /docs/concepts/ipv6-nat64, reserved: true}
+    - /docs/mesh
 - title: Operate
   icon: fa-solid fa-stethoscope
   text: Check an installation and fix what it reports.

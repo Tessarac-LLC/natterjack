@@ -1083,8 +1083,13 @@ nav[aria-label='breadcrumb'] {
 // ---------------------------------------------------------------- Docs content
 
 .td-content {
-  max-width: 50rem;
+  // Tables and code may use the whole column; prose keeps a reading width.
+  max-width: 58rem;
   font-size: 1rem;
+
+  > :is(p, ul, ol, h1, h2, h3, h4, h5, h6, blockquote, .lead, .alert) {
+    max-width: 46rem;
+  }
 
   > h1 {
     font-size: clamp(2rem, 1.6rem + 1.4vw, 2.6rem);
@@ -1515,14 +1520,11 @@ nav[aria-label='breadcrumb'] {
   }
 }
 
-// The diagram keeps a readable size on phones and scrolls sideways instead.
-.nj-how__diagram-scroll {
-  overflow-x: auto;
-
-  @include media-breakpoint-down(md) {
-    .nj-diagram {
-      min-width: 30rem;
-    }
+// Phones: commands wrap rather than scroll, so the block needs no tab stop.
+@include media-breakpoint-down(md) {
+  .nj-terminal__body {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
 }
 
@@ -1634,14 +1636,23 @@ nav[aria-label='breadcrumb'] {
 }
 
 // Inline code in narrow table cells wraps instead of overflowing.
+// Inline code in tables wraps at spaces and never mid-word; a table wider
+// than the column scrolls inside its own box.
 .td-content table code {
+  font-size: 0.82em;
   white-space: normal;
   word-break: normal;
-  overflow-wrap: break-word;
+  overflow-wrap: normal;
 }
 
 // When a page's own entry is active, "Docs" stops looking selected too.
 .td-navbar .navbar-nav:has(> .nav-item:not(:first-child) > .nav-link.active) > .nav-item:first-child > .nav-link.active {
   background: none;
   color: var(--nj-muted);
+}
+
+// Helm values: default values can be long unbroken JSON, so that column may
+// break anywhere; keys and types keep whole words.
+.nj-helm-values .td-content table td:nth-child(3) code {
+  overflow-wrap: anywhere;
 }

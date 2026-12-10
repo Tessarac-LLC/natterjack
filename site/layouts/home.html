@@ -22,7 +22,7 @@
         <span></span><span></span><span></span>
         <figcaption>{{ .title }}</figcaption>
       </div>
-      <pre class="nj-terminal__body" tabindex="0"><code>
+      <pre class="nj-terminal__body"><code>
         {{- range .lines -}}
           {{- with .comment }}<span class="nj-t-comment"># {{ . }}</span>{{ "\n" }}{{ end -}}
           {{- with .command }}<span class="nj-t-prompt" aria-hidden="true">$ </span>{{ . }}{{ "\n" }}{{ end -}}
@@ -72,7 +72,10 @@
       <p>{{ .lead }}</p>
     </header>
     <div class="nj-how">
-      <div class="nj-how__diagram"><div class="nj-how__diagram-scroll" tabindex="0" role="region" aria-label="Diagram: egress through Natterjack gateways">{{ partial "nj/egress-diagram.html" . }}</div></div>
+      <div class="nj-how__diagram">
+        <div class="d-none d-md-block">{{ partial "nj/egress-diagram.html" (dict "zones" 2 "id" "nj-dg2") }}</div>
+        <div class="d-md-none">{{ partial "nj/egress-diagram.html" (dict "zones" 1 "id" "nj-dg1") }}</div>
+      </div>
       <ol class="nj-steps">
         {{ range $i, $s := .steps -}}
         <li class="nj-step">

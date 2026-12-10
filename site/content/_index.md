@@ -30,7 +30,7 @@ stats:
   - {value: "$0", label: per-gigabyte processing charge}
   - {value: "< 1 s", label: failover when a gateway dies}
   - {value: "100 ms", label: default health-probe interval}
-  - {value: "$21.90", label: "a month for three zones' slot addresses"}
+  - {value: "$21.90", label: "a month for three zones' slot addresses, two per zone"}
 features:
   title: Built for production egress
   lead: Everything a managed NAT gateway does for your pods, on infrastructure you already own and operate.
@@ -43,7 +43,7 @@ features:
       text: Every gateway in a zone carries traffic at once. Flows prefer gateways in their own zone, so they never pay for cross-zone transfer unless a zone has none left.
     - icon: fa-solid fa-bolt
       title: Sub-second failover
-      text: Health is probed every 100 ms over the tunnel. When a gateway dies, only its flows move; established connections on healthy gateways are untouched.
+      text: Health is probed every 100 ms by default, over the tunnel. When a gateway dies, only its flows move; established connections on healthy gateways are untouched.
     - icon: fa-solid fa-shield-halved
       title: Secure without extra configuration
       text: Each egress interface lives in its own network namespace, which drops new connections from the internet and is invisible to the node's processes, CNI and firewall.
