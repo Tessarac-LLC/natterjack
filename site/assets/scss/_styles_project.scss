@@ -39,7 +39,7 @@
   --nj-accent: #f5d742;
   --nj-code-bg: #f4f7f5;
   --nj-shadow: 0 1px 2px rgb(16 24 20 / 6%), 0 8px 24px -12px rgb(16 24 20 / 18%);
-  --nj-ring: 0 0 0 3px rgb(15 122 74 / 35%);
+  --nj-focus: var(--nj-brand);
 
   --bs-body-bg: var(--nj-bg);
   --bs-body-bg-rgb: 255, 255, 255;
@@ -69,7 +69,7 @@
   --nj-brand-on: #04160d;
   --nj-code-bg: #0f1915;
   --nj-shadow: 0 1px 2px rgb(0 0 0 / 40%), 0 12px 32px -16px rgb(0 0 0 / 60%);
-  --nj-ring: 0 0 0 3px rgb(74 214 148 / 40%);
+  --nj-focus: var(--nj-brand);
 
   --bs-body-bg: var(--nj-bg);
   --bs-body-bg-rgb: 11, 18, 16;
@@ -106,7 +106,7 @@ h4 {
 }
 
 :focus-visible {
-  outline: 2px solid var(--nj-brand);
+  outline: 2px solid var(--nj-focus, var(--nj-brand));
   outline-offset: 2px;
 }
 
@@ -178,8 +178,9 @@ pre {
   transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.15s ease;
 
   &:focus-visible {
-    box-shadow: var(--nj-ring);
-    outline: none;
+    box-shadow: none;
+    outline: 2px solid var(--nj-focus);
+    outline-offset: 2px;
   }
 }
 
@@ -243,7 +244,7 @@ pre {
 
 .nj-hero,
 .nj-section--dark {
-  --nj-ring: 0 0 0 3px rgba(255, 255, 255, 0.75);
+  --nj-focus: #ffffff;
 }
 
 .nj-home {
@@ -952,11 +953,6 @@ pre {
 
 // ---------------------------------------------------------------- Docs layout
 
-.td-main {
-  // Docsy's fixed navbar height on md+.
-  scroll-padding-top: 5rem;
-}
-
 .td-sidebar {
   background: var(--nj-bg);
   border-right: 1px solid var(--nj-border);
@@ -1159,7 +1155,7 @@ nav[aria-label='breadcrumb'] {
     border: 1px solid var(--nj-border);
     color: var(--nj-fg);
     word-break: normal;
-    overflow-wrap: anywhere;
+    overflow-wrap: break-word;
   }
 
   a > code {
@@ -1495,9 +1491,43 @@ nav[aria-label='breadcrumb'] {
 
 // ---------------------------------------------------------------- Fixes
 
-// Docsy pads every home-page section; the figures strip sets its own.
-.nj-stats {
-  padding: 0;
+// Docsy pads every section in main with `.td-default main section`
+// (specificity 0,1,2); restate the home page's own padding above it.
+.nj-home > section {
+  &.nj-hero {
+    padding: 9rem 0 6rem;
+
+    @include media-breakpoint-down(md) {
+      padding: 4rem 0 3.5rem;
+    }
+  }
+
+  &.nj-stats {
+    padding: 0;
+  }
+
+  &.nj-section {
+    padding: 6rem 0;
+
+    @include media-breakpoint-down(md) {
+      padding: 4rem 0;
+    }
+  }
+}
+
+// The diagram keeps a readable size on phones and scrolls sideways instead.
+.nj-how__diagram-scroll {
+  overflow-x: auto;
+
+  @include media-breakpoint-down(md) {
+    .nj-diagram {
+      min-width: 30rem;
+    }
+  }
+}
+
+.nj-cost__caveat {
+  font-size: 0.9rem;
 }
 
 // In dark mode the always-dark bands would melt into the page.
@@ -1606,7 +1636,8 @@ nav[aria-label='breadcrumb'] {
 // Inline code in narrow table cells wraps instead of overflowing.
 .td-content table code {
   white-space: normal;
-  word-break: break-word;
+  word-break: normal;
+  overflow-wrap: break-word;
 }
 
 // When a page's own entry is active, "Docs" stops looking selected too.

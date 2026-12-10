@@ -22,7 +22,7 @@
         <span></span><span></span><span></span>
         <figcaption>{{ .title }}</figcaption>
       </div>
-      <pre class="nj-terminal__body"><code>
+      <pre class="nj-terminal__body" tabindex="0"><code>
         {{- range .lines -}}
           {{- with .comment }}<span class="nj-t-comment"># {{ . }}</span>{{ "\n" }}{{ end -}}
           {{- with .command }}<span class="nj-t-prompt" aria-hidden="true">$ </span>{{ . }}{{ "\n" }}{{ end -}}
@@ -72,7 +72,7 @@
       <p>{{ .lead }}</p>
     </header>
     <div class="nj-how">
-      <div class="nj-how__diagram">{{ partial "nj/egress-diagram.html" . }}</div>
+      <div class="nj-how__diagram"><div class="nj-how__diagram-scroll" tabindex="0" role="region" aria-label="Diagram: egress through Natterjack gateways">{{ partial "nj/egress-diagram.html" . }}</div></div>
       <ol class="nj-steps">
         {{ range $i, $s := .steps -}}
         <li class="nj-step">
@@ -115,6 +115,7 @@
       <div class="nj-cost__copy">
         <h3>{{ .title }}</h3>
         <p>{{ .lead }}</p>
+        {{ with .caveat }}<p class="nj-cost__caveat">{{ . }}</p>{{ end }}
         {{ with .link }}<a class="nj-link-arrow" href="{{ partial "nj/ref" .page }}">{{ .label }} <i class="fa-solid fa-arrow-right" aria-hidden="true"></i></a>{{ end }}
       </div>
       <table class="nj-table nj-table--cost">

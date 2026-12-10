@@ -29,15 +29,15 @@ hero:
 stats:
   - {value: "$0", label: per-gigabyte processing charge}
   - {value: "< 1 s", label: failover when a gateway dies}
-  - {value: "100 ms", label: health probes over the tunnel}
-  - {value: "0", label: cloud resources created by Natterjack}
+  - {value: "100 ms", label: default health-probe interval}
+  - {value: "$21.90", label: "a month for three zones' slot addresses"}
 features:
   title: Built for production egress
   lead: Everything a managed NAT gateway does for your pods, on infrastructure you already own and operate.
   items:
     - icon: fa-solid fa-coins
       title: No per-gigabyte processing charge
-      text: Traffic leaves through Elastic IPs on interfaces your infrastructure-as-code already owns. No new nodes, no new load balancers, a handful of small pods.
+      text: Traffic leaves through Elastic IPs on interfaces your infrastructure-as-code already owns. No new load balancers or managed gateways; the gateways run on nodes you already pay for.
     - icon: fa-solid fa-layer-group
       title: Active-active, zone-aware
       text: Every gateway in a zone carries traffic at once. Flows prefer gateways in their own zone, so they never pay for cross-zone transfer unless a zone has none left.
@@ -46,13 +46,13 @@ features:
       text: Health is probed every 100 ms over the tunnel. When a gateway dies, only its flows move; established connections on healthy gateways are untouched.
     - icon: fa-solid fa-shield-halved
       title: Secure without extra configuration
-      text: Each egress interface lives in an isolated network namespace that drops all inbound connections and never forwards into your cluster, even when the surrounding infrastructure is misconfigured.
+      text: Each egress interface lives in its own network namespace, which drops new connections from the internet and is invisible to the node's processes, CNI and firewall.
     - icon: fa-solid fa-code-branch
       title: Your IaC stays in charge
       text: Interfaces, addresses and routes are declared in Terraform or CloudFormation. Natterjack discovers them by tag and never creates, retags or deletes them, so there is no drift to fight.
     - icon: fa-solid fa-network-wired
       title: Works with your CNI and mesh
-      text: Built on the Linux kernel's own NAT and tunnelling, with an eBPF fast path for eBPF-based CNIs. Designed to sit underneath Istio, Linkerd and Cilium meshes.
+      text: Built on the Linux kernel's own NAT and tunnelling. Under Cilium's and Calico's eBPF data planes, small eBPF programs hand traffic to the same steering rules. Sits beneath Istio and Linkerd meshes.
 how:
   title: How it works
   lead: Pods' internet traffic is tunnelled to a healthy gateway in the same zone and translated to that gateway's public address.
@@ -75,8 +75,6 @@ compare:
     - {label: Per GB that leaves through it, a: "$0.045 processing", b: "None"}
     - {label: Data transfer out to the internet, a: "AWS's usual rates", b: "The same rates"}
     - {label: Where it runs, a: "An AWS-managed service, usually one per zone", b: "Pods on nodes you already pay for"}
-    - {label: Failover, a: "Managed by AWS within each zone", b: "Active-active gateways in each zone; a failed gateway's flows move in under a second"}
-    - {label: Cloud resources, a: "Created and owned by the NAT gateway service", b: "Created by your IaC; Natterjack only moves their attachment"}
     - {label: Operating it, a: "Nothing to run", b: "Software you run and upgrade"}
   note: Gateway nodes also spend CPU, network allowance and interface slots on forwarding.
   link: {label: Read the full cost comparison, page: /docs/cost}
@@ -87,6 +85,7 @@ cost:
     - {traffic: "1 TB", nat: "$154.50", nj: "$21.90"}
     - {traffic: "10 TB", nat: "$559.50", nj: "$21.90"}
     - {traffic: "100 TB", nat: "$4,609.50", nj: "$21.90"}
+  caveat: A new cluster that needs VPC interface endpoints only for Natterjack pays $131.40 a month for them across three zones, so below about 1 TB a month a NAT gateway is still cheaper.
   link: {label: See when a NAT gateway is still cheaper, page: /docs/cost}
 security:
   title: Built to need as little as possible

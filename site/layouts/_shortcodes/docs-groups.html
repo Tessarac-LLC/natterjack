@@ -1,9 +1,13 @@
 {{/* The documentation home's grouped table of contents, from
-     data/docs_groups.yaml. Pages that do not exist yet are skipped. */ -}}
+     data/docs_groups.yaml. A missing page under "pages" fails the build; a
+     page under "reserved" is listed once it exists. */ -}}
 <div class="nj-docs-groups">
 {{ range $g := hugo.Data.docs_groups -}}
   {{ $pages := slice -}}
-  {{ range $g.pages }}{{ with site.GetPage . }}{{ $pages = $pages | append . }}{{ end }}{{ end -}}
+  {{ range $g.pages -}}
+    {{ with site.GetPage . }}{{ $pages = $pages | append . }}{{ else }}{{ errorf "data/docs_groups.yaml: no page at %q" . }}{{ end -}}
+  {{ end -}}
+  {{ range $g.reserved }}{{ with site.GetPage . }}{{ $pages = $pages | append . }}{{ end }}{{ end -}}
   {{ with $pages -}}
   <section class="nj-docs-group">
     <h2><i class="{{ $g.icon }}" aria-hidden="true"></i> {{ $g.title }}</h2>
