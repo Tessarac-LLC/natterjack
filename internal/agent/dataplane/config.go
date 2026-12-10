@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"math/bits"
 	"net/netip"
+	"time"
 )
 
 // Names of the kernel objects the agent owns. Everything else on the node is
@@ -52,6 +53,9 @@ const (
 	// has, one per encrypted gateway, followed by the gateway's mark index.
 	WireGuardPrefix = "njw-"
 )
+
+// geneveMaxMTU is the kernel's limit for a GENEVE device.
+const geneveMaxMTU = 65465
 
 // Mode selects how pod traffic is steered.
 type Mode string
@@ -100,6 +104,25 @@ type Config struct {
 	// so they outlive agent restarts: a directory on the host's BPF
 	// filesystem.
 	BPFDir string
+	// TunnelMTU overrides the MTU of the tunnel devices; 0 derives it from
+	// the node interface's MTU minus the tunnel's overhead.
+	TunnelMTU int
+	// Xlat6 is the address NAT66 gives every flow bound for a NAT64 prefix in
+	// the gateway namespace, and Xlat4 its IPv4 form. Neither is ever seen
+	// outside the namespace; they must not be destinations anyone uses.
+	Xlat6, Xlat4 netip.Addr
+	// NodePrefix6 is the /96 a source node's NAT64 flows are translated
+	// into before the tunnel: the node's IPv4 address in its last 32 bits.
+	NodePrefix6 netip.Prefix
+	// Conntrack sets the gateway namespace's connection tracking timeouts;
+	// zero keeps the kernel's.
+	Conntrack ConntrackTimeouts
+}
+
+// ConntrackTimeouts are how long the gateway keeps a flow's translation
+// without traffic. Zero keeps the kernel's default.
+type ConntrackTimeouts struct {
+	TCPEstablished, UDP, UDPStream, ICMP time.Duration
 }
 
 // DefaultConfig works with the AWS VPC CNI, kube-proxy, Calico and Cilium
@@ -109,6 +132,8 @@ func DefaultConfig() Config {
 		MarkMask: 0x00ff0000, TableBase: 7700, RulePriority: 1000, TunnelPort: 6081, WireGuardPort: 51871,
 		Link: netip.MustParsePrefix("169.254.73.0/30"), ProbePort: 6086,
 		StateDir: "/run/natterjack", MSS: 1460, Mode: ModeAuto, BPFDir: "/sys/fs/bpf/natterjack",
+		Xlat6: netip.MustParseAddr("fd6e:6a36:3400::2"), Xlat4: netip.MustParseAddr("192.0.0.2"),
+		NodePrefix6: netip.MustParsePrefix("fd6e:6a36:3400:1::/96"),
 	}
 }
 
@@ -146,6 +171,52 @@ func (c Config) Validate() error {
 	if c.Mode != ModeNFTables && c.BPFDir == "" {
 		return fmt.Errorf("a BPF directory is required unless the mode is nftables")
 	}
+	if c.TunnelMTU != 0 && (c.TunnelMTU < 1280 || c.TunnelMTU > geneveMaxMTU) {
+		return fmt.Errorf("tunnel MTU %d must be 0 (derived) or between 1280, the IPv6 minimum, and %d", c.TunnelMTU, geneveMaxMTU)
+	}
+	return c.validateNAT64()
+}
+
+func (c Config) validateNAT64() error {
+	if !c.Xlat6.Is6() || c.Xlat6.Is4In6() || c.Xlat6.Zone() != "" || c.Xlat6.IsLinkLocalUnicast() || c.Xlat6.IsMulticast() || c.Xlat6.IsUnspecified() || c.Xlat6.IsLoopback() {
+		return fmt.Errorf("NAT64 translator IPv6 address %s must be a unicast IPv6 address that is not link-local", c.Xlat6)
+	}
+	if !c.Xlat4.Is4() || c.Xlat4.IsMulticast() || c.Xlat4.IsUnspecified() || c.Xlat4.IsLoopback() || c.Xlat4.IsLinkLocalUnicast() {
+		return fmt.Errorf("NAT64 translator IPv4 address %s must be a unicast IPv4 address that is not link-local", c.Xlat4)
+	}
+	if c.Link.Contains(c.Xlat4) || c.Xlat4 == c.TunnelAddr() {
+		return fmt.Errorf("NAT64 translator IPv4 address %s is on the gateway link %s", c.Xlat4, c.Link)
+	}
+	p := c.NodePrefix6
+	if !p.Addr().Is6() || p.Addr().Is4In6() || p.Bits() != 96 || p.Masked() != p || p.Addr().IsLinkLocalUnicast() || p.Addr().IsMulticast() {
+		return fmt.Errorf("NAT64 node prefix %s must be an IPv6 /96 network that is not link-local", p)
+	}
+	if p.Contains(c.Xlat6) {
+		return fmt.Errorf("NAT64 translator IPv6 address %s is inside the node prefix %s", c.Xlat6, p)
+	}
+	for name, d := range map[string]time.Duration{
+		"TCP established": c.Conntrack.TCPEstablished, "UDP": c.Conntrack.UDP, "UDP stream": c.Conntrack.UDPStream, "ICMP": c.Conntrack.ICMP,
+	} {
+		if d < 0 || d%time.Second != 0 || d > 30*24*time.Hour {
+			return fmt.Errorf("conntrack %s timeout %s must be whole seconds between 0 (the kernel's) and 720h", name, d)
+		}
+	}
+	return nil
+}
+
+// NodeAddr6 is the address a node with IPv4 address n gives its NAT64 flows
+// before they enter the tunnel.
+func (c Config) NodeAddr6(n netip.Addr) netip.Addr { return embed(c.NodePrefix6, n) }
+
+// NAT64Conflict reports why prefix cannot be a NAT64 prefix with this
+// configuration.
+func (c Config) NAT64Conflict(prefix netip.Prefix) error {
+	if err := ValidNAT64Prefix(prefix); err != nil {
+		return err
+	}
+	if prefix.Overlaps(c.NodePrefix6) || prefix.Contains(c.Xlat6) {
+		return fmt.Errorf("NAT64 prefix %s overlaps the agent's own NAT64 addresses (node prefix %s, translator %s)", prefix, c.NodePrefix6, c.Xlat6)
+	}
 	return nil
 }
 
@@ -179,4 +250,10 @@ type Status struct {
 	// Diverted counts packets the eBPF fast path sent to be steered since
 	// its maps were created.
 	Diverted uint64
+	// NAT64 counts what a serving gateway's translator did.
+	NAT64 XlatStats
 }
+
+// XlatStats are the NAT64 translator's packet counters, summed over CPUs,
+// since this agent loaded it.
+type XlatStats struct{ SixToFour, FourToSix, Dropped uint64 }

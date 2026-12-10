@@ -83,6 +83,9 @@ func (d *Dataplane) wireGuardName(m uint32) string {
 // gateway device, or nil.
 func (d *Dataplane) applyWireGuard(want *agent.Desired, underlayMTU int) (map[uint32]netlink.Link, netlink.Link, error) {
 	mtu := min(underlayMTU-wireGuardPerPacket, geneveMaxMTU)
+	if d.cfg.TunnelMTU != 0 {
+		mtu = min(d.cfg.TunnelMTU, underlayMTU-wireGuardPerPacket)
+	}
 	keep := map[string]bool{}
 	var wg *wgctrl.Client
 	client := func() (*wgctrl.Client, error) {
@@ -124,10 +127,14 @@ func (d *Dataplane) applyWireGuard(want *agent.Desired, underlayMTU int) (map[ui
 		}
 		// The gateway is the only peer, and every destination goes to it: the
 		// mark's routing table, not WireGuard, picks the gateway.
+		allowed := []net.IPNet{*defaultDst()}
+		if nat64(want) {
+			allowed = append(allowed, *defaultDst6())
+		}
 		peer := wgtypes.PeerConfig{
 			PublicKey: pub, ReplaceAllowedIPs: true,
 			Endpoint:   &net.UDPAddr{IP: net.IP(ip.AsSlice()), Port: int(d.cfg.WireGuardPort)},
-			AllowedIPs: []net.IPNet{*defaultDst()},
+			AllowedIPs: allowed,
 		}
 		if err := c.ConfigureDevice(name, wgtypes.Config{PrivateKey: &d.key, ReplacePeers: true, Peers: []wgtypes.PeerConfig{peer}}); err != nil {
 			return nil, nil, fmt.Errorf("configure %s: %w", name, err)
@@ -154,7 +161,12 @@ func (d *Dataplane) applyWireGuard(want *agent.Desired, underlayMTU int) (map[ui
 			}
 			// A node may send only from its own address, which steered
 			// traffic is translated to: WireGuard drops anything else.
-			peers = append(peers, wgtypes.PeerConfig{PublicKey: pub, ReplaceAllowedIPs: true, AllowedIPs: []net.IPNet{*hostPrefix(ip)}})
+			allowed := []net.IPNet{*hostPrefix(ip)}
+			if g.NAT64.IsValid() {
+				// Its NAT64 flows come from its NAT64 address, and only from it.
+				allowed = append(allowed, *hostPrefix6(d.cfg.NodeAddr6(ip)))
+			}
+			peers = append(peers, wgtypes.PeerConfig{PublicKey: pub, ReplaceAllowedIPs: true, AllowedIPs: allowed})
 		}
 		port := int(d.cfg.WireGuardPort)
 		if err := c.ConfigureDevice(WireGuardLink, wgtypes.Config{PrivateKey: &d.key, ListenPort: &port, ReplacePeers: true, Peers: peers}); err != nil {

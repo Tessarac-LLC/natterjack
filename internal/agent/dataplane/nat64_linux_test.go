@@ -37,7 +37,7 @@ import (
 )
 
 func TestNodeAddr6(t *testing.T) {
-	got := NodeAddr6(netip.MustParseAddr("10.99.0.195"))
+	got := DefaultConfig().NodeAddr6(netip.MustParseAddr("10.99.0.195"))
 	if want := netip.MustParseAddr("fd6e:6a36:3400:1::a63:c3"); got != want {
 		t.Fatalf("NodeAddr6 = %s, want %s", got, want)
 	}
@@ -54,12 +54,16 @@ func TestValidNAT64Prefix(t *testing.T) {
 		"64:ff9b::1/96":           false,
 		"10.0.0.0/8":              false,
 		"::ffff:0:0/96":           false,
-		"fd6e:6a36:3400:1::/96":   false,
-		"fd6e:6a36:3400::/96":     false,
 		"2001:db8:aaaa:bbbb::/96": true,
 	} {
 		if err := ValidNAT64Prefix(netip.MustParsePrefix(p)); (err == nil) != ok {
 			t.Errorf("ValidNAT64Prefix(%s) = %v, want ok=%v", p, err, ok)
+		}
+	}
+	cfg := DefaultConfig()
+	for _, p := range []string{"fd6e:6a36:3400:1::/96", "fd6e:6a36:3400::/96"} {
+		if err := cfg.NAT64Conflict(netip.MustParsePrefix(p)); err == nil {
+			t.Errorf("NAT64Conflict(%s) accepted a prefix over the agent's own addresses", p)
 		}
 	}
 }
@@ -162,7 +166,7 @@ func newXlatBed(t *testing.T) *xlatBed {
 		cmd := exec.Command("nft", "-f", "-")
 		cmd.Stdin = strings.NewReader(`
 table ip6 xlatbed {
-	chain post { type nat hook postrouting priority srcnat; oifname "nj64" ip6 saddr != ` + Xlat6.String() + ` snat to ` + Xlat6.String() + ` random; }
+	chain post { type nat hook postrouting priority srcnat; oifname "nj64" ip6 saddr != ` + DefaultConfig().Xlat6.String() + ` snat to ` + DefaultConfig().Xlat6.String() + ` random; }
 }
 table ip xlatbed {
 	chain post { type nat hook postrouting priority srcnat; oifname "gs" ip saddr != ` + xlatPublic + ` snat to ` + xlatPublic + ` random; }

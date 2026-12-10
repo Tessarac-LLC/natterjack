@@ -1,0 +1,185 @@
+/*
+Copyright 2026 Tessarac, LLC.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package dataplane
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"slices"
+	"strconv"
+	"time"
+
+	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
+
+	"github.com/Tessarac-LLC/natterjack/internal/agent"
+)
+
+// conntrackSysctls are the gateway namespace's timeouts, per setting.
+var conntrackSysctls = []struct {
+	name string
+	get  func(ConntrackTimeouts) time.Duration
+}{
+	{"nf_conntrack_tcp_timeout_established", func(c ConntrackTimeouts) time.Duration { return c.TCPEstablished }},
+	{"nf_conntrack_udp_timeout", func(c ConntrackTimeouts) time.Duration { return c.UDP }},
+	{"nf_conntrack_udp_timeout_stream", func(c ConntrackTimeouts) time.Duration { return c.UDPStream }},
+	{"nf_conntrack_icmp_timeout", func(c ConntrackTimeouts) time.Duration { return c.ICMP }},
+	{"nf_conntrack_icmpv6_timeout", func(c ConntrackTimeouts) time.Duration { return c.ICMP }},
+}
+
+// conntrackValues are the values to write in the gateway namespace: the
+// configured ones, and the node's own where none is configured. They are
+// read here, in the host namespace.
+func conntrackValues(ct ConntrackTimeouts) map[string]string {
+	out := map[string]string{}
+	for _, s := range conntrackSysctls {
+		if d := s.get(ct); d > 0 {
+			out[s.name] = strconv.FormatInt(int64(d/time.Second), 10)
+			continue
+		}
+		if v, err := readSysctl("net/netfilter/" + s.name); err == nil {
+			out[s.name] = v
+		}
+	}
+	return out
+}
+
+// gatewaySysctls sets the gateway namespace's kernel: IPv4 forwarding with
+// strict reverse path filtering and no redirects or source routing, IPv6
+// only when the gateway translates NAT64 and then with nothing accepted from
+// outside (router advertisements, autoconfiguration, redirects), and the
+// connection tracking timeouts. ct comes from conntrackValues.
+func gatewaySysctls(translates bool, ct map[string]string) error {
+	want := map[string]string{
+		"net/ipv4/ip_forward":                   "1",
+		"net/ipv4/conf/all/rp_filter":           "1",
+		"net/ipv4/conf/default/rp_filter":       "1",
+		"net/ipv4/conf/all/accept_redirects":    "0",
+		"net/ipv4/conf/all/send_redirects":      "0",
+		"net/ipv4/conf/all/accept_source_route": "0",
+	}
+	if ipv6Available() {
+		on := "1"
+		if translates {
+			on = "0"
+			for _, dev := range []string{"all", "default"} {
+				for k, v := range map[string]string{
+					"forwarding": "1", "accept_ra": "0", "autoconf": "0", "accept_redirects": "0", "accept_source_route": "-1",
+				} {
+					want["net/ipv6/conf/"+dev+"/"+k] = v
+				}
+			}
+		}
+		// default first: devices created later inherit it.
+		if err := writeSysctl("net/ipv6/conf/default/disable_ipv6", on); err != nil {
+			return err
+		}
+		want["net/ipv6/conf/all/disable_ipv6"] = on
+	}
+	for k, v := range want {
+		if err := writeSysctl(k, v); err != nil {
+			return err
+		}
+	}
+	var errs []error
+	for name, v := range ct {
+		if err := writeSysctl("net/netfilter/"+name, v); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// configureSlot6 gives a translating gateway its IPv6 routes: back to the
+// nodes' NAT64 addresses through the veth, and, for flows a route table sent
+// to the slot, out of the slot to the subnet's IPv6 router. A gateway that
+// does not translate has IPv6 off and only its rules to remove.
+func (d *Dataplane) configureSlot6(nh *netlink.Handle, slot netlink.Link, g *agent.GatewayRole) error {
+	if !ipv6Available() {
+		if g.NAT64.IsValid() {
+			return errors.New("the pool translates NAT64, but this kernel has no IPv6")
+		}
+		return nil
+	}
+	var wantRules []netlink.Rule
+	var want6 []netlink.Route
+	if g.NAT64.IsValid() {
+		if err := d.gw.Do(func() error { return enableIPv6(EgressLink) }); err != nil {
+			return err
+		}
+		peer, err := nh.LinkByName(VethGateway)
+		if err != nil {
+			return fmt.Errorf("find %s: %w", VethGateway, err)
+		}
+		want6 = append(want6, netlink.Route{Dst: ipNet(d.cfg.NodePrefix6), LinkIndex: peer.Attrs().Index, Gw: net.IP(hostLL.AsSlice())})
+		if g.Router6.IsValid() {
+			want6 = append(want6, netlink.Route{Table: d.cfg.TableBase, Dst: defaultDst6(), LinkIndex: slot.Attrs().Index, Gw: net.IP(g.Router6.AsSlice())})
+			mask := uint32(routedMark)
+			rule := netlink.NewRule()
+			rule.Priority, rule.Table, rule.Mark, rule.Mask, rule.Family = d.cfg.RulePriority, d.cfg.TableBase, routedMark, &mask, unix.AF_INET6
+			wantRules = append(wantRules, *rule)
+		}
+	}
+	for i := range want6 {
+		if err := nh.RouteReplace(&want6[i]); err != nil {
+			return fmt.Errorf("gateway IPv6 route %s: %w", dstString(want6[i].Dst), err)
+		}
+	}
+	routes, err := nh.RouteListFiltered(netlink.FAMILY_V6, &netlink.Route{Table: unix.RT_TABLE_UNSPEC}, netlink.RT_FILTER_TABLE)
+	if err != nil {
+		return fmt.Errorf("list gateway IPv6 routes: %w", err)
+	}
+	for i := range routes {
+		r := &routes[i]
+		if r.Gw == nil || r.Protocol == unix.RTPROT_KERNEL {
+			continue
+		}
+		keep := slices.ContainsFunc(want6, func(w netlink.Route) bool {
+			sameTable := w.Table == r.Table || (w.Table == 0 && r.Table == unix.RT_TABLE_MAIN)
+			return sameTable && dstString(w.Dst) == dstString(r.Dst)
+		})
+		if !keep {
+			if err := nh.RouteDel(r); err != nil && !errors.Is(err, unix.ESRCH) {
+				return fmt.Errorf("remove stale gateway IPv6 route %s: %w", dstString(r.Dst), err)
+			}
+		}
+	}
+	have, err := nh.RuleList(netlink.FAMILY_V6)
+	if err != nil {
+		return fmt.Errorf("list gateway IPv6 rules: %w", err)
+	}
+	for i := range have {
+		r := &have[i]
+		if r.Table != d.cfg.TableBase {
+			continue
+		}
+		if slices.ContainsFunc(wantRules, func(w netlink.Rule) bool { return ruleKey(&w) == ruleKey(r) }) {
+			wantRules = slices.DeleteFunc(wantRules, func(w netlink.Rule) bool { return ruleKey(&w) == ruleKey(r) })
+			continue
+		}
+		if err := nh.RuleDel(r); err != nil && !errors.Is(err, unix.ENOENT) {
+			return fmt.Errorf("remove gateway IPv6 rule: %w", err)
+		}
+	}
+	for i := range wantRules {
+		if err := nh.RuleAdd(&wantRules[i]); err != nil {
+			return fmt.Errorf("gateway IPv6 rule for routed flows: %w", err)
+		}
+	}
+	return nil
+}

@@ -538,6 +538,11 @@ func gatewayRuleset(c *nftables.Conn, d *agent.Desired, cfg Config) error {
 	r.rule(fwd, ifIs(true, VethGateway, true), ifIs(false, EgressLink, true), addrIn(true, nodes, true), verdict(expr.VerdictAccept))
 	// Flows routed to the slot by a VPC route table, before agents steer.
 	r.rule(fwd, ifIs(true, EgressLink, true), ifIs(false, EgressLink, true), addrIn(true, routed, true), addrIn(false, private, false), verdict(expr.VerdictAccept))
+	// NAT64 flows out of the translator: from its one address, never to a
+	// private destination.
+	if d.Gateway.NAT64.IsValid() {
+		r.rule(fwd, ifIs(true, XlatLink, true), ifIs(false, EgressLink, true), addrIs(true, cfg.Xlat4, true), addrIn(false, private, false), verdict(expr.VerdictAccept))
+	}
 
 	mss := r.base("mss", nftables.ChainTypeFilter, nftables.ChainHookForward, prioMangle, nil)
 	r.rule(mss, ifIs(false, EgressLink, true), tcpSyn(), clampTo(cfg.MSS))

@@ -34,64 +34,6 @@ import (
 //go:embed bpf/nat64_bpfel.o
 var nat64Object []byte
 
-// The addresses NAT64 uses inside the gateway namespace. None of them is
-// ever seen outside it: flows are translated to Xlat6 on the way into the
-// translator and from Xlat4 to the slot's address on the way out, and back
-// for replies.
-var (
-	// Xlat6 is the address NAT66 gives every flow bound for the NAT64
-	// prefix, and the source of the gateway's own NAT64 self-test.
-	Xlat6 = netip.MustParseAddr("fd6e:6a36:3400::2")
-	// Xlat4 is Xlat6's IPv4 form (RFC 7335 reserves 192.0.0.0/29 for
-	// translators' own addresses). It routes to the translator device.
-	Xlat4 = netip.MustParseAddr("192.0.0.2")
-	// xlatDevAddr is the translator device's own IPv4 address: reverse
-	// path filtering drops packets arriving on an interface without one.
-	xlatDevAddr = netip.MustParseAddr("192.0.0.1")
-	// NodePrefix6 holds the address each source node translates its NAT64
-	// flows to before they enter the tunnel: the node's IPv4 address in the
-	// last 32 bits. Gateways return replies to it through the tunnel, as
-	// they do to the node's IPv4 address.
-	NodePrefix6 = netip.MustParsePrefix("fd6e:6a36:3400:1::/96")
-)
-
-// WellKnownPrefix is the NAT64 prefix of RFC 6052, the one DNS64 resolvers
-// (the AWS Route 53 Resolver among them) synthesize addresses in.
-var WellKnownPrefix = netip.MustParsePrefix("64:ff9b::/96")
-
-// NodeAddr6 is the address a node with IPv4 address n gives its NAT64 flows.
-func NodeAddr6(n netip.Addr) netip.Addr {
-	return embed(NodePrefix6, n)
-}
-
-// embed puts an IPv4 address in the last 32 bits of a /96 prefix.
-func embed(p netip.Prefix, a netip.Addr) netip.Addr {
-	b := p.Addr().As16()
-	v := a.As4()
-	copy(b[12:], v[:])
-	return netip.AddrFrom16(b)
-}
-
-// Embedded is the IPv4 address in the last 32 bits of an IPv6 address.
-func Embedded(a netip.Addr) netip.Addr {
-	b := a.As16()
-	return netip.AddrFrom4([4]byte(b[12:]))
-}
-
-// ValidNAT64Prefix reports why p cannot be a NAT64 prefix: the translator
-// embeds IPv4 addresses in the last 32 bits, so only a /96 works.
-func ValidNAT64Prefix(p netip.Prefix) error {
-	if !p.Addr().Is6() || p.Addr().Is4In6() || p.Bits() != 96 || p.Masked() != p {
-		return fmt.Errorf("NAT64 prefix %s must be an IPv6 /96 network", p)
-	}
-	for _, own := range []netip.Prefix{NodePrefix6, netip.PrefixFrom(Xlat6, 128)} {
-		if p.Overlaps(own) {
-			return fmt.Errorf("NAT64 prefix %s overlaps %s, which the gateway uses itself", p, own)
-		}
-	}
-	return nil
-}
-
 // xlatParams are what the translator program is loaded with.
 type xlatParams struct {
 	ifindex int
@@ -102,7 +44,7 @@ type xlatParams struct {
 // applyXlat sets up the translator device in the gateway namespace for
 // prefix: its addresses, its routes and the translator on its egress.
 func (d *Dataplane) applyXlat(nh *netlink.Handle, prefix netip.Prefix) error {
-	if err := ValidNAT64Prefix(prefix); err != nil {
+	if err := d.cfg.NAT64Conflict(prefix); err != nil {
 		return err
 	}
 	l, err := nh.LinkByName(XlatLink)
@@ -141,7 +83,9 @@ func (d *Dataplane) applyXlat(nh *netlink.Handle, prefix netip.Prefix) error {
 	}); err != nil {
 		return err
 	}
-	for _, a := range []netip.Prefix{netip.PrefixFrom(xlatDevAddr, 32), netip.PrefixFrom(Xlat6, 128)} {
+	// The IPv4 address is only so reverse path filtering accepts what
+	// arrives; Xlat6 is the source of the gateway's own NAT64 self-test.
+	for _, a := range []netip.Prefix{netip.PrefixFrom(d.cfg.TunnelAddr(), 32), netip.PrefixFrom(d.cfg.Xlat6, 128)} {
 		addr := &netlink.Addr{IPNet: ipNet(a), Flags: unix.IFA_F_NODAD}
 		if err := nh.AddrReplace(l, addr); err != nil {
 			return fmt.Errorf("address %s on %s: %w", a, XlatLink, err)
@@ -151,8 +95,8 @@ func (d *Dataplane) applyXlat(nh *netlink.Handle, prefix netip.Prefix) error {
 		return fmt.Errorf("set %s up: %w", XlatLink, err)
 	}
 	for _, r := range []netlink.Route{
-		{Dst: ipNet(netip.PrefixFrom(Xlat4, 32)), LinkIndex: l.Attrs().Index, Scope: unix.RT_SCOPE_LINK},
-		{Dst: ipNet(prefix), LinkIndex: l.Attrs().Index, Scope: unix.RT_SCOPE_LINK},
+		{Dst: ipNet(netip.PrefixFrom(d.cfg.Xlat4, 32)), LinkIndex: l.Attrs().Index, Scope: unix.RT_SCOPE_LINK},
+		{Dst: ipNet(prefix), LinkIndex: l.Attrs().Index, Scope: unix.RT_SCOPE_LINK, Src: net.IP(d.cfg.Xlat6.AsSlice())},
 	} {
 		if err := nh.RouteReplace(&r); err != nil {
 			return fmt.Errorf("translator route %s: %w", r.Dst, err)
@@ -168,7 +112,7 @@ func (d *Dataplane) applyXlat(nh *netlink.Handle, prefix netip.Prefix) error {
 		if r.Dst == nil || r.Protocol == unix.RTPROT_KERNEL || r.Dst.String() == ipNet(prefix).String() {
 			continue
 		}
-		if r.Dst.IP.IsLinkLocalUnicast() || r.Dst.IP.IsMulticast() || netip.MustParsePrefix(r.Dst.String()).Addr() == Xlat6 {
+		if r.Dst.IP.IsLinkLocalUnicast() || r.Dst.IP.IsMulticast() || netip.MustParsePrefix(r.Dst.String()).Addr() == d.cfg.Xlat6 {
 			continue
 		}
 		if err := nh.RouteDel(r); err != nil && !errors.Is(err, unix.ESRCH) {
@@ -188,7 +132,7 @@ func ipNet(p netip.Prefix) *net.IPNet {
 // keeps it attached while the agent restarts.
 func (d *Dataplane) attachXlat(nh *netlink.Handle, l netlink.Link, want xlatParams) error {
 	if d.xlat == nil || d.xlatParams != want {
-		coll, err := loadXlat(l, want)
+		coll, err := loadXlat(l, want, d.cfg)
 		if err != nil {
 			return err
 		}
@@ -215,7 +159,7 @@ func (d *Dataplane) attachXlat(nh *netlink.Handle, l netlink.Link, want xlatPara
 	return nil
 }
 
-func loadXlat(l netlink.Link, p xlatParams) (*ebpf.Collection, error) {
+func loadXlat(l netlink.Link, p xlatParams, cfg Config) (*ebpf.Collection, error) {
 	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(nat64Object))
 	if err != nil {
 		return nil, fmt.Errorf("read the NAT64 translator: %w", err)
@@ -229,8 +173,8 @@ func loadXlat(l netlink.Link, p xlatParams) (*ebpf.Collection, error) {
 		"xlat_ifindex": uint32(l.Attrs().Index), //nolint:gosec // interface indexes are positive int32s
 		"xlat_mac":     [6]byte(mac),
 		"prefix6":      [12]byte(p16[:12]),
-		"xlat6":        Xlat6.As16(),
-		"xlat4":        Xlat4.As4(),
+		"xlat6":        cfg.Xlat6.As16(),
+		"xlat4":        cfg.Xlat4.As4(),
 	} {
 		if err := spec.Variables[name].Set(v); err != nil {
 			return nil, fmt.Errorf("set %s: %w", name, err)
@@ -246,9 +190,6 @@ func loadXlat(l netlink.Link, p xlatParams) (*ebpf.Collection, error) {
 	}
 	return coll, nil
 }
-
-// XlatStats are the translator's packet counters, summed over CPUs.
-type XlatStats struct{ SixToFour, FourToSix, Dropped uint64 }
 
 // xlatStats reads the counters of the translator this process loaded.
 func (d *Dataplane) xlatStats() (XlatStats, error) {
