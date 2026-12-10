@@ -63,6 +63,10 @@ type Dataplane struct {
 	marksErr     error
 	// The probe responder this process attached.
 	respond *ebpf.Collection
+	// The NAT64 translator this process attached, and what it was loaded
+	// for.
+	xlat       *ebpf.Collection
+	xlatParams xlatParams
 }
 
 // New checks the configuration; nothing is changed until Apply.

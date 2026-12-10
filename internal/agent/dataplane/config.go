@@ -43,6 +43,8 @@ const (
 	DivertLink = "njd0"
 	// VNI is the GENEVE virtual network identifier on every tunnel packet.
 	VNI = 0x4e4a
+	// XlatLink is the NAT64 translator device in the gateway namespace.
+	XlatLink = "nj64"
 	// WireGuardLink is the WireGuard device of a gateway whose pool
 	// encrypts its tunnel; its peers are the cluster's nodes.
 	WireGuardLink = "njwg"
