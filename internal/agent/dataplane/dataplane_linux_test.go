@@ -746,12 +746,13 @@ func TestTunnel(t *testing.T) {
 
 	switch role {
 	case "gateway":
+		hostIPv6(t)
 		seen, _ := world(t)
 		cniMasquerade(t)
 		dp, err := New(cfg, testr.New(t))
 		must(t, err)
 		t.Cleanup(func() { _ = dp.Teardown() })
-		want := desired(node)
+		want := desired64(node)
 		want.Nodes = []netip.Addr{gateway, source}
 		want.Steers, want.Rings = nil, nil
 		publish("gateway", dp)
@@ -767,8 +768,9 @@ func TestTunnel(t *testing.T) {
 		if encrypted {
 			got, err := wireGuardPeerAddrs(WireGuardLink)
 			must(t, err)
-			if len(got) != 1 || got[0] != netip.PrefixFrom(source, 32) {
-				t.Fatalf("%s peers may send from %v; want only the source node's address", WireGuardLink, got)
+			wantPeers := []netip.Prefix{netip.PrefixFrom(source, 32), netip.PrefixFrom(cfg.NodeAddr6(source), 128)}
+			if !slices.Equal(got, wantPeers) {
+				t.Fatalf("%s peers may send from %v; want only the source node's addresses %v", WireGuardLink, got, wantPeers)
 			}
 		}
 		signal("gateway-ready")
@@ -777,7 +779,7 @@ func TestTunnel(t *testing.T) {
 		for {
 			select {
 			case got := <-seen:
-				if strings.HasSuffix(got, " outsider") {
+				if strings.HasSuffix(got, " outsider") || strings.HasSuffix(got, " outsider6") {
 					t.Fatalf("a packet from outside the cluster left through the slot: %s", got)
 				}
 				continue
@@ -787,12 +789,14 @@ func TestTunnel(t *testing.T) {
 		}
 
 	case "source":
+		hostIPv6(t)
 		p := pod(t)
+		p6 := pod6(t)
 		vpcCNIMarks(t)
 		dp, err := New(cfg, testr.New(t))
 		must(t, err)
 		t.Cleanup(func() { _ = dp.Teardown() })
-		want := desired(node)
+		want := desired64(node)
 		want.Nodes = []netip.Addr{gateway, source}
 		want.Gateways = map[uint32]netip.Addr{firstMark: gateway}
 		want.Rings = map[string][agent.Buckets]uint32{poolName: ring}
@@ -819,6 +823,15 @@ func TestTunnel(t *testing.T) {
 		if !probeOnce(t, cfg, firstMark) {
 			t.Errorf("the gateway did not answer a probe through the tunnel\n%s", nftDump())
 		}
+		// NAT64 through the tunnel: an IPv6 pod and the node itself.
+		var fromPod6 string
+		inNS(t, p6, func() error { fromPod6 = echo6(t, nil, synth64(internet), "pod6"); return nil })
+		if fromPod6 != slotIP {
+			t.Errorf("IPv6 pod traffic through NAT64 left from %q, want %s\n%s", fromPod6, slotIP, nftDump())
+		}
+		if got := echo6(t, nil, synth64(internet), "node6"); got != slotIP {
+			t.Errorf("the node's IPv6 traffic through NAT64 left from %q, want %s", got, slotIP)
+		}
 		if encrypted {
 			// The traffic went through WireGuard...
 			if hs, err := wireGuardHandshake(dp.wireGuardName(firstMark)); err != nil || hs.IsZero() {
@@ -830,9 +843,15 @@ func TestTunnel(t *testing.T) {
 			must(t, netlink.RouteReplace(&netlink.Route{
 				Table: dp.table(firstMark), Dst: defaultDst(), LinkIndex: tun.Attrs().Index, Encap: &tunnelEncap{ID: VNI, Dst: gateway},
 			}))
+			must(t, netlink.RouteReplace(&netlink.Route{
+				Table: dp.table(firstMark), Dst: defaultDst6(), LinkIndex: tun.Attrs().Index, Encap: &tunnelEncap{ID: VNI, Dst: gateway},
+			}))
 			flushFlows(t)
 			if got := echoWith(t, nil, "downgrade"); !strings.HasPrefix(got, "no reply") {
 				t.Errorf("a gateway of an encrypted pool took traffic over GENEVE: %q", got)
+			}
+			if got := echo6(t, nil, synth64(internet), "downgrade6"); !strings.HasPrefix(got, "no reply") {
+				t.Errorf("a gateway of an encrypted pool took NAT64 traffic over GENEVE: %q", got)
 			}
 		}
 
@@ -859,6 +878,20 @@ func TestTunnel(t *testing.T) {
 		if probeOnce(t, cfg, 0) {
 			t.Fatal("the gateway answered a probe from outside the cluster")
 		}
+		// NAT64 through its own tunnel, with its own address and with the
+		// source node's NAT64 address forged inside.
+		hostIPv6(t)
+		must(t, netlink.RouteAdd(&netlink.Route{Dst: hostPrefix6(netip.MustParseAddr(synth64(internet))), LinkIndex: l.Attrs().Index, Encap: &tunnelEncap{ID: VNI, Dst: gateway}}))
+		if got := echo6(t, nil, synth64(internet), "outsider6"); !strings.HasPrefix(got, "no reply") {
+			t.Fatalf("a host outside the cluster used the gateway's NAT64: %q", got)
+		}
+		forged := ipnet(cfg.NodeAddr6(source).String() + "/128")
+		forged.Flags = unix.IFA_F_NODAD
+		must(t, netlink.AddrAdd(l, forged))
+		c, err := net.DialUDP("udp6", &net.UDPAddr{IP: net.IP(cfg.NodeAddr6(source).AsSlice())}, &net.UDPAddr{IP: net.ParseIP(synth64(internet)), Port: echoPort})
+		must(t, err)
+		_, _ = c.Write([]byte("outsider6"))
+		_ = c.Close()
 		if encrypted {
 			outsiderWireGuard(t, cfg, gateway, keyOf("gateway"))
 		}
@@ -936,9 +969,9 @@ func wireGuardPeerAddrs(name string) ([]netip.Prefix, error) {
 	var out []netip.Prefix
 	for _, p := range dev.Peers {
 		for _, a := range p.AllowedIPs {
-			ip, _ := netip.AddrFromSlice(a.IP.To4())
+			ip, _ := netip.AddrFromSlice(a.IP)
 			ones, _ := a.Mask.Size()
-			out = append(out, netip.PrefixFrom(ip, ones))
+			out = append(out, netip.PrefixFrom(ip.Unmap(), ones))
 		}
 	}
 	return out, nil

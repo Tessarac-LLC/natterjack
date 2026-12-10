@@ -43,6 +43,28 @@ func ipv6Available() bool {
 	return !errors.Is(err, fs.ErrNotExist)
 }
 
+// checkHost6 refuses NAT64 on a host that would drop it: IPv6 flows are
+// forwarded between the pods, the tunnel and the gateway namespace, which
+// the kernel does only with IPv6 forwarding on (IPv6 clusters have it on).
+func checkHost6(want *agent.Desired) error {
+	steers6 := false
+	for _, st := range want.Steers {
+		if _, ok := want.NAT64[st.Pool]; ok && len(st.Sources6) > 0 {
+			steers6 = true
+		}
+	}
+	if !steers6 && (want.Gateway == nil || !want.Gateway.NAT64.IsValid()) {
+		return nil
+	}
+	if !ipv6Available() {
+		return errors.New("a pool translates NAT64, but this kernel has no IPv6")
+	}
+	if v, err := readSysctl("net/ipv6/conf/all/forwarding"); err != nil || v != "1" {
+		return errors.New("net.ipv6.conf.all.forwarding must be 1 for NAT64; IPv6 clusters set it on every node")
+	}
+	return nil
+}
+
 // nat64 reports whether this node takes part in NAT64: some pool translates.
 func nat64(want *agent.Desired) bool { return len(want.NAT64) > 0 }
 

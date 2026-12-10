@@ -120,6 +120,9 @@ func (d *Dataplane) Apply(want *agent.Desired) (Status, error) {
 	if err := d.checkHost(); err != nil {
 		return Status{}, err
 	}
+	if err := checkHost6(want); err != nil {
+		return Status{}, err
+	}
 	underlay, err := linkWithAddr(want.NodeIP)
 	if err != nil {
 		return Status{}, err
