@@ -49,7 +49,7 @@ run "$net-gateway" "" -- -test.run 'TestSingleNodeNAT64|TestNAT64Translator|Test
 docker rm "$net-gateway" >/dev/null
 
 echo "--- eBPF fast path"
-run "$net-gateway" "" -- -test.run 'TestSteerPrograms|TestEBPFFastPath|TestRemoveEBPFReadOnly'
+run "$net-gateway" "" -- -test.run 'TestSteerPrograms|TestEBPFFastPath|TestEBPFFastPathNAT64|TestRemoveEBPFReadOnly'
 docker rm "$net-gateway" >/dev/null
 
 status=0

@@ -197,7 +197,7 @@ func (d *Dataplane) Apply(want *agent.Desired) (Status, error) {
 	}
 	// nftables is ready to steer before the fast path hands it packets.
 	if st.Mode = d.mode(); st.Mode == ModeEBPF {
-		ups, err := uplinks(underlay)
+		ups, err := uplinks(underlay, nat64(want))
 		if err != nil {
 			return st, err
 		}
