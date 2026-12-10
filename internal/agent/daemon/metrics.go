@@ -53,8 +53,29 @@ var (
 		Name: "natterjack_agent_ebpf_diverted_packets_total",
 		Help: "Pod packets the eBPF fast path sent to be steered.",
 	}, func() float64 { return float64(divertedPackets.Load()) })
+	// The NAT64 translator's counters, since this agent loaded it.
+	nat64SixToFour, nat64FourToSix, nat64Dropped atomic.Uint64
+	nat64DroppedTotal                            = prometheus.NewCounterFunc(prometheus.CounterOpts{
+		Name: "natterjack_agent_nat64_dropped_packets_total",
+		Help: "Packets this gateway's NAT64 translator dropped: not a translated flow, or not translatable (IP options, unsupported ICMP, fragmented ICMP).",
+	}, func() float64 { return float64(nat64Dropped.Load()) })
 )
 
 func init() {
-	metrics.Registry.MustRegister(gatewaysDown, gatewayServing, problemCount, applyFailures, selfTestFailuresTotal, steeringMode, divertedTotal)
+	metrics.Registry.MustRegister(gatewaysDown, gatewayServing, problemCount, applyFailures, selfTestFailuresTotal, steeringMode, divertedTotal,
+		nat64Collector{}, nat64DroppedTotal)
+}
+
+var nat64PacketsDesc = prometheus.NewDesc("natterjack_agent_nat64_packets_total",
+	"Packets this gateway's NAT64 translator translated since the agent started, by direction: ipv6_to_ipv4 (requests) or ipv4_to_ipv6 (replies).",
+	[]string{"direction"}, nil)
+
+// nat64Collector reports the translator's packets by direction.
+type nat64Collector struct{}
+
+func (nat64Collector) Describe(ch chan<- *prometheus.Desc) { ch <- nat64PacketsDesc }
+
+func (nat64Collector) Collect(ch chan<- prometheus.Metric) {
+	ch <- prometheus.MustNewConstMetric(nat64PacketsDesc, prometheus.CounterValue, float64(nat64SixToFour.Load()), "ipv6_to_ipv4")
+	ch <- prometheus.MustNewConstMetric(nat64PacketsDesc, prometheus.CounterValue, float64(nat64FourToSix.Load()), "ipv4_to_ipv6")
 }

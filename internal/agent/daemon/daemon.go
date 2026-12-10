@@ -229,6 +229,9 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 		steeringMode.WithLabelValues(string(m)).Set(v)
 	}
 	divertedPackets.Store(st.Diverted)
+	nat64SixToFour.Store(st.NAT64.SixToFour)
+	nat64FourToSix.Store(st.NAT64.FourToSix)
+	nat64Dropped.Store(st.NAT64.Dropped)
 	a.setCondition(ctx, s.Self, v1.ConditionDataplaneReady, true, corev1.ConditionTrue, "Applied", "the node's data path is applied")
 	a.Prober.Update(a.targets(s, &d, pools))
 	a.serve(d.Gateway, st)
@@ -491,14 +494,14 @@ func (a *Agent) setCondition(ctx context.Context, self *corev1.Pod, typ corev1.P
 // startSelfTest tests the slot now and every interval, until the slot or
 // its public IP changes. Called with a.mu held.
 func (a *Agent) startSelfTest(role *agent.GatewayRole) {
-	key := role.SlotID + "/" + role.Public.String()
+	key := role.SlotID + "/" + role.Public.String() + "/" + role.NAT64.String()
 	if a.test.key == key {
 		return
 	}
 	a.stopSelfTest()
 	ctx, cancel := context.WithCancel(context.Background())
 	a.test = selfTest{key: key, cancel: cancel, done: make(chan struct{})}
-	go a.selfTestLoop(ctx, key, role.Public, a.test.done)
+	go a.selfTestLoop(ctx, key, role.Public, role.NAT64, a.test.done)
 }
 
 // stopSelfTest is called with a.mu held.
@@ -514,11 +517,18 @@ func (a *Agent) stopSelfTest() {
 	a.mu.Lock()
 }
 
-func (a *Agent) selfTestLoop(ctx context.Context, key string, public netip.Addr, done chan struct{}) {
+func (a *Agent) selfTestLoop(ctx context.Context, key string, public netip.Addr, nat64 netip.Prefix, done chan struct{}) {
 	defer close(done)
 	for {
 		tctx, cancel := context.WithTimeout(ctx, selfTestTimeout)
 		err := a.SelfTest(tctx, a.Dataplane.DialGateway, a.SelfTestURL, public)
+		if err == nil && nat64.IsValid() {
+			// A gateway of a translating pool serves only when NAT64 works
+			// too: the same check, over IPv6 through the translator.
+			if err = a.SelfTest(tctx, agent.NAT64Dialer(a.Dataplane.DialGateway, nat64), a.SelfTestURL, public); err != nil {
+				err = fmt.Errorf("NAT64: %w", err)
+			}
+		}
 		cancel()
 		if ctx.Err() != nil {
 			return

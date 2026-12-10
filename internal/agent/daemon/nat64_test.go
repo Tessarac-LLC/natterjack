@@ -1,0 +1,137 @@
+/*
+Copyright 2026 Tessarac, LLC.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package daemon
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/netip"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/go-logr/logr"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	v1 "github.com/Tessarac-LLC/natterjack/api/v1alpha1"
+	"github.com/Tessarac-LLC/natterjack/internal/agent"
+	"github.com/Tessarac-LLC/natterjack/internal/agent/dataplane"
+)
+
+func TestIPv6ClusterNAT64Gateway(t *testing.T) {
+	// An IPv6 cluster: InternalIPs are IPv6.
+	node(t, "v6-gw", "2600:1f18::10")
+	create(t, &v1.EgressPool{ObjectMeta: metav1.ObjectMeta{Name: "v6"}, Spec: v1.EgressPoolSpec{NAT64: v1.NAT64{Enabled: true}}})
+	gw := v1.Gateway{Pool: "v6", SlotID: "eni-6", MAC: "02:00:00:00:00:06", PrivateIP: "10.0.9.26", SubnetCIDR: "10.0.9.0/24", PublicIP: "203.0.113.26", Tunnel: v1.TunnelGeneve, Router6: "fe80:ec2::1"}
+	self := agentPod(t, "v6-gw", &gw)
+
+	marks, err := agent.NewMarks(0x00ff0000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prober := agent.NewProber(func(context.Context, uint32, netip.AddrPort) (net.Conn, error) {
+		return nil, errors.New("no tunnel in this test")
+	}, netip.MustParseAddrPort("169.254.73.2:6086"))
+	// Self-test results, for the plain one and the one through NAT64.
+	tests := struct{ plain, nat64 chan error }{plain: make(chan error, 16), nat64: make(chan error, 16)}
+	dp := &fakeDataplane{status: dataplane.Status{Serving: true}}
+	a := &Agent{
+		Client: k8s, Agents: k8s, AgentSelector: labels.SelectorFromSet(agentLabels),
+		Dataplane: dp, Marks: marks, Prober: prober,
+		Node: "v6-gw", Namespace: ns, Pod: self.Name,
+		Excluded: agent.DefaultExcluded, SelfTestURL: "https://checkip.example", SelfTestInterval: 20 * time.Millisecond,
+		SelfTest: func(ctx context.Context, dial agent.Dialer, url string, want netip.Addr) error {
+			// Tell the two self-tests apart by the address they dial.
+			_, _ = dial(ctx, "tcp4", "192.0.2.1:443")
+			dp.mu.Lock()
+			last := dp.dialed[len(dp.dialed)-1]
+			dp.mu.Unlock()
+			ch := tests.plain
+			if strings.HasPrefix(last, "tcp6 [64:ff9b::c000:201]") {
+				ch = tests.nat64
+			}
+			select {
+			case err := <-ch:
+				return err
+			case <-ctx.Done():
+				return ctx.Err() //nolint:wrapcheck // test double
+			}
+		},
+		Resync: time.Minute, Log: logr.Discard(),
+		wake: make(chan event.GenericEvent, 1),
+	}
+	defer a.Close()
+	reconcileOnce := func() {
+		t.Helper()
+		if _, err := a.Reconcile(t.Context(), reconcile.Request{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	reconcileOnce()
+	// The agent publishes the node's IPv4 address, and uses it.
+	c := podCondition(t, self.Name, v1.ConditionNodeIPv4)
+	if c == nil || c.Status != corev1.ConditionTrue || c.Message != "10.99.0.195" {
+		t.Fatalf("node-ipv4 condition %+v", c)
+	}
+	d := dp.last()
+	if d.NodeIP != netip.MustParseAddr("10.99.0.195") || d.NAT64["v6"] != netip.MustParsePrefix("64:ff9b::/96") {
+		t.Fatalf("NodeIP %s NAT64 %v", d.NodeIP, d.NAT64)
+	}
+	if d.Gateway == nil || d.Gateway.NAT64 != netip.MustParsePrefix("64:ff9b::/96") || d.Gateway.Router6 != netip.MustParseAddr("fe80:ec2::1") {
+		t.Fatalf("gateway role %+v", d.Gateway)
+	}
+
+	// The plain self-test passing is not enough: NAT64 must pass too.
+	for range 3 {
+		tests.plain <- nil
+		tests.nat64 <- errors.New("translator broken")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		reconcileOnce()
+		c := condition(t, self.Name)
+		if c != nil && c.Reason == "SelfTestFailed" && strings.HasPrefix(c.Message, "NAT64: translator broken") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("readiness %+v; want SelfTestFailed naming NAT64", c)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	for range 4 {
+		tests.plain <- nil
+		tests.nat64 <- nil
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		reconcileOnce()
+		c := condition(t, self.Name)
+		if c != nil && c.Status == corev1.ConditionTrue {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("readiness %+v; want ready once both self-tests pass", c)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
