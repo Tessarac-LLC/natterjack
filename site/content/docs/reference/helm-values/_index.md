@@ -108,15 +108,22 @@ agent:
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `agent.affinity` | object | `{}` | Affinity for agent pods. |
+| `agent.conntrack.icmpTimeout` | string | `"0s"` | How long a gateway keeps an ICMP echo's translation. 0s uses the node's setting. |
+| `agent.conntrack.tcpEstablishedTimeout` | string | `"0s"` | How long a gateway keeps an idle established TCP flow's translation. 0s uses the node's own setting (the kernel default is five days). |
+| `agent.conntrack.udpStreamTimeout` | string | `"0s"` | How long a gateway keeps an idle two-way UDP flow's translation. 0s uses the node's setting. |
+| `agent.conntrack.udpTimeout` | string | `"0s"` | How long a gateway keeps a UDP flow's translation after a packet that was not answered. 0s uses the node's setting. |
 | `agent.enabled` | bool | `true` | Install the agent DaemonSet. |
-| `agent.excludedCIDRs` | list | `[]` | Destinations never steered, in addition to private, shared, link-local and reserved ranges. Add any public ranges your VPC uses. |
+| `agent.excludedCIDRs` | list | `[]` | Destinations never steered, in addition to private, shared, link-local and reserved ranges. Add any public ranges your VPC uses. IPv6 entries exclude NAT64 destinations (an IPv4 range is excluded in every NAT64 prefix as well). |
 | `agent.gatewayLink` | string | `"169.254.73.0/30"` | Link-local /30 between the host and gateway namespaces. |
 | `agent.image.digest` | string | `""` | Pin by digest; takes precedence over the tag. |
 | `agent.image.repository` | string | `"ghcr.io/tessarac-llc/natterjack-agent"` | Agent image repository. |
 | `agent.image.tag` | string | `""` | Defaults to the chart's appVersion. |
 | `agent.logLevel` | string | `"info"` | Log level: debug, info or error. |
 | `agent.markMask` | string | `"0x00ff0000"` | Packet mark bits the agent owns: one contiguous run of at least four bits that no other component on the node uses. The default suits the AWS VPC CNI (0x80), kube-proxy (0x4000, 0x8000), kindnet, Cilium and Istio. Calico keeps its marks in 0xffff0000: use "0x00003f00" with it. An agent that finds another component's nftables or policy routing rules using its bits reports its node's data path not ready and names the rule. |
-| `agent.mss` | int | `1460` | TCP MSS ceiling for flows leaving a slot. |
+| `agent.mss` | int | `1460` | TCP MSS ceiling for flows leaving a slot. NAT64 flows get 20 less, for the larger IPv6 header on their side of the translator. |
+| `agent.nat64.nodePrefix` | string | `"fd6e:6a36:3400:1::/96"` | IPv6 /96 each node's NAT64 flows are translated into before the tunnel, the node's IPv4 address in the last 32 bits. It must not overlap any network the cluster uses. |
+| `agent.nat64.translatorIPv4` | string | `"192.0.0.2"` | IPv4 form of translatorIPv6, translated to the slot's address on the way out. RFC 7335 reserves 192.0.0.0/29 for this use. |
+| `agent.nat64.translatorIPv6` | string | `"fd6e:6a36:3400::2"` | Address NAT64 flows are translated to inside a gateway namespace, before they become IPv4. It is never seen outside the namespace, but must not be a destination anyone uses. |
 | `agent.nodeSelector` | object | `{"kubernetes.io/os":"linux"}` | The agent runs on every Linux node. Narrow this only if some nodes never send traffic through Natterjack and never serve as gateways. |
 | `agent.podAnnotations` | object | `{}` | Extra annotations on agent pods. |
 | `agent.podLabels` | object | `{}` | Extra labels on agent pods. |
@@ -134,6 +141,7 @@ agent:
 | `agent.stateDir` | string | `"/run/natterjack"` | Host directory for the gateway namespace mount and the mark table. It must be on a filesystem a reboot empties (a tmpfs under /run). |
 | `agent.steering` | string | `"auto"` | How pod traffic is steered. `nftables` steers in the host's netfilter hooks. `ebpf` also puts tcx programs first on the node's uplinks, for CNIs that move pod traffic past netfilter (Cilium with eBPF host routing, Calico's eBPF data plane); it needs Linux 6.6 or later. `auto` picks `ebpf` on nodes running such a CNI. |
 | `agent.tolerations` | list | `[{"operator":"Exists"}]` | The agent tolerates every taint by default so it runs on every node. |
+| `agent.tunnelMTU` | int | `0` | MTU of the tunnel devices between nodes and gateways. 0 derives it from the node interface's MTU minus the tunnel's overhead (36 bytes for GENEVE, 60 for WireGuard); set it only when the path between nodes is narrower than their interfaces. At least 1280. |
 | `agent.tunnelPort` | int | `6081` | GENEVE UDP port between nodes. Node security groups must allow it between nodes. |
 | `agent.updateStrategy.maxUnavailable` | int | `1` | Agents restarted at once during an upgrade. A restart does not move the node's gateway role: the slot, its traffic and the probe responder stay in the kernel while the new agent starts. A restart that takes longer than a minute does move it. |
 | `agent.wireguardPort` | int | `51871` | WireGuard UDP port between nodes, for pools with `tunnel: WireGuard`. Must differ from tunnelPort. Node security groups must allow it between nodes. |

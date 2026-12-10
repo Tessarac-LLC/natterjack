@@ -59,6 +59,14 @@ spec:
             - --gateway-link={{ .Values.agent.gatewayLink }}
             - --state-dir={{ .Values.agent.stateDir }}
             - --mss={{ .Values.agent.mss }}
+            - --tunnel-mtu={{ .Values.agent.tunnelMTU }}
+            - --nat64-translator-ipv6={{ .Values.agent.nat64.translatorIPv6 }}
+            - --nat64-translator-ipv4={{ .Values.agent.nat64.translatorIPv4 }}
+            - --nat64-node-prefix={{ .Values.agent.nat64.nodePrefix }}
+            - --conntrack-tcp-established-timeout={{ .Values.agent.conntrack.tcpEstablishedTimeout }}
+            - --conntrack-udp-timeout={{ .Values.agent.conntrack.udpTimeout }}
+            - --conntrack-udp-stream-timeout={{ .Values.agent.conntrack.udpStreamTimeout }}
+            - --conntrack-icmp-timeout={{ .Values.agent.conntrack.icmpTimeout }}
             - --self-test-url={{ .Values.agent.selfTest.url }}
             - --self-test-interval={{ .Values.agent.selfTest.interval }}
             - --resync={{ .Values.agent.resync }}
