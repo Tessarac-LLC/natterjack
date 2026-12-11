@@ -261,17 +261,86 @@ func TestSingleNodeNAT64(t *testing.T) {
 	}
 
 	// RFC 6052: a NAT64 address embedding a private address is never
-	// steered, and is never translated even when it reaches the gateway.
-	for len(seen) > 0 {
-		<-seen
+	// steered, and never translated even when it reaches the gateway. Each
+	// layer is checked where it acts, since the next would hide its absence.
+	privateSeen := worldListen(t, w, routerIP)
+	flushFlows6(t)
+	inNS(t, p, func() error { _ = echo6(t, nil, synth64(routerIP), "private"); return nil })
+	if steeredTo(t, cfg, synth64(routerIP)) {
+		t.Fatal("a flow to a NAT64 address of a private address was steered")
 	}
-	inNS(t, p, func() error {
-		got := echo6(t, nil, synth64(privateNode), "private")
-		if !strings.HasPrefix(got, "no reply") && !strings.HasPrefix(got, "write") {
-			t.Errorf("a NAT64 address of a private node answered: %q", got)
+	// A policy's own IPv6 exclusion keeps its flows home too.
+	excl := *want
+	excl.Steers = []agent.Steer{want.Steers[0]}
+	excl.Steers[0].Excluded = []netip.Prefix{netip.MustParsePrefix(synth64(internet) + "/128")}
+	_, err = dp.Apply(&excl)
+	must(t, err)
+	flushFlows6(t) // only the next flow counts
+	inNS(t, p, func() error { _ = echo6(t, nil, target, "excluded"); return nil })
+	if steeredTo(t, cfg, target) {
+		t.Fatal("a policy's IPv6 exclusion did not keep its flow from being steered")
+	}
+	_, err = dp.Apply(want)
+	must(t, err)
+	flushFlows6(t)
+	// The gateway's own IPv4 check: a NAT64 packet that reached the
+	// translator for a private address (from inside the namespace, past the
+	// IPv6 checks) is not sent out.
+	gwDo(t, dp, func() error {
+		c, err := (&net.Dialer{}).DialContext(t.Context(), "udp6", net.JoinHostPort(synth64(routerIP), strconv.Itoa(echoPort)))
+		if err != nil {
+			return err
 		}
-		return nil
+		defer func() { _ = c.Close() }()
+		_, err = c.Write([]byte("private"))
+		return err
 	})
+	select {
+	case got := <-privateSeen:
+		t.Fatalf("a NAT64 packet for a private address left the slot: the router saw %q", got)
+	case <-time.After(500 * time.Millisecond):
+	}
+	// A packet handed to the gateway namespace with a source that is no
+	// node's NAT64 address is not translated. Nothing is steered meanwhile:
+	// steering would give the packet the node's own NAT64 address.
+	unsteered := *want
+	unsteered.Steers = nil
+	_, err = dp.Apply(&unsteered)
+	must(t, err)
+	before, err := dp.xlatStats()
+	must(t, err)
+	forged := netip.MustParseAddr("2001:db8:1::99")
+	l, err := netlink.LinkByName("vpcv6")
+	must(t, err)
+	fa := ipnet(forged.String() + "/128")
+	fa.Flags = unix.IFA_F_NODAD
+	must(t, netlink.AddrAdd(l, fa))
+	veth, err := netlink.LinkByName(VethHost)
+	must(t, err)
+	inject := &netlink.Route{Dst: hostPrefix6(netip.MustParseAddr(target)), LinkIndex: veth.Attrs().Index, Gw: net.IP(gatewayLL.AsSlice()), Table: 99}
+	must(t, netlink.RouteAdd(inject))
+	rule := netlink.NewRule()
+	rule.Src, rule.Table, rule.Priority, rule.Family = hostPrefix6(forged), 99, 10, unix.AF_INET6
+	must(t, netlink.RuleAdd(rule))
+	c, err := (&net.Dialer{LocalAddr: &net.UDPAddr{IP: net.IP(forged.AsSlice())}}).DialContext(t.Context(), "udp6", net.JoinHostPort(target, strconv.Itoa(echoPort)))
+	must(t, err)
+	_, _ = c.Write([]byte("forged6"))
+	_ = c.Close()
+	time.Sleep(300 * time.Millisecond)
+	_ = netlink.RuleDel(rule)
+	_ = netlink.RouteDel(inject)
+	after, err := dp.xlatStats()
+	must(t, err)
+	if after.SixToFour != before.SixToFour {
+		t.Fatalf("the gateway translated a packet from %s, which is no node's NAT64 address", forged)
+	}
+	_, err = dp.Apply(want)
+	must(t, err)
+	for len(seen) > 0 {
+		if got := <-seen; strings.HasSuffix(got, " forged6") {
+			t.Fatalf("a packet from a non-node source left the slot: %q", got)
+		}
+	}
 
 	// The gateway namespace takes nothing from outside over IPv6.
 	gwDo(t, dp, func() error {
@@ -300,6 +369,15 @@ func TestSingleNodeNAT64(t *testing.T) {
 	inNS(t, v, func() error { got = echo6(t, seen, target, "routed"); return nil })
 	if got != slotIP {
 		t.Fatalf("a node on the IPv6 route to the slot reached the internet from %q, want %s\ngateway namespace:\n%s\nworld:\n%s", got, slotIP, nsDump(t, dp.gw.ns), nsDump(t, w))
+	}
+	// Routed to a NAT64 address of a private address: never translated.
+	xBefore, err := dp.xlatStats()
+	must(t, err)
+	inNS(t, v, func() error { _ = echo6(t, nil, synth64(routerIP), "routed-private"); return nil })
+	xAfter, err := dp.xlatStats()
+	must(t, err)
+	if xAfter.SixToFour != xBefore.SixToFour {
+		t.Fatal("the gateway translated a routed flow to a NAT64 address of a private address")
 	}
 	role.Routed = []netip.Prefix{netip.MustParsePrefix("10.0.0.0/16"), netip.MustParsePrefix("fd00:99::/64")}
 	_, err = dp.Apply(&routed)
@@ -492,4 +570,70 @@ func TestGatewayConntrackTimeouts(t *testing.T) {
 	if got := gatewayTimeout(cfg); got != defaults["nf_conntrack_tcp_timeout_established"] {
 		t.Fatalf("gateway TCP timeout %s after the setting went, want the kernel's %s back", got, defaults["nf_conntrack_tcp_timeout_established"])
 	}
+}
+
+// worldListen reports, from the world's router, the source of every
+// datagram that reaches addr on echoPort.
+func worldListen(t *testing.T, w netns.NsHandle, addr string) <-chan string {
+	t.Helper()
+	got := make(chan string, 8)
+	var c *net.UDPConn
+	inNS(t, w, func() error {
+		var err error
+		c, err = net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP(addr), Port: echoPort})
+		return err
+	})
+	t.Cleanup(func() { _ = c.Close() })
+	go func() {
+		buf := make([]byte, 64)
+		for {
+			n, from, err := c.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			got <- from.IP.String() + " " + string(buf[:n])
+		}
+	}()
+	return got
+}
+
+// steeredTo reports whether any flow to dst carries a steering mark.
+func steeredTo(t *testing.T, cfg Config, dst string) bool {
+	t.Helper()
+	flows, err := netlink.ConntrackTableList(netlink.ConntrackTable, netlink.FAMILY_V6)
+	must(t, err)
+	for _, f := range flows {
+		if f.Forward.DstIP.Equal(net.ParseIP(dst)) && f.Mark&cfg.MarkMask != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// flushFlows6 drops the host's IPv6 flows, so the next packet of each is
+// steered afresh.
+func flushFlows6(t *testing.T) {
+	t.Helper()
+	must(t, netlink.ConntrackTableFlush(netlink.ConntrackTable))
+}
+
+// echo6From is echo6 from a given local address.
+func echo6From(t *testing.T, src netip.Addr, dst string) string {
+	t.Helper()
+	d := net.Dialer{Timeout: time.Second, LocalAddr: &net.UDPAddr{IP: net.IP(src.AsSlice())}}
+	c, err := d.DialContext(t.Context(), "udp6", net.JoinHostPort(dst, strconv.Itoa(echoPort)))
+	if err != nil {
+		return "dial: " + err.Error()
+	}
+	defer func() { _ = c.Close() }()
+	_ = c.SetDeadline(time.Now().Add(time.Second))
+	if _, err := c.Write([]byte("forged6")); err != nil {
+		return "write: " + err.Error()
+	}
+	buf := make([]byte, 64)
+	n, err := c.Read(buf)
+	if err != nil {
+		return "no reply: " + err.Error()
+	}
+	return string(buf[:n])
 }

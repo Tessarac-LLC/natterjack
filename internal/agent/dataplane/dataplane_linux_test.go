@@ -776,6 +776,17 @@ func TestTunnel(t *testing.T) {
 		signal("gateway-ready")
 		await("source-done")
 		await("outsider-done")
+		// The source node sent a NAT64 packet with an inner source that is
+		// no node's NAT64 address: dropped as it came out of the tunnel, so
+		// no flow from it was ever confirmed here.
+		forged := cfg.NodeAddr6(netip.MustParseAddr("198.51.100.99"))
+		flows, err := netlink.ConntrackTableList(netlink.ConntrackTable, netlink.FAMILY_V6)
+		must(t, err)
+		for _, f := range flows {
+			if f.Forward.SrcIP.Equal(net.IP(forged.AsSlice())) {
+				t.Fatalf("a forged NAT64 source from a cluster node got through the tunnel: %s", f)
+			}
+		}
 		for {
 			select {
 			case got := <-seen:
@@ -831,6 +842,34 @@ func TestTunnel(t *testing.T) {
 		}
 		if got := echo6(t, nil, synth64(internet), "node6"); got != slotIP {
 			t.Errorf("the node's IPv6 traffic through NAT64 left from %q, want %s", got, slotIP)
+		}
+		// A cluster node forging its inner NAT64 source: the gateway must
+		// refuse it although the tunnel's outer source is a node. Nothing is
+		// steered meanwhile, or steering would give the packet this node's
+		// own NAT64 address.
+		if !encrypted {
+			quiet := *want
+			quiet.Steers = nil
+			_, err = dp.Apply(&quiet)
+			must(t, err)
+			forged := cfg.NodeAddr6(netip.MustParseAddr("198.51.100.99"))
+			dummy, err := netlink.LinkByName("vpcv6")
+			must(t, err)
+			fa := ipnet(forged.String() + "/128")
+			fa.Flags = unix.IFA_F_NODAD
+			must(t, netlink.AddrAdd(dummy, fa))
+			tun, err := netlink.LinkByName(TunnelLink)
+			must(t, err)
+			must(t, netlink.RouteAdd(&netlink.Route{Table: 98, Dst: hostPrefix6(netip.MustParseAddr(synth64(internet))), LinkIndex: tun.Attrs().Index, Encap: &tunnelEncap{ID: VNI, Dst: gateway}}))
+			rule := netlink.NewRule()
+			rule.Src, rule.Table, rule.Priority, rule.Family = hostPrefix6(forged), 98, 10, unix.AF_INET6
+			must(t, netlink.RuleAdd(rule))
+			if got := echo6From(t, forged, synth64(internet)); !strings.HasPrefix(got, "no reply") {
+				t.Errorf("a forged inner NAT64 source got a reply through the gateway: %q", got)
+			}
+			_ = netlink.RuleDel(rule)
+			_, err = dp.Apply(want)
+			must(t, err)
 		}
 		if encrypted {
 			// The traffic went through WireGuard...
