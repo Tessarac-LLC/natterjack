@@ -213,6 +213,53 @@ ssm_result() {
 	aws ssm get-command-invocation --command-id "$1" --instance-id "$2" --query StandardOutputContent --output text
 }
 
+# Connection tracking on outside: AWS tracks every flow outside's security
+# group sees, up to an allowance per interface (about 137,000 on its
+# instance type), and drops new flows beyond it. A full port scan of one
+# address takes nearly all of it, so scans of several addresses in a row
+# would drop their own probes, and anything else outside expects, and
+# report silence where nothing was tested. Every script outside runs for
+# the attack steps starts with tracked(): settle waits until the allowance
+# has room again, and dropped prints how many flows it has refused so far.
+tracked() {
+	cat <<'EOS'
+dnf -y -q install nmap ethtool >/dev/null 2>&1
+dev=$(ip -o route show default | awk '{print $5; exit}')
+ct() { ethtool -S "$dev" | awk -v k="conntrack_allowance_$1:" '$1 == k {print $2}'; }
+settle() {
+	for _ in $(seq 60); do [ "$(ct available)" -ge 100000 ] && return 0; sleep 5; done
+	echo "INVALID: the connection tracking allowance did not recover in 5 minutes"
+}
+dropped() { ct exceeded; }
+EOS
+}
+# scan_script FAMILY TARGETS: outside's script that scans every TCP port and
+# the UDP ports a node listens on, on each of TARGETS, in halves that fit
+# the allowance; prints nmap's port lines, and an INVALID line for any
+# part of a scan that lost probes to the allowance.
+scan_script() {
+	tracked
+	printf 'fam=%q; targets=%q\n' "$1" "$2"
+	cat <<'EOS'
+for t in $targets; do
+	for range in 1-32767 32768-65535; do
+		settle
+		before=$(dropped)
+		nmap $fam -Pn -n -sS -p "$range" --min-rate 3000 --max-retries 1 -oG - "$t" | grep -E 'Ports:' || true
+		[ "$(dropped)" = "$before" ] || echo "INVALID: TCP $range on $t lost $(($(dropped) - before)) probes to the connection tracking allowance"
+	done
+done
+settle
+before=$(dropped)
+nmap $fam -Pn -n -sU -p 53,123,4789,6081,8472,10250,51820,51871 --max-retries 1 -oG - $targets | grep -E 'Ports:' || true
+[ "$(dropped)" = "$before" ] || echo "INVALID: the UDP scan lost $(($(dropped) - before)) probes to the connection tracking allowance"
+EOS
+}
+# scan_valid OUTPUT WHAT: fails unless every part of a scan ran whole.
+scan_valid() {
+	! grep -q INVALID <<<"$1" || fail "$2 proves nothing: $(grep INVALID <<<"$1" | head -n 3 | tr '\n' ' ')"
+}
+
 step "cluster $cluster in $region"
 # A run that failed part-way may have left the infrastructure changed (a
 # deleted identity association, a deleted slot); start from what Terraform
@@ -1015,8 +1062,8 @@ if $v6; then
 fi
 # Scans of every Elastic IP from the internet: every TCP port, and the UDP
 # ports a node listens on.
-scan="$(ssm "$outside_id" "dnf -y -q install nmap >/dev/null 2>&1; nmap -Pn -n -sS -p- --min-rate 3000 --max-retries 1 -oG - $(tr '\n' ' ' <<<"$all_ips") | grep -E 'Ports:' || true;
-	nmap -Pn -n -sU -p 53,123,4789,6081,8472,10250,51820,51871 --max-retries 1 -oG - $(tr '\n' ' ' <<<"$all_ips") | grep -E 'Ports:' || true")"
+scan="$(ssm "$outside_id" "$(scan_script "" "$(tr '\n' ' ' <<<"$all_ips")")")"
+scan_valid "$scan" "the scan of the Elastic IPs"
 open="$(grep -oE '[0-9]+/open/[a-z]+' <<<"$scan" || true)"
 [[ -z "$open" ]] || fail "scans found open ports on the slots' Elastic IPs: $open"
 record "attack, Warn: full TCP and node UDP scans of every Elastic IP found nothing open"
@@ -1027,10 +1074,14 @@ if $v6; then
 	# IPv6 pings from the internet: if outside cannot reach it, the scan
 	# proves nothing.
 	slot6s="$(jq -r '.slots.value[].ipv6_address' <<<"$outputs" | tr '\n' ' ')"
-	scan6="$(ssm "$outside_id" "ping -6 -c 3 -W 2 $attacker6 >/dev/null 2>&1 && echo CONTROL_OK;
-		nmap -6 -Pn -n -sS -p- --min-rate 3000 --max-retries 1 -oG - $slot6s | grep -E 'Ports:' || true;
-		nmap -6 -Pn -n -sU -p 53,123,4789,6081,8472,10250,51820,51871 --max-retries 1 -oG - $slot6s | grep -E 'Ports:' || true;
-		for a in $slot6s; do ping -6 -c 2 -W 2 \$a >/dev/null 2>&1 && echo ECHO \$a; done; true")"
+	scan6="$(ssm "$outside_id" "$(tracked)
+settle; ping -6 -c 3 -W 2 $attacker6 >/dev/null 2>&1 && echo CONTROL_OK
+$(scan_script -6 "$slot6s")
+settle; before=\$(dropped)
+for a in $slot6s; do ping -6 -c 2 -W 2 \$a >/dev/null 2>&1 && echo ECHO \$a; done
+[ \"\$(dropped)\" = \"\$before\" ] || echo 'INVALID: the pings lost packets to the connection tracking allowance'
+true")"
+	scan_valid "$scan6" "the IPv6 scan of the slots"
 	if ! grep -q CONTROL_OK <<<"$scan6"; then
 		# What each end's IPv6 looked like when the control failed.
 		echo "attacker:" >&2
@@ -1051,7 +1102,17 @@ fi
 # internet. "outside" captures what reaches it.
 # Only what the attack sends counts: other steps' test traffic from the
 # slots goes to port 80 and may still be finishing.
-cap="$(ssm_start "$outside_id" "timeout 90 tcpdump -n -i any -c 50 '(icmp or tcp dst port 7 or udp dst port 5201) and (src host $(tr '\n' ' ' <<<"$all_ips" | sed 's/ $//; s/ / or src host /g'))' 2>/dev/null; true")"
+# outside must be able to take what arrives, or silence would prove nothing:
+# the allowance has room before the capture starts, and none is refused
+# while it runs.
+settled="$(ssm "$outside_id" "$(tracked)
+settle")"
+scan_valid "$settled" "the capture of spoofed packets"
+cap="$(ssm_start "$outside_id" "$(tracked)
+settle; before=\$(dropped)
+timeout 90 tcpdump -n -i any -c 50 '(icmp or tcp dst port 7 or udp dst port 5201) and (src host $(tr '\n' ' ' <<<"$all_ips" | sed 's/ $//; s/ / or src host /g'))' 2>/dev/null
+[ \"\$(dropped)\" = \"\$before\" ] || echo 'INVALID: the capture lost flows to the connection tracking allowance'
+true")"
 sleep 10
 # Pods of the IPv6 variant have no VPC IPv4 address; they are probed over
 # IPv6 below.
@@ -1107,6 +1168,7 @@ print('sent spoofed packets via', slot, mac)
 PY")" || fail "the attack script failed: $attack"
 grep -q REACHED <<<"$attack" && fail "an attack through the slot reached something: $(grep REACHED <<<"$attack")"
 captured="$(ssm_result "$cap" "$outside_id")"
+scan_valid "$captured" "the capture of spoofed packets"
 grep -qE ' IP ' <<<"$captured" && fail "spoofed packets left through a slot: $(grep ' IP ' <<<"$captured" | head -n 5)"
 record "attack, Warn: kubelet, node and pod addresses through the slot unreachable; spoofed sources from outside the cluster's ranges did not leave"
 if $v6; then
