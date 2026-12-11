@@ -88,6 +88,16 @@ func TestNodeAddrs(t *testing.T) {
 		}
 	}
 
+	// A published address another node has is never used: the InternalIP
+	// wins, and two published claims to one address cancel out.
+	dupes := NodeAddrs(
+		[]corev1.Node{node("real", "z", "10.0.0.7"), node("liar", "z", "2600:1f18::9"), node("a", "z", "2600:1f18::a"), node("b", "z", "2600:1f18::b")},
+		[]corev1.Pod{withNodeIPv4(agentPod("liar"), "10.0.0.7"), withNodeIPv4(agentPod("a"), "10.0.0.8"), withNodeIPv4(agentPod("b"), "10.0.0.8")},
+	)
+	if len(dupes) != 1 || dupes["real"] != ip("10.0.0.7") {
+		t.Fatalf("NodeAddrs with colliding claims = %v; want only the InternalIP owner", dupes)
+	}
+
 	// A condition that is not true is not an address.
 	p := withNodeIPv4(agentPod("v6"), "10.0.0.2")
 	p.Status.Conditions[0].Status = corev1.ConditionFalse

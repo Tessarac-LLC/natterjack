@@ -370,22 +370,34 @@ func ShuttingDown(n *corev1.Node) bool {
 
 // NodeAddrs maps every node to its IPv4 address: its IPv4 InternalIP, or,
 // on an IPv6 cluster, the address its agent publishes. A node with neither
-// is left out, so it takes part in nothing.
+// is left out, so it takes part in nothing. So is a published address
+// another node already has: an InternalIP wins over a published address,
+// and two published addresses that collide are both left out, so one node
+// can never take another's place in the tunnel.
 func NodeAddrs(nodes []corev1.Node, agents []corev1.Pod) map[string]netip.Addr {
 	out := map[string]netip.Addr{}
+	owner := map[netip.Addr]string{}
 	for i := range nodes {
 		if ip, ok := NodeIP(&nodes[i]); ok {
 			out[nodes[i].Name] = ip
+			owner[ip] = nodes[i].Name
 		}
 	}
+	claims := map[netip.Addr][]string{}
 	for i := range agents {
 		p := &agents[i]
 		if _, ok := out[p.Spec.NodeName]; ok || p.Spec.NodeName == "" || p.DeletionTimestamp != nil {
 			continue
 		}
 		if ip, err := netip.ParseAddr(v1.NodeIPv4(p)); err == nil && ip.Is4() && ip.IsGlobalUnicast() {
-			out[p.Spec.NodeName] = ip
+			claims[ip] = append(claims[ip], p.Spec.NodeName)
 		}
+	}
+	for ip, names := range claims {
+		if _, taken := owner[ip]; taken || len(slices.Compact(slices.Sorted(slices.Values(names)))) > 1 {
+			continue
+		}
+		out[names[0]] = ip
 	}
 	// Only nodes that exist count: an agent pod can outlive its node.
 	exists := map[string]bool{}
