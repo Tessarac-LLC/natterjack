@@ -1031,7 +1031,15 @@ if $v6; then
 		nmap -6 -Pn -n -sS -p- --min-rate 3000 --max-retries 1 -oG - $slot6s | grep -E 'Ports:' || true;
 		nmap -6 -Pn -n -sU -p 53,123,4789,6081,8472,10250,51820,51871 --max-retries 1 -oG - $slot6s | grep -E 'Ports:' || true;
 		for a in $slot6s; do ping -6 -c 2 -W 2 \$a >/dev/null 2>&1 && echo ECHO \$a; done; true")"
-	grep -q CONTROL_OK <<<"$scan6" || fail "outside could not ping the attacker's IPv6 address $attacker6, so its IPv6 scans prove nothing"
+	if ! grep -q CONTROL_OK <<<"$scan6"; then
+		# What each end's IPv6 looked like when the control failed.
+		echo "attacker:" >&2
+		ssm "$attacker_id" "ip -6 addr show scope global; ip -6 route; ip6tables -S 2>/dev/null | head -20; ping -6 -c 2 -W 2 2600:: | tail -2" >&2 || true
+		echo "outside:" >&2
+		ssm "$outside_id" "ip -6 addr show scope global; ip -6 route; ping -6 -c 2 -W 2 2600:: | tail -2" >&2 || true
+		aws ec2 describe-instances --instance-ids "$attacker_id" --query 'Reservations[0].Instances[0].NetworkInterfaces[].[NetworkInterfaceId,SourceDestCheck,Ipv6Addresses[].Ipv6Address]' --output json >&2 || true
+		fail "outside could not ping the attacker's IPv6 address $attacker6, so its IPv6 scans prove nothing"
+	fi
 	open="$(grep -oE '[0-9]+/open/[a-z]+' <<<"$scan6" || true)"
 	[[ -z "$open" ]] || fail "IPv6 scans found open ports on the slots' IPv6 addresses: $open"
 	grep -q ECHO <<<"$scan6" && fail "a slot answered an IPv6 ping from the internet: $(grep ECHO <<<"$scan6")"
