@@ -39,10 +39,6 @@ import (
 	"github.com/Tessarac-LLC/natterjack/internal/agent"
 )
 
-// genevePerPacket is the GENEVE over IPv4 overhead: outer IPv4, UDP and
-// GENEVE. The tunnel carries IP packets, not Ethernet frames.
-const genevePerPacket = 20 + 8 + 8
-
 // Dataplane owns the agent's kernel objects on one node.
 type Dataplane struct {
 	cfg   Config
@@ -134,9 +130,9 @@ func (d *Dataplane) Apply(want *agent.Desired) (Status, error) {
 	if err != nil {
 		return Status{}, err
 	}
-	tunnelMTU := underlay.Attrs().MTU - genevePerPacket
-	if d.cfg.TunnelMTU != 0 {
-		tunnelMTU = d.cfg.TunnelMTU
+	tunnelMTU, err := d.cfg.tunnelMTU(underlay.Attrs().MTU)
+	if err != nil {
+		return Status{}, err
 	}
 	tunnel, err := d.ensureTunnel(tunnelMTU)
 	if err != nil {

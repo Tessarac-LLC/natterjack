@@ -178,19 +178,43 @@ func (c Config) Validate() error {
 	return c.validateNAT64()
 }
 
+// uniqueLocal is fc00::/7 (RFC 4193): addresses no internet destination
+// has, so a translator or tunnel address there can never shadow one.
+var uniqueLocal = netip.MustParsePrefix("fc00::/7")
+
+// translatorIPv4Ranges are where the translator's IPv4 address may be:
+// ranges no internet destination uses and which Natterjack never steers
+// or translates to, so the address can never shadow a destination.
+var translatorIPv4Ranges = []netip.Prefix{
+	netip.MustParsePrefix("192.0.0.0/24"), // IETF protocol assignments; 192.0.0.0/29 is for translators (RFC 7335)
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+}
+
 func (c Config) validateNAT64() error {
-	if !c.Xlat6.Is6() || c.Xlat6.Is4In6() || c.Xlat6.Zone() != "" || c.Xlat6.IsLinkLocalUnicast() || c.Xlat6.IsMulticast() || c.Xlat6.IsUnspecified() || c.Xlat6.IsLoopback() {
-		return fmt.Errorf("NAT64 translator IPv6 address %s must be a unicast IPv6 address that is not link-local", c.Xlat6)
+	if !c.Xlat6.Is6() || c.Xlat6.Is4In6() || c.Xlat6.Zone() != "" || !uniqueLocal.Contains(c.Xlat6) {
+		return fmt.Errorf("NAT64 translator IPv6 address %s must be a unique local address (fc00::/7)", c.Xlat6)
 	}
-	if !c.Xlat4.Is4() || c.Xlat4.IsMulticast() || c.Xlat4.IsUnspecified() || c.Xlat4.IsLoopback() || c.Xlat4.IsLinkLocalUnicast() {
-		return fmt.Errorf("NAT64 translator IPv4 address %s must be a unicast IPv4 address that is not link-local", c.Xlat4)
+	inRange := func(a netip.Addr) bool {
+		for _, p := range translatorIPv4Ranges {
+			if p.Contains(a) {
+				return true
+			}
+		}
+		return false
+	}
+	if !c.Xlat4.Is4() || !inRange(c.Xlat4) {
+		return fmt.Errorf("NAT64 translator IPv4 address %s must be a host address in 192.0.0.0/24 or a private range, which no internet destination uses", c.Xlat4)
 	}
 	if c.Link.Contains(c.Xlat4) || c.Xlat4 == c.TunnelAddr() {
 		return fmt.Errorf("NAT64 translator IPv4 address %s is on the gateway link %s", c.Xlat4, c.Link)
 	}
 	p := c.NodePrefix6
-	if !p.Addr().Is6() || p.Addr().Is4In6() || p.Bits() != 96 || p.Masked() != p || p.Addr().IsLinkLocalUnicast() || p.Addr().IsMulticast() {
-		return fmt.Errorf("NAT64 node prefix %s must be an IPv6 /96 network that is not link-local", p)
+	if !p.Addr().Is6() || p.Addr().Is4In6() || p.Bits() != 96 || p.Masked() != p || !uniqueLocal.Contains(p.Addr()) {
+		return fmt.Errorf("NAT64 node prefix %s must be a /96 network of unique local addresses (fc00::/7)", p)
 	}
 	if p.Contains(c.Xlat6) {
 		return fmt.Errorf("NAT64 translator IPv6 address %s is inside the node prefix %s", c.Xlat6, p)
@@ -203,6 +227,23 @@ func (c Config) validateNAT64() error {
 		}
 	}
 	return nil
+}
+
+// genevePerPacket is the GENEVE over IPv4 overhead: outer IPv4, UDP and
+// GENEVE. The tunnel carries IP packets, not Ethernet frames.
+const genevePerPacket = 20 + 8 + 8
+
+// tunnelMTU is the MTU of the GENEVE device over an interface with MTU
+// underlay: the override, which must fit, or what fits.
+func (c Config) tunnelMTU(underlay int) (int, error) {
+	fits := underlay - genevePerPacket
+	if c.TunnelMTU == 0 {
+		return fits, nil
+	}
+	if c.TunnelMTU > fits {
+		return 0, fmt.Errorf("tunnel MTU %d does not fit the node interface's MTU %d less the tunnel's %d bytes: at most %d", c.TunnelMTU, underlay, genevePerPacket, fits)
+	}
+	return c.TunnelMTU, nil
 }
 
 // NodeAddr6 is the address a node with IPv4 address n gives its NAT64 flows

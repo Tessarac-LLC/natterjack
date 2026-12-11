@@ -40,6 +40,13 @@ func TestConfigValidateNetworkSettings(t *testing.T) {
 			c.Xlat6, c.Xlat4 = netip.MustParseAddr("fd12:3456::64"), netip.MustParseAddr("192.0.0.6")
 		}, ""},
 		{"translator IPv6 link-local", func(c *Config) { c.Xlat6 = netip.MustParseAddr("fe80::64") }, "translator IPv6"},
+		{"translator IPv6 in the NAT64 prefix", func(c *Config) { c.Xlat6 = netip.MustParseAddr("64:ff9b::1") }, "translator IPv6"},
+		{"translator IPv6 global", func(c *Config) { c.Xlat6 = netip.MustParseAddr("2001:db8::64") }, "translator IPv6"},
+		{"translator IPv4 public", func(c *Config) { c.Xlat4 = netip.MustParseAddr("8.8.8.8") }, "translator IPv4"},
+		{"translator IPv4 broadcast", func(c *Config) { c.Xlat4 = netip.MustParseAddr("255.255.255.255") }, "translator IPv4"},
+		{"translator IPv4 private", func(c *Config) { c.Xlat4 = netip.MustParseAddr("10.255.0.2") }, ""},
+		{"node prefix is the NAT64 prefix", func(c *Config) { c.NodePrefix6 = netip.MustParsePrefix("64:ff9b::/96") }, "node prefix"},
+		{"node prefix global", func(c *Config) { c.NodePrefix6 = netip.MustParsePrefix("2001:db8::/96") }, "node prefix"},
 		{"translator IPv6 is IPv4", func(c *Config) { c.Xlat6 = netip.MustParseAddr("192.0.0.2") }, "translator IPv6"},
 		{"translator IPv6 mapped", func(c *Config) { c.Xlat6 = netip.MustParseAddr("::ffff:192.0.0.2") }, "translator IPv6"},
 		{"translator IPv4 loopback", func(c *Config) { c.Xlat4 = netip.MustParseAddr("127.0.0.2") }, "translator IPv4"},
@@ -69,6 +76,27 @@ func TestConfigValidateNetworkSettings(t *testing.T) {
 				t.Fatalf("want an error about %q, got %v", c.want, err)
 			}
 		})
+	}
+}
+
+func TestTunnelMTU(t *testing.T) {
+	cfg := DefaultConfig()
+	for _, c := range []struct {
+		override, underlay, want int
+		ok                       bool
+	}{
+		{0, 9001, 8965, true},
+		{0, 1500, 1464, true},
+		{1400, 1500, 1400, true},
+		{1464, 1500, 1464, true},
+		{1465, 1500, 0, false},
+		{65000, 9001, 0, false},
+	} {
+		cfg.TunnelMTU = c.override
+		got, err := cfg.tunnelMTU(c.underlay)
+		if (err == nil) != c.ok || got != c.want {
+			t.Errorf("override %d over %d: %d, %v; want %d, ok=%v", c.override, c.underlay, got, err, c.want, c.ok)
+		}
 	}
 }
 
