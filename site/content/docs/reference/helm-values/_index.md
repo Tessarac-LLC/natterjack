@@ -108,10 +108,10 @@ agent:
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `agent.affinity` | object | `{}` | Affinity for agent pods. |
-| `agent.conntrack.icmpTimeout` | string | `"0s"` | How long a gateway keeps an ICMP echo's translation. 0s uses the node's setting. |
-| `agent.conntrack.tcpEstablishedTimeout` | string | `"0s"` | How long a gateway keeps an idle established TCP flow's translation. 0s uses the node's own setting (the kernel default is five days). |
-| `agent.conntrack.udpStreamTimeout` | string | `"0s"` | How long a gateway keeps an idle two-way UDP flow's translation. 0s uses the node's setting. |
-| `agent.conntrack.udpTimeout` | string | `"0s"` | How long a gateway keeps a UDP flow's translation after a packet that was not answered. 0s uses the node's setting. |
+| `agent.conntrack.icmpTimeout` | string | `"0s"` | How long a gateway keeps an ICMP echo's translation. 0s uses the kernel's default. |
+| `agent.conntrack.tcpEstablishedTimeout` | string | `"0s"` | How long a gateway keeps an idle established TCP flow's translation. 0s uses the kernel's default (five days), whatever the node's own setting. |
+| `agent.conntrack.udpStreamTimeout` | string | `"0s"` | How long a gateway keeps an idle two-way UDP flow's translation. 0s uses the kernel's default. |
+| `agent.conntrack.udpTimeout` | string | `"0s"` | How long a gateway keeps a UDP flow's translation after a packet that was not answered. 0s uses the kernel's default. |
 | `agent.enabled` | bool | `true` | Install the agent DaemonSet. |
 | `agent.excludedCIDRs` | list | `[]` | Destinations never steered, in addition to private, shared, link-local and reserved ranges. Add any public ranges your VPC uses. IPv6 entries exclude NAT64 destinations (an IPv4 range is excluded in every NAT64 prefix as well). |
 | `agent.gatewayLink` | string | `"169.254.73.0/30"` | Link-local /30 between the host and gateway namespaces. |

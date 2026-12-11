@@ -167,7 +167,7 @@ agent:
     # 0s uses the kernel's default.
     udpStreamTimeout: 0s
     # -- How long a gateway keeps an ICMP echo's translation. 0s uses the
-    # node's setting.
+    # kernel's default.
     icmpTimeout: 0s
   # -- Host directory for the gateway namespace mount and the mark table. It
   # must be on a filesystem a reboot empties (a tmpfs under /run).
