@@ -343,6 +343,52 @@ func TestSingleNodeNAT64(t *testing.T) {
 		t.Fatalf("IPv4 node traffic after NAT64 went off reached the internet from %q", got)
 	}
 
+	// NAT64 that cannot work here is reported and turned off on this node;
+	// IPv4 egress goes on: a pool prefix over the agent's own addresses, and
+	// a host without IPv6 forwarding.
+	for name, broken := range map[string]func() (*agent.Desired, func()){
+		"a prefix over the agent's node prefix": func() (*agent.Desired, func()) {
+			bad := *want
+			bad.NAT64 = map[string]netip.Prefix{poolName: cfg.NodePrefix6}
+			g := *want.Gateway
+			g.NAT64 = cfg.NodePrefix6
+			bad.Gateway = &g
+			return &bad, func() {}
+		},
+		"IPv6 forwarding off": func() (*agent.Desired, func()) {
+			must(t, writeSysctl("net/ipv6/conf/all/forwarding", "0"))
+			return want, func() { must(t, writeSysctl("net/ipv6/conf/all/forwarding", "1")) }
+		},
+	} {
+		w, undo := broken()
+		st, err := dp.Apply(w)
+		undo()
+		if err != nil {
+			t.Fatalf("%s: Apply failed outright, taking IPv4 down with NAT64: %v", name, err)
+		}
+		if !st.Serving || st.NAT64Error == "" {
+			t.Fatalf("%s: serving %v, NAT64 error %q; want serving with NAT64 reported off", name, st.Serving, st.NAT64Error)
+		}
+		if got := echo(t, seen); got != slotIP {
+			t.Fatalf("%s: IPv4 node traffic reached the internet from %q", name, got)
+		}
+		gwDo(t, dp, func() error {
+			if _, err := netlink.LinkByName(XlatLink); err == nil {
+				t.Errorf("%s: %s is still there", name, XlatLink)
+			}
+			return nil
+		})
+		st, err = dp.Apply(want)
+		must(t, err)
+		if st.NAT64Error != "" {
+			t.Fatalf("NAT64 still off once %s was put right: %s", name, st.NAT64Error)
+		}
+	}
+	inNS(t, p, func() error { fromPod = echo6(t, seen, target, "back"); return nil })
+	if fromPod != slotIP {
+		t.Fatalf("NAT64 did not come back: %q", fromPod)
+	}
+
 	// Teardown leaves nothing behind in either family once the cloud has
 	// detached the slot.
 	_, err = dp.Apply(want)

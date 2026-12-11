@@ -101,6 +101,22 @@ func TestIPv6ClusterNAT64Gateway(t *testing.T) {
 		t.Fatalf("gateway role %+v", d.Gateway)
 	}
 
+	// NAT64 the data path could not set up is reported on the node.
+	dp.mu.Lock()
+	dp.status.NAT64Error = "this kernel has no IPv6"
+	dp.mu.Unlock()
+	reconcileOnce()
+	if c := podCondition(t, self.Name, v1.ConditionDataplaneReady); c == nil || c.Status != corev1.ConditionFalse || c.Reason != "NAT64Unavailable" || !strings.Contains(c.Message, "this kernel has no IPv6") {
+		t.Fatalf("dataplane-ready %+v; want false, NAT64Unavailable, naming why", c)
+	}
+	dp.mu.Lock()
+	dp.status.NAT64Error = ""
+	dp.mu.Unlock()
+	reconcileOnce()
+	if c := podCondition(t, self.Name, v1.ConditionDataplaneReady); c == nil || c.Status != corev1.ConditionTrue {
+		t.Fatalf("dataplane-ready %+v once NAT64 works again", c)
+	}
+
 	// The plain self-test passing is not enough: NAT64 must pass too.
 	for range 3 {
 		tests.plain <- nil

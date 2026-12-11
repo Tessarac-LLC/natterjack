@@ -232,7 +232,12 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 	nat64SixToFour.Store(st.NAT64.SixToFour)
 	nat64FourToSix.Store(st.NAT64.FourToSix)
 	nat64Dropped.Store(st.NAT64.Dropped)
-	a.setCondition(ctx, s.Self, v1.ConditionDataplaneReady, true, corev1.ConditionTrue, "Applied", "the node's data path is applied")
+	if st.NAT64Error != "" {
+		// IPv4 egress works; NAT64, which a pool asks for, does not.
+		a.setCondition(ctx, s.Self, v1.ConditionDataplaneReady, true, corev1.ConditionFalse, "NAT64Unavailable", "applied without NAT64: "+st.NAT64Error)
+	} else {
+		a.setCondition(ctx, s.Self, v1.ConditionDataplaneReady, true, corev1.ConditionTrue, "Applied", "the node's data path is applied")
+	}
 	a.Prober.Update(a.targets(s, &d, pools))
 	a.serve(d.Gateway, st)
 

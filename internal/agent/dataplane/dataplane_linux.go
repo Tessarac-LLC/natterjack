@@ -122,8 +122,13 @@ func (d *Dataplane) Apply(want *agent.Desired) (Status, error) {
 	if err := d.checkHost(); err != nil {
 		return Status{}, err
 	}
-	if err := checkHost6(want); err != nil {
-		return Status{}, err
+	// NAT64 that cannot work here is turned off for this node and reported;
+	// everything else, IPv4 egress first, is applied as usual.
+	w := *want
+	want = &w
+	nat64Err := d.checkNAT64(want)
+	if nat64Err != nil {
+		withoutNAT64(want)
 	}
 	underlay, err := linkWithAddr(want.NodeIP)
 	if err != nil {
@@ -191,11 +196,14 @@ func (d *Dataplane) Apply(want *agent.Desired) (Status, error) {
 		return st, fmt.Errorf("apply host nftables: %w", err)
 	}
 	if st.Serving {
-		x, err := d.xlatStats()
-		if err != nil {
-			return st, err
+		if x, err := d.xlatStats(); err != nil {
+			d.log.Error(err, "read the NAT64 translator's counters")
+		} else {
+			st.NAT64 = x
 		}
-		st.NAT64 = x
+	}
+	if nat64Err != nil && st.NAT64Error == "" {
+		st.NAT64Error = nat64Err.Error()
 	}
 	// nftables is ready to steer before the fast path hands it packets.
 	if st.Mode = d.mode(); st.Mode == ModeEBPF {
@@ -595,7 +603,26 @@ func (d *Dataplane) applyGateway(want *agent.Desired, underlayMTU int) (Status, 
 	}
 	defer nh.Close()
 
+	// The translator first: if it cannot be set up (a kernel whose verifier
+	// refuses it, say), this gateway serves without NAT64 rather than not at
+	// all, and its NAT64 self-test keeps it out of its pool's rings.
 	translates := want.Gateway.NAT64.IsValid()
+	var nat64Err string
+	if translates {
+		if err := d.applyXlat(nh, want.Gateway.NAT64); err != nil {
+			d.log.Error(err, "NAT64 is off on this gateway")
+			nat64Err = err.Error()
+			translates = false
+			g := *want.Gateway
+			g.NAT64 = netip.Prefix{}
+			want.Gateway = &g
+		}
+	}
+	if !translates {
+		if err := d.removeXlat(nh); err != nil {
+			return Status{}, err
+		}
+	}
 	ct, err := d.conntrackValues()
 	if err != nil {
 		return Status{}, err
@@ -612,14 +639,8 @@ func (d *Dataplane) applyGateway(want *agent.Desired, underlayMTU int) (Status, 
 	if err := d.vethIPv6(nh, translates); err != nil {
 		return Status{}, err
 	}
-	if translates {
-		if err := d.applyXlat(nh, want.Gateway.NAT64); err != nil {
-			return Status{}, err
-		}
-	} else if err := d.removeXlat(nh); err != nil {
-		return Status{}, err
-	}
 	st, err := d.applySlot(nh, want)
+	st.NAT64Error = nat64Err
 	if err != nil {
 		// Stop answering probes: what serves is unknown.
 		_ = d.applyResponder(nh, want.Nodes, false)

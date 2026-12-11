@@ -253,6 +253,9 @@ type Status struct {
 	Diverted uint64
 	// NAT64 counts what a serving gateway's translator did.
 	NAT64 XlatStats
+	// NAT64Error says why NAT64 is off on this node although a pool asks
+	// for it; the rest of the data path is applied.
+	NAT64Error string
 }
 
 // XlatStats are the NAT64 translator's packet counters, summed over CPUs,

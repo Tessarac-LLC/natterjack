@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
@@ -41,6 +42,33 @@ var (
 func ipv6Available() bool {
 	_, err := os.Stat("/proc/sys/net/ipv6")
 	return !errors.Is(err, fs.ErrNotExist)
+}
+
+// checkNAT64 reports why NAT64 cannot work on this node as want asks:
+// a pool prefix that collides with the agent's own NAT64 addresses, or a
+// host that would drop the flows.
+func (d *Dataplane) checkNAT64(want *agent.Desired) error {
+	pools := make([]string, 0, len(want.NAT64))
+	for pool := range want.NAT64 {
+		pools = append(pools, pool)
+	}
+	slices.Sort(pools)
+	for _, pool := range pools {
+		if err := d.cfg.NAT64Conflict(want.NAT64[pool]); err != nil {
+			return fmt.Errorf("EgressPool %s: %w", pool, err)
+		}
+	}
+	return checkHost6(want)
+}
+
+// withoutNAT64 takes NAT64 out of want: no pool translates on this node.
+func withoutNAT64(want *agent.Desired) {
+	want.NAT64 = nil
+	if want.Gateway != nil {
+		g := *want.Gateway
+		g.NAT64 = netip.Prefix{}
+		want.Gateway = &g
+	}
 }
 
 // checkHost6 refuses NAT64 on a host that would drop it: IPv6 flows are
