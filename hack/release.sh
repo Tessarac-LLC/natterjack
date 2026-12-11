@@ -68,9 +68,12 @@ if missing:
 open(path, "w").writelines(out)
 PY
 helm package "$work/natterjack" --version "$chart_version" --app-version "$VERSION" -d "$work" >/dev/null
-helm template check "$work/natterjack-$chart_version.tgz" --set clusterName=x --set controller.aws.region=us-east-1 |
-	grep -c "@sha256:" | grep -qx 3 || {
-	echo "the packaged chart does not pin all three images by digest" >&2
+# Every image reference pins a digest, and there are three images: the agent's
+# appears twice, in its init container and its container.
+images="$(helm template check "$work/natterjack-$chart_version.tgz" --set clusterName=x --set controller.aws.region=us-east-1 |
+	sed -n 's/^ *image: *//p')"
+[[ -n "$images" ]] && ! grep -qv "@sha256:" <<<"$images" && [[ "$(sort -u <<<"$images" | wc -l | tr -d ' ')" == 3 ]] || {
+	echo "the packaged chart does not pin all three images by digest: $(tr '\n' ' ' <<<"$images")" >&2
 	exit 1
 }
 push="$(helm push "$work/natterjack-$chart_version.tgz" "oci://$REGISTRY/charts" ${PLAIN_HTTP:+--plain-http} 2>&1)"
