@@ -121,9 +121,39 @@ fail() {
 		docker exec "$n" nsenter --net=/run/natterjack/netns/gateway sh -c \
 			'ip addr; ip -6 neigh; ip rule; ip -6 rule; ip route show table all; ip -6 route show table all' >&2 || true
 	done
+	if v6 && declare -F vpc_from >/dev/null; then
+		# Where one routed NAT64 request from subnet-a stops: counters at
+		# each hop in every gateway namespace, then its flows.
+		diag='table inet njdiag {
+	chain pre { type filter hook prerouting priority -400; policy accept;
+		iifname "egress0" meta nfproto ipv6 ip6 daddr 64:ff9b::/96 counter
+		iifname "nj64" meta nfproto ipv4 counter
+		iifname "egress0" meta nfproto ipv4 counter
+		iifname "nj64" meta nfproto ipv6 counter }
+	chain post { type filter hook postrouting priority 400; policy accept;
+		oifname "nj64" meta nfproto ipv6 counter
+		oifname "egress0" meta nfproto ipv4 counter
+		oifname "nj64" meta nfproto ipv4 counter
+		oifname "egress0" meta nfproto ipv6 counter }
+}'
+		gws=()
+		for n in $(kind get nodes --name "$cluster" 2>/dev/null); do
+			docker exec "$n" test -e /run/natterjack/netns/gateway 2>/dev/null || continue
+			docker exec -i "$n" nsenter --net=/run/natterjack/netns/gateway nft -f - <<<"$diag" 2>/dev/null && gws+=("$n")
+		done
+		printf -- '--- one routed NAT64 request from subnet-a: %s\n' "$(vpc_from subnet-a 203.0.113.9 2>&1)" >&2
+		for n in "${gws[@]}"; do
+			printf -- '--- hops on %s (prerouting: egress0 v6 to prefix, nj64 v4, egress0 v4, nj64 v6; postrouting: nj64 v6, egress0 v4, nj64 v4, egress0 v6)\n' "$n" >&2
+			docker exec "$n" nsenter --net=/run/natterjack/netns/gateway sh -c \
+				'nft list table inet njdiag | grep -o "packets [0-9]*" | tr "\n" " "; echo; nft delete table inet njdiag; conntrack -L -f ipv6 2>/dev/null | grep -v "dport=6081"; conntrack -L -f ipv4 2>/dev/null | grep 203.0.113' >&2 || true
+		done
+	fi
 	printf -- '--- fake cloud\n' >&2
 	docker logs --tail=60 "$cloud" >&2 || true
 	fake_state >&2 || true
+	if v6; then
+		docker exec "$cloud" sh -c 'ip -6 rule; ip -6 route show table all | grep -E "ff9b|default"; ip -6 neigh; bridge fdb show | grep -i "02:4e:4a"; ip -br link' >&2 || true
+	fi
 	exit 1
 }
 # eventually SECONDS DESCRIPTION COMMAND...: retries COMMAND every second.

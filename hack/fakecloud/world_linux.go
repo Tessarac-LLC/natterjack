@@ -96,6 +96,10 @@ func bridgeName(i int) string { return fmt.Sprintf("njbr%d", i) }
 func slotName(i int) string   { return fmt.Sprintf("njs%d", i) }
 func peerName(i int) string   { return fmt.Sprintf("njw%d", i) }
 
+// bridgeMAC is subnet i's bridge's fixed, locally administered address,
+// apart from the slots' 02:4e:4a prefix.
+func bridgeMAC(i int) net.HardwareAddr { return net.HardwareAddr{0x02, 0x4e, 0x42, 0, 0, byte(i)} } //nolint:gosec // a handful of subnets
+
 func (w *World) bridge(i int) error {
 	sn := w.cfg.Subnets[i]
 	prefix, err := netip.ParsePrefix(sn.CIDR)
@@ -105,6 +109,14 @@ func (w *World) bridge(i int) error {
 	br := &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: bridgeName(i)}}
 	if err := netlink.LinkAdd(br); err != nil && !errors.Is(err, os.ErrExist) {
 		return fmt.Errorf("add bridge for %s: %w", sn.ID, err)
+	}
+	// A bridge without an address of its own takes its lowest port's, and
+	// changes it when ports come and go; a changed address flushes the
+	// bridge's neighbors, the slots' permanent NAT64 next hops among them.
+	// Once set, it stays: a slot reattached through a new port with a
+	// lower MAC no longer loses its route.
+	if err := netlink.LinkSetHardwareAddr(br, bridgeMAC(i)); err != nil {
+		return fmt.Errorf("set the address of the bridge for %s: %w", sn.ID, err)
 	}
 	router := prefix.Masked().Addr().Next()
 	addr := &netlink.Addr{IPNet: &net.IPNet{IP: router.AsSlice(), Mask: net.CIDRMask(prefix.Bits(), 32)}}

@@ -811,8 +811,11 @@ kubectl uncordon "$gw" >/dev/null
 record "interface limit: once freed, $id attached to $spare"
 
 step "gateway instance terminated"
-gw="$(gw_in "${zones[0]}")"
-id="$(kubectl get egresspool default -o jsonpath="{.status.slots[?(@.node==\"$gw\")].id}")"
+# The node that holds the zone's first slot dies: the slot its bootstrap
+# and NAT64 routes name, so routed traffic must follow it too.
+id="$(slot0_eni "${zones[0]}")"
+gw="$(slot "$id" node)"
+[[ -n "$gw" ]] || fail "$id is attached to no node"
 watch_flows steered-a 420
 if $v6; then watch_flows routed-a 420; fi
 sleep 5
