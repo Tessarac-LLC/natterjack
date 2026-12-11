@@ -41,6 +41,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "github.com/Tessarac-LLC/natterjack/api/v1alpha1"
+	"github.com/Tessarac-LLC/natterjack/internal/agent"
 )
 
 // MinKubernetes is the oldest Kubernetes minor version Natterjack supports:
@@ -325,15 +326,18 @@ func (r *run) agents(ctx context.Context) {
 		}
 		if ip, ok := nodeIPv4(&n); ok {
 			byIPv4[ip] = append(byIPv4[ip], n.Name)
-		} else if c := podCondition(p, v1.ConditionNodeIPv4); c == nil || c.Status != corev1.ConditionTrue {
+		} else if ip, ok := agent.PublishedIPv4(p); ok {
+			byIPv4[ip.String()] = append(byIPv4[ip.String()], n.Name)
+		} else {
 			msg := "not reported yet"
-			if c != nil {
+			if c := podCondition(p, v1.ConditionNodeIPv4); c != nil {
 				msg = c.Message
+				if c.Status == corev1.ConditionTrue {
+					msg = fmt.Sprintf("it published %q, which is not a global IPv4 address", c.Message)
+				}
 			}
 			r.add("agents", Fail, "node %s has no IPv4 InternalIP and its agent found no IPv4 address on it (%s); the node takes part in nothing", n.Name, msg)
 			continue
-		} else {
-			byIPv4[c.Message] = append(byIPv4[c.Message], n.Name)
 		}
 		c := podCondition(p, v1.ConditionDataplaneReady)
 		switch {

@@ -374,7 +374,8 @@ func ShuttingDown(n *corev1.Node) bool {
 
 // NodeAddrs maps every node to its IPv4 address: its IPv4 InternalIP, or,
 // on an IPv6 cluster, the address its agent publishes, or, while its agent
-// pod is replaced, the one it published last (remembered). A node with none
+// pod is replaced, the one it published last (remembered), unless a live
+// agent publishes that address for another node. A node with none
 // is left out, so it takes part in nothing. So is a published address
 // another node already has: an InternalIP wins over a published address,
 // and two published addresses that collide are both left out, so one node
@@ -404,8 +405,14 @@ func NodeAddrs(nodes []corev1.Node, agents []corev1.Pod, remembered map[string]n
 			claimed[n] = true
 		}
 	}
+	// A remembered address only fills a gap: one a live agent publishes
+	// belongs to that agent's node, whose address it may be by now.
+	live := map[netip.Addr]bool{}
+	for ip := range claims {
+		live[ip] = true
+	}
 	for name, ip := range remembered {
-		if _, ok := out[name]; !ok && !claimed[name] && ip.Is4() {
+		if _, ok := out[name]; !ok && !claimed[name] && !live[ip] && ip.Is4() {
 			claims[ip] = append(claims[ip], name)
 		}
 	}

@@ -272,6 +272,11 @@ func TestEveryProblemIsReported(t *testing.T) {
 			p := o["agent-2"].(*corev1.Pod)
 			p.Status.Conditions = append(p.Status.Conditions, corev1.PodCondition{Type: v1.ConditionNodeIPv4, Status: corev1.ConditionFalse, Message: "eth0, which holds the node address 2600:1f18::2, has no IPv4 address"})
 		}, Fail, "node node-2 has no IPv4 InternalIP and its agent found no IPv4 address on it (eth0, which holds the node address 2600:1f18::2, has no IPv4 address)"},
+		{"ipv6 node publishing a non-global ipv4", "", func(o map[string]client.Object) {
+			o["node-2"].(*corev1.Node).Status.Addresses = []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "2600:1f18::2"}}
+			p := o["agent-2"].(*corev1.Pod)
+			p.Status.Conditions = append(p.Status.Conditions, corev1.PodCondition{Type: v1.ConditionNodeIPv4, Status: corev1.ConditionTrue, Message: "127.0.0.1"})
+		}, Fail, `node node-2 has no IPv4 InternalIP and its agent found no IPv4 address on it (it published "127.0.0.1", which is not a global IPv4 address)`},
 		{"two nodes one ipv4", "", func(o map[string]client.Object) {
 			o["node-1"].(*corev1.Node).Status.Addresses = []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.1.10"}}
 			o["node-2"].(*corev1.Node).Status.Addresses = []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "2600:1f18::2"}}

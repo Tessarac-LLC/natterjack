@@ -132,6 +132,11 @@ func hostAddr(p netip.Prefix) netip.Addr {
 // to an address in NAT64Prefix on port 80 and opens one from here to the
 // IPv4 address the destination embeds, which leaves from the node public
 // address. Only port 80 is served: the tests speak HTTP.
+//
+// It is a stand-in for reachability, not for the network: UDP, ICMP and
+// translation correctness are proven by the privileged data path tests, and
+// security groups and the source/destination check, which this world only
+// reports through its API, by the EKS end-to-end run.
 func (w *World) serveNAT64Gateway(ctx context.Context) (net.Listener, error) {
 	if w.cfg.IPv6CIDR == "" {
 		return nil, nil

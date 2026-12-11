@@ -449,7 +449,8 @@ func hostRuleset(c *nftables.Conn, d *agent.Desired, mask uint32, cfg Config, ga
 
 	pre := r.base("prerouting", nftables.ChainTypeFilter, nftables.ChainHookPrerouting, prioMangle, nil)
 	// New flows out of a tunnel come only from cluster nodes, and never out
-	// of a device to a gateway: a gateway only answers.
+	// of a device to a gateway, whether to this node or through it: a
+	// gateway only answers.
 	for _, link := range []string{TunnelLink, WireGuardLink} {
 		r.rule(pre, ifIs(true, link, true), ctOriginal(), addrIn(true, nodes, false), verdict(expr.VerdictDrop))
 	}
@@ -474,7 +475,6 @@ func hostRuleset(c *nftables.Conn, d *agent.Desired, mask uint32, cfg Config, ga
 			r.rule(fwd, ifIs(true, link, true), ctOriginal(), verdict(expr.VerdictDrop))
 		}
 	}
-	r.rule(fwd, ifWireGuard(true), ctOriginal(), verdict(expr.VerdictDrop))
 
 	// Steered flows leave with the node's address, so replies return here,
 	// and an encrypted gateway accepts them from this node's key.

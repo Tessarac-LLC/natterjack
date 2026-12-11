@@ -749,6 +749,13 @@ func TestTunnel(t *testing.T) {
 		hostIPv6(t)
 		seen, _ := world(t)
 		cniMasquerade(t)
+		// A pod on the gateway's node: tunneled traffic must never reach it.
+		var fromTunnel <-chan string
+		inNS(t, pod6(t), func() error {
+			var err error
+			fromTunnel, err = listen6(t, netip.MustParseAddr(pod6IP))
+			return err
+		})
 		dp, err := New(cfg, testr.New(t))
 		must(t, err)
 		t.Cleanup(func() { _ = dp.Teardown() })
@@ -774,7 +781,20 @@ func TestTunnel(t *testing.T) {
 			}
 		}
 		signal("gateway-ready")
+		if encrypted {
+			// Into the source node's WireGuard device, to an address local
+			// to the node and then to one it forwards: a gateway may only
+			// answer the node's flows, never start one.
+			for _, step := range []string{"reverse-local", "reverse-forward"} {
+				await(step + "-ready")
+				tunnelSend(t, netip.MustParseAddr("2001:db8:1::1"), cfg.NodeAddr6(source), WireGuardLink, netip.Addr{}, step)
+				signal(step + "-sent")
+			}
+		}
 		await("source-done")
+		if got, ok := heard(fromTunnel); ok {
+			t.Fatalf("tunneled IPv6 reached a pod on the gateway's node: %s", got)
+		}
 		await("outsider-done")
 		// The source node sent a NAT64 packet with an inner source that is
 		// no node's NAT64 address: dropped as it came out of the tunnel, so
@@ -870,6 +890,55 @@ func TestTunnel(t *testing.T) {
 			_ = netlink.RuleDel(rule)
 			_, err = dp.Apply(want)
 			must(t, err)
+		}
+		// From this node's own NAT64 address, which the gateway accepts,
+		// to a pod on the gateway's node: the tunnel leads only into the
+		// gateway's namespace. Over the pool's tunnel, and, for an
+		// encrypted pool, over plain GENEVE too.
+		self := cfg.NodeAddr6(source)
+		local6(t, "vpcv6", self, func() {
+			if encrypted {
+				tunnelSend(t, self, netip.MustParseAddr(pod6IP), dp.wireGuardName(firstMark), netip.Addr{}, "wireguard6-pod")
+				tunnelSend(t, self, netip.MustParseAddr(pod6IP), TunnelLink, gateway, "geneve6-pod")
+			} else {
+				tunnelSend(t, self, netip.MustParseAddr(pod6IP), TunnelLink, gateway, "geneve6-pod")
+			}
+		})
+		if encrypted {
+			var got <-chan string
+			local6(t, "vpcv6", self, func() {
+				var err error
+				got, err = listen6(t, self)
+				must(t, err)
+				signal("reverse-local-ready")
+				await("reverse-local-sent")
+				if from, ok := heard(got); ok {
+					t.Errorf("the gateway started a flow to this node through WireGuard: %s", from)
+				}
+			})
+			vpod, err := netlink.LinkByName("vpod6")
+			must(t, err)
+			via := &netlink.Route{Dst: hostPrefix6(self), LinkIndex: vpod.Attrs().Index, Gw: net.ParseIP(pod6IP)}
+			must(t, netlink.RouteAdd(via))
+			inNS(t, p6, func() error {
+				eth, err := netlink.LinkByName("eth0")
+				if err != nil {
+					return err
+				}
+				a := ipnet(self.String() + "/128")
+				a.Flags = unix.IFA_F_NODAD
+				if err := netlink.AddrAdd(eth, a); err != nil {
+					return err
+				}
+				got, err = listen6(t, self)
+				return err
+			})
+			signal("reverse-forward-ready")
+			await("reverse-forward-sent")
+			if from, ok := heard(got); ok {
+				t.Errorf("the gateway started a flow through this node to a pod: %s", from)
+			}
+			_ = netlink.RouteDel(via)
 		}
 		if encrypted {
 			// The traffic went through WireGuard...
@@ -1069,5 +1138,75 @@ func outsiderWireGuard(t *testing.T, cfg Config, gateway netip.Addr, gatewayKey 
 	}
 	if hs, err := wireGuardHandshake("evilwg"); err != nil || !hs.IsZero() {
 		t.Fatalf("the gateway completed a WireGuard handshake with a key it does not know (%v, %v)", hs, err)
+	}
+}
+
+// tunnelSend sends one datagram from src, a local address, to dst through
+// link, as a peer node would; encap is the GENEVE destination, if any.
+func tunnelSend(t *testing.T, src, dst netip.Addr, link string, encap netip.Addr, payload string) {
+	t.Helper()
+	l, err := netlink.LinkByName(link)
+	must(t, err)
+	route := &netlink.Route{Table: 97, Dst: hostPrefix6(dst), LinkIndex: l.Attrs().Index}
+	if encap.IsValid() {
+		route.Encap = &tunnelEncap{ID: VNI, Dst: encap}
+	}
+	must(t, netlink.RouteAdd(route))
+	rule := netlink.NewRule()
+	rule.Src, rule.Table, rule.Priority, rule.Family = hostPrefix6(src), 97, 9, unix.AF_INET6
+	must(t, netlink.RuleAdd(rule))
+	defer func() {
+		_ = netlink.RuleDel(rule)
+		_ = netlink.RouteDel(route)
+	}()
+	c, err := net.DialUDP("udp6", &net.UDPAddr{IP: net.IP(src.AsSlice())}, &net.UDPAddr{IP: net.IP(dst.AsSlice()), Port: echoPort})
+	must(t, err)
+	_, _ = c.Write([]byte(payload))
+	_ = c.Close()
+}
+
+// local6 holds addr on the device dev while fn runs.
+func local6(t *testing.T, dev string, addr netip.Addr, fn func()) {
+	t.Helper()
+	l, err := netlink.LinkByName(dev)
+	must(t, err)
+	a := ipnet(addr.String() + "/128")
+	a.Flags = unix.IFA_F_NODAD
+	must(t, netlink.AddrAdd(l, a))
+	defer func() { _ = netlink.AddrDel(l, a) }()
+	fn()
+}
+
+// listen6 reports the source and payload of every datagram to addr on
+// echoPort, in the network namespace it is called in.
+func listen6(t *testing.T, addr netip.Addr) (<-chan string, error) {
+	t.Helper()
+	c, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IP(addr.AsSlice()), Port: echoPort})
+	if err != nil {
+		return nil, err
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	got := make(chan string, 8)
+	go func() {
+		buf := make([]byte, 64)
+		for {
+			n, from, err := c.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			got <- from.IP.String() + " " + string(buf[:n])
+		}
+	}()
+	return got, nil
+}
+
+// heard reports a datagram a listener received, waiting a moment for one
+// still in flight.
+func heard(got <-chan string) (string, bool) {
+	select {
+	case s := <-got:
+		return s, true
+	case <-time.After(time.Second):
+		return "", false
 	}
 }

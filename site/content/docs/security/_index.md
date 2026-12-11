@@ -45,7 +45,8 @@ Two `ValidatingAdmissionPolicies` ship with the chart, both with
 - **An agent may change only its own pod's status.** The policy compares the
   pod named in the request with the `authentication.kubernetes.io/pod-name`
   claim of the agent's bound ServiceAccount token. A taken-over agent cannot
-  mark another node's gateway ready.
+  mark another node's gateway ready, or publish an IPv4 address for another
+  node on an IPv6 cluster.
 - **The controller may only update agent pods**, may change only
   `natterjack.io/` labels and annotations on them, and may never change a
   pod's spec, create a pod or delete one.

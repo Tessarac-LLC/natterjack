@@ -181,3 +181,31 @@ func TestRememberIPv4(t *testing.T) {
 		t.Fatalf("remembered %v for a node that is gone", got)
 	}
 }
+
+// A terminated node's Node object and agent pod can linger after its IPv4
+// address has gone to a new node. The new node's agent publishes it, and the
+// old node's memory must not take it away.
+func TestRememberedIPv4YieldsToALiveClaim(t *testing.T) {
+	a := &Agent{AgentSelector: labels.SelectorFromSet(agentLabels)}
+	nodes := []corev1.Node{{ObjectMeta: metav1.ObjectMeta{Name: "dead"}}, {ObjectMeta: metav1.ObjectMeta{Name: "fresh"}}}
+	published := func(node, addr string) corev1.Pod {
+		p := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "agent-" + node, Labels: agentLabels}, Spec: corev1.PodSpec{NodeName: node}}
+		p.Status.Conditions = []corev1.PodCondition{{Type: v1.ConditionNodeIPv4, Status: corev1.ConditionTrue, Message: addr}}
+		return p
+	}
+	want := netip.MustParseAddr("10.0.0.5")
+	t0 := time.Now()
+	a.rememberIPv4(nodes, []corev1.Pod{published("dead", "10.0.0.5")}, t0)
+	dying := published("dead", "10.0.0.5")
+	dying.DeletionTimestamp = &metav1.Time{Time: t0}
+	for _, agents := range [][]corev1.Pod{
+		{dying, published("fresh", "10.0.0.5")}, // the old agent pod is terminating
+		{published("fresh", "10.0.0.5")},        // and once it is gone
+	} {
+		rem := a.rememberIPv4(nodes, agents, t0.Add(time.Minute))
+		got := agent.NodeAddrs(nodes, agents, rem)
+		if got["fresh"] != want || len(got) != 1 {
+			t.Fatalf("node addresses %v; want only fresh at %v", got, want)
+		}
+	}
+}

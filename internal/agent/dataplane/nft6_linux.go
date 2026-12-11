@@ -318,6 +318,8 @@ func hostRuleset6(c *nftables.Conn, d *agent.Desired, cfg Config, gatewayTunnel 
 		}
 	}
 
+	// As for IPv4: new flows out of a tunnel come only from cluster nodes,
+	// and none out of a device to a gateway.
 	pre := r.base("prerouting", nftables.ChainTypeFilter, nftables.ChainHookPrerouting, prioMangle, nil)
 	for _, link := range []string{TunnelLink, WireGuardLink} {
 		r.rule(pre, ifIs(true, link, true), ctOriginal(), addr6In(true, nodes, false), verdict(expr.VerdictDrop))
@@ -333,7 +335,6 @@ func hostRuleset6(c *nftables.Conn, d *agent.Desired, cfg Config, gatewayTunnel 
 			r.rule(fwd, ifIs(true, link, true), ctOriginal(), verdict(expr.VerdictDrop))
 		}
 	}
-	r.rule(fwd, ifWireGuard(true), ctOriginal(), verdict(expr.VerdictDrop))
 
 	if d.NodeIP.IsValid() {
 		self := cfg.NodeAddr6(d.NodeIP)
