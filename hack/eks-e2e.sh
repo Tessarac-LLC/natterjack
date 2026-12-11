@@ -185,11 +185,12 @@ tf_apply() { terraform -chdir="$tf" apply -input=false -auto-approve >"$work/app
 # ssm INSTANCE SCRIPT: runs SCRIPT as root on an instance and prints its
 # output; fails with the script.
 ssm() {
-	local id="$1" script="$2" cid status
+	local id="$1" script="$2" timeout="${3:-900}" cid status
 	cid="$(aws ssm send-command --instance-ids "$id" --document-name AWS-RunShellScript \
-		--parameters "$(jq -n --arg c "$script" '{commands: [$c], executionTimeout: ["900"]}')" \
+		--parameters "$(jq -n --arg c "$script" --arg t "$timeout" '{commands: [$c], executionTimeout: [$t]}')" \
 		--query Command.CommandId --output text)"
-	for _ in $(seq 600); do
+	# Polls every 2s for as long as the command may run, and a minute more.
+	for _ in $(seq $((timeout / 2 + 30))); do
 		status="$(aws ssm get-command-invocation --command-id "$cid" --instance-id "$id" --query Status --output text 2>/dev/null || echo Pending)"
 		case "$status" in Pending | InProgress | Delayed) sleep 2 ;; *) break ;; esac
 	done
@@ -1062,7 +1063,9 @@ if $v6; then
 fi
 # Scans of every Elastic IP from the internet: every TCP port, and the UDP
 # ports a node listens on.
-scan="$(ssm "$outside_id" "$(scan_script "" "$(tr '\n' ' ' <<<"$all_ips")")")"
+# Each address takes about three minutes: two halves, each after the
+# allowance recovers.
+scan="$(ssm "$outside_id" "$(scan_script "" "$(tr '\n' ' ' <<<"$all_ips")")" 3600)" || fail "the scan of the Elastic IPs did not finish: $scan"
 scan_valid "$scan" "the scan of the Elastic IPs"
 open="$(grep -oE '[0-9]+/open/[a-z]+' <<<"$scan" || true)"
 [[ -z "$open" ]] || fail "scans found open ports on the slots' Elastic IPs: $open"
@@ -1080,7 +1083,7 @@ $(scan_script -6 "$slot6s")
 settle; before=\$(dropped)
 for a in $slot6s; do ping -6 -c 2 -W 2 \$a >/dev/null 2>&1 && echo ECHO \$a; done
 [ \"\$(dropped)\" = \"\$before\" ] || echo 'INVALID: the pings lost packets to the connection tracking allowance'
-true")"
+true" 3600)" || fail "the IPv6 scan of the slots did not finish: $scan6"
 	scan_valid "$scan6" "the IPv6 scan of the slots"
 	if ! grep -q CONTROL_OK <<<"$scan6"; then
 		# What each end's IPv6 looked like when the control failed.
@@ -1106,7 +1109,7 @@ fi
 # the allowance has room before the capture starts, and none is refused
 # while it runs.
 settled="$(ssm "$outside_id" "$(tracked)
-settle")"
+settle")" || fail "outside could not wait for its connection tracking allowance: $settled"
 scan_valid "$settled" "the capture of spoofed packets"
 cap="$(ssm_start "$outside_id" "$(tracked)
 settle; before=\$(dropped)
