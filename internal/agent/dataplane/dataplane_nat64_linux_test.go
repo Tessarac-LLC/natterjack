@@ -670,8 +670,10 @@ func sendRA(t *testing.T, w netns.NsHandle, prefix string) {
 		// router lifetime 1800 s, reachable and retransmit times 0; then a
 		// prefix information option: on-link and autonomous, lifetimes of
 		// an hour.
-		ra := []byte{134, 0, 0, 0, 64, 0, 0x07, 0x08, 0, 0, 0, 0, 0, 0, 0, 0,
-			3, 4, 64, 0xc0, 0, 0, 0x0e, 0x10, 0, 0, 0x0e, 0x10, 0, 0, 0, 0}
+		ra := []byte{
+			134, 0, 0, 0, 64, 0, 0x07, 0x08, 0, 0, 0, 0, 0, 0, 0, 0,
+			3, 4, 64, 0xc0, 0, 0, 0x0e, 0x10, 0, 0, 0x0e, 0x10, 0, 0, 0, 0,
+		}
 		p := netip.MustParseAddr(prefix).As16()
 		ra = append(ra, p[:]...)
 		all := &unix.SockaddrInet6{Addr: netip.MustParseAddr("ff02::1").As16(), ZoneId: uint32(rtr.Attrs().Index)} //nolint:gosec // interface indexes are positive
