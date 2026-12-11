@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"slices"
 	"strings"
 
 	"github.com/vishvananda/netlink"
@@ -132,8 +133,8 @@ func (d *Dataplane) applyWireGuard(want *agent.Desired, underlayMTU int) (map[ui
 			Endpoint:   &net.UDPAddr{IP: net.IP(ip.AsSlice()), Port: int(d.cfg.WireGuardPort)},
 			AllowedIPs: allowed,
 		}
-		if err := c.ConfigureDevice(name, wgtypes.Config{PrivateKey: &d.key, ReplacePeers: true, Peers: []wgtypes.PeerConfig{peer}}); err != nil {
-			return nil, nil, fmt.Errorf("configure %s: %w", name, err)
+		if err := configurePeers(c, name, wgtypes.Config{PrivateKey: &d.key}, []wgtypes.PeerConfig{peer}); err != nil {
+			return nil, nil, err
 		}
 		links[m] = l
 	}
@@ -165,12 +166,37 @@ func (d *Dataplane) applyWireGuard(want *agent.Desired, underlayMTU int) (map[ui
 			peers = append(peers, wgtypes.PeerConfig{PublicKey: pub, ReplaceAllowedIPs: true, AllowedIPs: allowed})
 		}
 		port := int(d.cfg.WireGuardPort)
-		if err := c.ConfigureDevice(WireGuardLink, wgtypes.Config{PrivateKey: &d.key, ListenPort: &port, ReplacePeers: true, Peers: peers}); err != nil {
-			return nil, nil, fmt.Errorf("configure %s: %w", WireGuardLink, err)
+		if err := configurePeers(c, WireGuardLink, wgtypes.Config{PrivateKey: &d.key, ListenPort: &port}, peers); err != nil {
+			return nil, nil, err
 		}
 		gwLink = l
 	}
 	return links, gwLink, d.removeWireGuard(keep)
+}
+
+// configurePeers gives the device cfg and exactly the peers want. Peers it
+// already has are updated in place and the rest removed: replacing every
+// peer would end each one's session, and its flows would wait on a new
+// handshake (five seconds when one is lost) on every reconcile.
+func configurePeers(c *wgctrl.Client, name string, cfg wgtypes.Config, want []wgtypes.PeerConfig) error {
+	dev, err := c.Device(name)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", name, err)
+	}
+	keep := map[wgtypes.Key]bool{}
+	for _, p := range want {
+		keep[p.PublicKey] = true
+	}
+	cfg.Peers = slices.Clone(want)
+	for _, p := range dev.Peers {
+		if !keep[p.PublicKey] {
+			cfg.Peers = append(cfg.Peers, wgtypes.PeerConfig{PublicKey: p.PublicKey, Remove: true})
+		}
+	}
+	if err := c.ConfigureDevice(name, cfg); err != nil {
+		return fmt.Errorf("configure %s: %w", name, err)
+	}
+	return nil
 }
 
 func (d *Dataplane) ensureWireGuard(name string, mtu int) (netlink.Link, error) {

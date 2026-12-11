@@ -942,8 +942,16 @@ func TestTunnel(t *testing.T) {
 		}
 		if encrypted {
 			// The traffic went through WireGuard...
-			if hs, err := wireGuardHandshake(dp.wireGuardName(firstMark)); err != nil || hs.IsZero() {
+			hs, err := wireGuardHandshake(dp.wireGuardName(firstMark))
+			if err != nil || hs.IsZero() {
 				t.Errorf("no WireGuard handshake with the gateway (%v)", err)
+			}
+			// Every reconcile applies the data path again; that must not
+			// end the session, or flows wait on a new handshake.
+			_, err = dp.Apply(want)
+			must(t, err)
+			if again, err := wireGuardHandshake(dp.wireGuardName(firstMark)); err != nil || !again.Equal(hs) {
+				t.Errorf("applying the same data path again reset the WireGuard session: handshake %s, then %s (%v)", hs, again, err)
 			}
 			// ...and the gateway refuses the same node over plain GENEVE.
 			tun, err := netlink.LinkByName(TunnelLink)
