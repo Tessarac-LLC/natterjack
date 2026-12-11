@@ -109,7 +109,7 @@ func uplinks(underlay netlink.Link, v6 bool) ([]netlink.Link, error) {
 // applyEBPF loads the fast path, puts its programs first on every uplink and
 // fills its maps from want.
 func (d *Dataplane) applyEBPF(want *agent.Desired, ups []netlink.Link) (uint64, error) {
-	if err := ensureBPFFS(d.cfg.BPFDir); err != nil {
+	if err := ensureBPFFS(d.cfg.BPFDir, d.cfg.HostMounts); err != nil {
 		return 0, err
 	}
 	divert, err := d.ensureDivert(ups[0].Attrs().MTU)
@@ -161,15 +161,20 @@ func (d *Dataplane) applyEBPF(want *agent.Desired, ups []netlink.Link) (uint64, 
 }
 
 // ensureBPFFS makes sure dir is on a BPF filesystem, mounting one at its
-// parent if none is there. The chart mounts the host's /sys/fs/bpf with
-// bidirectional propagation, so a mount made here is the host's.
-func ensureBPFFS(dir string) error {
+// parent if none is there and mount is set. Only a mount that propagates
+// to the host lasts beyond the agent: the init container's, whose
+// /sys/fs/bpf is shared with the host. An agent that may not mount there
+// reports the missing filesystem instead of pinning where nothing lasts.
+func ensureBPFFS(dir string, mount bool) error {
 	parent := filepath.Dir(dir)
 	var fs unix.Statfs_t
 	if err := unix.Statfs(parent, &fs); err != nil {
 		return fmt.Errorf("BPF filesystem at %s: %w", parent, err)
 	}
 	if fs.Type != unix.BPF_FS_MAGIC {
+		if !mount {
+			return fmt.Errorf("no BPF filesystem is mounted at %s: the agent pod's init container mounts it (natterjack-agent --prepare)", parent)
+		}
 		if err := unix.Mount("bpffs", parent, "bpf", 0, "mode=0700"); err != nil {
 			return fmt.Errorf("mount the BPF filesystem at %s: %w", parent, err)
 		}

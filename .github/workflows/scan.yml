@@ -58,3 +58,25 @@ jobs:
       - name: Not a pull request
         if: github.event_name != 'pull_request'
         run: echo "Dependency review compares a pull request with its base; nothing to compare on ${GITHUB_EVENT_NAME}."
+
+  images:
+    name: scan / images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      # Both architectures the release ships, built as the release builds
+      # them: Trivy for vulnerabilities and secrets, ClamAV for malware.
+      - name: Build and scan the release images
+        run: make image-scan

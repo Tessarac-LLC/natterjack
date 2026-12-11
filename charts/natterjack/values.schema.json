@@ -399,6 +399,25 @@
               "maxLength": 63
             }
           }
+        },
+        "seLinuxOptions": {
+          "type": "object",
+          "description": "SELinux label of the agent container.",
+          "properties": {
+            "user": {
+              "type": "string"
+            },
+            "role": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string"
+            },
+            "level": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
         }
       }
     },

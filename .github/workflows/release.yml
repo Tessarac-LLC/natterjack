@@ -50,6 +50,10 @@ jobs:
           cache: false
       - name: Tests and chart checks
         run: make test chart-lint
+      # The images this release publishes, built here first: no fixed HIGH
+      # or CRITICAL vulnerability, no secret, no malware signature.
+      - name: Image scan
+        run: make image-scan
 
   # The whole suite on a real EKS cluster: nothing is published unless it
   # passes on this commit.

@@ -495,6 +495,21 @@ if [[ "$cni" == calico ]]; then
 fi
 kubectl -n "$ns" rollout status "deploy/$deploy" --timeout=180s >/dev/null || fail "controllers did not roll out"
 kubectl -n "$ns" rollout status "ds/$ds" --timeout=300s >/dev/null || fail "agents did not become ready"
+# What the kernel says about every running agent, not what the chart asks
+# for: exactly NET_ADMIN, SYS_ADMIN, PERFMON and BPF (bits 12, 21, 38, 39),
+# seccomp filtering, and no way to gain privileges.
+# shellcheck disable=SC2016 # expanded on the node, not here
+agent_caps='for d in /proc/[0-9]*; do
+	cmd="$(tr "\0" " " <"$d/cmdline" 2>/dev/null)" || continue
+	case "$cmd" in *ko-app/agent*--prepare*) ;; */ko-app/agent*) grep -E "^(CapEff|CapBnd|Seccomp|NoNewPrivs):" "$d/status"; exit 0 ;; esac
+done
+exit 1'
+for n in $(kind get nodes --name "$cluster"); do
+	got="$(docker exec "$n" sh -c "$agent_caps" | awk '{ printf "%s%s ", $1, $2 }')" || fail "no agent process on $n"
+	[[ "$got" == "CapEff:000000c000201000 CapBnd:000000c000201000 Seccomp:2 NoNewPrivs:1 " ]] ||
+		fail "the agent on $n runs with $got; want exactly NET_ADMIN, SYS_ADMIN, PERFMON and BPF, seccomp and no new privileges"
+done
+echo "every agent runs unprivileged: NET_ADMIN, SYS_ADMIN, PERFMON and BPF only, under seccomp, without new privileges"
 
 step "slots"
 nat64=""

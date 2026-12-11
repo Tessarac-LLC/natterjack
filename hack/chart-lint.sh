@@ -77,7 +77,9 @@ selector="$(grep -m1 -oE -- '--agent-selector=[^"]+' <<<"$rendered" | cut -d= -f
 for pair in ${selector//,/ }; do
 	grep -qE "^\s+${pair%%=*}: ${pair#*=}$" <<<"$rendered" || fail "selector term $pair matches no label"
 done
-[[ "$(grep -c -- "--agent-selector=$selector" <<<"$rendered")" == 2 ]] || fail "controller and agent use different selectors"
+# The controller, the agent and the agent's init container all carry it.
+[[ "$(grep -oE -- '--agent-selector=[^"]+' <<<"$rendered" | sort -u | wc -l | tr -d ' ')" == 1 ]] || fail "controller and agent use different selectors"
+[[ "$(grep -c -- "--agent-selector=$selector" <<<"$rendered")" -ge 2 ]] || fail "the controller or the agent has no agent selector"
 
 echo "== the values reference is current"
 (cd "$chart/../.." && helm-docs --chart-search-root charts --template-files README.md.gotmpl >/dev/null)

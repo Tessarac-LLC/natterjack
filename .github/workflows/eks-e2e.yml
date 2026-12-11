@@ -33,7 +33,7 @@ env:
 
 jobs:
   e2e:
-    name: eks-e2e${{ matrix.ip_family == 'ipv6' && ' (ipv6, NAT64)' || '' }}
+    name: eks-e2e${{ matrix.ip_family == 'ipv6' && ' (ipv6, NAT64)' || '' }}${{ matrix.node_os == 'bottlerocket' && ' (Bottlerocket)' || '' }}
     runs-on: ubuntu-24.04
     # Under the four hours the AWS credentials last, so a destroy after a
     # timeout still has half an hour.
@@ -47,9 +47,15 @@ jobs:
       max-parallel: 1
       matrix:
         ip_family: [ipv4, ipv6]
+        node_os: [al2023]
+        include:
+          # Bottlerocket enforces SELinux, under which the unprivileged agent
+          # must still program its node.
+          - {ip_family: ipv4, node_os: bottlerocket}
     env:
-      TF_VAR_run_id: gh${{ github.run_id }}-${{ github.run_attempt }}${{ matrix.ip_family == 'ipv6' && '-v6' || '' }}
+      TF_VAR_run_id: gh${{ github.run_id }}-${{ github.run_attempt }}${{ matrix.ip_family == 'ipv6' && '-v6' || '' }}${{ matrix.node_os == 'bottlerocket' && '-br' || '' }}
       TF_VAR_ip_family: ${{ matrix.ip_family }}
+      TF_VAR_node_os: ${{ matrix.node_os }}
       TF_VAR_permissions_boundary: ${{ vars.AWS_PERMISSIONS_BOUNDARY }}
       AWS_REGION: ${{ vars.AWS_REGION }}
       TF_VAR_region: ${{ vars.AWS_REGION }}
@@ -113,7 +119,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: eks-e2e-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.ip_family }}
+          name: eks-e2e-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.ip_family }}-${{ matrix.node_os }}
           path: out/
           if-no-files-found: ignore
 

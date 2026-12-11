@@ -76,6 +76,7 @@ func New(cfg Config, log logr.Logger) (*Dataplane, error) {
 	if err != nil {
 		return nil, err
 	}
+	sysctlDir = cfg.SysctlDir
 	gw, err := openGatewayNS(cfg.StateDir)
 	if err != nil {
 		return nil, err
@@ -587,9 +588,16 @@ func (d *Dataplane) SetMarks(m map[uint32]netip.Addr) {
 // applyGateway builds the gateway namespace around the slot interface.
 func (d *Dataplane) applyGateway(want *agent.Desired, underlayMTU int) (Status, error) {
 	if d.gw == nil {
-		gw, err := createGatewayNS(d.cfg.StateDir)
-		if err != nil {
+		gw, err := pinnedGatewayNS(d.cfg.StateDir)
+		switch {
+		case err != nil:
 			return Status{}, err
+		case gw == nil && d.cfg.HostMounts:
+			if gw, err = createGatewayNS(d.cfg.StateDir); err != nil {
+				return Status{}, err
+			}
+		case gw == nil:
+			return Status{}, fmt.Errorf("no gateway namespace is pinned at %s: the agent pod's init container pins it (natterjack-agent --prepare)", nsPath(d.cfg.StateDir))
 		}
 		d.gw = gw
 	}
@@ -908,7 +916,16 @@ func (d *Dataplane) removeGateway() error {
 			return nil
 		}
 	}
-	if err := d.gw.remove(); err != nil {
+	// An agent that cannot mount on the host leaves the namespace pinned,
+	// empty, for the next time this node serves.
+	release := d.gw.remove
+	if !d.cfg.HostMounts {
+		release = func() error {
+			err := d.gw.reset()
+			return errors.Join(err, d.gw.Close())
+		}
+	}
+	if err := release(); err != nil {
 		return err
 	}
 	d.gw = nil

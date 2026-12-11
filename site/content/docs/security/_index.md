@@ -14,11 +14,55 @@ Each claim below names where it is enforced.
 | Part | Runs as | Cloud access | Kubernetes access |
 | --- | --- | --- | --- |
 | Controller | Non-root (UID 65532), every capability dropped, read-only root filesystem, `RuntimeDefault` seccomp | Its own IAM role, through EKS Pod Identity or IRSA | Reads nodes, pools, policies and the pods in its namespace; writes pool and policy status; updates only Natterjack labels and annotations on agent pods |
-| Agent, one per node | Privileged with host networking: it programs nftables, routes, policy rules, tunnels and eBPF on its node. Read-only root filesystem | None | Reads nodes, pods, namespaces, pools and policies; patches only its own pod's status |
+| Agent, one per node | Root with host networking, **not privileged**: four capabilities (below), every other one dropped, `RuntimeDefault` seccomp, no privilege escalation, read-only root filesystem | None | Reads nodes, pods, namespaces, pools and policies; patches only its own pod's status |
+| Agent's init container, `prepare` | Privileged, for the moment it runs at pod start: it makes the two host mounts below and exits. Read-only root filesystem | None | None |
 | `natterjack doctor` | Non-root, during `helm test` only | None | Lists what it checks, through a Role that exists only for the test |
 
 No part reads Secrets or ConfigMaps, and no part holds a credential another
 part could use.
+
+## The agent's privileges
+
+The agent programs its own node's network, so it cannot run as an ordinary
+pod. It holds exactly what that takes, and is not privileged:
+
+| Capability | What it is for |
+| --- | --- |
+| `NET_ADMIN` | nftables, routes, policy rules, GENEVE and WireGuard links, conntrack, the node's network settings |
+| `SYS_ADMIN` | Entering the gateway's network namespace to configure it (`setns`); the kernel offers nothing narrower |
+| `BPF`, `PERFMON` | Loading the eBPF fast path, the probe responder and the NAT64 translator |
+
+A privileged container also gets every other capability, every host device,
+a writable `/proc` and `/sys`, and no seccomp or AppArmor confinement. The
+agent has none of these. It writes network settings through the host's
+`/proc/sys/net`, mounted into the container, because the container's own
+`/proc/sys` is read-only; the kernel requires `NET_ADMIN` for those writes
+either way, so the mount grants nothing new.
+
+Two things need a privileged container and nothing less, because they mount
+on the host: pinning the gateway's network namespace, so it outlives agent
+restarts, and mounting the BPF filesystem where a node has none. The
+`prepare` init container does both, then exits before the agent starts. It
+runs the agent's own signed binary (`natterjack-agent --prepare`), takes no
+input but the chart's flags, opens no network connection, and changes
+nothing already in place.
+
+On nodes that enforce SELinux (Bottlerocket, RHEL), the agent runs with the
+`spc_t` label (`agent.seLinuxOptions`): an unprivileged container's
+`container_t` may not change the host's network settings.
+
+Uninstalling removes everything the agent made except the gateway
+namespace's pin: an empty network namespace, with no interfaces, rules or
+tables, which an unprivileged agent cannot unmount. It lives on the node's
+`/run` tmpfs until the node reboots, and a reinstall reuses it.
+
+### Gateways on dedicated nodes
+
+The agent runs on every node, because every node's egress is steered. Which
+nodes may serve as gateways is up to you: by default any, so gateways use
+nodes you already run. To keep gateways on a node group of their own, label
+and taint those nodes, set the pool's `spec.gatewayNodeSelector` to the
+label, and give the agent a matching toleration (`agent.tolerations`).
 
 ## Cloud permissions
 
@@ -107,7 +151,8 @@ token allowed to read them, checked with `TokenReview` and
 | --- | --- | --- |
 | A pod selected by a policy | Send traffic from the pool's public addresses, as the policy allows | Choose another gateway, public address or pool for its flows |
 | A pod not selected | Nothing more than before Natterjack | Have its traffic steered |
-| An agent, or root on a node | Everything root on that node can; disturb flows that use that node's gateway; read pod and node objects | Move a slot, change another node's status, or read cloud credentials |
+| An agent | Rewrite its node's network and disturb flows through that node's gateway; read pod and node objects. `SYS_ADMIN` is broad: treat a taken-over agent as close to root on its node | Load kernel modules, use host devices, escape seccomp, move a slot, change another node's status, or read cloud credentials |
+| Root on a node | Everything root on that node can, the agent's powers included | Move a slot, change another node's status, or read cloud credentials |
 | The controller | Detach and attach this cluster's slots between this cluster's nodes, which can disrupt egress | Reach any other ENI or instance, create anything in the cloud, or change pod specs |
 
 ## Supply chain
@@ -117,6 +162,19 @@ Release tags can be made only by maintainers and never moved. Images are built
 with `ko` on a base pinned by digest, signed with Sigstore, and
 published with an SPDX SBOM and SLSA build provenance; the chart is signed and
 pins every image by digest. [Verify a release](verify/) before installing it.
+
+Every pull request, every change to `main` and every release is checked by:
+
+- **Trivy** on the images the release publishes, both architectures: a fixed
+  HIGH or CRITICAL vulnerability, or a secret in an image, fails it;
+- **ClamAV** over every file of every image, for malware signatures;
+- **govulncheck** for known vulnerabilities in code the binaries reach;
+- **CodeQL** static analysis of the Go code;
+- **TruffleHog** for secrets in the repository's history;
+- **dependency review**, which fails on any known-vulnerable or
+  copyleft-licensed new dependency.
+
+`make image-scan` runs the image scans locally, exactly as CI does.
 
 Report a vulnerability privately through
 [GitHub](https://github.com/Tessarac-LLC/natterjack/security/advisories/new).

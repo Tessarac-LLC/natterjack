@@ -38,6 +38,9 @@ type Dataplane struct{}
 // GatewayNS is unavailable off Linux.
 type GatewayNS struct{}
 
+// Prepare always fails off Linux.
+func Prepare(Config) error { return errLinuxOnly }
+
 // New always fails off Linux.
 func New(Config, logr.Logger) (*Dataplane, error) { return nil, errLinuxOnly }
 

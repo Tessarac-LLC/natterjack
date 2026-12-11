@@ -17,6 +17,7 @@ limitations under the License.
 package dataplane
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net"
@@ -32,6 +33,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr/testr"
+	"github.com/google/nftables"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
@@ -1217,4 +1219,131 @@ func heard(got <-chan string) (string, bool) {
 	case <-time.After(time.Second):
 		return "", false
 	}
+}
+
+// An agent that may not mount on the host (an unprivileged container): it
+// serves from the namespace the init container pinned with Prepare, empties
+// it when its node stops serving, and serves from it again later.
+func TestPreparedGatewayNamespace(t *testing.T) {
+	privileged(t)
+	must(t, writeSysctl("net/ipv4/ip_forward", "1"))
+	must(t, writeSysctl("net/ipv4/conf/all/rp_filter", "2"))
+	cfg := DefaultConfig()
+	cfg.StateDir, cfg.HostMounts, cfg.Mode = t.TempDir(), false, ModeNFTables
+	seen, _ := world(t)
+	node := nodeAddr(t)
+	want := desired(node)
+	t.Cleanup(func() {
+		if g, _ := pinnedGatewayNS(cfg.StateDir); g != nil {
+			_ = g.remove()
+		}
+	})
+
+	dp, err := New(cfg, testr.New(t))
+	must(t, err)
+	t.Cleanup(func() { _ = dp.Teardown() })
+	if _, err := dp.Apply(want); err == nil || !strings.Contains(err.Error(), "init container") {
+		t.Fatalf("serving with no pinned namespace: %v; want an error naming the init container", err)
+	}
+
+	must(t, Prepare(cfg))
+	g, err := pinnedGatewayNS(cfg.StateDir)
+	must(t, err)
+	if g == nil {
+		t.Fatal("Prepare pinned no gateway namespace")
+	}
+	var before unix.Stat_t
+	must(t, unix.Fstat(g.Fd(), &before))
+	_ = g.Close()
+	must(t, Prepare(cfg)) // again: the same namespace stays
+	g, err = pinnedGatewayNS(cfg.StateDir)
+	must(t, err)
+	var after unix.Stat_t
+	must(t, unix.Fstat(g.Fd(), &after))
+	_ = g.Close()
+	if before.Ino != after.Ino {
+		t.Fatal("a second Prepare replaced the pinned namespace")
+	}
+
+	dp, err = New(cfg, testr.New(t))
+	must(t, err)
+	if dp.Gateway() != nil {
+		t.Fatal("a namespace only Prepare pinned counts as serving")
+	}
+	serve := func(round string) {
+		t.Helper()
+		st, err := dp.Apply(want)
+		must(t, err)
+		if !st.Serving {
+			t.Fatalf("%s: not serving: %s", round, st.Reason)
+		}
+		if got := echo(t, seen); got != slotIP {
+			t.Fatalf("%s: node traffic left from %q, want %s", round, got, slotIP)
+		}
+	}
+	serve("first")
+
+	// The slot is detached: the node stops serving, and the namespace is
+	// emptied but stays pinned.
+	g, err = pinnedGatewayNS(cfg.StateDir)
+	must(t, err)
+	host, err := netns.Get()
+	must(t, err)
+	nh, err := netlink.NewHandleAt(g.ns)
+	must(t, err)
+	slot, err := nh.LinkByName(EgressLink)
+	must(t, err)
+	must(t, nh.LinkSetNsFd(slot, int(host)))
+	nh.Close()
+	_ = host.Close()
+	stopped := *want
+	stopped.Gateway = nil
+	_, err = dp.Apply(&stopped)
+	must(t, err)
+	if dp.Gateway() != nil {
+		t.Fatal("still serving with the slot detached")
+	}
+	nh, err = netlink.NewHandleAt(g.ns)
+	must(t, err)
+	links, err := nh.LinkList()
+	must(t, err)
+	for _, l := range links {
+		// The loopback and the kernel's fallback tunnel devices (tunl0,
+		// gre0, ...) are in every namespace; they have no Ethernet address.
+		mac := l.Attrs().HardwareAddr
+		if l.Attrs().Flags&net.FlagLoopback == 0 && len(mac) == 6 && !bytes.Equal(mac, make([]byte, 6)) {
+			t.Errorf("the emptied namespace still holds %s (%s)", l.Attrs().Name, l.Type())
+		}
+		if l.Attrs().Name == VethGateway || l.Attrs().Name == XlatLink {
+			t.Errorf("the emptied namespace still holds %s", l.Attrs().Name)
+		}
+	}
+	for _, family := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
+		rules, err := nh.RuleList(family)
+		must(t, err)
+		for _, r := range rules {
+			if p := r.Priority; p != 0 && p != 32766 && p != 32767 {
+				t.Errorf("the emptied namespace still has rule %s", r)
+			}
+		}
+	}
+	nh.Close()
+	c, err := nftables.New(nftables.WithNetNSFd(g.Fd()))
+	must(t, err)
+	if tables, err := c.ListTables(); err != nil || len(tables) != 0 {
+		t.Errorf("the emptied namespace still has nftables tables %v (%v)", tables, err)
+	}
+	_ = g.Close()
+	if ok, err := pinned(nsPath(cfg.StateDir)); err != nil || !ok {
+		t.Fatalf("the namespace was unpinned (%v): an unprivileged agent cannot pin it again", err)
+	}
+
+	// A restarted agent sees an emptied namespace as not serving, and the
+	// node serves again from it.
+	dp, err = New(cfg, testr.New(t))
+	must(t, err)
+	if dp.Gateway() != nil {
+		t.Fatal("an emptied namespace counts as serving")
+	}
+	serve("again")
 }
