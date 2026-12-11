@@ -365,6 +365,32 @@ func TestSingleNodeNAT64(t *testing.T) {
 	routed.Gateway = &role
 	_, err = dp.Apply(&routed)
 	must(t, err)
+	// A router advertisement on the slot's link (the VPC's router, or
+	// anything that can send on it) configures nothing in the gateway
+	// namespace: no address, no route.
+	sendRA(t, w, "2001:db8:77::")
+	time.Sleep(500 * time.Millisecond)
+	gwDo(t, dp, func() error {
+		addrs, err := netlink.AddrList(nil, netlink.FAMILY_V6)
+		if err != nil {
+			return err
+		}
+		for _, a := range addrs {
+			if strings.HasPrefix(a.IP.String(), "2001:db8:77:") {
+				t.Errorf("a router advertisement gave the gateway namespace the address %s", a.IP)
+			}
+		}
+		routes, err := netlink.RouteListFiltered(netlink.FAMILY_V6, &netlink.Route{Table: unix.RT_TABLE_MAIN}, netlink.RT_FILTER_TABLE)
+		if err != nil {
+			return err
+		}
+		for _, r := range routes {
+			if r.Protocol == unix.RTPROT_RA || dstString(r.Dst) == "default" || strings.HasPrefix(dstString(r.Dst), "2001:db8:77:") {
+				t.Errorf("a router advertisement gave the gateway namespace the route %s via %s", dstString(r.Dst), r.Gw)
+			}
+		}
+		return nil
+	})
 	var got string
 	inNS(t, v, func() error { got = echo6(t, seen, target, "routed"); return nil })
 	if got != slotIP {
@@ -419,6 +445,9 @@ func TestSingleNodeNAT64(t *testing.T) {
 	}
 	if got := echo(t, seen); got != slotIP {
 		t.Fatalf("IPv4 node traffic after NAT64 went off reached the internet from %q", got)
+	}
+	if v, _ := readSysctl("net/ipv6/conf/" + TunnelLink + "/disable_ipv6"); v != "1" {
+		t.Errorf("%s still carries IPv6 without NAT64", TunnelLink)
 	}
 
 	// NAT64 that cannot work here is reported and turned off on this node;
@@ -615,6 +644,39 @@ func steeredTo(t *testing.T, cfg Config, dst string) bool {
 func flushFlows6(t *testing.T) {
 	t.Helper()
 	must(t, netlink.ConntrackTableFlush(netlink.ConntrackTable))
+}
+
+// sendRA sends a router advertisement for prefix/64, with a default route,
+// from the world's router onto the slot's link.
+func sendRA(t *testing.T, w netns.NsHandle, prefix string) {
+	t.Helper()
+	inNS(t, w, func() error {
+		fd, err := unix.Socket(unix.AF_INET6, unix.SOCK_RAW, unix.IPPROTO_ICMPV6)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = unix.Close(fd) }()
+		rtr, err := netlink.LinkByName("rtr0")
+		if err != nil {
+			return err
+		}
+		if err := unix.SetsockoptInt(fd, unix.IPPROTO_IPV6, unix.IPV6_MULTICAST_HOPS, 255); err != nil {
+			return err
+		}
+		if err := unix.SetsockoptInt(fd, unix.IPPROTO_IPV6, unix.IPV6_MULTICAST_IF, rtr.Attrs().Index); err != nil {
+			return err
+		}
+		// Type 134, code 0, checksum (the kernel's), hop limit 64, no flags,
+		// router lifetime 1800 s, reachable and retransmit times 0; then a
+		// prefix information option: on-link and autonomous, lifetimes of
+		// an hour.
+		ra := []byte{134, 0, 0, 0, 64, 0, 0x07, 0x08, 0, 0, 0, 0, 0, 0, 0, 0,
+			3, 4, 64, 0xc0, 0, 0, 0x0e, 0x10, 0, 0, 0x0e, 0x10, 0, 0, 0, 0}
+		p := netip.MustParseAddr(prefix).As16()
+		ra = append(ra, p[:]...)
+		all := &unix.SockaddrInet6{Addr: netip.MustParseAddr("ff02::1").As16(), ZoneId: uint32(rtr.Attrs().Index)} //nolint:gosec // interface indexes are positive
+		return unix.Sendto(fd, ra, 0, all)
+	})
 }
 
 // echo6From is echo6 from a given local address.

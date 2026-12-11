@@ -19,12 +19,12 @@ limitations under the License.
 package doctor
 
 import (
-	"net/netip"
 	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"

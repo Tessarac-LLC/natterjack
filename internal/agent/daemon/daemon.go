@@ -229,9 +229,7 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 		steeringMode.WithLabelValues(string(m)).Set(v)
 	}
 	divertedPackets.Store(st.Diverted)
-	nat64SixToFour.Store(st.NAT64.SixToFour)
-	nat64FourToSix.Store(st.NAT64.FourToSix)
-	nat64Dropped.Store(st.NAT64.Dropped)
+	storeNAT64(st.NAT64)
 	if st.NAT64Error != "" {
 		// IPv4 egress works; NAT64, which a pool asks for, does not.
 		a.setCondition(ctx, s.Self, v1.ConditionDataplaneReady, true, corev1.ConditionFalse, "NAT64Unavailable", "applied without NAT64: "+st.NAT64Error)

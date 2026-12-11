@@ -126,17 +126,17 @@ func (p *Provider) Slots(ctx context.Context, d cloud.Discovery) ([]cloud.Slot, 
 	for i := range enis {
 		e := &enis[i]
 		s := cloud.Slot{
-			ID:            aws.ToString(e.NetworkInterfaceId),
-			Zone:          aws.ToString(e.AvailabilityZone),
-			PrivateIP:     aws.ToString(e.PrivateIpAddress),
-			MAC:           aws.ToString(e.MacAddress),
-			SubnetID:      aws.ToString(e.SubnetId),
-			SubnetCIDR:    cidrs[aws.ToString(e.SubnetId)],
-			RouteTarget:   routeTargets[aws.ToString(e.NetworkInterfaceId)],
+			ID:             aws.ToString(e.NetworkInterfaceId),
+			Zone:           aws.ToString(e.AvailabilityZone),
+			PrivateIP:      aws.ToString(e.PrivateIpAddress),
+			MAC:            aws.ToString(e.MacAddress),
+			SubnetID:       aws.ToString(e.SubnetId),
+			SubnetCIDR:     cidrs[aws.ToString(e.SubnetId)],
+			RouteTarget:    routeTargets[aws.ToString(e.NetworkInterfaceId)],
 			RoutedSources:  ins.routedSources(e, false),
 			RoutedSources6: ins.routedSources(e, true),
 			Router6:        Router6,
-			Tags:          make(map[string]string, len(e.TagSet)),
+			Tags:           make(map[string]string, len(e.TagSet)),
 		}
 		for _, t := range e.TagSet {
 			s.Tags[aws.ToString(t.Key)] = aws.ToString(t.Value)

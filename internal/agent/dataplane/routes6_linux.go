@@ -104,6 +104,18 @@ func gatewayNAT64(want *agent.Desired, serving bool) netip.Prefix {
 	return want.Gateway.NAT64
 }
 
+// tunnelDevs names the node's tunnel devices.
+func tunnelDevs(tun tunnels) []string {
+	devs := []string{tun.geneve.Attrs().Name}
+	for _, l := range tun.wireGuard {
+		devs = append(devs, l.Attrs().Name)
+	}
+	if tun.gateway != nil {
+		devs = append(devs, tun.gateway.Attrs().Name)
+	}
+	return devs
+}
+
 func defaultDst6() *net.IPNet { return &net.IPNet{IP: net.IPv6zero, Mask: net.CIDRMask(0, 128)} }
 
 func hostPrefix6(a netip.Addr) *net.IPNet {
@@ -135,6 +147,13 @@ func (d *Dataplane) applyRoutes6(want *agent.Desired, tun tunnels, serving bool)
 		if !ipv6Available() {
 			return nil
 		}
+		// Without NAT64 nothing IPv6 belongs in the tunnels: a node must not
+		// be able to send IPv6 through another and out of its interfaces.
+		for _, dev := range tunnelDevs(tun) {
+			if err := writeSysctl("net/ipv6/conf/"+dev+"/disable_ipv6", "1"); err != nil {
+				return err
+			}
+		}
 		if err := d.pruneRoutes(netlink.FAMILY_V6, nil); err != nil {
 			return err
 		}
@@ -144,13 +163,7 @@ func (d *Dataplane) applyRoutes6(want *agent.Desired, tun tunnels, serving bool)
 		return errors.New("a pool translates NAT64, but this kernel has no IPv6")
 	}
 	tunnel := tun.geneve
-	devs := []string{tunnel.Attrs().Name}
-	for _, l := range tun.wireGuard {
-		devs = append(devs, l.Attrs().Name)
-	}
-	if tun.gateway != nil {
-		devs = append(devs, tun.gateway.Attrs().Name)
-	}
+	devs := tunnelDevs(tun)
 	prefix := gatewayNAT64(want, serving)
 	veth := 0
 	if serving {

@@ -301,4 +301,21 @@ type Status struct {
 
 // XlatStats are the NAT64 translator's packet counters, summed over CPUs,
 // since this agent loaded it.
-type XlatStats struct{ SixToFour, FourToSix, Dropped uint64 }
+type XlatStats struct {
+	SixToFour, FourToSix uint64
+	// Dropped counts packets the translator refused, by reason.
+	Dropped map[string]uint64
+}
+
+// DropReasons name the translator's drop counters, in the order the
+// program numbers them after the two translation counters.
+var DropReasons = []string{"not_translated", "unsupported", "malformed", "failed"}
+
+// DroppedTotal is every packet the translator refused.
+func (x XlatStats) DroppedTotal() uint64 {
+	var n uint64
+	for _, v := range x.Dropped {
+		n += v
+	}
+	return n
+}

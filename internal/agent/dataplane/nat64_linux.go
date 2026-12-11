@@ -196,17 +196,21 @@ func (d *Dataplane) xlatStats() (XlatStats, error) {
 	if d.xlat == nil {
 		return XlatStats{}, nil
 	}
-	var out [3]uint64
+	out := make([]uint64, 2+len(DropReasons))
 	for i := range out {
 		var per []uint64
-		if err := d.xlat.Maps["nj_xlat_stats"].Lookup(uint32(i), &per); err != nil { //nolint:gosec // i < 3
+		if err := d.xlat.Maps["nj_xlat_stats"].Lookup(uint32(i), &per); err != nil { //nolint:gosec // a handful of counters
 			return XlatStats{}, fmt.Errorf("read the NAT64 translator's counters: %w", err)
 		}
 		for _, v := range per {
 			out[i] += v
 		}
 	}
-	return XlatStats{SixToFour: out[0], FourToSix: out[1], Dropped: out[2]}, nil
+	st := XlatStats{SixToFour: out[0], FourToSix: out[1], Dropped: map[string]uint64{}}
+	for i, reason := range DropReasons {
+		st.Dropped[reason] = out[2+i]
+	}
+	return st, nil
 }
 
 // removeXlat takes the translator device away; its program and routes go

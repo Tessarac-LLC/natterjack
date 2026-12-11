@@ -103,7 +103,7 @@ starting `NAT64:`.
 | --- | --- |
 | `natterjack_agent_nat64_packets_total{direction="ipv6_to_ipv4"}` | Packets translated toward the internet |
 | `natterjack_agent_nat64_packets_total{direction="ipv4_to_ipv6"}` | Replies translated back |
-| `natterjack_agent_nat64_dropped_packets_total` | Packets the translator refused |
+| `natterjack_agent_nat64_dropped_packets_total{reason}` | Packets the translator refused: `not_translated` (nothing but translated flows belongs on its device), `unsupported`, `malformed`, `failed` |
 
 ## Settings
 

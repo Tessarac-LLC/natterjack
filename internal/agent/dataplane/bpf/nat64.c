@@ -104,8 +104,19 @@ volatile const __u32 prefix6[3] = {};
 volatile const __u32 xlat6[4] = {};
 volatile const __u32 xlat4 = 0;
 
-// Packets translated each way and dropped, for the agent's metrics.
-enum { STAT_6TO4, STAT_4TO6, STAT_DROP, STAT_MAX };
+// Packets translated each way, and dropped by reason, for the agent's
+// metrics: not a translated flow (nothing else belongs on the device), a
+// protocol or option the translator does not translate, a malformed packet,
+// and a kernel helper that failed.
+enum {
+	STAT_6TO4,
+	STAT_4TO6,
+	DROP_NOT_TRANSLATED,
+	DROP_UNSUPPORTED,
+	DROP_MALFORMED,
+	DROP_FAILED,
+	STAT_MAX
+};
 
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
@@ -122,9 +133,9 @@ static __always_inline void count(__u32 what)
 		*n += 1;
 }
 
-static __always_inline int drop(void)
+static __always_inline int drop(__u32 reason)
 {
-	count(STAT_DROP);
+	count(reason);
 	return NJ_TCX_DROP;
 }
 
@@ -441,14 +452,14 @@ static __always_inline int xlat6to4(struct __sk_buff *skb)
 	struct iphdr h4;
 
 	if (bpf_skb_load_bytes(skb, L3, &h6, sizeof(h6)))
-		return drop();
+		return drop(DROP_MALFORMED);
 	if (!is_xlat6(h6.saddr.in6_u.u6_addr32) || !in_prefix(h6.daddr.in6_u.u6_addr32))
-		return drop();
+		return drop(DROP_NOT_TRANSLATED);
 	__u32 payload = bpf_ntohs(h6.payload_len);
 	// A payload length of 0 is a jumbogram or a big-TCP super-packet, whose
 	// length IPv4 cannot carry.
 	if (!payload || skb->len < L3 + IP6_LEN + payload)
-		return drop();
+		return drop(DROP_MALFORMED);
 
 	__u8 proto = h6.nexthdr;
 	struct frag6 fh = {};
@@ -457,7 +468,7 @@ static __always_inline int xlat6to4(struct __sk_buff *skb)
 		// The kernel fragments a datagram conntrack reassembled again on
 		// its way here, to the sizes it arrived in.
 		if (payload < FRAG_HDR || bpf_skb_load_bytes(skb, L3 + IP6_LEN, &fh, sizeof(fh)))
-			return drop();
+			return drop(DROP_MALFORMED);
 		proto = fh.nexthdr;
 		payload -= FRAG_HDR;
 		frag = 1;
@@ -478,12 +489,12 @@ static __always_inline int xlat6to4(struct __sk_buff *skb)
 		// A fragmented ICMPv6 message cannot be translated piece by
 		// piece: its checksum covers a length no fragment carries.
 		if (frag)
-			return drop();
+			return drop(DROP_UNSUPPORTED);
 		if (bpf_skb_load_bytes(skb, L3 + IP6_LEN, &e6.icmp, sizeof(e6.icmp)))
-			return drop();
+			return drop(DROP_MALFORMED);
 		kind = icmp6to4(&e6.icmp, &e4.icmp);
 		if (!kind)
-			return drop();
+			return drop(DROP_UNSUPPORTED);
 		proto = IPPROTO_ICMP;
 		// ICMPv6 sums a pseudo-header; ICMPv4 does not. The checksum
 		// fields of both headers carry the old value: diff the rest.
@@ -498,19 +509,19 @@ static __always_inline int xlat6to4(struct __sk_buff *skb)
 			// bytes shorter, and an inner echo changes its type.
 			if (payload < ICMP_HDR + IP6_LEN + INNER_L4 ||
 			    bpf_skb_load_bytes(skb, L3 + IP6_LEN + ICMP_HDR, &e6.inner, IP6_LEN + INNER_L4))
-				return drop();
+				return drop(DROP_MALFORMED);
 			__u8 iproto = e6.inner.nexthdr;
 			__builtin_memcpy(e4.l4, e6.l4, INNER_L4);
 			if (iproto == IPPROTO_ICMPV6) {
 				if (!inner_icmp(e4.l4, 0))
-					return drop();
+					return drop(DROP_UNSUPPORTED);
 				iproto = IPPROTO_ICMP;
 			} else if (iproto != IPPROTO_TCP && iproto != IPPROTO_UDP) {
-				return drop();
+				return drop(DROP_UNSUPPORTED);
 			}
 			__u32 ilen = bpf_ntohs(e6.inner.payload_len) + IP4_LEN;
 			if (!hdr6to4(&e6.inner, &e4.inner, ilen > 0xffff ? 0xffff : ilen, iproto, 0))
-				return drop();
+				return drop(DROP_NOT_TRANSLATED);
 			// The inner packet's own L4 checksum is left as it was: it
 			// cannot be verified from a truncated copy, and stacks match
 			// errors to sockets by addresses and ports.
@@ -522,11 +533,11 @@ static __always_inline int xlat6to4(struct __sk_buff *skb)
 	}
 	default:
 		// Other extension headers are not translated.
-		return drop();
+		return drop(DROP_UNSUPPORTED);
 	}
 
 	if (payload + IP4_LEN > 0xffff || !hdr6to4(&h6, &h4, payload + IP4_LEN, proto, frag ? &fh : 0))
-		return drop();
+		return drop(DROP_MALFORMED);
 
 	__u32 pseudo_from[8], pseudo_to[2];
 	__builtin_memcpy(pseudo_from, h6.saddr.in6_u.u6_addr32, 16);
@@ -537,12 +548,12 @@ static __always_inline int xlat6to4(struct __sk_buff *skb)
 	// 20 bytes go with the change of header; a Fragment header or an
 	// error's inner header shrinking by 20 take more after it.
 	if (bpf_skb_change_proto(skb, bpf_htons(ETH_P_IP), 0))
-		return drop();
+		return drop(DROP_FAILED);
 	__s32 shrink = frag ? FRAG_HDR : (kind == 2 ? IP6_LEN - IP4_LEN : 0);
 	if (shrink && bpf_skb_adjust_room(skb, -shrink, BPF_ADJ_ROOM_NET, 0))
-		return drop();
+		return drop(DROP_FAILED);
 	if (bpf_skb_store_bytes(skb, L3, &h4, sizeof(h4), 0))
-		return drop();
+		return drop(DROP_FAILED);
 
 	__u32 l4 = L3 + IP4_LEN;
 	switch (proto) {
@@ -557,18 +568,18 @@ static __always_inline int xlat6to4(struct __sk_buff *skb)
 		__u64 flags = BPF_F_PSEUDO_HDR | (proto == IPPROTO_UDP ? BPF_F_MARK_MANGLED_0 : 0);
 
 		if (bpf_l4_csum_replace(skb, l4 + l4_check(proto), 0, d, flags))
-			return drop();
+			return drop(DROP_FAILED);
 		break;
 	}
 	case IPPROTO_ICMP:
 		if (kind == 2) {
 			if (bpf_skb_store_bytes(skb, l4, &e4, sizeof(e4), 0))
-				return drop();
+				return drop(DROP_FAILED);
 		} else if (bpf_skb_store_bytes(skb, l4, &e4.icmp, sizeof(e4.icmp), 0)) {
-			return drop();
+			return drop(DROP_FAILED);
 		}
 		if (bpf_l4_csum_replace(skb, l4 + offsetof(struct icmphdr, checksum), 0, diff, 0))
-			return drop();
+			return drop(DROP_FAILED);
 		break;
 	}
 	count(STAT_6TO4);
@@ -608,12 +619,14 @@ static __always_inline int xlat4to6(struct __sk_buff *skb)
 	struct ipv6hdr h6;
 
 	if (bpf_skb_load_bytes(skb, L3, &h4, sizeof(h4)))
-		return drop();
-	if (h4.ihl != 5 || h4.daddr != xlat4)
-		return drop(); // options, or not a reply
+		return drop(DROP_MALFORMED);
+	if (h4.daddr != xlat4)
+		return drop(DROP_NOT_TRANSLATED); // not a reply to a translated flow
+	if (h4.ihl != 5)
+		return drop(DROP_UNSUPPORTED); // IP options
 	__u16 total = bpf_ntohs(h4.tot_len);
 	if (total < IP4_LEN || skb->len < L3 + total)
-		return drop();
+		return drop(DROP_MALFORMED);
 	__u32 payload = total - IP4_LEN;
 	__u16 fo = bpf_ntohs(h4.frag_off);
 	int frag = (fo & (IP_MF | IP_OFFSET)) != 0, first = !(fo & IP_OFFSET);
@@ -631,27 +644,27 @@ static __always_inline int xlat4to6(struct __sk_buff *skb)
 		break;
 	case IPPROTO_ICMP:
 		if (frag)
-			return drop(); // see xlat6to4
+			return drop(DROP_UNSUPPORTED); // see xlat6to4
 		if (bpf_skb_load_bytes(skb, L3 + IP4_LEN, &e4.icmp, sizeof(e4.icmp)))
-			return drop();
+			return drop(DROP_MALFORMED);
 		kind = icmp4to6(&e4.icmp, &e6.icmp);
 		if (!kind)
-			return drop();
+			return drop(DROP_UNSUPPORTED);
 		proto = IPPROTO_ICMPV6;
 		if (kind == 2) {
 			if (payload < ICMP_HDR + IP4_LEN + INNER_L4 ||
 			    bpf_skb_load_bytes(skb, L3 + IP4_LEN + ICMP_HDR, &e4.inner, IP4_LEN + INNER_L4))
-				return drop();
+				return drop(DROP_MALFORMED);
 			if (e4.inner.ihl != 5)
-				return drop();
+				return drop(DROP_UNSUPPORTED);
 			__u8 iproto = e4.inner.protocol;
 			__builtin_memcpy(e6.l4, e4.l4, INNER_L4);
 			if (iproto == IPPROTO_ICMP) {
 				if (!inner_icmp(e6.l4, 1))
-					return drop();
+					return drop(DROP_UNSUPPORTED);
 				iproto = IPPROTO_ICMPV6;
 			} else if (iproto != IPPROTO_TCP && iproto != IPPROTO_UDP) {
-				return drop();
+				return drop(DROP_UNSUPPORTED);
 			}
 			__u16 itotal = bpf_ntohs(e4.inner.tot_len);
 			hdr4to6(&e4.inner, &e6.inner, itotal > IP4_LEN ? itotal - IP4_LEN : 0, iproto);
@@ -667,7 +680,7 @@ static __always_inline int xlat4to6(struct __sk_buff *skb)
 		diff = bpf_csum_diff((__be32 *)&e4.icmp, sizeof(e4.icmp), (__be32 *)&e6.icmp, sizeof(e6.icmp), diff);
 		break;
 	default:
-		return drop();
+		return drop(DROP_UNSUPPORTED);
 	}
 
 	// RFC 7915 section 4.1.1: a fragment gets a Fragment header with its
@@ -680,7 +693,7 @@ static __always_inline int xlat4to6(struct __sk_buff *skb)
 	}
 	__u32 v6payload = payload + (frag ? FRAG_HDR : 0);
 	if (v6payload > 0xffff)
-		return drop();
+		return drop(DROP_MALFORMED);
 	hdr4to6(&h4, &h6, v6payload, frag ? IPPROTO_FRAG6 : proto);
 	if (proto == IPPROTO_ICMPV6) {
 		__builtin_memcpy(ph.saddr, h6.saddr.in6_u.u6_addr32, 16);
@@ -694,14 +707,14 @@ static __always_inline int xlat4to6(struct __sk_buff *skb)
 	__builtin_memcpy(&pseudo_to[4], h6.daddr.in6_u.u6_addr32, 16);
 
 	if (bpf_skb_change_proto(skb, bpf_htons(ETH_P_IPV6), 0))
-		return drop();
+		return drop(DROP_FAILED);
 	__s32 grow = frag ? FRAG_HDR : (kind == 2 ? IP6_LEN - IP4_LEN : 0);
 	if (grow && bpf_skb_adjust_room(skb, grow, BPF_ADJ_ROOM_NET, 0))
-		return drop();
+		return drop(DROP_FAILED);
 	if (bpf_skb_store_bytes(skb, L3, &h6, sizeof(h6), 0))
-		return drop();
+		return drop(DROP_FAILED);
 	if (frag && bpf_skb_store_bytes(skb, L3 + IP6_LEN, &fh, sizeof(fh), 0))
-		return drop();
+		return drop(DROP_FAILED);
 
 	__u32 l4 = L3 + IP6_LEN + (frag ? FRAG_HDR : 0);
 	switch (proto) {
@@ -716,24 +729,24 @@ static __always_inline int xlat4to6(struct __sk_buff *skb)
 			__u16 c;
 
 			if (bpf_skb_load_bytes(skb, off, &c, sizeof(c)) || !c)
-				return drop();
+				return drop(DROP_UNSUPPORTED);
 		}
 		__s64 d = bpf_csum_diff(pseudo_from, sizeof(pseudo_from), pseudo_to, sizeof(pseudo_to), 0);
 		__u64 flags = BPF_F_PSEUDO_HDR | (proto == IPPROTO_UDP ? BPF_F_MARK_MANGLED_0 : 0);
 
 		if (bpf_l4_csum_replace(skb, off, 0, d, flags))
-			return drop();
+			return drop(DROP_FAILED);
 		break;
 	}
 	case IPPROTO_ICMPV6:
 		if (kind == 2) {
 			if (bpf_skb_store_bytes(skb, l4, &e6, sizeof(e6), 0))
-				return drop();
+				return drop(DROP_FAILED);
 		} else if (bpf_skb_store_bytes(skb, l4, &e6.icmp, sizeof(e6.icmp), 0)) {
-			return drop();
+			return drop(DROP_FAILED);
 		}
 		if (bpf_l4_csum_replace(skb, l4 + offsetof(struct icmp6hdr, icmp6_cksum), 0, diff, 0))
-			return drop();
+			return drop(DROP_FAILED);
 		break;
 	}
 	count(STAT_4TO6);
@@ -754,7 +767,7 @@ int nj_xlat(struct __sk_buff *skb)
 	else if (proto == bpf_htons(ETH_P_IP))
 		ok = xlat4to6(skb);
 	else
-		return drop();
+		return drop(DROP_NOT_TRANSLATED);
 	if (ok != 1)
 		return NJ_TCX_DROP;
 
@@ -767,7 +780,7 @@ int nj_xlat(struct __sk_buff *skb)
 	}
 	eth.h_proto = skb->protocol;
 	if (bpf_skb_store_bytes(skb, 0, &eth, sizeof(eth), 0))
-		return drop();
+		return drop(DROP_FAILED);
 	// Conntrack and routing start afresh on the translated packet.
 	skb->mark = 0;
 	return bpf_redirect(xlat_ifindex, BPF_F_INGRESS);

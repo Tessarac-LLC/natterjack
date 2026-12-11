@@ -344,6 +344,57 @@ func TestNAT64Translator(t *testing.T) {
 		})
 	})
 
+	// An error from the IPv6 side: the client has gone, its kernel answers
+	// the server's datagram with port unreachable, and the server hears of
+	// it in ICMPv4.
+	t.Run("port unreachable from the IPv6 side reaches the IPv4 server", func(t *testing.T) {
+		var fd int
+		inNS(t, b.server, func() error {
+			var err error
+			if fd, err = unix.Socket(unix.AF_INET, unix.SOCK_DGRAM, unix.IPPROTO_UDP); err != nil {
+				return err
+			}
+			if err := unix.SetsockoptInt(fd, unix.IPPROTO_IP, unix.IP_RECVERR, 1); err != nil {
+				return err
+			}
+			return unix.Bind(fd, &unix.SockaddrInet4{Port: 5360, Addr: netip.MustParseAddr(xlatServer).As4()})
+		})
+		defer func() { _ = unix.Close(fd) }()
+		inNS(t, b.client, func() error {
+			c, err := (&net.Dialer{}).DialContext(context.Background(), "udp6", net.JoinHostPort(serverNAT64(), "5360"))
+			if err != nil {
+				return err
+			}
+			_, err = c.Write([]byte("gone"))
+			_ = c.Close()
+			return err
+		})
+		buf := make([]byte, 64)
+		_ = unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &unix.Timeval{Sec: 2})
+		_, from, err := unix.Recvfrom(fd, buf, 0)
+		must(t, err)
+		must(t, unix.Sendto(fd, []byte("reply"), 0, from))
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			oob := make([]byte, 512)
+			_, oobn, _, _, err := unix.Recvmsg(fd, make([]byte, 64), oob, unix.MSG_ERRQUEUE|unix.MSG_DONTWAIT)
+			if err != nil {
+				time.Sleep(50 * time.Millisecond)
+				continue
+			}
+			msgs, err := unix.ParseSocketControlMessage(oob[:oobn])
+			must(t, err)
+			for _, m := range msgs {
+				// struct sock_extended_err: errno, origin, type, code
+				if m.Header.Level == unix.IPPROTO_IP && m.Header.Type == unix.IP_RECVERR && len(m.Data) >= 8 &&
+					m.Data[4] == unix.SO_EE_ORIGIN_ICMP && m.Data[5] == 3 && m.Data[6] == 3 {
+					return
+				}
+			}
+		}
+		t.Fatal("the IPv4 server never heard the IPv6 client's port unreachable")
+	})
+
 	t.Run("anything else on the device is dropped", func(t *testing.T) {
 		before, err := b.dp.xlatStats()
 		must(t, err)
@@ -369,8 +420,8 @@ func TestNAT64Translator(t *testing.T) {
 		})
 		after, err := b.dp.xlatStats()
 		must(t, err)
-		if after.Dropped <= before.Dropped {
-			t.Fatalf("dropped %d before, %d after", before.Dropped, after.Dropped)
+		if after.Dropped["not_translated"] <= before.Dropped["not_translated"] {
+			t.Fatalf("dropped as not translated: %d before, %d after (%v)", before.Dropped["not_translated"], after.Dropped["not_translated"], after.Dropped)
 		}
 		if after.SixToFour == 0 || after.FourToSix == 0 {
 			t.Fatalf("counters %+v: the earlier tests translated nothing", after)
