@@ -21,7 +21,8 @@ platforms=("$@")
 
 work="$(mktemp -d)"
 mkdir -p "$work/trivy-cache"
-trap 'chmod -R u+w "$work" 2>/dev/null; rm -rf "$work"' EXIT
+# Cleanup must not change the result.
+trap 'chmod -R u+w "$work" 2>/dev/null; rm -rf "$work" 2>/dev/null || true' EXIT
 step() { printf '\n== %s\n' "$*"; }
 fail() {
 	printf 'FAIL: %s\n' "$*" >&2
@@ -45,7 +46,8 @@ for img in "${images[@]}"; do
 	name="${name//:/-}"
 	step "trivy: $img"
 	docker save -o "$work/$name.tar" "$img"
-	if ! docker run --rm -v "$work:/work:ro" -v "$work/trivy-cache:/cache" -e TRIVY_CACHE_DIR=/cache "$trivy" image \
+	# As the invoking user, so its cache is not left root-owned on Linux.
+	if ! docker run --rm --user "$(id -u):$(id -g)" -v "$work:/work:ro" -v "$work/trivy-cache:/cache" -e TRIVY_CACHE_DIR=/cache -e HOME=/cache "$trivy" image \
 		--input "/work/$name.tar" --scanners vuln,secret --severity HIGH,CRITICAL --ignore-unfixed \
 		--exit-code 1 --no-progress --skip-version-check; then
 		echo "trivy found fixed HIGH or CRITICAL vulnerabilities, or a secret, in $img" >&2
