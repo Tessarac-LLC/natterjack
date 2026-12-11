@@ -49,6 +49,12 @@ resource "aws_vpc" "this" {
   enable_dns_support   = true
   enable_dns_hostnames = true
   tags                 = { Name = local.name }
+
+  # The association below owns the IPv6 block; the VPC reads it back, and
+  # must not try to take it away.
+  lifecycle {
+    ignore_changes = [assign_generated_ipv6_cidr_block, ipv6_cidr_block]
+  }
 }
 
 # The VPC's Amazon-provided IPv6 block, as a resource of its own: its
@@ -434,6 +440,11 @@ resource "aws_iam_instance_profile" "instance" {
 resource "aws_vpc" "outside" {
   cidr_block = "10.50.0.0/24"
   tags       = { Name = "${local.name}-outside" }
+
+  # As for aws_vpc.this: its association owns the IPv6 block.
+  lifecycle {
+    ignore_changes = [assign_generated_ipv6_cidr_block, ipv6_cidr_block]
+  }
 }
 
 # In the IPv6 variant it can probe the slots' IPv6 addresses; it still
