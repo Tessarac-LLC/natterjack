@@ -164,6 +164,7 @@ if $v6; then
 	outside_name="$(out outside.name)"
 	outside_v6_src="$(out outside.ipv6_address)"
 	attacker_private="$(out attacker.private_ip)"
+	attacker6="$(out attacker.ipv6_address)"
 fi
 # Where a pod's test requests go: outside's IPv4 address, or, for a pod (not
 # a host-network pod) of the IPv6 variant, its address in the NAT64 prefix.
@@ -362,8 +363,11 @@ host_pod node-a "$src_a"
 host_pod node-b "$src_b"
 kubectl -n e2e wait pod/node-a pod/node-b --for=condition=Ready --timeout=300s >/dev/null || fail "host pods did not start"
 from() { http "$1" "" "${2:-5}"; }
-eventually 120 "node traffic in ${zones[0]} leaves from its bootstrap slot" test "$(from node-a)" = "$(slot0_ip "${zones[0]}")"
-eventually 60 "node traffic in ${zones[1]} leaves from its bootstrap slot" test "$(from node-b)" = "$(slot0_ip "${zones[1]}")"
+# leaves_from POD IP: POD's next request leaves from IP. A function, so that
+# eventually asks again on every try.
+leaves_from() { [[ "$(from "$1")" == "$2" ]]; }
+eventually 120 "node traffic in ${zones[0]} leaves from its bootstrap slot" leaves_from node-a "$(slot0_ip "${zones[0]}")"
+eventually 60 "node traffic in ${zones[1]} leaves from its bootstrap slot" leaves_from node-b "$(slot0_ip "${zones[1]}")"
 kubectl apply -f - >/dev/null <<EOF
 apiVersion: natterjack.io/v1alpha1
 kind: ClusterEgressPolicy
@@ -391,19 +395,23 @@ pulled() { [[ "$(kubectl -n e2e get pod pull -o jsonpath='{.status.phase}')" == 
 eventually 300 "a node pulls an image from Docker Hub" pulled
 record "node traffic: bootstrap route to $(slot0_ip "${zones[0]}") and $(slot0_ip "${zones[1]}"), then steered within its zone; Docker Hub pull worked"
 if $v6; then
-	# ghcr.io has no AAAA record (checked when this was written; the step
-	# says so if that changes): a node reaches it over NAT64, steered.
-	ghcr_v6() {
-		[[ "$(kubectl -n e2e exec node-a -- dig +short AAAA ghcr.io)" == *"$nat64_base"* ]]
-	}
-	eventually 60 "DNS64 gives ghcr.io an address in $nat64_prefix on a node" ghcr_v6
+	# ghcr.io had only an A record when this was written: a node reaches it
+	# over NAT64. Should it gain a real AAAA record, the check says so and
+	# the suite goes on; outside, IPv4 only by construction, carries the rest.
+	ghcr6=""
+	ghcr_aaaa() { ghcr6="$(kubectl -n e2e exec node-a -- dig +short AAAA ghcr.io)" && [[ -n "$ghcr6" ]]; }
+	eventually 60 "a node resolves ghcr.io over IPv6" ghcr_aaaa
 	ghcr_reached() {
 		local code
-		code="$(kubectl -n e2e exec node-a -- curl -6 -sS -o /dev/null -w '%{http_code}' --max-time 10 https://ghcr.io/v2/)" || return 1
+		code="$(kubectl -n e2e exec "$1" -- curl -6 -sS -o /dev/null -w '%{http_code}' --max-time 10 https://ghcr.io/v2/)" || return 1
 		[[ "$code" =~ ^[1-5][0-9][0-9]$ ]]
 	}
-	eventually 60 "a node reaches ghcr.io (IPv4 only) over NAT64" ghcr_reached
-	record "node traffic, NAT64: DNS64 mapped ghcr.io into $nat64_prefix and a node reached it"
+	if [[ "$ghcr6" == *"$nat64_base"* ]]; then
+		eventually 60 "a node reaches ghcr.io (IPv4 only) over NAT64" ghcr_reached node-a
+		record "node traffic, NAT64: DNS64 mapped ghcr.io into $nat64_prefix and a node reached it"
+	else
+		record "node traffic, NAT64: ghcr.io now has its own AAAA record ($(tr '\n' ' ' <<<"$ghcr6")); its NAT64 checks are skipped"
+	fi
 fi
 
 step "pod traffic"
@@ -464,7 +472,8 @@ if $v6; then
 	record "NAT64: every gateway passed its IPv4 and NAT64 self-tests"
 
 	# DNS64 for a name in a private hosted zone is not documented either way.
-	got="$(kubectl -n e2e exec steered-a -- dig +short AAAA "$outside_name" | tail -n 1)"
+	got="$(kubectl -n e2e exec steered-a -- dig +short AAAA "$outside_name")" || fail "steered-a could not query DNS for $outside_name"
+	got="$(tail -n 1 <<<"$got")"
 	if [[ "$got" == "$outside6" ]]; then
 		record "AWS-EVIDENCE dns64-private-zone: Route 53 Resolver synthesized $got for the A-only private-zone name $outside_name"
 		by_name() { in_zone "${zones[0]}" "$(kubectl -n e2e exec steered-a -- curl -6 -fsS --max-time 5 "http://$outside_name/")"; }
@@ -479,21 +488,20 @@ if $v6; then
 	pod routed-a "$src_a" no
 	pod routed-b "$src_b" no
 	kubectl -n e2e wait pod/routed-a pod/routed-b --for=condition=Ready --timeout=300s >/dev/null || fail "routed pods did not start"
-	eventually 120 "routed-a leaves through ${zones[0]}'s NAT64 route" test "$(from routed-a)" = "$(slot0_ip "${zones[0]}")"
-	eventually 60 "routed-b leaves through ${zones[1]}'s NAT64 route" test "$(from routed-b)" = "$(slot0_ip "${zones[1]}")"
-	ghcr_from_pod() {
-		local code
-		code="$(kubectl -n e2e exec routed-a -- curl -6 -sS -o /dev/null -w '%{http_code}' --max-time 10 https://ghcr.io/v2/)" || return 1
-		[[ "$code" =~ ^[1-5][0-9][0-9]$ ]]
-	}
-	eventually 60 "routed-a reaches ghcr.io (IPv4 only) over the NAT64 route" ghcr_from_pod
-	record "NAT64, routed: unselected pods left from $(slot0_ip "${zones[0]}") and $(slot0_ip "${zones[1]}"), each zone's NAT64 route slot; ghcr.io reached"
+	eventually 120 "routed-a leaves through ${zones[0]}'s NAT64 route" leaves_from routed-a "$(slot0_ip "${zones[0]}")"
+	eventually 60 "routed-b leaves through ${zones[1]}'s NAT64 route" leaves_from routed-b "$(slot0_ip "${zones[1]}")"
+	record "NAT64, routed: unselected pods left from $(slot0_ip "${zones[0]}") and $(slot0_ip "${zones[1]}"), each zone's NAT64 route slot"
+	if [[ "$ghcr6" == *"$nat64_base"* ]]; then
+		eventually 60 "routed-a reaches ghcr.io (IPv4 only) over the NAT64 route" ghcr_reached routed-a
+		record "NAT64, routed: routed-a reached ghcr.io"
+	fi
 
 	# What AWS does not document, settled here. 1: a route for an IPv6 prefix
 	# may target an ENI.
 	for z in "${zones[@]}"; do
 		r="$(aws ec2 describe-route-tables --filters "Name=route.network-interface-id,Values=$(slot0_eni "$z")" \
-			--query "RouteTables[].Routes[?DestinationIpv6CidrBlock=='$nat64_prefix'].[DestinationIpv6CidrBlock, NetworkInterfaceId, State][]" --output text)"
+			--query "RouteTables[].Routes[?DestinationIpv6CidrBlock=='$nat64_prefix'].[DestinationIpv6CidrBlock, NetworkInterfaceId, State][]" --output text)" ||
+			fail "could not read the route tables of $z"
 		[[ "$r" == *"$nat64_prefix"*active* ]] || fail "no active $nat64_prefix route to $(slot0_eni "$z"): $r"
 		record "AWS-EVIDENCE ipv6-route-to-eni: accepted and active in $z: $(tr '\t\n' '  ' <<<"$r")"
 	done
@@ -501,10 +509,12 @@ if $v6; then
 	# 2: whether the slot's security group filters routed IPv6, as it does
 	# IPv4. The module's IPv6 rule is removed, then restored by Terraform.
 	rule6="$(aws ec2 describe-security-group-rules --filters "Name=group-id,Values=$slot_sg" \
-		--query 'SecurityGroupRules[?!IsEgress && CidrIpv6].SecurityGroupRuleId' --output text)"
+		--query 'SecurityGroupRules[?!IsEgress && CidrIpv6].SecurityGroupRuleId' --output text)" ||
+		fail "could not read the rules of $slot_sg"
 	[[ -n "$rule6" && "$rule6" != None ]] || fail "the slot security group has no IPv6 inbound rule"
 	# shellcheck disable=SC2086 # one ID per word
-	aws ec2 revoke-security-group-ingress --group-id "$slot_sg" --security-group-rule-ids $rule6 >/dev/null
+	aws ec2 revoke-security-group-ingress --group-id "$slot_sg" --security-group-rule-ids $rule6 >/dev/null ||
+		fail "could not remove $rule6 from $slot_sg"
 	sleep 15
 	if got="$(tries 3 routed-a)"; then
 		record "AWS-EVIDENCE sg-filters-routed-ipv6: NO: without an IPv6 inbound rule routed NAT64 still worked (answer $got)"
@@ -513,41 +523,54 @@ if $v6; then
 	fi
 	tf_apply
 	refresh_outputs
-	eventually 120 "routed-a works again once Terraform restores the rule" test "$(from routed-a)" = "$(slot0_ip "${zones[0]}")"
+	eventually 120 "routed-a works again once Terraform restores the rule" leaves_from routed-a "$(slot0_ip "${zones[0]}")"
 	# 3: whether the slot ENI needs an IPv6 address to receive routed IPv6.
 	eni="$(slot0_eni "${zones[0]}")"
 	addr6="$(jq -r --arg z "${zones[0]}" '.slots.value[$z + "/0"].ipv6_address' <<<"$outputs")"
 	[[ "$addr6" == *:* ]] || fail "slot $eni has no IPv6 address in the outputs"
-	aws ec2 unassign-ipv6-addresses --network-interface-id "$eni" --ipv6-addresses "$addr6" >/dev/null
+	aws ec2 unassign-ipv6-addresses --network-interface-id "$eni" --ipv6-addresses "$addr6" >/dev/null ||
+		fail "could not remove $addr6 from $eni"
 	sleep 15
 	if got="$(tries 3 routed-a)"; then
 		record "AWS-EVIDENCE eni-needs-ipv6-address: NO: with $addr6 removed from $eni, routed NAT64 still worked (answer $got)"
 	else
 		record "AWS-EVIDENCE eni-needs-ipv6-address: YES: with $addr6 removed from $eni, routed NAT64 failed"
 	fi
-	aws ec2 assign-ipv6-addresses --network-interface-id "$eni" --ipv6-address-count 1 >/dev/null
+	aws ec2 assign-ipv6-addresses --network-interface-id "$eni" --ipv6-address-count 1 >/dev/null ||
+		fail "could not give $eni an IPv6 address again"
 	tf_apply
 	refresh_outputs
-	eventually 120 "routed-a works again once $eni has an IPv6 address" test "$(from routed-a)" = "$(slot0_ip "${zones[0]}")"
+	eventually 120 "routed-a works again once $eni has an IPv6 address" leaves_from routed-a "$(slot0_ip "${zones[0]}")"
 	record "AWS-EVIDENCE: with the module's rule and address restored, routed NAT64 worked again"
 
 	# Embedded private IPv4 addresses are never translated (RFC 6052 3.1),
-	# steered or routed: "attacker" admits the VPC and listens for them.
-	cap="$(ssm_start "$attacker_id" "timeout 60 tcpdump -n -i any -c 20 'port 7777' 2>/dev/null; true")"
+	# steered or routed: "attacker" admits the VPC and listens for them. A
+	# node sends it one packet directly, so an empty capture cannot pass.
+	control_ip="$(node_ipv4 "$src_a")" || fail "could not read $src_a's IPv4 address"
+	kubelet_ip="$(node_ipv4 "$src_b")" || fail "could not read $src_b's IPv4 address"
+	kubelet6="$(nat64 "$kubelet_ip")"
+	cap="$(ssm_start "$attacker_id" "timeout 60 tcpdump -n -i any -c 40 'port 7777' 2>&1; true")"
 	sleep 10
-	kubelet6="$(nat64 "$(node_ipv4 "$src_b")")"
+	kubectl -n e2e exec node-a -- curl -sS --max-time 3 "http://$attacker_private:7777/" >/dev/null 2>&1 || true
 	for p in steered-a routed-a; do
 		for t in "$(nat64 "$attacker_private")" "$kubelet6" "${nat64_base}a00:1"; do
 			kubectl -n e2e exec "$p" -- curl -6 -gsS --max-time 3 "http://[$t]:7777/" >/dev/null 2>&1 &&
 				fail "$p reached $t, an embedded private address"
+			# UDP too; the capture judges it.
 			kubectl -n e2e exec "$p" -- bash -c "echo x | nc -6 -u -w 1 $t 7777" >/dev/null 2>&1 || true
 		done
 		code="$(kubectl -n e2e exec "$p" -- curl -6 -gks -o /dev/null -w '%{http_code}' --max-time 3 "https://[$kubelet6]:10250/healthz" 2>/dev/null || true)"
 		[[ "$code" == 000 || -z "$code" ]] || fail "$p reached the kubelet of $src_b at $kubelet6 (HTTP $code)"
 	done
 	captured="$(ssm_result "$cap" "$attacker_id")"
-	grep -qE ' IP ' <<<"$captured" && fail "NAT64 flows to an embedded private address reached it: $(grep ' IP ' <<<"$captured" | head -n 5)"
-	record "NAT64 attack: flows to embedded private addresses ($attacker_private, $src_b's kubelet, 10.0.0.1), steered and routed, went nowhere"
+	# Every source the capture saw, the attacker's own replies left out.
+	srcs="$(awk '{ for (i = 1; i < NF; i++) if ($i == "IP") { print $(i + 1); break } }' <<<"$captured" |
+		sed -E 's/\.[0-9]+:?$//' | sort -u | grep -vxF "$attacker_private" || true)"
+	[[ "$srcs" == *"$control_ip"* ]] ||
+		fail "the attacker's capture missed the control packet from $control_ip, so it proves nothing: $(head -n 5 <<<"$captured")"
+	[[ "$(grep -vxF "$control_ip" <<<"$srcs" || true)" == "" ]] ||
+		fail "NAT64 flows to an embedded private address reached it, from: $(grep -vxF "$control_ip" <<<"$srcs" | tr '\n' ' ')"
+	record "NAT64 attack: flows to embedded private addresses ($attacker_private, $src_b's kubelet, 10.0.0.1), steered and routed, went nowhere; the capture saw the control packet from $control_ip"
 fi
 
 # watch_flows POD SECONDS: in POD, detached from this exec session, opens a
@@ -966,10 +989,15 @@ record "attack, Warn: full TCP and node UDP scans of every Elastic IP found noth
 if $v6; then
 	# The same from the IPv6 internet, to the slots' IPv6 addresses, which
 	# the opened group now admits: only the gateway can drop it.
+	# The attacker, in the same subnet behind the same route table, answers
+	# IPv6 pings from the internet: if outside cannot reach it, the scan
+	# proves nothing.
 	slot6s="$(jq -r '.slots.value[].ipv6_address' <<<"$outputs" | tr '\n' ' ')"
-	scan6="$(ssm "$outside_id" "nmap -6 -Pn -n -sS -p- --min-rate 3000 --max-retries 1 -oG - $slot6s | grep -E 'Ports:' || true;
+	scan6="$(ssm "$outside_id" "ping -6 -c 3 -W 2 $attacker6 >/dev/null 2>&1 && echo CONTROL_OK;
+		nmap -6 -Pn -n -sS -p- --min-rate 3000 --max-retries 1 -oG - $slot6s | grep -E 'Ports:' || true;
 		nmap -6 -Pn -n -sU -p 53,123,4789,6081,8472,10250,51820,51871 --max-retries 1 -oG - $slot6s | grep -E 'Ports:' || true;
 		for a in $slot6s; do ping -6 -c 2 -W 2 \$a >/dev/null 2>&1 && echo ECHO \$a; done; true")"
+	grep -q CONTROL_OK <<<"$scan6" || fail "outside could not ping the attacker's IPv6 address $attacker6, so its IPv6 scans prove nothing"
 	open="$(grep -oE '[0-9]+/open/[a-z]+' <<<"$scan6" || true)"
 	[[ -z "$open" ]] || fail "IPv6 scans found open ports on the slots' IPv6 addresses: $open"
 	grep -q ECHO <<<"$scan6" && fail "a slot answered an IPv6 ping from the internet: $(grep ECHO <<<"$scan6")"
@@ -1044,7 +1072,7 @@ if $v6; then
 	# The advertisements changed nothing: steered and routed NAT64 still
 	# leave from the zone.
 	eventually 60 "steered-a still leaves through ${zones[0]} after router advertisements" node_steered steered-a "${zones[0]}"
-	eventually 60 "routed-a still leaves through ${zones[0]} after router advertisements" test "$(from routed-a)" = "$(slot0_ip "${zones[0]}")"
+	eventually 60 "routed-a still leaves through ${zones[0]} after router advertisements" leaves_from routed-a "$(slot0_ip "${zones[0]}")"
 	record "attack, Warn: router advertisements sent to a slot changed no NAT64 path"
 fi
 # shellcheck disable=SC2086 # one ID per word
@@ -1127,9 +1155,15 @@ eventually 300 "every slot detached once the pool is gone" detached
 helm uninstall "$release" -n "$ns" --wait --cascade foreground --timeout 300s --debug >"$work/uninstall.log" 2>&1 ||
 	fail "uninstall failed: $(grep -iE 'error|fail' "$work/uninstall.log" | tail -n 20)"
 for n in $(kubectl get nodes -o jsonpath='{.items[*].metadata.name}'); do
-	# Both families: nft lists ip, ip6 and inet tables alike.
-	left="$(ssm "$(node_instance "$n")" "nft list tables; ip -br link; ip rule; ip -6 rule; ip -6 route show table all" |
-		grep -E 'natterjack|nj(gw|tun|wg|d0|64|w-)|(^|[^[:alnum:]])nj0([^[:alnum:]]|$)' || true)"
+	# Both families: nft lists ip, ip6 and inet tables alike; the agent's
+	# policy routing rules (priorities 1000 to 1002) and tables (from 7700)
+	# are the chart's defaults, which the suite installs; eBPF programs are
+	# named nj_*, listed where the node has bpftool.
+	# Filtered on the node: SSM returns at most 24,000 characters of output.
+	ours='natterjack|nj(gw|tun|wg|d0|64|w-)|(^|[^[:alnum:]])nj0([^[:alnum:]]|$)|^100[0-2]:|table 77[0-9][0-9]([^0-9]|$)|name nj_'
+	left="$(ssm "$(node_instance "$n")" "{ nft list tables; ip -br link; ip rule; ip -6 rule; ip route show table all; ip -6 route show table all;
+		command -v bpftool >/dev/null && bpftool prog show; } 2>&1 | grep -E '$ours'; true")" ||
+		fail "could not list $n's kernel objects"
 	[[ -z "$left" ]] || fail "$n still holds Natterjack kernel objects: $left"
 done
 record "uninstall: every slot detached; no kernel objects, IPv4 or IPv6, left on any node"

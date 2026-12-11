@@ -35,7 +35,9 @@ jobs:
   e2e:
     name: eks-e2e${{ matrix.ip_family == 'ipv6' && ' (ipv6, NAT64)' || '' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ matrix.ip_family == 'ipv6' && 240 || 210 }}
+    # Under the four hours the AWS credentials last, so a destroy after a
+    # timeout still has half an hour.
+    timeout-minutes: 210
     environment: eks-e2e
     permissions:
       contents: read

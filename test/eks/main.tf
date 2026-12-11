@@ -577,6 +577,18 @@ resource "aws_vpc_security_group_ingress_rule" "attacker_from_vpc" {
   ip_protocol       = "-1"
 }
 
+# The control for the IPv6 scans of the slots: outside must be able to ping
+# the attacker, next to the slots in the same subnet.
+resource "aws_vpc_security_group_ingress_rule" "attacker_ping6" {
+  count = local.ipv6 ? 1 : 0
+
+  security_group_id = aws_security_group.attacker.id
+  cidr_ipv6         = "::/0"
+  ip_protocol       = "icmpv6"
+  from_port         = -1
+  to_port           = -1
+}
+
 resource "aws_instance" "attacker" {
   ami                         = data.aws_ssm_parameter.al2023.value
   instance_type               = var.amd64_instance_type

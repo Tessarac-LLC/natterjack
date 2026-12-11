@@ -76,7 +76,7 @@ run "ipv4_by_default" {
       && length(aws_route.public_internet6) == 0
       && length(aws_route53_zone.e2e) == 0
       && length(aws_iam_role_policy.node_cni_ipv6) == 0
-      && length(aws_vpc_security_group_ingress_rule.attacker_from_vpc) == 0
+      && length(aws_vpc_security_group_ingress_rule.attacker_from_vpc) == 0 && length(aws_vpc_security_group_ingress_rule.attacker_ping6) == 0
       && length(data.aws_vpc_endpoint_service.interface) == 0
       && alltrue([for e in aws_vpc_endpoint.interface : e.ip_address_type != "dualstack" && length(e.dns_options) == 0])
     )
@@ -139,6 +139,7 @@ run "ipv6_variant" {
       && length(aws_vpc_security_group_ingress_rule.attacker_from_vpc) == 1
       && aws_vpc_security_group_ingress_rule.attacker_from_vpc[0].cidr_ipv4 == "10.40.0.0/16"
       && length(aws_vpc_security_group_ingress_rule.endpoints6) == 1
+      && aws_vpc_security_group_ingress_rule.attacker_ping6[0].ip_protocol == "icmpv6"
     )
     error_message = "The IPv6 variant has the CNI's IPv6 policy, an A-only name for outside, and the attacker listening on the VPC."
   }
