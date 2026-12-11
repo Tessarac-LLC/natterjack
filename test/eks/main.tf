@@ -39,17 +39,26 @@ locals {
 
   ipv6 = var.ip_family == "ipv6"
   # The VPC's /56 in /64s: public subnets from 0, private from 16.
-  ipv6_cidr = local.ipv6 ? aws_vpc.this.ipv6_cidr_block : null
+  ipv6_cidr = local.ipv6 ? aws_vpc_ipv6_cidr_block_association.this[0].ipv6_cidr_block : null
 }
 
 # --- Network -------------------------------------------------------------------
 
 resource "aws_vpc" "this" {
-  cidr_block                       = local.cidr
-  assign_generated_ipv6_cidr_block = local.ipv6
-  enable_dns_support               = true
-  enable_dns_hostnames             = true
-  tags                             = { Name = local.name }
+  cidr_block           = local.cidr
+  enable_dns_support   = true
+  enable_dns_hostnames = true
+  tags                 = { Name = local.name }
+}
+
+# The VPC's Amazon-provided IPv6 block, as a resource of its own: its
+# creation waits until AWS reports the block associated, where the VPC's
+# own attribute can read back empty right after the VPC is created.
+resource "aws_vpc_ipv6_cidr_block_association" "this" {
+  count = local.ipv6 ? 1 : 0
+
+  vpc_id                           = aws_vpc.this.id
+  assign_generated_ipv6_cidr_block = true
 }
 
 # Native IPv6 from the private subnets; nothing gets in through it.
@@ -175,7 +184,7 @@ resource "aws_vpc_security_group_ingress_rule" "endpoints6" {
   ip_protocol       = "tcp"
   from_port         = 443
   to_port           = 443
-  cidr_ipv6         = aws_vpc.this.ipv6_cidr_block
+  cidr_ipv6         = local.ipv6_cidr
 }
 
 # What a node needs before any internet access: to join (eks, sts), pull
@@ -424,10 +433,16 @@ resource "aws_iam_instance_profile" "instance" {
 # "outside" lives in its own VPC, as any server on the internet would.
 resource "aws_vpc" "outside" {
   cidr_block = "10.50.0.0/24"
-  # In the IPv6 variant it can probe the slots' IPv6 addresses; it still
-  # serves over IPv4 only, an IPv4-only destination.
-  assign_generated_ipv6_cidr_block = local.ipv6
-  tags                             = { Name = "${local.name}-outside" }
+  tags       = { Name = "${local.name}-outside" }
+}
+
+# In the IPv6 variant it can probe the slots' IPv6 addresses; it still
+# serves over IPv4 only, an IPv4-only destination.
+resource "aws_vpc_ipv6_cidr_block_association" "outside" {
+  count = local.ipv6 ? 1 : 0
+
+  vpc_id                           = aws_vpc.outside.id
+  assign_generated_ipv6_cidr_block = true
 }
 
 resource "aws_internet_gateway" "outside" {
@@ -439,7 +454,7 @@ resource "aws_subnet" "outside" {
   vpc_id            = aws_vpc.outside.id
   availability_zone = local.zones[0]
   cidr_block        = aws_vpc.outside.cidr_block
-  ipv6_cidr_block   = local.ipv6 ? cidrsubnet(aws_vpc.outside.ipv6_cidr_block, 8, 0) : null
+  ipv6_cidr_block   = local.ipv6 ? cidrsubnet(aws_vpc_ipv6_cidr_block_association.outside[0].ipv6_cidr_block, 8, 0) : null
   tags              = { Name = "${local.name}-outside" }
 }
 

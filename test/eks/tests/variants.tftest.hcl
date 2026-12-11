@@ -32,7 +32,10 @@ mock_provider "aws" {
     }
   }
   mock_resource "aws_vpc" {
-    defaults = { id = "vpc-0000000000000000a", ipv6_cidr_block = "2600:1f16:abc:de00::/56" }
+    defaults = { id = "vpc-0000000000000000a" }
+  }
+  mock_resource "aws_vpc_ipv6_cidr_block_association" {
+    defaults = { ipv6_cidr_block = "2600:1f16:abc:de00::/56" }
   }
   mock_resource "aws_iam_role" {
     defaults = { arn = "arn:aws:iam::111122223333:role/unit", name = "unit" }
@@ -69,7 +72,7 @@ run "ipv4_by_default" {
 
   assert {
     condition = (
-      aws_vpc.this.assign_generated_ipv6_cidr_block == false
+      length(aws_vpc_ipv6_cidr_block_association.this) == 0 && length(aws_vpc_ipv6_cidr_block_association.outside) == 0
       && alltrue([for s in aws_subnet.private : s.enable_dns64 == false && s.assign_ipv6_address_on_creation == false])
       && length(aws_egress_only_internet_gateway.this) == 0
       && length(aws_route.private_internet6) == 0
@@ -103,7 +106,7 @@ run "ipv6_variant" {
 
   assert {
     condition = (
-      aws_vpc.this.assign_generated_ipv6_cidr_block == true
+      length(aws_vpc_ipv6_cidr_block_association.this) == 1 && aws_vpc_ipv6_cidr_block_association.this[0].assign_generated_ipv6_cidr_block
       && alltrue([for s in aws_subnet.private : s.enable_dns64 == true && s.assign_ipv6_address_on_creation == true])
       && alltrue([for s in aws_subnet.public : s.enable_dns64 != true])
       && aws_subnet.public["us-east-2a"].ipv6_cidr_block == "2600:1f16:abc:de00::/64"
