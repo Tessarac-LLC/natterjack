@@ -131,9 +131,11 @@ type Agent struct {
 	savedRole string
 	roleSaved bool
 	hold      agent.Hold
-	// nodeIPv4 remembers the IPv4 address each node's agent last published,
+	// remembered keeps the IPv4 address each node's agent last published,
 	// and when, so a node keeps its place while its agent pod is replaced.
-	remembered map[string]rememberedIPv4
+	remembered map[string]remembered[netip.Addr]
+	// rememberedKeys does the same for the WireGuard keys agents publish.
+	rememberedKeys map[string]remembered[string]
 }
 
 // selfTest is the self-test of the slot being served.
@@ -383,7 +385,9 @@ func (a *Agent) snapshot(ctx context.Context) (*agent.Snapshot, []v1.EgressPool,
 	if s.Self != nil && !a.AgentSelector.Matches(labels.Set(s.Self.Labels)) {
 		return nil, nil, fmt.Errorf("own pod %s/%s does not match the agent selector %s", a.Namespace, a.Pod, a.AgentSelector)
 	}
-	s.RememberedIPv4 = a.rememberIPv4(s.Nodes, agents.Items, time.Now())
+	now := time.Now()
+	s.RememberedIPv4 = a.rememberIPv4(s.Nodes, agents.Items, now)
+	s.RememberedKeys = a.rememberKeys(s.Nodes, agents.Items, now)
 	s.Namespaces = nss.Items
 	s.Policies = pols.Items
 	s.ClusterPolicies = cpols.Items
@@ -391,10 +395,9 @@ func (a *Agent) snapshot(ctx context.Context) (*agent.Snapshot, []v1.EgressPool,
 	return s, pools.Items, nil
 }
 
-// rememberedIPv4 is a node IPv4 address an agent published, and when it was
-// last seen.
-type rememberedIPv4 struct {
-	ip   netip.Addr
+// remembered is what a node's agent published, and when it was last seen.
+type remembered[T any] struct {
+	v    T
 	seen time.Time
 }
 
@@ -407,28 +410,51 @@ func (a *Agent) rememberIPv4(nodes []corev1.Node, agents []corev1.Pod, now time.
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.remembered == nil {
-		a.remembered = map[string]rememberedIPv4{}
+		a.remembered = map[string]remembered[netip.Addr]{}
 	}
+	return remember(a.remembered, a.AgentSelector, nodes, agents, now, agent.PublishedIPv4)
+}
+
+// rememberKeys is rememberIPv4 for the WireGuard keys agents publish: a
+// gateway of an encrypted pool keeps a restarting node as a peer, and the
+// node's flows through it, while the new agent comes up. The key itself
+// outlives the agent, in the node's state directory.
+func (a *Agent) rememberKeys(nodes []corev1.Node, agents []corev1.Pod, now time.Time) map[string]string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.rememberedKeys == nil {
+		a.rememberedKeys = map[string]remembered[string]{}
+	}
+	return remember(a.rememberedKeys, a.AgentSelector, nodes, agents, now, func(p *corev1.Pod) (string, bool) {
+		k := v1.WireGuardKey(p)
+		return k, agent.ValidWireGuardKey(k)
+	})
+}
+
+// remember records what get finds on each agent pod in m, and returns what
+// was seen within gatewayHold for nodes that still exist. Called with a.mu
+// held.
+func remember[T any](m map[string]remembered[T], sel labels.Selector, nodes []corev1.Node, agents []corev1.Pod, now time.Time, get func(*corev1.Pod) (T, bool)) map[string]T {
 	for i := range agents {
 		p := &agents[i]
-		if !a.AgentSelector.Matches(labels.Set(p.Labels)) || p.Spec.NodeName == "" {
+		if !sel.Matches(labels.Set(p.Labels)) || p.Spec.NodeName == "" {
 			continue
 		}
-		if ip, ok := agent.PublishedIPv4(p); ok {
-			a.remembered[p.Spec.NodeName] = rememberedIPv4{ip: ip, seen: now}
+		if v, ok := get(p); ok {
+			m[p.Spec.NodeName] = remembered[T]{v: v, seen: now}
 		}
 	}
 	exists := map[string]bool{}
 	for i := range nodes {
 		exists[nodes[i].Name] = true
 	}
-	out := map[string]netip.Addr{}
-	for name, r := range a.remembered {
+	out := map[string]T{}
+	for name, r := range m {
 		if !exists[name] || now.Sub(r.seen) > gatewayHold {
-			delete(a.remembered, name)
+			delete(m, name)
 			continue
 		}
-		out[name] = r.ip
+		out[name] = r.v
 	}
 	return out
 }

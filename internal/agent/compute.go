@@ -79,6 +79,10 @@ type Snapshot struct {
 	// by node: a node keeps its address while its agent pod is replaced and
 	// the new one has not published yet.
 	RememberedIPv4 map[string]netip.Addr
+	// RememberedKeys are the WireGuard keys nodes' agents published lately,
+	// by node: a gateway keeps a node as a peer while its agent pod is
+	// replaced and the new one has not published yet.
+	RememberedKeys map[string]string
 }
 
 // Compute derives the node's data path. Problems are reported, not fatal:
@@ -127,6 +131,13 @@ func Compute(s *Snapshot, marks *Marks) (Desired, []string) {
 			continue
 		}
 		keyOf[ip] = key
+	}
+	// A node whose agent is being replaced keeps its last key meanwhile; a
+	// key a live agent publishes wins.
+	for name, key := range s.RememberedKeys {
+		if ip, ok := ipOf[name]; ok && keyOf[ip] == "" && ValidWireGuardKey(key) {
+			keyOf[ip] = key
+		}
 	}
 
 	if s.Self != nil {
