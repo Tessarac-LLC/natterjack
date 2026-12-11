@@ -167,7 +167,8 @@ Every pull request, every change to `main` and every release is checked by:
 
 - **Trivy** on the images the release publishes, both architectures: a fixed
   HIGH or CRITICAL vulnerability, or a secret in an image, fails it;
-- **ClamAV** over every file of every image, for malware signatures;
+- **ClamAV** over every file of every image, for malware signatures it
+  updates when it runs: a scan that cannot update them fails;
 - **govulncheck** for known vulnerabilities in code the binaries reach;
 - **CodeQL** static analysis of the Go code;
 - **TruffleHog** for secrets in the repository's history;

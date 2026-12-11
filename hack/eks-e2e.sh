@@ -284,7 +284,14 @@ spec:
       command: [sh, -c, $(jq -Rn --arg s "$2" '$s')]
       securityContext: {privileged: true}
 EOF
-	if ! kubectl -n e2e wait "pod/$pod" --for=jsonpath='{.status.phase}'=Succeeded --timeout=300s >/dev/null; then
+	# Done either way as soon as the pod ends; only success counts.
+	local phase="" i
+	for ((i = 0; i < 150; i++)); do
+		phase="$(kubectl -n e2e get pod "$pod" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+		[[ "$phase" == Succeeded || "$phase" == Failed ]] && break
+		sleep 2
+	done
+	if [[ "$phase" != Succeeded ]]; then
 		kubectl -n e2e logs "$pod" >&2 || true
 		kubectl -n e2e delete pod "$pod" --wait=false >/dev/null 2>&1 || true
 		return 1

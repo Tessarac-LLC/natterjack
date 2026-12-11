@@ -2,9 +2,10 @@
 # Builds the release images locally, as the release does, and scans them
 # before anything is published:
 #   1. Trivy: known vulnerabilities in every package and binary in each
-#      image; fixed HIGH or CRITICAL ones fail the scan. It also looks for
-#      secrets baked into the images.
-#   2. ClamAV: malware signatures over every file in each image.
+#      image; fixed HIGH or CRITICAL ones fail the scan. Any secret baked
+#      into an image fails it too, at every severity.
+#   2. ClamAV: malware signatures, brought up to date first, over every
+#      file in each image.
 # Both run from their official images, pinned by digest. Nothing is pushed.
 #
 # Usage: hack/image-scan.sh [platform...]   (default: linux/amd64 linux/arm64)
@@ -47,10 +48,18 @@ for img in "${images[@]}"; do
 	step "trivy: $img"
 	docker save -o "$work/$name.tar" "$img"
 	# As the invoking user, so its cache is not left root-owned on Linux.
-	if ! docker run --rm --user "$(id -u):$(id -g)" -v "$work:/work:ro" -v "$work/trivy-cache:/cache" -e TRIVY_CACHE_DIR=/cache -e HOME=/cache "$trivy" image \
-		--input "/work/$name.tar" --scanners vuln,secret --severity HIGH,CRITICAL --ignore-unfixed \
-		--exit-code 1 --no-progress --skip-version-check; then
-		echo "trivy found fixed HIGH or CRITICAL vulnerabilities, or a secret, in $img" >&2
+	trivy_run() {
+		docker run --rm --user "$(id -u):$(id -g)" -v "$work:/work:ro" -v "$work/trivy-cache:/cache" \
+			-e TRIVY_CACHE_DIR=/cache -e HOME=/cache "$trivy" image --input "/work/$name.tar" \
+			--exit-code 1 --no-progress --skip-version-check "$@"
+	}
+	if ! trivy_run --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed; then
+		echo "trivy found fixed HIGH or CRITICAL vulnerabilities in $img" >&2
+		status=1
+	fi
+	# Secrets at every severity: none belongs in an image.
+	if ! trivy_run --scanners secret; then
+		echo "trivy found a secret in $img" >&2
 		status=1
 	fi
 
@@ -63,9 +72,15 @@ for img in "${images[@]}"; do
 	# The limits are raised past the images' size, and anything beyond them
 	# is reported rather than skipped.
 	# ClamAV publishes its image for amd64 only; elsewhere it runs emulated.
+	# Signatures are brought up to date first, or the scan fails: the image's
+	# own are as old as the image, and a scan with them would pass silently.
+	# freshclam drops to a user that cannot write the image's database
+	# directory, so it updates a copy as root, and clamscan reads that.
 	if ! docker run --rm --platform linux/amd64 -v "$work:/scan:ro" --entrypoint sh "$clamav" -c \
-		'freshclam --stdout --quiet || echo "freshclam failed; scanning with the image'"'"'s own signatures"
-		clamscan --infected --stdout --scan-archive=yes --alert-exceeds-max=yes \
+		'mkdir -p /tmp/db && cp /var/lib/clamav/* /tmp/db/ 2>/dev/null
+		for i in 1 2 3; do freshclam --stdout --quiet --user=root --datadir=/tmp/db && break; [ "$i" = 3 ] && { echo "freshclam could not update the signatures"; exit 2; }; sleep 15; done
+		clamscan --version --database=/tmp/db
+		clamscan --database=/tmp/db --infected --stdout --scan-archive=yes --alert-exceeds-max=yes \
 			--max-filesize=1000M --max-scansize=4000M --max-files=100000 "/scan/fs-'"$name"'.tar"'; then
 		echo "clamav flagged, or could not scan, $img" >&2
 		status=1
@@ -73,4 +88,4 @@ for img in "${images[@]}"; do
 done
 
 [[ "$status" == 0 ]] || fail "the image scan found problems; see above"
-step "PASS: ${#images[@]} images, no fixed HIGH or CRITICAL vulnerabilities, no secrets, no malware signatures"
+step "PASS: ${#images[@]} images, no fixed HIGH or CRITICAL vulnerabilities, no secrets, no malware signatures (current database)"

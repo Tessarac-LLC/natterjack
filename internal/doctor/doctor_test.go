@@ -236,6 +236,12 @@ func TestEveryProblemIsReported(t *testing.T) {
 			p.Status.Conditions[0].Status = corev1.ConditionFalse
 			p.Status.ContainerStatuses = []corev1.ContainerStatus{{State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff", Message: "back-off 5m0s"}}}}
 		}, Fail, "node node-2: agent agent-node-2 is not ready: CrashLoopBackOff: back-off 5m0s"},
+		{"agent's init container failing", "", func(o map[string]client.Object) {
+			p := o["agent-2"].(*corev1.Pod)
+			p.Status.Conditions[0].Status = corev1.ConditionFalse
+			p.Status.InitContainerStatuses = []corev1.ContainerStatus{{Name: "prepare", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff", Message: "back-off 40s"}}}}
+			p.Status.ContainerStatuses = []corev1.ContainerStatus{{State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "PodInitializing"}}}}
+		}, Fail, "node node-2: agent agent-node-2 is not ready: init container prepare: CrashLoopBackOff: back-off 40s"},
 		{"gateway not serving", "", func(o map[string]client.Object) {
 			p := o["agent-2"].(*corev1.Pod)
 			p.Status.Conditions[2] = corev1.PodCondition{Type: v1.ConditionGatewayReady, Status: corev1.ConditionFalse, Reason: "SelfTestFailed", Message: "reply was 198.51.100.7"}
