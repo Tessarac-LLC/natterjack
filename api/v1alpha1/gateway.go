@@ -47,10 +47,19 @@ type Gateway struct {
 	PublicIP string `json:"publicIP"`
 	// Tunnel between source nodes and this gateway.
 	Tunnel TunnelType `json:"tunnel"`
-	// RoutedSources are the only sources a route table may send through the
-	// slot (on AWS, the VPC's IPv4 blocks). The gateway forwards nothing else
-	// that arrives on the slot.
+	// RoutedSources are the only IPv4 sources a route table may send through
+	// the slot (on AWS, the VPC's IPv4 blocks). The gateway forwards nothing
+	// else that arrives on the slot. Only IPv4 belongs here: agents before
+	// NAT64 refuse an assignment with any other entry.
 	RoutedSources []string `json:"routedSources,omitempty"`
+	// RoutedSources6 are the IPv6 sources a route table may send through the
+	// slot for NAT64 (on AWS, the VPC's IPv6 blocks). A field of its own, so
+	// that agents that predate NAT64 ignore it during an upgrade.
+	RoutedSources6 []string `json:"routedSources6,omitempty"`
+	// Router6 is the subnet router's IPv6 address, the next hop of replies
+	// to IPv6 sources a route table sent through the slot (NAT64). On AWS it
+	// is the link-local fe80:ec2::1 every VPC router answers on.
+	Router6 string `json:"router6,omitempty"`
 }
 
 // GatewayReadyMessage is the message of a true ConditionGatewayReady. It
@@ -66,6 +75,17 @@ func GatewayReady(p *corev1.Pod, slotID string) bool {
 		}
 	}
 	return false
+}
+
+// NodeIPv4 is the node IPv4 address the pod's agent publishes, or "" when it
+// has published none.
+func NodeIPv4(p *corev1.Pod) string {
+	for _, c := range p.Status.Conditions {
+		if c.Type == ConditionNodeIPv4 && c.Status == corev1.ConditionTrue {
+			return c.Message
+		}
+	}
+	return ""
 }
 
 // WireGuardKey is the WireGuard public key the pod's agent publishes, or ""

@@ -60,6 +60,9 @@ type Dataplane interface {
 	DialGateway(ctx context.Context, network, addr string) (net.Conn, error)
 	// WireGuardKey is the node's WireGuard public key.
 	WireGuardKey() string
+	// NodeIPv4 finds the node's IPv4 address on the host, given its
+	// InternalIP.
+	NodeIPv4(internal netip.Addr) (netip.Addr, error)
 }
 
 // SelfTester checks that traffic dialed through dial leaves from want.
@@ -128,6 +131,11 @@ type Agent struct {
 	savedRole string
 	roleSaved bool
 	hold      agent.Hold
+	// remembered keeps the IPv4 address each node's agent last published,
+	// and when, so a node keeps its place while its agent pod is replaced.
+	remembered map[string]remembered[netip.Addr]
+	// rememberedKeys does the same for the WireGuard keys agents publish.
+	rememberedKeys map[string]remembered[string]
 }
 
 // selfTest is the self-test of the slot being served.
@@ -194,6 +202,9 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 	// Publish the key first: gateways of an encrypted pool accept this
 	// node's traffic only once they know it.
 	a.setCondition(ctx, s.Self, v1.ConditionWireGuardKey, true, corev1.ConditionTrue, "Published", a.Dataplane.WireGuardKey())
+	// Other agents know a node whose InternalIP is IPv6 by the IPv4 address
+	// its own agent publishes.
+	s.NodeIPv4 = a.nodeIPv4(ctx, s)
 	s.Self = a.inherit(s.Self)
 	a.hold.For = gatewayHold
 	requeue := a.Resync
@@ -223,13 +234,48 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 		steeringMode.WithLabelValues(string(m)).Set(v)
 	}
 	divertedPackets.Store(st.Diverted)
-	a.setCondition(ctx, s.Self, v1.ConditionDataplaneReady, true, corev1.ConditionTrue, "Applied", "the node's data path is applied")
+	storeNAT64(st.NAT64)
+	if st.NAT64Error != "" {
+		// IPv4 egress works; NAT64, which a pool asks for, does not.
+		a.setCondition(ctx, s.Self, v1.ConditionDataplaneReady, true, corev1.ConditionFalse, "NAT64Unavailable", "applied without NAT64: "+st.NAT64Error)
+	} else {
+		a.setCondition(ctx, s.Self, v1.ConditionDataplaneReady, true, corev1.ConditionTrue, "Applied", "the node's data path is applied")
+	}
 	a.Prober.Update(a.targets(s, &d, pools))
 	a.serve(d.Gateway, st)
 
 	status, reason, msg := a.gatewayCondition(d.Gateway, st)
 	a.setCondition(ctx, s.Self, v1.ConditionGatewayReady, d.Gateway != nil, status, reason, msg)
 	return reconcile.Result{RequeueAfter: requeue}, nil
+}
+
+// nodeIPv4 finds the node's IPv4 address and publishes it.
+func (a *Agent) nodeIPv4(ctx context.Context, s *agent.Snapshot) netip.Addr {
+	var internal netip.Addr
+	for _, addr := range s.Node.Status.Addresses {
+		ip, err := netip.ParseAddr(addr.Address)
+		if addr.Type != corev1.NodeInternalIP || err != nil {
+			continue
+		}
+		if ip.Is4() {
+			internal = ip
+			break
+		}
+		if !internal.IsValid() {
+			internal = ip
+		}
+	}
+	if !internal.IsValid() {
+		a.setCondition(ctx, s.Self, v1.ConditionNodeIPv4, true, corev1.ConditionFalse, "NoInternalIP", "the node has no InternalIP")
+		return netip.Addr{}
+	}
+	ip, err := a.Dataplane.NodeIPv4(internal)
+	if err != nil {
+		a.setCondition(ctx, s.Self, v1.ConditionNodeIPv4, true, corev1.ConditionFalse, "NotFound", err.Error())
+		return netip.Addr{}
+	}
+	a.setCondition(ctx, s.Self, v1.ConditionNodeIPv4, true, corev1.ConditionTrue, "Published", ip.String())
+	return ip
 }
 
 // inherit returns self carrying the inherited assignment while this pod has
@@ -339,11 +385,78 @@ func (a *Agent) snapshot(ctx context.Context) (*agent.Snapshot, []v1.EgressPool,
 	if s.Self != nil && !a.AgentSelector.Matches(labels.Set(s.Self.Labels)) {
 		return nil, nil, fmt.Errorf("own pod %s/%s does not match the agent selector %s", a.Namespace, a.Pod, a.AgentSelector)
 	}
+	now := time.Now()
+	s.RememberedIPv4 = a.rememberIPv4(s.Nodes, agents.Items, now)
+	s.RememberedKeys = a.rememberKeys(s.Nodes, agents.Items, now)
 	s.Namespaces = nss.Items
 	s.Policies = pols.Items
 	s.ClusterPolicies = cpols.Items
 	s.Pools = pools.Items
 	return s, pools.Items, nil
+}
+
+// remembered is what a node's agent published, and when it was last seen.
+type remembered[T any] struct {
+	v    T
+	seen time.Time
+}
+
+// rememberIPv4 records the addresses agent pods publish, terminating ones
+// included, and returns those seen within gatewayHold for nodes that still
+// exist. A node whose agent restarts keeps its address in every other
+// node's data path meanwhile; without it, gateways would drop the node's
+// tunnel traffic until the new agent publishes again.
+func (a *Agent) rememberIPv4(nodes []corev1.Node, agents []corev1.Pod, now time.Time) map[string]netip.Addr {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.remembered == nil {
+		a.remembered = map[string]remembered[netip.Addr]{}
+	}
+	return remember(a.remembered, a.AgentSelector, nodes, agents, now, agent.PublishedIPv4)
+}
+
+// rememberKeys is rememberIPv4 for the WireGuard keys agents publish: a
+// gateway of an encrypted pool keeps a restarting node as a peer, and the
+// node's flows through it, while the new agent comes up. The key itself
+// outlives the agent, in the node's state directory.
+func (a *Agent) rememberKeys(nodes []corev1.Node, agents []corev1.Pod, now time.Time) map[string]string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.rememberedKeys == nil {
+		a.rememberedKeys = map[string]remembered[string]{}
+	}
+	return remember(a.rememberedKeys, a.AgentSelector, nodes, agents, now, func(p *corev1.Pod) (string, bool) {
+		k := v1.WireGuardKey(p)
+		return k, agent.ValidWireGuardKey(k)
+	})
+}
+
+// remember records what get finds on each agent pod in m, and returns what
+// was seen within gatewayHold for nodes that still exist. Called with a.mu
+// held.
+func remember[T any](m map[string]remembered[T], sel labels.Selector, nodes []corev1.Node, agents []corev1.Pod, now time.Time, get func(*corev1.Pod) (T, bool)) map[string]T {
+	for i := range agents {
+		p := &agents[i]
+		if !sel.Matches(labels.Set(p.Labels)) || p.Spec.NodeName == "" {
+			continue
+		}
+		if v, ok := get(p); ok {
+			m[p.Spec.NodeName] = remembered[T]{v: v, seen: now}
+		}
+	}
+	exists := map[string]bool{}
+	for i := range nodes {
+		exists[nodes[i].Name] = true
+	}
+	out := map[string]T{}
+	for name, r := range m {
+		if !exists[name] || now.Sub(r.seen) > gatewayHold {
+			delete(m, name)
+			continue
+		}
+		out[name] = r.v
+	}
+	return out
 }
 
 // targets probes every gateway with a mark, draining ones too: their
@@ -353,12 +466,7 @@ func (a *Agent) targets(s *agent.Snapshot, d *agent.Desired, pools []v1.EgressPo
 	for i := range pools {
 		byName[pools[i].Name] = &pools[i]
 	}
-	ipOf := map[string]netip.Addr{}
-	for i := range s.Nodes {
-		if ip, ok := agent.NodeIP(&s.Nodes[i]); ok {
-			ipOf[s.Nodes[i].Name] = ip
-		}
-	}
+	ipOf := agent.NodeAddrs(s.Nodes, s.Agents, s.RememberedIPv4)
 	poolOf := map[netip.Addr]string{}
 	for i := range s.Gateways {
 		if ip, ok := ipOf[s.Gateways[i].Spec.NodeName]; ok {
@@ -461,14 +569,14 @@ func (a *Agent) setCondition(ctx context.Context, self *corev1.Pod, typ corev1.P
 // startSelfTest tests the slot now and every interval, until the slot or
 // its public IP changes. Called with a.mu held.
 func (a *Agent) startSelfTest(role *agent.GatewayRole) {
-	key := role.SlotID + "/" + role.Public.String()
+	key := role.SlotID + "/" + role.Public.String() + "/" + role.NAT64.String()
 	if a.test.key == key {
 		return
 	}
 	a.stopSelfTest()
 	ctx, cancel := context.WithCancel(context.Background())
 	a.test = selfTest{key: key, cancel: cancel, done: make(chan struct{})}
-	go a.selfTestLoop(ctx, key, role.Public, a.test.done)
+	go a.selfTestLoop(ctx, key, role.Public, role.NAT64, a.test.done)
 }
 
 // stopSelfTest is called with a.mu held.
@@ -484,12 +592,22 @@ func (a *Agent) stopSelfTest() {
 	a.mu.Lock()
 }
 
-func (a *Agent) selfTestLoop(ctx context.Context, key string, public netip.Addr, done chan struct{}) {
+func (a *Agent) selfTestLoop(ctx context.Context, key string, public netip.Addr, nat64 netip.Prefix, done chan struct{}) {
 	defer close(done)
 	for {
 		tctx, cancel := context.WithTimeout(ctx, selfTestTimeout)
 		err := a.SelfTest(tctx, a.Dataplane.DialGateway, a.SelfTestURL, public)
 		cancel()
+		if err == nil && nat64.IsValid() {
+			// A gateway of a translating pool serves only when NAT64 works
+			// too: the same check, over IPv6 through the translator, with a
+			// deadline of its own.
+			tctx, cancel = context.WithTimeout(ctx, selfTestTimeout)
+			if err = a.SelfTest(tctx, agent.NAT64Dialer(a.Dataplane.DialGateway, nat64), a.SelfTestURL, public); err != nil {
+				err = fmt.Errorf("NAT64: %w", err)
+			}
+			cancel()
+		}
 		if ctx.Err() != nil {
 			return
 		}

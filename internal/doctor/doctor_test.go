@@ -110,8 +110,14 @@ func healthy() map[string]client.Object {
 				RenewTime: &metav1.MicroTime{Time: now.Add(-5 * time.Second)},
 			},
 		},
-		"node-1":  &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1", Labels: map[string]string{"kubernetes.io/os": "linux"}}},
-		"node-2":  &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-2", Labels: map[string]string{"kubernetes.io/os": "linux"}}},
+		"node-1": &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "node-1", Labels: map[string]string{"kubernetes.io/os": "linux"}},
+			Status:     corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.1.10"}}},
+		},
+		"node-2": &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "node-2", Labels: map[string]string{"kubernetes.io/os": "linux"}},
+			Status:     corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.2.10"}}},
+		},
 		"windows": &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "win-1", Labels: map[string]string{"kubernetes.io/os": "windows"}}},
 		"agent-1": gw1,
 		"agent-2": gw2,
@@ -260,6 +266,27 @@ func TestEveryProblemIsReported(t *testing.T) {
 		{"admission audit only", "", func(o map[string]client.Object) {
 			o["binding-agent"].(*admissionv1.ValidatingAdmissionPolicyBinding).Spec.ValidationActions = []admissionv1.ValidationAction{admissionv1.Audit}
 		}, Fail, "the agent admission policy nj-agent has no denying binding"},
+		{"ipv6 node without its ipv4", "", func(o map[string]client.Object) {
+			n := o["node-2"].(*corev1.Node)
+			n.Status.Addresses = []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "2600:1f18::2"}}
+			p := o["agent-2"].(*corev1.Pod)
+			p.Status.Conditions = append(p.Status.Conditions, corev1.PodCondition{Type: v1.ConditionNodeIPv4, Status: corev1.ConditionFalse, Message: "eth0, which holds the node address 2600:1f18::2, has no IPv4 address"})
+		}, Fail, "node node-2 has no IPv4 InternalIP and its agent found no IPv4 address on it (eth0, which holds the node address 2600:1f18::2, has no IPv4 address)"},
+		{"ipv6 node publishing a non-global ipv4", "", func(o map[string]client.Object) {
+			o["node-2"].(*corev1.Node).Status.Addresses = []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "2600:1f18::2"}}
+			p := o["agent-2"].(*corev1.Pod)
+			p.Status.Conditions = append(p.Status.Conditions, corev1.PodCondition{Type: v1.ConditionNodeIPv4, Status: corev1.ConditionTrue, Message: "127.0.0.1"})
+		}, Fail, `node node-2 has no IPv4 InternalIP and its agent found no IPv4 address on it (it published "127.0.0.1", which is not a global IPv4 address)`},
+		{"two nodes one ipv4", "", func(o map[string]client.Object) {
+			o["node-1"].(*corev1.Node).Status.Addresses = []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.1.10"}}
+			o["node-2"].(*corev1.Node).Status.Addresses = []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "2600:1f18::2"}}
+			p := o["agent-2"].(*corev1.Pod)
+			p.Status.Conditions = append(p.Status.Conditions, corev1.PodCondition{Type: v1.ConditionNodeIPv4, Status: corev1.ConditionTrue, Message: "10.0.1.10"})
+		}, Fail, "nodes node-1, node-2 all have the IPv4 address 10.0.1.10"},
+		{"nat64 data path unavailable", "", func(o map[string]client.Object) {
+			p := o["agent-2"].(*corev1.Pod)
+			p.Status.Conditions[1] = corev1.PodCondition{Type: v1.ConditionDataplaneReady, Status: corev1.ConditionFalse, Reason: "NAT64Unavailable", Message: "applied without NAT64: net.ipv6.conf.all.forwarding must be 1 for NAT64"}
+		}, Fail, "node node-2: data path not applied: applied without NAT64: net.ipv6.conf.all.forwarding must be 1 for NAT64"},
 		{"policy rejected", "", func(o map[string]client.Object) {
 			o["policy"].(*v1.EgressPolicy).Status.Conditions[0] = condition(v1.ConditionAccepted, metav1.ConditionFalse, `pool "fast" does not exist`)
 		}, Fail, `EgressPolicy apps/web is not in force: pool "fast" does not exist`},

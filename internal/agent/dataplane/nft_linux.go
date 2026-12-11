@@ -449,7 +449,8 @@ func hostRuleset(c *nftables.Conn, d *agent.Desired, mask uint32, cfg Config, ga
 
 	pre := r.base("prerouting", nftables.ChainTypeFilter, nftables.ChainHookPrerouting, prioMangle, nil)
 	// New flows out of a tunnel come only from cluster nodes, and never out
-	// of a device to a gateway: a gateway only answers.
+	// of a device to a gateway, whether to this node or through it: a
+	// gateway only answers.
 	for _, link := range []string{TunnelLink, WireGuardLink} {
 		r.rule(pre, ifIs(true, link, true), ctOriginal(), addrIn(true, nodes, false), verdict(expr.VerdictDrop))
 	}
@@ -474,7 +475,6 @@ func hostRuleset(c *nftables.Conn, d *agent.Desired, mask uint32, cfg Config, ga
 			r.rule(fwd, ifIs(true, link, true), ctOriginal(), verdict(expr.VerdictDrop))
 		}
 	}
-	r.rule(fwd, ifWireGuard(true), ctOriginal(), verdict(expr.VerdictDrop))
 
 	// Steered flows leave with the node's address, so replies return here,
 	// and an encrypted gateway accepts them from this node's key.
@@ -538,6 +538,11 @@ func gatewayRuleset(c *nftables.Conn, d *agent.Desired, cfg Config) error {
 	r.rule(fwd, ifIs(true, VethGateway, true), ifIs(false, EgressLink, true), addrIn(true, nodes, true), verdict(expr.VerdictAccept))
 	// Flows routed to the slot by a VPC route table, before agents steer.
 	r.rule(fwd, ifIs(true, EgressLink, true), ifIs(false, EgressLink, true), addrIn(true, routed, true), addrIn(false, private, false), verdict(expr.VerdictAccept))
+	// NAT64 flows out of the translator: from its one address, never to a
+	// private destination.
+	if d.Gateway.NAT64.IsValid() {
+		r.rule(fwd, ifIs(true, XlatLink, true), ifIs(false, EgressLink, true), addrIs(true, cfg.Xlat4, true), addrIn(false, private, false), verdict(expr.VerdictAccept))
+	}
 
 	mss := r.base("mss", nftables.ChainTypeFilter, nftables.ChainHookForward, prioMangle, nil)
 	r.rule(mss, ifIs(false, EgressLink, true), tcpSyn(), clampTo(cfg.MSS))

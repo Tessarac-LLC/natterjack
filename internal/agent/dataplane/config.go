@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"math/bits"
 	"net/netip"
+	"time"
 )
 
 // Names of the kernel objects the agent owns. Everything else on the node is
@@ -43,6 +44,8 @@ const (
 	DivertLink = "njd0"
 	// VNI is the GENEVE virtual network identifier on every tunnel packet.
 	VNI = 0x4e4a
+	// XlatLink is the NAT64 translator device in the gateway namespace.
+	XlatLink = "nj64"
 	// WireGuardLink is the WireGuard device of a gateway whose pool
 	// encrypts its tunnel; its peers are the cluster's nodes.
 	WireGuardLink = "njwg"
@@ -50,6 +53,9 @@ const (
 	// has, one per encrypted gateway, followed by the gateway's mark index.
 	WireGuardPrefix = "njw-"
 )
+
+// geneveMaxMTU is the kernel's limit for a GENEVE device.
+const geneveMaxMTU = 65465
 
 // Mode selects how pod traffic is steered.
 type Mode string
@@ -98,6 +104,26 @@ type Config struct {
 	// so they outlive agent restarts: a directory on the host's BPF
 	// filesystem.
 	BPFDir string
+	// TunnelMTU overrides the MTU of the tunnel devices; 0 derives it from
+	// the node interface's MTU minus the tunnel's overhead.
+	TunnelMTU int
+	// Xlat6 is the address NAT66 gives every flow bound for a NAT64 prefix in
+	// the gateway namespace, and Xlat4 its IPv4 form. Neither is ever seen
+	// outside the namespace; they must not be destinations anyone uses.
+	Xlat6, Xlat4 netip.Addr
+	// NodePrefix6 is the /96 a source node's NAT64 flows are translated
+	// into before the tunnel: the node's IPv4 address in its last 32 bits.
+	NodePrefix6 netip.Prefix
+	// Conntrack sets the gateway namespace's connection tracking timeouts;
+	// zero uses the kernel's default (not the host's, which kube-proxy
+	// changes).
+	Conntrack ConntrackTimeouts
+}
+
+// ConntrackTimeouts are how long the gateway keeps a flow's translation
+// without traffic. Zero keeps the kernel's default.
+type ConntrackTimeouts struct {
+	TCPEstablished, UDP, UDPStream, ICMP time.Duration
 }
 
 // DefaultConfig works with the AWS VPC CNI, kube-proxy, Calico and Cilium
@@ -107,6 +133,8 @@ func DefaultConfig() Config {
 		MarkMask: 0x00ff0000, TableBase: 7700, RulePriority: 1000, TunnelPort: 6081, WireGuardPort: 51871,
 		Link: netip.MustParsePrefix("169.254.73.0/30"), ProbePort: 6086,
 		StateDir: "/run/natterjack", MSS: 1460, Mode: ModeAuto, BPFDir: "/sys/fs/bpf/natterjack",
+		Xlat6: netip.MustParseAddr("fd6e:6a36:3400::2"), Xlat4: netip.MustParseAddr("192.0.0.2"),
+		NodePrefix6: netip.MustParsePrefix("fd6e:6a36:3400:1::/96"),
 	}
 }
 
@@ -144,6 +172,110 @@ func (c Config) Validate() error {
 	if c.Mode != ModeNFTables && c.BPFDir == "" {
 		return fmt.Errorf("a BPF directory is required unless the mode is nftables")
 	}
+	if c.TunnelMTU != 0 && (c.TunnelMTU < 1280 || c.TunnelMTU > geneveMaxMTU) {
+		return fmt.Errorf("tunnel MTU %d must be 0 (derived) or between 1280, the IPv6 minimum, and %d", c.TunnelMTU, geneveMaxMTU)
+	}
+	return c.validateNAT64()
+}
+
+// uniqueLocal is fc00::/7 (RFC 4193): addresses no internet destination
+// has, so a translator or tunnel address there can never shadow one.
+var uniqueLocal = netip.MustParsePrefix("fc00::/7")
+
+// translatorIPv4Ranges are where the translator's IPv4 address may be:
+// ranges no internet destination uses and which Natterjack never steers
+// or translates to, so the address can never shadow a destination.
+var translatorIPv4Ranges = []netip.Prefix{
+	netip.MustParsePrefix("192.0.0.0/24"), // IETF protocol assignments; 192.0.0.0/29 is for translators (RFC 7335)
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+}
+
+func (c Config) validateNAT64() error {
+	if !c.Xlat6.Is6() || c.Xlat6.Is4In6() || c.Xlat6.Zone() != "" || !uniqueLocal.Contains(c.Xlat6) {
+		return fmt.Errorf("NAT64 translator IPv6 address %s must be a unique local address (fc00::/7)", c.Xlat6)
+	}
+	inRange := func(a netip.Addr) bool {
+		for _, p := range translatorIPv4Ranges {
+			if p.Contains(a) {
+				return true
+			}
+		}
+		return false
+	}
+	if !c.Xlat4.Is4() || !inRange(c.Xlat4) {
+		return fmt.Errorf("NAT64 translator IPv4 address %s must be a host address in 192.0.0.0/24 or a private range, which no internet destination uses", c.Xlat4)
+	}
+	if c.Link.Contains(c.Xlat4) || c.Xlat4 == c.TunnelAddr() {
+		return fmt.Errorf("NAT64 translator IPv4 address %s is on the gateway link %s", c.Xlat4, c.Link)
+	}
+	p := c.NodePrefix6
+	if !p.Addr().Is6() || p.Addr().Is4In6() || p.Bits() != 96 || p.Masked() != p || !uniqueLocal.Contains(p.Addr()) {
+		return fmt.Errorf("NAT64 node prefix %s must be a /96 network of unique local addresses (fc00::/7)", p)
+	}
+	if p.Contains(c.Xlat6) {
+		return fmt.Errorf("NAT64 translator IPv6 address %s is inside the node prefix %s", c.Xlat6, p)
+	}
+	for name, d := range map[string]time.Duration{
+		"TCP established": c.Conntrack.TCPEstablished, "UDP": c.Conntrack.UDP, "UDP stream": c.Conntrack.UDPStream, "ICMP": c.Conntrack.ICMP,
+	} {
+		if d < 0 || d%time.Second != 0 || d > 30*24*time.Hour {
+			return fmt.Errorf("conntrack %s timeout %s must be whole seconds between 0 (the kernel's) and 720h", name, d)
+		}
+	}
+	return nil
+}
+
+// genevePerPacket is the GENEVE over IPv4 overhead: outer IPv4, UDP and
+// GENEVE. The tunnel carries IP packets, not Ethernet frames.
+const genevePerPacket = 20 + 8 + 8
+
+// tunnelMTU is the MTU of the GENEVE device over an interface with MTU
+// underlay: the override, which must fit, or what fits.
+func (c Config) tunnelMTU(underlay int) (int, error) {
+	fits := underlay - genevePerPacket
+	if c.TunnelMTU == 0 {
+		return fits, nil
+	}
+	if c.TunnelMTU > fits {
+		return 0, fmt.Errorf("tunnel MTU %d does not fit the node interface's MTU %d less the tunnel's %d bytes: at most %d", c.TunnelMTU, underlay, genevePerPacket, fits)
+	}
+	return c.TunnelMTU, nil
+}
+
+// wireGuardPerPacket is the WireGuard over IPv4 overhead: outer IPv4, UDP,
+// and WireGuard's header and authentication tag.
+const wireGuardPerPacket = 20 + 8 + 32
+
+// wireGuardMTU is the MTU of the WireGuard devices over an interface with
+// MTU underlay: the override, which must fit, or what fits.
+func (c Config) wireGuardMTU(underlay int) (int, error) {
+	fits := min(underlay-wireGuardPerPacket, geneveMaxMTU)
+	if c.TunnelMTU == 0 {
+		return fits, nil
+	}
+	if c.TunnelMTU > fits {
+		return 0, fmt.Errorf("tunnel MTU %d does not fit the node interface's MTU %d less WireGuard's %d bytes: at most %d for an encrypted pool", c.TunnelMTU, underlay, wireGuardPerPacket, fits)
+	}
+	return c.TunnelMTU, nil
+}
+
+// NodeAddr6 is the address a node with IPv4 address n gives its NAT64 flows
+// before they enter the tunnel.
+func (c Config) NodeAddr6(n netip.Addr) netip.Addr { return embed(c.NodePrefix6, n) }
+
+// NAT64Conflict reports why prefix cannot be a NAT64 prefix with this
+// configuration.
+func (c Config) NAT64Conflict(prefix netip.Prefix) error {
+	if err := ValidNAT64Prefix(prefix); err != nil {
+		return err
+	}
+	if prefix.Overlaps(c.NodePrefix6) || prefix.Contains(c.Xlat6) {
+		return fmt.Errorf("NAT64 prefix %s overlaps the agent's own NAT64 addresses (node prefix %s, translator %s)", prefix, c.NodePrefix6, c.Xlat6)
+	}
 	return nil
 }
 
@@ -177,4 +309,30 @@ type Status struct {
 	// Diverted counts packets the eBPF fast path sent to be steered since
 	// its maps were created.
 	Diverted uint64
+	// NAT64 counts what a serving gateway's translator did.
+	NAT64 XlatStats
+	// NAT64Error says why NAT64 is off on this node although a pool asks
+	// for it; the rest of the data path is applied.
+	NAT64Error string
+}
+
+// XlatStats are the NAT64 translator's packet counters, summed over CPUs,
+// since the translator was loaded.
+type XlatStats struct {
+	SixToFour, FourToSix uint64
+	// Dropped counts packets the translator refused, by reason.
+	Dropped map[string]uint64
+}
+
+// DropReasons name the translator's drop counters, in the order the
+// program numbers them after the two translation counters.
+var DropReasons = []string{"not_translated", "unsupported", "malformed", "failed"}
+
+// DroppedTotal is every packet the translator refused.
+func (x XlatStats) DroppedTotal() uint64 {
+	var n uint64
+	for _, v := range x.Dropped {
+		n += v
+	}
+	return n
 }

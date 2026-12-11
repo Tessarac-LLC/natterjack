@@ -48,16 +48,36 @@ output "outside" {
   value = {
     instance_id = aws_instance.outside.id
     public_ip   = aws_instance.outside.public_ip
+    # IPv6 variant only: its own IPv6 address, from which it probes the
+    # slots', and a name with only an A record for it, in the cluster VPC.
+    ipv6_address = local.ipv6 ? one(aws_instance.outside.ipv6_addresses) : null
+    name         = local.ipv6 ? trimsuffix(aws_route53_record.outside[0].fqdn, ".") : null
   }
 }
 
 output "attacker" {
   description = "The instance that probes the slots from their subnet."
   value = {
-    instance_id = aws_instance.attacker.id
-    public_ip   = aws_instance.attacker.public_ip
-    private_ip  = aws_instance.attacker.private_ip
+    instance_id  = aws_instance.attacker.id
+    public_ip    = aws_instance.attacker.public_ip
+    private_ip   = aws_instance.attacker.private_ip
+    ipv6_address = local.ipv6 ? one(aws_instance.attacker.ipv6_addresses) : null
   }
+}
+
+output "ip_family" {
+  description = "The cluster's IP family."
+  value       = var.ip_family
+}
+
+output "nat64_prefix" {
+  description = "The NAT64 prefix routed to the slots; null in the IPv4 variant."
+  value       = module.natterjack.nat64_prefix
+}
+
+output "vpc_ipv6_cidr" {
+  description = "The cluster VPC's IPv6 block; null in the IPv4 variant."
+  value       = local.ipv6_cidr
 }
 
 output "node_groups" {

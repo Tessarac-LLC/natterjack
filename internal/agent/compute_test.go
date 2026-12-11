@@ -334,7 +334,7 @@ func TestGatewayRole(t *testing.T) {
 
 	// A routed source the agent cannot read would otherwise be dropped from
 	// the set silently; refusing the role keeps the old ruleset in place.
-	for _, bad := range []string{"10.0.0.0", "2001:db8::/32", "10.0.0.0/33"} {
+	for _, bad := range []string{"10.0.0.0", "2001:db8::/32", "::ffff:10.0.0.0/104", "10.0.0.0/33"} {
 		self.Annotations[v1.AnnotationGateway] = gatewayAnnotation(t, v1.Gateway{
 			Pool: "web", SlotID: "eni-1", PrivateIP: "10.0.9.20", SubnetCIDR: "10.0.9.0/24", PublicIP: "203.0.113.9", RoutedSources: []string{bad},
 		})
@@ -420,5 +420,40 @@ func TestWireGuardGatewayPeers(t *testing.T) {
 	}
 	if len(problems) != 1 || !strings.Contains(problems[0], "agent-b1 publishes an invalid WireGuard key") {
 		t.Fatalf("problems %q", problems)
+	}
+}
+
+// A gateway of an encrypted pool keeps a node as a peer while the node's
+// agent pod is replaced, by the key it last published; a key a live agent
+// publishes wins, and a node with neither is no peer.
+func TestWireGuardPeerThroughAgentRestart(t *testing.T) {
+	s := cluster()
+	self := gatewayPod("a1", true)
+	self.Annotations[v1.AnnotationGateway] = `{"pool":"web","slotID":"eni-a1","mac":"02:00:00:00:00:01","privateIP":"10.0.9.10",` +
+		`"subnetCIDR":"10.0.9.0/24","publicIP":"198.51.100.7","tunnel":"WireGuard"}`
+	s.Node, s.Self = &s.Nodes[0], &self
+	// src's old agent pod is terminating and its new one has not published.
+	old := withKey(pod("", "agent-src-old", "", nil), keySrc)
+	old.Spec.NodeName = "src"
+	old.DeletionTimestamp = &metav1.Time{}
+	fresh := pod("", "agent-src-new", "", nil)
+	fresh.Spec.NodeName = "src"
+	s.Agents = []corev1.Pod{withKey(self, keyA1), old, fresh}
+	s.RememberedKeys = map[string]string{"src": keySrc}
+	d, _ := Compute(s, mustMarks(t))
+	if d.Gateway == nil || d.Gateway.Peers[ip("10.0.1.50")] != keySrc || len(d.Gateway.Peers) != 1 {
+		t.Fatalf("peers %v; want src kept by its remembered key", d.Gateway.Peers)
+	}
+	// The new agent publishes: its key wins over the memory.
+	s.Agents[2] = withKey(fresh, keyA2)
+	d, _ = Compute(s, mustMarks(t))
+	if d.Gateway.Peers[ip("10.0.1.50")] != keyA2 {
+		t.Fatalf("peers %v; want the key src's live agent publishes", d.Gateway.Peers)
+	}
+	// Without the memory, the node is no peer until it publishes.
+	s.Agents[2], s.RememberedKeys = fresh, nil
+	d, _ = Compute(s, mustMarks(t))
+	if len(d.Gateway.Peers) != 0 {
+		t.Fatalf("peers %v; want none", d.Gateway.Peers)
 	}
 }

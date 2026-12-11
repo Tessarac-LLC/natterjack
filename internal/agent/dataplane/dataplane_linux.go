@@ -39,13 +39,6 @@ import (
 	"github.com/Tessarac-LLC/natterjack/internal/agent"
 )
 
-// genevePerPacket is the GENEVE over IPv4 overhead: outer IPv4, UDP and
-// GENEVE. The tunnel carries IP packets, not Ethernet frames.
-const genevePerPacket = 20 + 8 + 8
-
-// geneveMaxMTU is the kernel's limit for a GENEVE device.
-const geneveMaxMTU = 65465
-
 // Dataplane owns the agent's kernel objects on one node.
 type Dataplane struct {
 	cfg   Config
@@ -63,6 +56,12 @@ type Dataplane struct {
 	marksErr     error
 	// The probe responder this process attached.
 	respond *ebpf.Collection
+	// The NAT64 translator this process attached, and what it was loaded
+	// for.
+	xlat       *ebpf.Collection
+	xlatParams xlatParams
+	// ctDefaults are the kernel's conntrack timeouts, read once.
+	ctDefaults map[string]string
 }
 
 // New checks the configuration; nothing is changed until Apply.
@@ -119,11 +118,23 @@ func (d *Dataplane) Apply(want *agent.Desired) (Status, error) {
 	if err := d.checkHost(); err != nil {
 		return Status{}, err
 	}
+	// NAT64 that cannot work here is turned off for this node and reported;
+	// everything else, IPv4 egress first, is applied as usual.
+	w := *want
+	want = &w
+	nat64Err := d.checkNAT64(want)
+	if nat64Err != nil {
+		withoutNAT64(want)
+	}
 	underlay, err := linkWithAddr(want.NodeIP)
 	if err != nil {
 		return Status{}, err
 	}
-	tunnel, err := d.ensureTunnel(underlay.Attrs().MTU - genevePerPacket)
+	tunnelMTU, err := d.cfg.tunnelMTU(underlay.Attrs().MTU)
+	if err != nil {
+		return Status{}, err
+	}
+	tunnel, err := d.ensureTunnel(tunnelMTU)
 	if err != nil {
 		return Status{}, err
 	}
@@ -144,7 +155,11 @@ func (d *Dataplane) Apply(want *agent.Desired) (Status, error) {
 	if err != nil {
 		return st, err
 	}
-	if err := d.applyRoutes(want, tunnels{geneve: tunnel, wireGuard: wg, gateway: wgGateway}, serving); err != nil {
+	tun := tunnels{geneve: tunnel, wireGuard: wg, gateway: wgGateway}
+	if err := d.applyRoutes(want, tun, serving); err != nil {
+		return st, err
+	}
+	if err := d.applyRoutes6(want, tun, serving); err != nil {
 		return st, err
 	}
 	c, err := nftables.New()
@@ -161,12 +176,34 @@ func (d *Dataplane) Apply(want *agent.Desired) (Status, error) {
 	if err := hostRuleset(c, want, d.cfg.MarkMask, d.cfg, gatewayTunnel); err != nil {
 		return st, err
 	}
+	switch {
+	case nat64(want):
+		gatewayTunnel6 := gatewayTunnel
+		if !gatewayNAT64(want, serving).IsValid() {
+			gatewayTunnel6 = ""
+		}
+		if err := hostRuleset6(c, want, d.cfg, gatewayTunnel6); err != nil {
+			return st, err
+		}
+	case ipv6Available():
+		deleteTable6(c)
+	}
 	if err := c.Flush(); err != nil {
 		return st, fmt.Errorf("apply host nftables: %w", err)
 	}
+	if st.Serving {
+		if x, err := d.xlatStats(); err != nil {
+			d.log.Error(err, "read the NAT64 translator's counters")
+		} else {
+			st.NAT64 = x
+		}
+	}
+	if nat64Err != nil && st.NAT64Error == "" {
+		st.NAT64Error = nat64Err.Error()
+	}
 	// nftables is ready to steer before the fast path hands it packets.
 	if st.Mode = d.mode(); st.Mode == ModeEBPF {
-		ups, err := uplinks(underlay)
+		ups, err := uplinks(underlay, nat64(want))
 		if err != nil {
 			return st, err
 		}
@@ -181,6 +218,34 @@ func (d *Dataplane) Apply(want *agent.Desired) (Status, error) {
 		return st, err
 	}
 	return st, d.checkMarks(c)
+}
+
+// NodeIPv4 finds the node's IPv4 address on the host: internal itself when
+// it is IPv4, otherwise the primary IPv4 address of the interface that holds
+// it (on AWS, the primary ENI's private IPv4 address, which the cloud assigns
+// to every instance in a dual-stack subnet).
+func (*Dataplane) NodeIPv4(internal netip.Addr) (netip.Addr, error) {
+	if internal.Is4() {
+		return internal, nil
+	}
+	l, err := linkWithAddr(internal)
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	addrs, err := netlink.AddrList(l, netlink.FAMILY_V4)
+	if err != nil {
+		return netip.Addr{}, fmt.Errorf("list addresses of %s: %w", l.Attrs().Name, err)
+	}
+	for _, a := range addrs {
+		ip, ok := netip.AddrFromSlice(a.IP)
+		if !ok || a.Flags&unix.IFA_F_SECONDARY != 0 || a.Scope != unix.RT_SCOPE_UNIVERSE {
+			continue
+		}
+		if ip = ip.Unmap(); ip.IsGlobalUnicast() {
+			return ip, nil
+		}
+	}
+	return netip.Addr{}, fmt.Errorf("%s, which holds the node address %s, has no IPv4 address", l.Attrs().Name, internal)
 }
 
 // checkHost refuses hosts where replies from the tunnel would be dropped by
@@ -200,7 +265,11 @@ func (d *Dataplane) checkHost() error {
 }
 
 func linkWithAddr(ip netip.Addr) (netlink.Link, error) {
-	addrs, err := netlink.AddrList(nil, netlink.FAMILY_V4)
+	family := netlink.FAMILY_V4
+	if ip.Is6() {
+		family = netlink.FAMILY_V6
+	}
+	addrs, err := netlink.AddrList(nil, family)
 	if err != nil {
 		return nil, fmt.Errorf("list addresses: %w", err)
 	}
@@ -372,10 +441,10 @@ func (d *Dataplane) applyRoutes(want *agent.Desired, tun tunnels, serving bool) 
 			}
 		}
 	}
-	if err := d.pruneRoutes(routes); err != nil {
+	if err := d.pruneRoutes(netlink.FAMILY_V4, routes); err != nil {
 		return err
 	}
-	return d.syncRules(rules)
+	return d.syncRules(netlink.FAMILY_V4, rules)
 }
 
 func defaultDst() *net.IPNet { return &net.IPNet{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)} }
@@ -384,8 +453,8 @@ func hostPrefix(a netip.Addr) *net.IPNet {
 	return &net.IPNet{IP: net.IP(a.AsSlice()), Mask: net.CIDRMask(32, 32)}
 }
 
-func (d *Dataplane) pruneRoutes(want map[int][]netlink.Route) error {
-	have, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{Table: unix.RT_TABLE_UNSPEC}, netlink.RT_FILTER_TABLE)
+func (d *Dataplane) pruneRoutes(family int, want map[int][]netlink.Route) error {
+	have, err := netlink.RouteListFiltered(family, &netlink.Route{Table: unix.RT_TABLE_UNSPEC}, netlink.RT_FILTER_TABLE)
 	if err != nil {
 		return fmt.Errorf("list routes: %w", err)
 	}
@@ -395,7 +464,7 @@ func (d *Dataplane) pruneRoutes(want map[int][]netlink.Route) error {
 			continue
 		}
 		keep := slices.ContainsFunc(want[r.Table], func(w netlink.Route) bool {
-			return w.Dst.String() == dstString(r.Dst)
+			return dstString(w.Dst) == dstString(r.Dst)
 		})
 		if !keep {
 			if err := netlink.RouteDel(r); err != nil && !errors.Is(err, unix.ESRCH) {
@@ -406,9 +475,14 @@ func (d *Dataplane) pruneRoutes(want map[int][]netlink.Route) error {
 	return nil
 }
 
+// dstString names a route's destination; the kernel reports a default route
+// without one.
 func dstString(n *net.IPNet) string {
 	if n == nil {
-		return defaultDst().String()
+		return "default"
+	}
+	if ones, _ := n.Mask.Size(); ones == 0 {
+		return "default"
 	}
 	return n.String()
 }
@@ -421,8 +495,8 @@ func ruleKey(r *netlink.Rule) string {
 	return fmt.Sprintf("%d/%d/%x/%x/%s", r.Priority, r.Table, r.Mark, mask, r.IifName)
 }
 
-func (d *Dataplane) syncRules(want []netlink.Rule) error {
-	have, err := netlink.RuleList(netlink.FAMILY_V4)
+func (d *Dataplane) syncRules(family int, want []netlink.Rule) error {
+	have, err := netlink.RuleList(family)
 	if err != nil {
 		return fmt.Errorf("list rules: %w", err)
 	}
@@ -488,12 +562,18 @@ func (d *Dataplane) flushStale(want *agent.Desired) {
 	if len(stale) == 0 {
 		return
 	}
-	n, err := netlink.ConntrackDeleteFilters(netlink.ConntrackTable, unix.AF_INET, markFilter{mask: d.cfg.MarkMask, marks: stale})
-	if err != nil {
-		d.log.Error(err, "flush flows of stale gateways")
-		return
+	families := []netlink.InetFamily{unix.AF_INET}
+	if ipv6Available() {
+		families = append(families, unix.AF_INET6)
 	}
-	d.log.Info("flushed flows of stale gateways", "flows", n, "marks", len(stale))
+	for _, f := range families {
+		n, err := netlink.ConntrackDeleteFilters(netlink.ConntrackTable, f, markFilter{mask: d.cfg.MarkMask, marks: stale})
+		if err != nil {
+			d.log.Error(err, "flush flows of stale gateways", "family", f)
+			continue
+		}
+		d.log.Info("flushed flows of stale gateways", "flows", n, "marks", len(stale), "family", f)
+	}
 }
 
 // SetMarks seeds the previous mark table after a restart, so gateways that
@@ -519,23 +599,33 @@ func (d *Dataplane) applyGateway(want *agent.Desired, underlayMTU int) (Status, 
 	}
 	defer nh.Close()
 
-	if err := d.gw.Do(func() error {
-		for k, v := range map[string]string{
-			"net/ipv4/ip_forward":                   "1",
-			"net/ipv4/conf/all/rp_filter":           "1",
-			"net/ipv4/conf/default/rp_filter":       "1",
-			"net/ipv6/conf/all/disable_ipv6":        "1",
-			"net/ipv6/conf/default/disable_ipv6":    "1",
-			"net/ipv4/conf/all/accept_redirects":    "0",
-			"net/ipv4/conf/all/send_redirects":      "0",
-			"net/ipv4/conf/all/accept_source_route": "0",
-		} {
-			if err := writeSysctl(k, v); err != nil {
-				return err
-			}
+	// The translator first. If it cannot be set up (a kernel whose verifier
+	// refuses it, say), the rest of the gateway is still set up without it
+	// and the reason reported, but its NAT64 self-test fails and keeps it out
+	// of its pool's rings: source nodes steer NAT64 flows to every gateway
+	// of the pool, and this one would drop them.
+	translates := want.Gateway.NAT64.IsValid()
+	var nat64Err string
+	if translates {
+		if err := d.applyXlat(nh, want.Gateway.NAT64); err != nil {
+			d.log.Error(err, "NAT64 is off on this gateway")
+			nat64Err = err.Error()
+			translates = false
+			g := *want.Gateway
+			g.NAT64 = netip.Prefix{}
+			want.Gateway = &g
 		}
-		return nil
-	}); err != nil {
+	}
+	if !translates {
+		if err := d.removeXlat(nh); err != nil {
+			return Status{}, err
+		}
+	}
+	ct, err := d.conntrackValues()
+	if err != nil {
+		return Status{}, err
+	}
+	if err := d.gw.Do(func() error { return gatewaySysctls(translates, ct) }); err != nil {
 		return Status{}, err
 	}
 	if err := d.ensureVeth(nh, underlayMTU); err != nil {
@@ -544,7 +634,11 @@ func (d *Dataplane) applyGateway(want *agent.Desired, underlayMTU int) (Status, 
 	if lo, err := nh.LinkByName("lo"); err == nil {
 		_ = nh.LinkSetUp(lo)
 	}
+	if err := d.vethIPv6(nh, translates); err != nil {
+		return Status{}, err
+	}
 	st, err := d.applySlot(nh, want)
+	st.NAT64Error = nat64Err
 	if err != nil {
 		// Stop answering probes: what serves is unknown.
 		_ = d.applyResponder(nh, want.Nodes, false)
@@ -568,6 +662,13 @@ func (d *Dataplane) applySlot(nh *netlink.Handle, want *agent.Desired) (Status, 
 	}
 	if err := gatewayRuleset(c, want, d.cfg); err != nil {
 		return Status{}, err
+	}
+	if want.Gateway.NAT64.IsValid() {
+		if err := gatewayRuleset6(c, want, d.cfg); err != nil {
+			return Status{}, err
+		}
+	} else {
+		deleteTable6(c)
 	}
 	if err := c.Flush(); err != nil {
 		return Status{}, fmt.Errorf("apply gateway nftables: %w", err)
@@ -695,6 +796,9 @@ func (d *Dataplane) configureSlot(nh *netlink.Handle, slot netlink.Link, want *a
 			}
 		}
 	}
+	if err := d.gw.Do(func() error { return slotIPv6(g.NAT64.IsValid()) }); err != nil {
+		return err
+	}
 	if err := nh.LinkSetUp(slot); err != nil {
 		return fmt.Errorf("set %s up: %w", EgressLink, err)
 	}
@@ -708,6 +812,9 @@ func (d *Dataplane) configureSlot(nh *netlink.Handle, slot netlink.Link, want *a
 		return err
 	}
 	if err := d.routeRoutedFlows(nh, slot, g.Router); err != nil {
+		return err
+	}
+	if err := d.configureSlot6(nh, slot, g); err != nil {
 		return err
 	}
 
@@ -734,7 +841,7 @@ func (d *Dataplane) configureSlot(nh *netlink.Handle, slot netlink.Link, want *a
 		if r.Gw == nil || r.Protocol == unix.RTPROT_KERNEL {
 			continue // connected routes belong to the addresses
 		}
-		if !slices.ContainsFunc(want4, func(w netlink.Route) bool { return w.Dst.String() == dstString(r.Dst) }) {
+		if !slices.ContainsFunc(want4, func(w netlink.Route) bool { return dstString(w.Dst) == dstString(r.Dst) }) {
 			if err := nh.RouteDel(r); err != nil {
 				return fmt.Errorf("remove stale gateway route %s: %w", dstString(r.Dst), err)
 			}
@@ -779,6 +886,7 @@ func (d *Dataplane) removeGateway() error {
 		}
 	}
 	d.closeResponder()
+	d.closeXlat()
 	if d.gw == nil {
 		return nil
 	}
@@ -794,7 +902,8 @@ func (d *Dataplane) removeGateway() error {
 	for _, l := range links {
 		// Only an Ethernet device with a real address can be the slot; the
 		// kernel's fallback tunnel devices (tunl0, gre0, ...) have none.
-		if mac := l.Attrs().HardwareAddr; l.Attrs().Name != VethGateway && len(mac) == 6 && !bytes.Equal(mac, make([]byte, 6)) {
+		// The translator device is the agent's own.
+		if mac := l.Attrs().HardwareAddr; l.Attrs().Name != VethGateway && l.Attrs().Name != XlatLink && len(mac) == 6 && !bytes.Equal(mac, make([]byte, 6)) {
 			d.log.Info("gateway namespace still holds the slot interface; waiting for it to be detached", "link", l.Attrs().Name)
 			return nil
 		}
@@ -813,11 +922,20 @@ func (d *Dataplane) Teardown() error {
 	defer d.mu.Unlock()
 	// The fast path goes first: it hands packets to the rules removed next.
 	errs := []error{d.removeEBPF()}
-	errs = append(errs, d.removeGateway(), d.syncRules(nil), d.pruneRoutes(nil))
+	errs = append(errs, d.removeGateway(), d.syncRules(netlink.FAMILY_V4, nil), d.pruneRoutes(netlink.FAMILY_V4, nil))
+	if ipv6Available() {
+		errs = append(errs, d.syncRules(netlink.FAMILY_V6, nil), d.pruneRoutes(netlink.FAMILY_V6, nil))
+	}
 	if c, err := nftables.New(); err == nil {
 		c.DelTable(&nftables.Table{Family: nftables.TableFamilyIPv4, Name: TableName})
 		if err := c.Flush(); err != nil && !errors.Is(err, unix.ENOENT) {
 			errs = append(errs, fmt.Errorf("remove nftables table: %w", err))
+		}
+		if ipv6Available() {
+			deleteTable6(c)
+			if err := c.Flush(); err != nil && !isNoTable(err) {
+				errs = append(errs, fmt.Errorf("remove ip6 nftables table: %w", err))
+			}
 		}
 	}
 	if l, err := netlink.LinkByName(TunnelLink); err == nil {
@@ -832,6 +950,11 @@ func (d *Dataplane) Teardown() error {
 	errs = append(errs, SaveRole(d.cfg.StateDir, ""))
 	if _, err := netlink.ConntrackDeleteFilters(netlink.ConntrackTable, unix.AF_INET, anyMark{d.cfg.MarkMask}); err != nil {
 		errs = append(errs, fmt.Errorf("flush steered flows: %w", err))
+	}
+	if ipv6Available() {
+		if _, err := netlink.ConntrackDeleteFilters(netlink.ConntrackTable, unix.AF_INET6, anyMark{d.cfg.MarkMask}); err != nil {
+			errs = append(errs, fmt.Errorf("flush steered NAT64 flows: %w", err))
+		}
 	}
 	if err := os.Remove(d.cfg.StateDir + "/" + marksFile); err != nil && !errors.Is(err, os.ErrNotExist) {
 		errs = append(errs, fmt.Errorf("remove mark table: %w", err))

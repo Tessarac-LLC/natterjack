@@ -48,6 +48,12 @@ const (
 	// agent on a node can write it: an agent may change only its own pod's
 	// status.
 	ConditionWireGuardKey corev1.PodConditionType = Group + "/wireguard-key"
+	// ConditionNodeIPv4 is the pod condition in which every agent publishes
+	// its node's IPv4 address, in its message. Nodes whose InternalIP is
+	// IPv6 (IPv6 clusters) are known to other agents by it. Only the agent
+	// on a node can write it, as only the kubelet on a node can write the
+	// node's InternalIP.
+	ConditionNodeIPv4 corev1.PodConditionType = Group + "/node-ipv4"
 )
 
 // TunnelType selects the encapsulation between source nodes and gateways.
@@ -119,6 +125,40 @@ type EgressPoolSpec struct {
 	// +optional
 	// +kubebuilder:default=Enforce
 	SafetyChecks SafetyChecks `json:"safetyChecks,omitempty"`
+	// NAT64 lets IPv6 pods and nodes reach IPv4-only destinations through
+	// this pool's gateways: stateful NAT64 (RFC 6146) for destinations in
+	// the NAT64 prefix that DNS64 synthesizes addresses in.
+	// +optional
+	NAT64 NAT64 `json:"nat64,omitempty"`
+}
+
+// NAT64 configures a pool's IPv6 to IPv4 translation.
+type NAT64 struct {
+	// Enabled turns NAT64 on for the pool. Off, the pool's gateways have no
+	// IPv6 at all.
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
+	// Prefix holds the IPv4 addresses DNS64 embeds in its last 32 bits: the
+	// well-known prefix of RFC 6052 unless the resolver uses another /96.
+	// +optional
+	// +kubebuilder:default="64:ff9b::/96"
+	// +kubebuilder:validation:MaxLength=43
+	// +kubebuilder:validation:XValidation:rule="isCIDR(self) && cidr(self).ip().family() == 6 && cidr(self).prefixLength() == 96 && cidr(self).masked() == cidr(self) && cidr(self).ip().isGlobalUnicast()",message="prefix must be a global unicast IPv6 /96 network, such as 64:ff9b::/96"
+	Prefix string `json:"prefix,omitempty"`
+}
+
+// WellKnownPrefix is the NAT64 prefix of RFC 6052, the default.
+const WellKnownPrefix = "64:ff9b::/96"
+
+// NAT64Prefix is the pool's NAT64 prefix, or "" when NAT64 is off.
+func (s *EgressPoolSpec) NAT64Prefix() string {
+	if !s.NAT64.Enabled {
+		return ""
+	}
+	if s.NAT64.Prefix == "" {
+		return WellKnownPrefix
+	}
+	return s.NAT64.Prefix
 }
 
 // Discovery selects slots by tag. The cluster tag is always required and its

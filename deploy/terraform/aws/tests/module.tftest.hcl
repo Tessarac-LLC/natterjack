@@ -6,13 +6,16 @@ mock_provider "aws" {
     }
   }
   mock_data "aws_vpc" {
-    defaults = { cidr_block = "10.40.0.0/16" }
+    defaults = {
+      cidr_block                   = "10.40.0.0/16"
+      ipv6_cidr_block_associations = [{ ipv6_cidr_block = "2600:1f16:abc:de00::/56", state = "associated" }, { ipv6_cidr_block = "2600:1f16:abc:ff00::/56", state = "disassociated" }]
+    }
   }
   mock_data "aws_eip" {
     defaults = { public_ip = "198.51.100.7" }
   }
   mock_resource "aws_network_interface" {
-    defaults = { id = "eni-00000000000000000" }
+    defaults = { id = "eni-00000000000000000", ipv6_addresses = ["2600:1f16:abc:de01::7"] }
   }
   mock_resource "aws_iam_role" {
     defaults = { arn = "arn:aws:iam::111122223333:role/natterjack-test" }
@@ -307,6 +310,11 @@ run "existing_elastic_ips_are_adopted" {
     condition     = contains(output.public_ips, "198.51.100.7") && output.slots["us-east-1a/0"].public_ip == "198.51.100.7"
     error_message = "Adopted addresses are reported like created ones."
   }
+
+  assert {
+    condition     = output.slots["us-east-1a/0"].ipv6_address == null && output.nat64_prefix == null
+    error_message = "Without slot_ipv6 no slot reports an IPv6 address, even if the ENI had one."
+  }
 }
 
 run "elastic_ips_for_unknown_slots_are_refused" {
@@ -317,6 +325,248 @@ run "elastic_ips_for_unknown_slots_are_refused" {
   }
 
   expect_failures = [var.slot_eip_allocation_ids]
+}
+
+# --- NAT64 -------------------------------------------------------------------
+
+run "nat64_is_off_by_default" {
+  command = plan
+
+  assert {
+    condition = (
+      length(aws_route.nat64) == 0
+      && length(aws_vpc_security_group_ingress_rule.slot_routed6) == 0
+      && length(aws_vpc_security_group_egress_rule.slot_routed6) == 0
+      && alltrue([for e in aws_network_interface.slot : e.ipv6_address_count == null || e.ipv6_address_count == 0])
+      && output.nat64_prefix == null
+    )
+    error_message = "Without nat64_route_table_ids the module creates no NAT64 route or IPv6 rule and gives slots no IPv6 address."
+  }
+}
+
+run "nat64_routes_the_prefix_to_the_zones_first_slot" {
+  command = plan
+
+  variables {
+    nat64_route_table_ids = { "us-east-1a" = "rtb-0000000000000000a" }
+  }
+
+  assert {
+    condition = (
+      aws_route.nat64["us-east-1a"].destination_ipv6_cidr_block == "64:ff9b::/96"
+      && aws_route.nat64["us-east-1a"].route_table_id == "rtb-0000000000000000a"
+      && aws_route.nat64["us-east-1a"].destination_cidr_block == null
+    )
+    error_message = "The NAT64 route sends 64:ff9b::/96, and only that, from the route table to a slot."
+  }
+
+  assert {
+    condition     = length(aws_route.bootstrap) == 0 && length(aws_vpc_security_group_ingress_rule.slot_routed) == 0
+    error_message = "NAT64 alone adds no IPv4 bootstrap route and admits no IPv4 source."
+  }
+
+  # AWS filters traffic routed through an ENI by its security groups.
+  assert {
+    condition = (
+      length(aws_vpc_security_group_ingress_rule.slot_routed6) == 1
+      && aws_vpc_security_group_ingress_rule.slot_routed6[0].cidr_ipv6 == "2600:1f16:abc:de00::/56"
+      && aws_vpc_security_group_ingress_rule.slot_routed6[0].cidr_ipv4 == null
+      && aws_vpc_security_group_ingress_rule.slot_routed6[0].ip_protocol == "-1"
+      && aws_vpc_security_group_egress_rule.slot_routed6[0].cidr_ipv6 == "2600:1f16:abc:de00::/56"
+    )
+    error_message = "With NAT64 the slots admit the VPC's IPv6 block, and nothing else, every protocol."
+  }
+
+  assert {
+    condition     = alltrue([for e in aws_network_interface.slot : e.ipv6_address_count == 1 && e.source_dest_check == false])
+    error_message = "With NAT64 every slot gets one IPv6 address and keeps the source/destination check off."
+  }
+
+  assert {
+    condition     = output.nat64_prefix == "64:ff9b::/96"
+    error_message = "The prefix the pools must use is an output."
+  }
+}
+
+run "nat64_with_the_bootstrap_route" {
+  command = plan
+
+  variables {
+    bootstrap_route_table_ids = { "us-east-1a" = "rtb-0000000000000000a" }
+    nat64_route_table_ids     = { "us-east-1a" = "rtb-0000000000000000a" }
+  }
+
+  assert {
+    condition = (
+      aws_route.bootstrap["us-east-1a"].destination_cidr_block == "0.0.0.0/0"
+      && aws_route.nat64["us-east-1a"].destination_ipv6_cidr_block == "64:ff9b::/96"
+      && aws_vpc_security_group_ingress_rule.slot_routed[0].cidr_ipv4 == "10.40.0.0/16"
+      && aws_vpc_security_group_ingress_rule.slot_routed6[0].cidr_ipv6 == "2600:1f16:abc:de00::/56"
+      && length(data.aws_vpc.slot) == 1
+    )
+    error_message = "One route table can send both 0.0.0.0/0 and the NAT64 prefix to the zone's first slot, each family admitting the VPC's block."
+  }
+}
+
+run "nat64_prefix_and_sources_are_settable" {
+  command = plan
+
+  variables {
+    nat64_route_table_ids = { "us-east-1a" = "rtb-0000000000000000a" }
+    nat64_prefix          = "2001:db8:64::/96"
+    nat64_source_cidrs    = ["2600:1f16:abc:de00::/56", "2600:1f16:abc:df00::/56"]
+  }
+
+  assert {
+    condition = (
+      aws_route.nat64["us-east-1a"].destination_ipv6_cidr_block == "2001:db8:64::/96"
+      && [for r in aws_vpc_security_group_ingress_rule.slot_routed6 : r.cidr_ipv6] == ["2600:1f16:abc:de00::/56", "2600:1f16:abc:df00::/56"]
+      && length(data.aws_vpc.slot) == 0
+      && output.nat64_prefix == "2001:db8:64::/96"
+    )
+    error_message = "A given prefix is routed, and the given sources are the only ones admitted."
+  }
+}
+
+run "slot_ipv6_overrides_the_default" {
+  command = plan
+
+  variables {
+    nat64_route_table_ids = { "us-east-1a" = "rtb-0000000000000000a" }
+    slot_ipv6             = false
+  }
+
+  assert {
+    condition     = alltrue([for e in aws_network_interface.slot : e.ipv6_address_count == null || e.ipv6_address_count == 0])
+    error_message = "slot_ipv6 = false keeps the slots IPv4-only even with NAT64."
+  }
+}
+
+run "slot_ipv6_without_nat64" {
+  command = plan
+
+  variables {
+    slot_ipv6 = true
+  }
+
+  assert {
+    condition     = alltrue([for e in aws_network_interface.slot : e.ipv6_address_count == 1]) && length(aws_vpc_security_group_ingress_rule.slot_routed6) == 0
+    error_message = "slot_ipv6 = true gives the slots an IPv6 address and admits nothing."
+  }
+}
+
+run "nat64_routes_only_for_slot_zones" {
+  command = plan
+
+  variables {
+    nat64_route_table_ids = { "us-east-1b" = "rtb-0000000000000000b" }
+  }
+
+  expect_failures = [var.nat64_route_table_ids]
+}
+
+run "a_nat64_prefix_other_than_a_96_is_refused" {
+  command = plan
+
+  variables {
+    nat64_prefix = "64:ff9b::/64"
+  }
+
+  expect_failures = [var.nat64_prefix]
+}
+
+run "an_ipv4_nat64_prefix_is_refused" {
+  command = plan
+
+  variables {
+    nat64_prefix = "10.0.0.0/8"
+  }
+
+  expect_failures = [var.nat64_prefix]
+}
+
+run "an_unaligned_nat64_prefix_is_refused" {
+  command = plan
+
+  variables {
+    nat64_prefix = "64:ff9b::1/96"
+  }
+
+  expect_failures = [var.nat64_prefix]
+}
+
+run "wide_nat64_sources_are_refused" {
+  command = plan
+
+  variables {
+    nat64_route_table_ids = { "us-east-1a" = "rtb-0000000000000000a" }
+    nat64_source_cidrs    = ["::/0"]
+  }
+
+  expect_failures = [var.nat64_source_cidrs]
+}
+
+run "ipv4_nat64_sources_are_refused" {
+  command = plan
+
+  variables {
+    nat64_route_table_ids = { "us-east-1a" = "rtb-0000000000000000a" }
+    nat64_source_cidrs    = ["10.40.0.0/16"]
+  }
+
+  expect_failures = [var.nat64_source_cidrs]
+}
+
+run "nat64_needs_an_ipv6_vpc" {
+  command = plan
+
+  variables {
+    nat64_route_table_ids = { "us-east-1a" = "rtb-0000000000000000a" }
+  }
+
+  override_data {
+    target = data.aws_vpc.slot[0]
+    values = { cidr_block = "10.40.0.0/16", ipv6_cidr_block_associations = [] }
+  }
+
+  expect_failures = [aws_vpc_security_group_ingress_rule.slot_routed6, aws_vpc_security_group_egress_rule.slot_routed6]
+}
+
+# Admitting one of several blocks would leave the others' pods without a way
+# out; the caller lists them.
+run "nat64_with_several_vpc_ipv6_blocks_needs_them_listed" {
+  command = plan
+
+  variables {
+    nat64_route_table_ids = { "us-east-1a" = "rtb-0000000000000000a" }
+  }
+
+  override_data {
+    target = data.aws_vpc.slot[0]
+    values = {
+      cidr_block = "10.40.0.0/16"
+      ipv6_cidr_block_associations = [
+        { ipv6_cidr_block = "2600:1f16:abc:de00::/56", state = "associated" },
+        { ipv6_cidr_block = "2600:1f16:abc:df00::/56", state = "associated" },
+      ]
+    }
+  }
+
+  expect_failures = [aws_vpc_security_group_ingress_rule.slot_routed6, aws_vpc_security_group_egress_rule.slot_routed6]
+}
+
+run "nat64_slots_report_their_ipv6_address" {
+  command = apply
+
+  variables {
+    nat64_route_table_ids = { "us-east-1a" = "rtb-0000000000000000a" }
+  }
+
+  # The mock ENI carries an IPv6 address.
+  assert {
+    condition     = output.slots["us-east-1a/0"].ipv6_address == "2600:1f16:abc:de01::7" && output.nat64_prefix == "64:ff9b::/96"
+    error_message = "Each slot's IPv6 address is reported."
+  }
 }
 
 run "one_elastic_ip_for_two_slots_is_refused" {

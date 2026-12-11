@@ -251,3 +251,100 @@ func TestFaults(t *testing.T) {
 		t.Errorf("detach of a missing slot: %v, want ErrNotFound", err)
 	}
 }
+
+// TestProviderIPv6AgainstFake runs the real AWS provider against a fake VPC
+// with an IPv6 block: a slot its subnet's route table sends NAT64 to, whose
+// security group admits the VPC's IPv4 and IPv6 blocks, is a usable route
+// target whose routed sources are those blocks; a slot whose group admits
+// every IPv6 address is quarantined.
+func TestProviderIPv6AgainstFake(t *testing.T) {
+	cfg := testConfig()
+	cfg.IPv6CIDR = "2001:db8:4e4a::/56"
+	cfg.Subnets[0].IPv6CIDR = "2001:db8:4e4a:1::/64"
+	cfg.Subnets[1].IPv6CIDR = "2001:db8:4e4a:2::/64"
+	cfg.SecurityGroups = append(cfg.SecurityGroups, SecurityGroup{ID: "sg-open6", InboundIPv6: true})
+	cfg.Slots[0].Groups = []string{"sg-routed"}
+	cfg.Slots[0].NAT64Route = true
+	cfg.Slots[1].Groups = []string{"sg-open6"}
+	cfg.Slots[1].RouteTarget = false
+	fake, err := NewEC2(cfg, &recordLinks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(fake)
+	t.Cleanup(srv.Close)
+	p := awsprovider.New(ec2.New(ec2.Options{
+		Region: "us-east-1", BaseEndpoint: aws.String(srv.URL), Credentials: aws.AnonymousCredentials{},
+	}), "e2e")
+	slots, err := p.Slots(t.Context(), cloud.Discovery{ClusterName: "e2e"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := bySlot(slots)
+	a1 := got["eni-a1"]
+	if !a1.Usable() {
+		t.Errorf("eni-a1 admits only its VPC's blocks, yet: %v", a1.Problems)
+	}
+	if !a1.RouteTarget {
+		t.Error("eni-a1 is the NAT64 route's target, yet not a route target")
+	}
+	// IPv4 and IPv6 sources apart: agents that predate NAT64 refuse an
+	// IPv6 entry in the IPv4 list.
+	if want := []string{"10.250.1.0/24", "10.250.2.0/24", "10.250.3.0/24"}; !slices.Equal(a1.RoutedSources, want) {
+		t.Errorf("eni-a1 IPv4 routed sources %q, want %q", a1.RoutedSources, want)
+	}
+	if want := []string{"2001:db8:4e4a::/56"}; !slices.Equal(a1.RoutedSources6, want) {
+		t.Errorf("eni-a1 IPv6 routed sources %q, want %q", a1.RoutedSources6, want)
+	}
+	if a1.Router6 != "fe80:ec2::1" {
+		t.Errorf("eni-a1 IPv6 router %q", a1.Router6)
+	}
+	b1 := got["eni-b1"]
+	if b1.Usable() || !strings.Contains(strings.Join(b1.Problems, "\n"), "sg-open6 allows inbound") {
+		t.Errorf("eni-b1 admits every IPv6 address, yet its problems are %q", b1.Problems)
+	}
+	if b1.RouteTarget {
+		t.Error("eni-b1 is no route's target")
+	}
+}
+
+func TestConfigIPv6Validation(t *testing.T) {
+	for name, mutate := range map[string]func(*Config){
+		"subnet block without a VPC block": func(c *Config) { c.Subnets[0].IPv6CIDR = "2001:db8:4e4a:1::/64" },
+		"subnet block outside the VPC's": func(c *Config) {
+			c.IPv6CIDR = "2001:db8:4e4a::/56"
+			c.Subnets[0].IPv6CIDR = "2001:db8:ffff:1::/64"
+		},
+		"subnet block not a /64": func(c *Config) {
+			c.IPv6CIDR = "2001:db8:4e4a::/56"
+			c.Subnets[0].IPv6CIDR = "2001:db8:4e4a:100::/56"
+		},
+		"IPv6 subnet without internet": func(c *Config) {
+			c.IPv6CIDR = "2001:db8:4e4a::/56"
+			c.Subnets[2].IPv6CIDR = "2001:db8:4e4a:3::/64"
+		},
+		"VPC block not IPv6":                   func(c *Config) { c.IPv6CIDR = "10.0.0.0/8" },
+		"NAT64 route from an IPv4-only subnet": func(c *Config) { c.Slots[0].NAT64Route = true },
+		"two NAT64 routes in one table": func(c *Config) {
+			c.IPv6CIDR = "2001:db8:4e4a::/56"
+			c.Subnets[0].IPv6CIDR = "2001:db8:4e4a:1::/64"
+			c.Slots[0].NAT64Route = true
+			c.Slots[3].NAT64Route = true
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := testConfig()
+			mutate(&cfg)
+			if _, err := NewEC2(cfg, &recordLinks{}); err == nil {
+				t.Fatal("accepted")
+			}
+		})
+	}
+	cfg := testConfig()
+	cfg.IPv6CIDR = "2001:db8:4e4a::/56"
+	cfg.Subnets[0].IPv6CIDR = "2001:db8:4e4a:1::/64"
+	cfg.Slots[0].NAT64Route = true
+	if _, err := NewEC2(cfg, &recordLinks{}); err != nil {
+		t.Fatalf("a valid IPv6 VPC: %v", err)
+	}
+}

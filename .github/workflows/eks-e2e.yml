@@ -2,7 +2,11 @@ name: eks-e2e
 
 # Builds a throwaway EKS cluster with no NAT gateway from test/eks, runs
 # hack/eks-e2e.sh against it (install, failover, interface limits, broken
-# identity, IaC drift, attacks, throughput, uninstall) and destroys it.
+# identity, IaC drift, attacks, throughput, uninstall) and destroys it. It
+# does so twice: as an IPv4 cluster, and as an EKS IPv6 cluster with DNS64
+# where the slots also translate NAT64 (test/eks with ip_family = "ipv6").
+# One after the other: each needs four Elastic IPs, and a region's default
+# quota is five.
 #
 # It runs in an AWS account of its own, as a role that trusts only this
 # repository's eks-e2e environment, whose deployment policy admits main and
@@ -29,15 +33,23 @@ env:
 
 jobs:
   e2e:
-    name: eks-e2e
+    name: eks-e2e${{ matrix.ip_family == 'ipv6' && ' (ipv6, NAT64)' || '' }}
     runs-on: ubuntu-24.04
+    # Under the four hours the AWS credentials last, so a destroy after a
+    # timeout still has half an hour.
     timeout-minutes: 210
     environment: eks-e2e
     permissions:
       contents: read
       id-token: write # assume the e2e AWS role through GitHub OIDC
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        ip_family: [ipv4, ipv6]
     env:
-      TF_VAR_run_id: gh${{ github.run_id }}-${{ github.run_attempt }}
+      TF_VAR_run_id: gh${{ github.run_id }}-${{ github.run_attempt }}${{ matrix.ip_family == 'ipv6' && '-v6' || '' }}
+      TF_VAR_ip_family: ${{ matrix.ip_family }}
       TF_VAR_permissions_boundary: ${{ vars.AWS_PERMISSIONS_BOUNDARY }}
       AWS_REGION: ${{ vars.AWS_REGION }}
       TF_VAR_region: ${{ vars.AWS_REGION }}
@@ -101,7 +113,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: eks-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+          name: eks-e2e-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.ip_family }}
           path: out/
           if-no-files-found: ignore
 

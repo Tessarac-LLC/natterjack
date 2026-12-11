@@ -45,9 +45,15 @@ type Slot struct {
 	Instance string
 	// InstanceInCluster reports whether Instance belongs to this cluster.
 	InstanceInCluster bool
-	// RoutedSources are the only sources a route table may send through the
-	// slot: on AWS, its VPC's IPv4 blocks, sorted.
+	// RoutedSources are the only IPv4 sources a route table may send through
+	// the slot: on AWS, its VPC's IPv4 blocks, sorted.
 	RoutedSources []string
+	// RoutedSources6 are the IPv6 ones (NAT64): on AWS, its VPC's IPv6
+	// blocks, sorted.
+	RoutedSources6 []string
+	// Router6 is the subnet router's IPv6 address, where replies to routed
+	// IPv6 sources go (NAT64). Empty where the cloud has none.
+	Router6 string
 	// RouteTarget is true when a route table sends traffic to this slot, so
 	// node traffic depends on it before agents steer anything.
 	RouteTarget bool

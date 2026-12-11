@@ -8,6 +8,17 @@ variable "run_id" {
   }
 }
 
+variable "ip_family" {
+  description = "The cluster's IP family. \"ipv6\" builds an EKS IPv6 cluster in dual-stack subnets with DNS64, the NAT64 prefix routed to the slots and an egress-only internet gateway, for the NAT64 suite."
+  type        = string
+  default     = "ipv4"
+
+  validation {
+    condition     = contains(["ipv4", "ipv6"], var.ip_family)
+    error_message = "ip_family must be \"ipv4\" or \"ipv6\"."
+  }
+}
+
 variable "region" {
   description = "Region to test in. It needs four free Elastic IPs."
   type        = string

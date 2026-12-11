@@ -16,7 +16,8 @@ Creates everything Natterjack needs in an AWS account for one cluster:
   (`node_security_group_ids`) and each zone's bootstrap route
   (`bootstrap_route_table_ids`), which sends a private subnet's default route
   to the zone's first slot so nodes reach the internet before their agent
-  runs.
+  runs; and each zone's NAT64 route (`nat64_route_table_ids`), the same for
+  IPv6 pods and nodes reaching IPv4-only destinations.
 
 ## Usage
 
@@ -64,9 +65,43 @@ The slot security group has no inbound rules unless
 `bootstrap_route_table_ids` is set. A route that sends private subnets'
 traffic through an ENI is filtered by that ENI's security groups, so the
 module then admits the VPC's primary CIDR, or `bootstrap_source_cidrs`.
-Adding an inbound rule from anywhere outside the VPC's own IPv4 blocks,
-turning the source/destination check back on, or removing a tag makes the
-controller quarantine the slot and report why.
+Adding an inbound rule from anywhere outside the VPC's own IPv4 and IPv6
+blocks, turning the source/destination check back on, or removing a tag makes
+the controller quarantine the slot and report why.
+
+## NAT64 on IPv6 clusters
+
+On an EKS cluster with `ip_family = "ipv6"` and DNS64 on its subnets, names
+with only an IPv4 address resolve to addresses in `64:ff9b::/96`, and a route
+for that prefix decides where IPv6 pods and nodes reach IPv4-only
+destinations. `nat64_route_table_ids` points that route at the zone's first
+slot instead of a NAT gateway:
+
+```hcl
+  nat64_route_table_ids = zipmap(module.vpc.azs, module.vpc.private_route_table_ids)
+```
+
+and every pool enables NAT64 with the same prefix (the `nat64_prefix`
+output):
+
+```yaml
+spec:
+  nat64: {enabled: true, prefix: "64:ff9b::/96"}
+```
+
+With it, the module also:
+
+- admits the VPC's IPv6 block to the slots, inbound and back out
+  (`nat64_source_cidrs` replaces it; list every block if the VPC has more than
+  one), because AWS filters traffic routed through an ENI by its security
+  groups;
+- gives each slot an IPv6 address from its subnet (`slot_ipv6`), so the slot
+  subnets need an IPv6 block. AWS asks that an appliance receiving routed
+  IPv6 traffic support IPv6; the gateway does not use the address itself,
+  and the slot's security group keeps the internet from reaching it.
+
+A route table holds one route for a prefix: remove the NAT gateway's
+`64:ff9b::/96` route first, as for `0.0.0.0/0`.
 
 <!-- BEGIN_TF_DOCS -->
 ## Requirements
@@ -97,9 +132,12 @@ No modules.
 | [aws_iam_role_policy.controller](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/iam_role_policy) | resource |
 | [aws_network_interface.slot](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/network_interface) | resource |
 | [aws_route.bootstrap](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/route) | resource |
+| [aws_route.nat64](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/route) | resource |
 | [aws_security_group.slot](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/security_group) | resource |
 | [aws_vpc_security_group_egress_rule.slot_ipv4](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_egress_rule) | resource |
+| [aws_vpc_security_group_egress_rule.slot_routed6](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_egress_rule) | resource |
 | [aws_vpc_security_group_ingress_rule.slot_routed](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_ingress_rule) | resource |
+| [aws_vpc_security_group_ingress_rule.slot_routed6](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_ingress_rule) | resource |
 | [aws_vpc_security_group_ingress_rule.tunnel](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_ingress_rule) | resource |
 | [aws_vpc_security_group_ingress_rule.wireguard](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_ingress_rule) | resource |
 | [aws_eip.adopted](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/eip) | data source |
@@ -116,11 +154,15 @@ No modules.
 | bootstrap\_source\_cidrs | Sources the slots admit when bootstrap\_route\_table\_ids is set: the addresses of the nodes and pods behind those route tables. Null admits the VPC's primary CIDR; list a secondary CIDR here if nodes or pods use one. | `list(string)` | `null` | no |
 | identity | How the controller gets AWS credentials: "pod-identity" (EKS Pod Identity; the eks-pod-identity-agent add-on must be installed) or "irsa" (IAM roles for service accounts). | `string` | `"pod-identity"` | no |
 | namespace | Namespace the chart is installed in. | `string` | `"natterjack"` | no |
+| nat64\_prefix | The NAT64 prefix nat64\_route\_table\_ids route to the slots: the /96 DNS64 synthesizes addresses in. The Route 53 Resolver uses the well-known prefix. | `string` | `"64:ff9b::/96"` | no |
+| nat64\_route\_table\_ids | Route tables, keyed by zone name as in slot\_subnets, whose nat64\_prefix route should point at that zone's first slot, for IPv6 pods and nodes (an EKS cluster with ip\_family ipv6, DNS64 on its subnets) reaching IPv4-only destinations through Natterjack instead of a NAT gateway. Pools must enable NAT64 with the same prefix. Leave empty to keep another NAT64 route. | `map(string)` | `{}` | no |
+| nat64\_source\_cidrs | IPv6 sources the slots admit when nat64\_route\_table\_ids is set: the addresses of the pods and nodes behind those route tables. Null admits the VPC's primary IPv6 CIDR; list the blocks yourself if the VPC has more than one. | `list(string)` | `null` | no |
 | node\_security\_group\_ids | Security groups of the cluster's nodes. The module allows the agent tunnels (UDP) from each of these groups to each. Empty to manage the rules yourself. | `list(string)` | `[]` | no |
 | oidc\_provider\_arn | ARN of the cluster's IAM OIDC provider. Required when identity is "irsa". | `string` | `null` | no |
 | permissions\_boundary | ARN of a permissions boundary for the controller's IAM role, for accounts that require one on every role. Null for none. | `string` | `null` | no |
 | service\_account | The controller's ServiceAccount name. The chart default is `<release>-controller`, so `natterjack-controller` for a release named natterjack. | `string` | `"natterjack-controller"` | no |
 | slot\_eip\_allocation\_ids | Existing Elastic IP allocations to give slots instead of new ones, keyed by slot as zone/index ("us-east-1a/0" is the zone's first slot). Use it to keep addresses others allow-list, such as a NAT gateway's after deleting the gateway. Terraform never releases an adopted address. | `map(string)` | `{}` | no |
+| slot\_ipv6 | Give every slot ENI an IPv6 address from its subnet, which must then have an IPv6 CIDR block. Null gives them one exactly when nat64\_route\_table\_ids is set: AWS asks that an appliance receiving routed IPv6 traffic support IPv6. | `bool` | `null` | no |
 | slots\_per\_subnet | Slots (ENI with an Elastic IP) per subnet. Two give a zone a warm replacement: the controller fails over by moving an attached slot or using a spare. | `number` | `2` | no |
 | tags | Tags added to every resource the module creates. Cannot override the natterjack.io and no\_manage tags. | `map(string)` | `{}` | no |
 | tunnel\_port | UDP port of the agent tunnel. Must match the chart's agent.tunnelPort. | `number` | `6081` | no |
@@ -131,7 +173,8 @@ No modules.
 | Name | Description |
 | ---- | ----------- |
 | controller\_role\_arn | IAM role for the controller. With identity "irsa", set it as the chart's controller.serviceAccount.annotations."eks.amazonaws.com/role-arn". |
+| nat64\_prefix | The NAT64 prefix routed to the slots, for the pools' spec.nat64.prefix; null without nat64\_route\_table\_ids. |
 | public\_ips | The addresses the cluster's selected traffic leaves from. Give these to anyone who allow-lists your egress. |
-| slot\_security\_group\_id | Security group on every slot. It admits only the bootstrap sources, if any; a rule from outside the VPC makes the controller quarantine the slots. |
-| slots | Every slot: ENI ID, zone and public IP. |
+| slot\_security\_group\_id | Security group on every slot. It admits only the bootstrap and NAT64 sources, if any; a rule from outside the VPC makes the controller quarantine the slots. |
+| slots | Every slot: ENI ID, zone, public IP, and IPv6 address (null unless slot\_ipv6). |
 <!-- END_TF_DOCS -->

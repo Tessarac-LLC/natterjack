@@ -3,6 +3,12 @@
 # else leaves through the slots once the agents run. Two more instances sit
 # on the internet side: "outside" answers HTTP and iperf3 from the slots'
 # public IPs only, and "attacker" probes the slots from the public subnet.
+#
+# With ip_family = "ipv6" the cluster is an EKS IPv6 cluster in dual-stack
+# subnets: pods have only IPv6 addresses, DNS64 on the private subnets maps
+# IPv4-only names into 64:ff9b::/96, and that prefix is routed to the slots
+# (NAT64), next to the IPv4 bootstrap route. Native IPv6 leaves through an
+# egress-only internet gateway. There is still no NAT gateway.
 
 data "aws_availability_zones" "this" {
   state = "available"
@@ -30,6 +36,10 @@ locals {
   kubernetes_version = coalesce(var.kubernetes_version, "1.${max(local.minors...)}")
 
   registry = "${data.aws_caller_identity.this.account_id}.dkr.ecr.${var.region}.amazonaws.com"
+
+  ipv6 = var.ip_family == "ipv6"
+  # The VPC's /56 in /64s: public subnets from 0, private from 16.
+  ipv6_cidr = local.ipv6 ? aws_vpc_ipv6_cidr_block_association.this[0].ipv6_cidr_block : null
 }
 
 # --- Network -------------------------------------------------------------------
@@ -39,6 +49,30 @@ resource "aws_vpc" "this" {
   enable_dns_support   = true
   enable_dns_hostnames = true
   tags                 = { Name = local.name }
+
+  # The association below owns the IPv6 block; the VPC reads it back, and
+  # must not try to take it away.
+  lifecycle {
+    ignore_changes = [assign_generated_ipv6_cidr_block, ipv6_cidr_block]
+  }
+}
+
+# The VPC's Amazon-provided IPv6 block, as a resource of its own: its
+# creation waits until AWS reports the block associated, where the VPC's
+# own attribute can read back empty right after the VPC is created.
+resource "aws_vpc_ipv6_cidr_block_association" "this" {
+  count = local.ipv6 ? 1 : 0
+
+  vpc_id                           = aws_vpc.this.id
+  assign_generated_ipv6_cidr_block = true
+}
+
+# Native IPv6 from the private subnets; nothing gets in through it.
+resource "aws_egress_only_internet_gateway" "this" {
+  count = local.ipv6 ? 1 : 0
+
+  vpc_id = aws_vpc.this.id
+  tags   = { Name = local.name }
 }
 
 resource "aws_internet_gateway" "this" {
@@ -52,7 +86,9 @@ resource "aws_subnet" "public" {
   vpc_id            = aws_vpc.this.id
   availability_zone = each.key
   cidr_block        = cidrsubnet(local.cidr, 8, each.value)
-  tags              = { Name = "${local.name}-public-${each.key}" }
+  # The slots' IPv6 addresses come from here.
+  ipv6_cidr_block = local.ipv6 ? cidrsubnet(local.ipv6_cidr, 8, each.value) : null
+  tags            = { Name = "${local.name}-public-${each.key}" }
 }
 
 resource "aws_subnet" "private" {
@@ -61,7 +97,12 @@ resource "aws_subnet" "private" {
   vpc_id            = aws_vpc.this.id
   availability_zone = each.key
   cidr_block        = cidrsubnet(local.cidr, 4, each.value + 1)
-  tags              = { Name = "${local.name}-private-${each.key}" }
+  # EKS IPv6 nodes need subnets that give every interface an IPv6 address;
+  # DNS64 makes IPv4-only names resolve into 64:ff9b::/96.
+  ipv6_cidr_block                 = local.ipv6 ? cidrsubnet(local.ipv6_cidr, 8, each.value + 16) : null
+  assign_ipv6_address_on_creation = local.ipv6
+  enable_dns64                    = local.ipv6
+  tags                            = { Name = "${local.name}-private-${each.key}" }
 }
 
 resource "aws_route_table" "public" {
@@ -73,6 +114,17 @@ resource "aws_route" "public_internet" {
   route_table_id         = aws_route_table.public.id
   destination_cidr_block = "0.0.0.0/0"
   gateway_id             = aws_internet_gateway.this.id
+}
+
+# The slots' IPv6 addresses are on the internet, as in any dual-stack public
+# subnet: only their security group and the gateway keep anything out, and
+# the attack steps check both.
+resource "aws_route" "public_internet6" {
+  count = local.ipv6 ? 1 : 0
+
+  route_table_id              = aws_route_table.public.id
+  destination_ipv6_cidr_block = "::/0"
+  gateway_id                  = aws_internet_gateway.this.id
 }
 
 resource "aws_route_table_association" "public" {
@@ -98,6 +150,16 @@ resource "aws_route_table_association" "private" {
   route_table_id = aws_route_table.private[each.key].id
 }
 
+# Native IPv6; 64:ff9b::/96 is the module's NAT64 route to the zone's first
+# slot, more specific than this.
+resource "aws_route" "private_internet6" {
+  for_each = local.ipv6 ? aws_route_table.private : {}
+
+  route_table_id              = each.value.id
+  destination_ipv6_cidr_block = "::/0"
+  egress_only_gateway_id      = aws_egress_only_internet_gateway.this[0].id
+}
+
 resource "aws_vpc_endpoint" "s3" {
   vpc_id            = aws_vpc.this.id
   service_name      = "com.amazonaws.${var.region}.s3"
@@ -121,11 +183,35 @@ resource "aws_vpc_security_group_ingress_rule" "endpoints" {
   cidr_ipv4         = local.cidr
 }
 
+resource "aws_vpc_security_group_ingress_rule" "endpoints6" {
+  count = local.ipv6 ? 1 : 0
+
+  security_group_id = aws_security_group.endpoints.id
+  ip_protocol       = "tcp"
+  from_port         = 443
+  to_port           = 443
+  cidr_ipv6         = local.ipv6_cidr
+}
+
 # What a node needs before any internet access: to join (eks, sts), pull
 # images (ecr, s3), run the VPC CNI (ec2), get pod credentials (eks-auth) and
 # be reached for debugging (ssm).
+locals {
+  endpoint_services = toset(["ec2", "ecr.api", "ecr.dkr", "sts", "eks", "eks-auth", "ssm", "ssmmessages", "ec2messages"])
+}
+
+# In the IPv6 variant an endpoint with only IPv4 addresses would have only A
+# records, which DNS64 turns into 64:ff9b:: addresses that lead to the
+# slots, so every endpoint that can be dual-stack is.
+data "aws_vpc_endpoint_service" "interface" {
+  for_each = local.ipv6 ? local.endpoint_services : toset([])
+
+  service_name = "com.amazonaws.${var.region}.${each.key}"
+  service_type = "Interface"
+}
+
 resource "aws_vpc_endpoint" "interface" {
-  for_each = toset(["ec2", "ecr.api", "ecr.dkr", "sts", "eks", "eks-auth", "ssm", "ssmmessages", "ec2messages"])
+  for_each = local.endpoint_services
 
   vpc_id              = aws_vpc.this.id
   service_name        = "com.amazonaws.${var.region}.${each.key}"
@@ -133,7 +219,15 @@ resource "aws_vpc_endpoint" "interface" {
   private_dns_enabled = true
   subnet_ids          = [for s in aws_subnet.private : s.id]
   security_group_ids  = [aws_security_group.endpoints.id]
+  ip_address_type     = local.ipv6 && contains(try(data.aws_vpc_endpoint_service.interface[each.key].supported_ip_address_types, []), "ipv6") ? "dualstack" : null
   tags                = { Name = "${local.name}-${each.key}" }
+
+  dynamic "dns_options" {
+    for_each = local.ipv6 && contains(try(data.aws_vpc_endpoint_service.interface[each.key].supported_ip_address_types, []), "ipv6") ? [1] : []
+    content {
+      dns_record_ip_type = "dualstack"
+    }
+  }
 }
 
 # --- Cluster -------------------------------------------------------------------
@@ -176,6 +270,13 @@ resource "aws_eks_cluster" "this" {
     public_access_cidrs     = var.api_allowed_cidrs
   }
 
+  dynamic "kubernetes_network_config" {
+    for_each = local.ipv6 ? [1] : []
+    content {
+      ip_family = "ipv6"
+    }
+  }
+
   depends_on = [aws_iam_role_policy_attachment.cluster]
 }
 
@@ -200,6 +301,29 @@ resource "aws_iam_role_policy_attachment" "node" {
 
   role       = aws_iam_role.node.name
   policy_arn = "arn:${data.aws_partition.this.partition}:iam::aws:policy/${each.key}"
+}
+
+# The VPC CNI of an IPv6 cluster needs these instead of what
+# AmazonEKS_CNI_Policy grants (the EKS user guide's IPv6 policy, verbatim).
+data "aws_iam_policy_document" "cni_ipv6" {
+  count = local.ipv6 ? 1 : 0
+
+  statement {
+    actions   = ["ec2:AssignIpv6Addresses", "ec2:DescribeInstances", "ec2:DescribeTags", "ec2:DescribeNetworkInterfaces", "ec2:DescribeInstanceTypes", "ec2:DescribeSubnets"]
+    resources = ["*"]
+  }
+  statement {
+    actions   = ["ec2:CreateTags"]
+    resources = ["arn:${data.aws_partition.this.partition}:ec2:*:*:network-interface/*"]
+  }
+}
+
+resource "aws_iam_role_policy" "node_cni_ipv6" {
+  count = local.ipv6 ? 1 : 0
+
+  name   = "vpc-cni-ipv6"
+  role   = aws_iam_role.node.id
+  policy = data.aws_iam_policy_document.cni_ipv6[0].json
 }
 
 # IMDSv2 only, one hop: pods cannot borrow the node's role.
@@ -249,6 +373,7 @@ resource "aws_eks_node_group" "this" {
   # Nodes join through the endpoints, before any slot has a gateway.
   depends_on = [
     aws_iam_role_policy_attachment.node,
+    aws_iam_role_policy.node_cni_ipv6,
     aws_vpc_endpoint.interface,
     aws_vpc_endpoint.s3,
     aws_route_table_association.private,
@@ -275,8 +400,10 @@ module "natterjack" {
   cluster_name              = aws_eks_cluster.this.name
   slot_subnets              = { for z, s in aws_subnet.public : z => s.id }
   bootstrap_route_table_ids = { for z, r in aws_route_table.private : z => r.id }
-  node_security_group_ids   = [aws_eks_cluster.this.vpc_config[0].cluster_security_group_id]
-  permissions_boundary      = var.permissions_boundary
+  # The IPv6 variant routes 64:ff9b::/96 to the same slot as 0.0.0.0/0.
+  nat64_route_table_ids   = local.ipv6 ? { for z, r in aws_route_table.private : z => r.id } : {}
+  node_security_group_ids = [aws_eks_cluster.this.vpc_config[0].cluster_security_group_id]
+  permissions_boundary    = var.permissions_boundary
 }
 
 resource "aws_ecr_repository" "this" {
@@ -313,6 +440,20 @@ resource "aws_iam_instance_profile" "instance" {
 resource "aws_vpc" "outside" {
   cidr_block = "10.50.0.0/24"
   tags       = { Name = "${local.name}-outside" }
+
+  # As for aws_vpc.this: its association owns the IPv6 block.
+  lifecycle {
+    ignore_changes = [assign_generated_ipv6_cidr_block, ipv6_cidr_block]
+  }
+}
+
+# In the IPv6 variant it can probe the slots' IPv6 addresses; it still
+# serves over IPv4 only, an IPv4-only destination.
+resource "aws_vpc_ipv6_cidr_block_association" "outside" {
+  count = local.ipv6 ? 1 : 0
+
+  vpc_id                           = aws_vpc.outside.id
+  assign_generated_ipv6_cidr_block = true
 }
 
 resource "aws_internet_gateway" "outside" {
@@ -324,6 +465,7 @@ resource "aws_subnet" "outside" {
   vpc_id            = aws_vpc.outside.id
   availability_zone = local.zones[0]
   cidr_block        = aws_vpc.outside.cidr_block
+  ipv6_cidr_block   = local.ipv6 ? cidrsubnet(aws_vpc_ipv6_cidr_block_association.outside[0].ipv6_cidr_block, 8, 0) : null
   tags              = { Name = "${local.name}-outside" }
 }
 
@@ -336,6 +478,14 @@ resource "aws_route" "outside_internet" {
   route_table_id         = aws_route_table.outside.id
   destination_cidr_block = "0.0.0.0/0"
   gateway_id             = aws_internet_gateway.outside.id
+}
+
+resource "aws_route" "outside_internet6" {
+  count = local.ipv6 ? 1 : 0
+
+  route_table_id              = aws_route_table.outside.id
+  destination_ipv6_cidr_block = "::/0"
+  gateway_id                  = aws_internet_gateway.outside.id
 }
 
 resource "aws_route_table_association" "outside" {
@@ -367,12 +517,21 @@ resource "aws_vpc_security_group_egress_rule" "outside" {
   ip_protocol       = "-1"
 }
 
+resource "aws_vpc_security_group_egress_rule" "outside6" {
+  count = local.ipv6 ? 1 : 0
+
+  security_group_id = aws_security_group.outside.id
+  cidr_ipv6         = "::/0"
+  ip_protocol       = "-1"
+}
+
 resource "aws_instance" "outside" {
   ami                         = data.aws_ssm_parameter.al2023.value
   instance_type               = var.amd64_instance_type
   subnet_id                   = aws_subnet.outside.id
   vpc_security_group_ids      = [aws_security_group.outside.id]
   associate_public_ip_address = true
+  ipv6_address_count          = local.ipv6 ? 1 : null
   iam_instance_profile        = aws_iam_instance_profile.instance.name
   user_data_replace_on_change = true
   user_data                   = file("${path.module}/outside.sh")
@@ -383,7 +542,31 @@ resource "aws_instance" "outside" {
 
   tags = { Name = "${local.name}-outside" }
 
-  depends_on = [aws_route.outside_internet]
+  depends_on = [aws_route.outside_internet, aws_route.outside_internet6]
+}
+
+# A name with only an A record, for "outside": the IPv6 variant's pods reach
+# it by the address DNS64 synthesizes for it. Private to the cluster's VPC,
+# so the suite depends on no public DNS name of its own.
+resource "aws_route53_zone" "e2e" {
+  count = local.ipv6 ? 1 : 0
+
+  name          = "${var.run_id}.natterjack-e2e.internal"
+  force_destroy = true
+
+  vpc {
+    vpc_id = aws_vpc.this.id
+  }
+}
+
+resource "aws_route53_record" "outside" {
+  count = local.ipv6 ? 1 : 0
+
+  zone_id = aws_route53_zone.e2e[0].zone_id
+  name    = "outside.${aws_route53_zone.e2e[0].name}"
+  type    = "A"
+  ttl     = 60
+  records = [aws_instance.outside.public_ip]
 }
 
 # "attacker" sits in a slot subnet with source/destination check off, so it
@@ -401,12 +584,44 @@ resource "aws_vpc_security_group_egress_rule" "attacker" {
   ip_protocol       = "-1"
 }
 
+resource "aws_vpc_security_group_egress_rule" "attacker6" {
+  count = local.ipv6 ? 1 : 0
+
+  security_group_id = aws_security_group.attacker.id
+  cidr_ipv6         = "::/0"
+  ip_protocol       = "-1"
+}
+
+# The IPv6 variant checks that a gateway never translates NAT64 flows to
+# private IPv4 addresses, with the attacker as the private address listening
+# for them: it must admit what a translated flow from a slot would be.
+resource "aws_vpc_security_group_ingress_rule" "attacker_from_vpc" {
+  count = local.ipv6 ? 1 : 0
+
+  security_group_id = aws_security_group.attacker.id
+  cidr_ipv4         = local.cidr
+  ip_protocol       = "-1"
+}
+
+# The control for the IPv6 scans of the slots: outside must be able to ping
+# the attacker, next to the slots in the same subnet.
+resource "aws_vpc_security_group_ingress_rule" "attacker_ping6" {
+  count = local.ipv6 ? 1 : 0
+
+  security_group_id = aws_security_group.attacker.id
+  cidr_ipv6         = "::/0"
+  ip_protocol       = "icmpv6"
+  from_port         = -1
+  to_port           = -1
+}
+
 resource "aws_instance" "attacker" {
   ami                         = data.aws_ssm_parameter.al2023.value
   instance_type               = var.amd64_instance_type
   subnet_id                   = aws_subnet.public[local.zones[0]].id
   vpc_security_group_ids      = [aws_security_group.attacker.id]
   associate_public_ip_address = true
+  ipv6_address_count          = local.ipv6 ? 1 : null
   source_dest_check           = false
   iam_instance_profile        = aws_iam_instance_profile.instance.name
   user_data_replace_on_change = true
@@ -418,5 +633,5 @@ resource "aws_instance" "attacker" {
 
   tags = { Name = "${local.name}-attacker" }
 
-  depends_on = [aws_route.public_internet]
+  depends_on = [aws_route.public_internet, aws_route.public_internet6]
 }

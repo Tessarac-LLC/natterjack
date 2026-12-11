@@ -17,10 +17,13 @@ limitations under the License.
 package daemon
 
 import (
+	"sync"
 	"sync/atomic"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
+
+	"github.com/Tessarac-LLC/natterjack/internal/agent/dataplane"
 )
 
 var (
@@ -53,8 +56,57 @@ var (
 		Name: "natterjack_agent_ebpf_diverted_packets_total",
 		Help: "Pod packets the eBPF fast path sent to be steered.",
 	}, func() float64 { return float64(divertedPackets.Load()) })
+	// The NAT64 translator's counters, since it was loaded: a reload starts
+	// them again from 0. They keep their last values while the gateway does
+	// not serve.
+	nat64SixToFour, nat64FourToSix atomic.Uint64
+	nat64Dropped                   sync.Map // reason -> *atomic.Uint64
 )
 
 func init() {
-	metrics.Registry.MustRegister(gatewaysDown, gatewayServing, problemCount, applyFailures, selfTestFailuresTotal, steeringMode, divertedTotal)
+	metrics.Registry.MustRegister(gatewaysDown, gatewayServing, problemCount, applyFailures, selfTestFailuresTotal, steeringMode, divertedTotal,
+		nat64Collector{})
+}
+
+var nat64PacketsDesc = prometheus.NewDesc("natterjack_agent_nat64_packets_total",
+	"Packets this gateway's NAT64 translator translated since it was loaded, by direction: ipv6_to_ipv4 (requests) or ipv4_to_ipv6 (replies). It starts again from 0 when the translator is reloaded (an agent restart, a new prefix) and stays at its last value while the node serves no slot.",
+	[]string{"direction"}, nil)
+
+var nat64DroppedDesc = prometheus.NewDesc("natterjack_agent_nat64_dropped_packets_total",
+	"Packets this gateway's NAT64 translator dropped since it was loaded, by reason: not_translated (not a translated flow), unsupported (IP options, extension headers, ICMP types and fragmented ICMP it does not translate, UDP without a checksum), malformed (truncated or inconsistent lengths), failed (a kernel helper failed).",
+	[]string{"reason"}, nil)
+
+// nat64Collector reports the translator's packets by direction and its
+// drops by reason.
+type nat64Collector struct{}
+
+func (nat64Collector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- nat64PacketsDesc
+	ch <- nat64DroppedDesc
+}
+
+func (nat64Collector) Collect(ch chan<- prometheus.Metric) {
+	ch <- prometheus.MustNewConstMetric(nat64PacketsDesc, prometheus.CounterValue, float64(nat64SixToFour.Load()), "ipv6_to_ipv4")
+	ch <- prometheus.MustNewConstMetric(nat64PacketsDesc, prometheus.CounterValue, float64(nat64FourToSix.Load()), "ipv4_to_ipv6")
+	for _, reason := range dataplane.DropReasons {
+		var n uint64
+		if v, ok := nat64Dropped.Load(reason); ok {
+			n = v.(*atomic.Uint64).Load()
+		}
+		ch <- prometheus.MustNewConstMetric(nat64DroppedDesc, prometheus.CounterValue, float64(n), reason)
+	}
+}
+
+// storeNAT64 keeps the translator's counters for the metrics while a
+// translator runs; with none, the last values stay.
+func storeNAT64(x dataplane.XlatStats) {
+	if x.Dropped == nil {
+		return
+	}
+	nat64SixToFour.Store(x.SixToFour)
+	nat64FourToSix.Store(x.FourToSix)
+	for reason, n := range x.Dropped {
+		v, _ := nat64Dropped.LoadOrStore(reason, new(atomic.Uint64))
+		v.(*atomic.Uint64).Store(n)
+	}
 }

@@ -132,6 +132,30 @@ spec:
                   cap stay unattached as spares. Unset means one gateway per healthy slot.
                 format: int32
                 type: integer
+              nat64:
+                description: |-
+                  NAT64 lets IPv6 pods and nodes reach IPv4-only destinations through
+                  this pool's gateways: stateful NAT64 (RFC 6146) for destinations in
+                  the NAT64 prefix that DNS64 synthesizes addresses in.
+                properties:
+                  enabled:
+                    description: |-
+                      Enabled turns NAT64 on for the pool. Off, the pool's gateways have no
+                      IPv6 at all.
+                    type: boolean
+                  prefix:
+                    default: 64:ff9b::/96
+                    description: |-
+                      Prefix holds the IPv4 addresses DNS64 embeds in its last 32 bits: the
+                      well-known prefix of RFC 6052 unless the resolver uses another /96.
+                    maxLength: 43
+                    type: string
+                    x-kubernetes-validations:
+                    - message: prefix must be a global unicast IPv6 /96 network, such
+                        as 64:ff9b::/96
+                      rule: isCIDR(self) && cidr(self).ip().family() == 6 && cidr(self).prefixLength()
+                        == 96 && cidr(self).masked() == cidr(self) && cidr(self).ip().isGlobalUnicast()
+                type: object
               probe:
                 description: Probe sets how fast source nodes detect a failed gateway.
                 properties:

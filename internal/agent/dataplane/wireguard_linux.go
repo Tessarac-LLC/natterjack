@@ -22,6 +22,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -32,10 +33,6 @@ import (
 
 	"github.com/Tessarac-LLC/natterjack/internal/agent"
 )
-
-// wireGuardPerPacket is the WireGuard over IPv4 overhead: outer IPv4, UDP,
-// and WireGuard's header and authentication tag.
-const wireGuardPerPacket = 20 + 8 + 32
 
 // keyFile holds the node's WireGuard private key. It lives in the state
 // directory, so it survives agent restarts and a reboot makes a new one.
@@ -82,7 +79,10 @@ func (d *Dataplane) wireGuardName(m uint32) string {
 // only its own address. It returns the source devices by mark and the
 // gateway device, or nil.
 func (d *Dataplane) applyWireGuard(want *agent.Desired, underlayMTU int) (map[uint32]netlink.Link, netlink.Link, error) {
-	mtu := min(underlayMTU-wireGuardPerPacket, geneveMaxMTU)
+	mtu, err := d.cfg.wireGuardMTU(underlayMTU)
+	if err != nil && (len(want.WireGuard) > 0 || want.Gateway != nil && want.Gateway.WireGuard) {
+		return nil, nil, err
+	}
 	keep := map[string]bool{}
 	var wg *wgctrl.Client
 	client := func() (*wgctrl.Client, error) {
@@ -124,13 +124,17 @@ func (d *Dataplane) applyWireGuard(want *agent.Desired, underlayMTU int) (map[ui
 		}
 		// The gateway is the only peer, and every destination goes to it: the
 		// mark's routing table, not WireGuard, picks the gateway.
+		allowed := []net.IPNet{*defaultDst()}
+		if nat64(want) {
+			allowed = append(allowed, *defaultDst6())
+		}
 		peer := wgtypes.PeerConfig{
 			PublicKey: pub, ReplaceAllowedIPs: true,
 			Endpoint:   &net.UDPAddr{IP: net.IP(ip.AsSlice()), Port: int(d.cfg.WireGuardPort)},
-			AllowedIPs: []net.IPNet{*defaultDst()},
+			AllowedIPs: allowed,
 		}
-		if err := c.ConfigureDevice(name, wgtypes.Config{PrivateKey: &d.key, ReplacePeers: true, Peers: []wgtypes.PeerConfig{peer}}); err != nil {
-			return nil, nil, fmt.Errorf("configure %s: %w", name, err)
+		if err := configurePeers(c, name, wgtypes.Config{PrivateKey: &d.key}, []wgtypes.PeerConfig{peer}); err != nil {
+			return nil, nil, err
 		}
 		links[m] = l
 	}
@@ -154,15 +158,45 @@ func (d *Dataplane) applyWireGuard(want *agent.Desired, underlayMTU int) (map[ui
 			}
 			// A node may send only from its own address, which steered
 			// traffic is translated to: WireGuard drops anything else.
-			peers = append(peers, wgtypes.PeerConfig{PublicKey: pub, ReplaceAllowedIPs: true, AllowedIPs: []net.IPNet{*hostPrefix(ip)}})
+			allowed := []net.IPNet{*hostPrefix(ip)}
+			if g.NAT64.IsValid() {
+				// Its NAT64 flows come from its NAT64 address, and only from it.
+				allowed = append(allowed, *hostPrefix6(d.cfg.NodeAddr6(ip)))
+			}
+			peers = append(peers, wgtypes.PeerConfig{PublicKey: pub, ReplaceAllowedIPs: true, AllowedIPs: allowed})
 		}
 		port := int(d.cfg.WireGuardPort)
-		if err := c.ConfigureDevice(WireGuardLink, wgtypes.Config{PrivateKey: &d.key, ListenPort: &port, ReplacePeers: true, Peers: peers}); err != nil {
-			return nil, nil, fmt.Errorf("configure %s: %w", WireGuardLink, err)
+		if err := configurePeers(c, WireGuardLink, wgtypes.Config{PrivateKey: &d.key, ListenPort: &port}, peers); err != nil {
+			return nil, nil, err
 		}
 		gwLink = l
 	}
 	return links, gwLink, d.removeWireGuard(keep)
+}
+
+// configurePeers gives the device cfg and exactly the peers want. Peers it
+// already has are updated in place and the rest removed: replacing every
+// peer would end each one's session, and its flows would wait on a new
+// handshake (five seconds when one is lost) on every reconcile.
+func configurePeers(c *wgctrl.Client, name string, cfg wgtypes.Config, want []wgtypes.PeerConfig) error {
+	dev, err := c.Device(name)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", name, err)
+	}
+	keep := map[wgtypes.Key]bool{}
+	for _, p := range want {
+		keep[p.PublicKey] = true
+	}
+	cfg.Peers = slices.Clone(want)
+	for _, p := range dev.Peers {
+		if !keep[p.PublicKey] {
+			cfg.Peers = append(cfg.Peers, wgtypes.PeerConfig{PublicKey: p.PublicKey, Remove: true})
+		}
+	}
+	if err := c.ConfigureDevice(name, cfg); err != nil {
+		return fmt.Errorf("configure %s: %w", name, err)
+	}
+	return nil
 }
 
 func (d *Dataplane) ensureWireGuard(name string, mtu int) (netlink.Link, error) {

@@ -69,8 +69,20 @@ type Snapshot struct {
 	Excluded []netip.Prefix
 	// Down are gateways this node's probes see as down.
 	Down map[netip.Addr]bool
-	// Pools, for the controller's view of each slot.
+	// Pools, for the controller's view of each slot and their NAT64
+	// settings.
 	Pools []v1.EgressPool
+	// NodeIPv4 is this node's IPv4 address as the agent found it on the
+	// host, for a node whose InternalIP is IPv6.
+	NodeIPv4 netip.Addr
+	// RememberedIPv4 are the IPv4 addresses nodes' agents published lately,
+	// by node: a node keeps its address while its agent pod is replaced and
+	// the new one has not published yet.
+	RememberedIPv4 map[string]netip.Addr
+	// RememberedKeys are the WireGuard keys nodes' agents published lately,
+	// by node: a gateway keeps a node as a peer while its agent pod is
+	// replaced and the new one has not published yet.
+	RememberedKeys map[string]string
 }
 
 // Compute derives the node's data path. Problems are reported, not fatal:
@@ -79,13 +91,24 @@ func Compute(s *Snapshot, marks *Marks) (Desired, []string) {
 	var problems []string
 	d := Desired{Excluded: s.Excluded, Rings: map[string][Buckets]uint32{}}
 
-	ipOf := map[string]netip.Addr{}
+	ipOf := NodeAddrs(s.Nodes, s.Agents, s.RememberedIPv4)
+	if ip, ok := NodeIP(s.Node); ok {
+		d.NodeIP = ip
+	} else if other := ipv4Claimant(s, ipOf); other != "" {
+		// Every other node refuses this node's tunnel traffic while two
+		// nodes claim one address: steering into the tunnel would drop it.
+		problems = append(problems, fmt.Sprintf("node %s's IPv4 address %s is also claimed by node %s; until one of them changes, neither steers traffic or serves as a gateway", s.Node.Name, s.NodeIPv4, other))
+	} else if s.NodeIPv4.Is4() {
+		d.NodeIP = s.NodeIPv4
+		ipOf[s.Node.Name] = s.NodeIPv4
+	} else {
+		problems = append(problems, fmt.Sprintf("node %s has no IPv4 address (no IPv4 InternalIP, and none found on the host); it cannot steer traffic or serve as a gateway", s.Node.Name))
+	}
 	zoneOf := map[string]string{}
 	stopping := map[string]bool{}
 	for i := range s.Nodes {
 		n := &s.Nodes[i]
-		if ip, ok := NodeIP(n); ok {
-			ipOf[n.Name] = ip
+		if ip, ok := ipOf[n.Name]; ok {
 			d.Nodes = append(d.Nodes, ip)
 		}
 		zoneOf[n.Name] = n.Labels[corev1.LabelTopologyZone]
@@ -93,11 +116,7 @@ func Compute(s *Snapshot, marks *Marks) (Desired, []string) {
 	}
 	slices.SortFunc(d.Nodes, func(a, b netip.Addr) int { return a.Compare(b) })
 	d.Nodes = slices.Compact(d.Nodes)
-	if ip, ok := NodeIP(s.Node); ok {
-		d.NodeIP = ip
-	} else {
-		problems = append(problems, fmt.Sprintf("node %s has no IPv4 InternalIP; it cannot steer traffic or serve as a gateway", s.Node.Name))
-	}
+	d.NAT64, problems = nat64Prefixes(s.Pools, problems)
 
 	keyOf := map[netip.Addr]string{}
 	for i := range s.Agents {
@@ -113,11 +132,21 @@ func Compute(s *Snapshot, marks *Marks) (Desired, []string) {
 		}
 		keyOf[ip] = key
 	}
+	// A node whose agent is being replaced keeps its last key meanwhile; a
+	// key a live agent publishes wins.
+	for name, key := range s.RememberedKeys {
+		if ip, ok := ipOf[name]; ok && keyOf[ip] == "" && ValidWireGuardKey(key) {
+			keyOf[ip] = key
+		}
+	}
 
 	if s.Self != nil {
 		role, err := gatewayRole(s.Self)
 		if err != nil {
 			problems = append(problems, err.Error())
+		}
+		if role != nil {
+			role.NAT64 = d.NAT64[role.Pool]
 		}
 		if role != nil && role.WireGuard {
 			role.Peers = map[netip.Addr]string{}
@@ -239,7 +268,7 @@ func steers(s *Snapshot, problems []string) ([]Steer, []string) {
 			if len(pol.Spec.ServiceAccountNames) > 0 && !slices.Contains(pol.Spec.ServiceAccountNames, p.Spec.ServiceAccountName) {
 				continue
 			}
-			st.Sources = append(st.Sources, podIPs(p)...)
+			st.addPod(p)
 		}
 		out = append(out, st)
 	}
@@ -253,7 +282,7 @@ func steers(s *Snapshot, problems []string) ([]Steer, []string) {
 				podSel, err = selector(pol.Spec.PodSelector, true)
 				for _, p := range pods {
 					if err == nil && nsSel.Matches(nsLabels[p.Namespace]) && podSel.Matches(labels.Set(p.Labels)) {
-						st.Sources = append(st.Sources, podIPs(p)...)
+						st.addPod(p)
 					}
 				}
 			}
@@ -265,8 +294,10 @@ func steers(s *Snapshot, problems []string) ([]Steer, []string) {
 		out = append(out, st)
 	}
 	for i := range out {
-		slices.SortFunc(out[i].Sources, func(a, b netip.Addr) int { return a.Compare(b) })
-		out[i].Sources = slices.Compact(out[i].Sources)
+		for _, src := range []*[]netip.Addr{&out[i].Sources, &out[i].Sources6} {
+			slices.SortFunc(*src, func(a, b netip.Addr) int { return a.Compare(b) })
+			*src = slices.Compact(*src)
+		}
 	}
 	slices.SortFunc(out, func(a, b Steer) int { return strings.Compare(a.Name, b.Name) })
 	return out, problems
@@ -304,19 +335,29 @@ func gatewayRole(p *corev1.Pod) (*GatewayRole, error) {
 		return nil, fmt.Errorf("gateway assignment for %s is incomplete or inconsistent: private %q, subnet %q, public %q", g.SlotID, g.PrivateIP, g.SubnetCIDR, g.PublicIP)
 	}
 	var routed []netip.Prefix
-	for _, s := range g.RoutedSources {
-		r, err := netip.ParsePrefix(s)
-		if err != nil || !r.Addr().Is4() {
-			return nil, fmt.Errorf("gateway assignment for %s has an invalid routed source %q", g.SlotID, s)
+	for i, list := range [][]string{g.RoutedSources, g.RoutedSources6} {
+		for _, s := range list {
+			r, err := netip.ParsePrefix(s)
+			if err != nil || r.Addr().Is6() != (i == 1) || r.Addr().Zone() != "" || r.Addr().Is4In6() {
+				return nil, fmt.Errorf("gateway assignment for %s has an invalid routed source %q", g.SlotID, s)
+			}
+			routed = append(routed, r.Masked())
 		}
-		routed = append(routed, r.Masked())
+	}
+	var router6 netip.Addr
+	if g.Router6 != "" {
+		r, err := netip.ParseAddr(g.Router6)
+		if err != nil || !r.Is6() || r.Is4In6() || r.Zone() != "" || (!r.IsLinkLocalUnicast() && !r.IsGlobalUnicast()) {
+			return nil, fmt.Errorf("gateway assignment for %s has an invalid IPv6 router %q", g.SlotID, g.Router6)
+		}
+		router6 = r
 	}
 	// Every supported cloud puts the subnet router at the first host
 	// address.
 	router := subnet.Masked().Addr().Next()
 	return &GatewayRole{
 		Pool: g.Pool, SlotID: g.SlotID, MAC: strings.ToLower(g.MAC), Address: netip.PrefixFrom(priv, subnet.Bits()),
-		Router: router, Public: pub, Routed: routed, Draining: p.Annotations[v1.AnnotationDrainStarted] != "",
+		Router: router, Router6: router6, Public: pub, Routed: routed, Draining: p.Annotations[v1.AnnotationDrainStarted] != "",
 		WireGuard: g.Tunnel == v1.TunnelWireGuard,
 	}, nil
 }
@@ -346,6 +387,128 @@ func ShuttingDown(n *corev1.Node) bool {
 	return false
 }
 
+// NodeAddrs maps every node to its IPv4 address: its IPv4 InternalIP, or,
+// on an IPv6 cluster, the address its agent publishes, or, while its agent
+// pod is replaced, the one it published last (remembered), unless a live
+// agent publishes that address for another node. A node with none
+// is left out, so it takes part in nothing. So is a published address
+// another node already has: an InternalIP wins over a published address,
+// and two published addresses that collide are both left out, so one node
+// can never take another's place in the tunnel.
+func NodeAddrs(nodes []corev1.Node, agents []corev1.Pod, remembered map[string]netip.Addr) map[string]netip.Addr {
+	out := map[string]netip.Addr{}
+	owner := map[netip.Addr]string{}
+	for i := range nodes {
+		if ip, ok := NodeIP(&nodes[i]); ok {
+			out[nodes[i].Name] = ip
+			owner[ip] = nodes[i].Name
+		}
+	}
+	claims := map[netip.Addr][]string{}
+	for i := range agents {
+		p := &agents[i]
+		if _, ok := out[p.Spec.NodeName]; ok || p.Spec.NodeName == "" || p.DeletionTimestamp != nil {
+			continue
+		}
+		if ip, ok := PublishedIPv4(p); ok {
+			claims[ip] = append(claims[ip], p.Spec.NodeName)
+		}
+	}
+	claimed := map[string]bool{}
+	for _, names := range claims {
+		for _, n := range names {
+			claimed[n] = true
+		}
+	}
+	// A remembered address only fills a gap: one a live agent publishes
+	// belongs to that agent's node, whose address it may be by now.
+	live := map[netip.Addr]bool{}
+	for ip := range claims {
+		live[ip] = true
+	}
+	for name, ip := range remembered {
+		if _, ok := out[name]; !ok && !claimed[name] && !live[ip] && ip.Is4() {
+			claims[ip] = append(claims[ip], name)
+		}
+	}
+	for ip, names := range claims {
+		if _, taken := owner[ip]; taken || len(slices.Compact(slices.Sorted(slices.Values(names)))) > 1 {
+			continue
+		}
+		out[names[0]] = ip
+	}
+	// Only nodes that exist count: an agent pod can outlive its node.
+	exists := map[string]bool{}
+	for i := range nodes {
+		exists[nodes[i].Name] = true
+	}
+	for name := range out {
+		if !exists[name] {
+			delete(out, name)
+		}
+	}
+	return out
+}
+
+// ipv4Claimant names another node that has or publishes this node's own
+// IPv4 address, s.NodeIPv4, or returns "".
+func ipv4Claimant(s *Snapshot, ipOf map[string]netip.Addr) string {
+	if !s.NodeIPv4.Is4() {
+		return ""
+	}
+	exists := map[string]bool{}
+	for i := range s.Nodes {
+		exists[s.Nodes[i].Name] = true
+	}
+	var others []string
+	for name, ip := range ipOf {
+		if ip == s.NodeIPv4 && name != s.Node.Name {
+			others = append(others, name)
+		}
+	}
+	for i := range s.Agents {
+		p := &s.Agents[i]
+		if p.Spec.NodeName == s.Node.Name || p.DeletionTimestamp != nil || !exists[p.Spec.NodeName] {
+			continue
+		}
+		if ip, ok := PublishedIPv4(p); ok && ip == s.NodeIPv4 {
+			others = append(others, p.Spec.NodeName)
+		}
+	}
+	if len(others) == 0 {
+		return ""
+	}
+	slices.Sort(others)
+	return others[0]
+}
+
+// PublishedIPv4 is the node IPv4 address an agent pod publishes, if valid.
+func PublishedIPv4(p *corev1.Pod) (netip.Addr, bool) {
+	ip, err := netip.ParseAddr(v1.NodeIPv4(p))
+	return ip, err == nil && ip.Is4() && ip.IsGlobalUnicast()
+}
+
+// nat64Prefixes reads the NAT64 prefix of every pool that translates.
+func nat64Prefixes(pools []v1.EgressPool, problems []string) (map[string]netip.Prefix, []string) {
+	var out map[string]netip.Prefix
+	for i := range pools {
+		raw := pools[i].Spec.NAT64Prefix()
+		if raw == "" {
+			continue
+		}
+		p, err := netip.ParsePrefix(raw)
+		if err != nil || !p.Addr().Is6() || p.Addr().Is4In6() || p.Bits() != 96 || p.Masked() != p || !p.Addr().IsGlobalUnicast() {
+			problems = append(problems, fmt.Sprintf("EgressPool %s: NAT64 prefix %q is not a global unicast IPv6 /96 network", pools[i].Name, raw))
+			continue
+		}
+		if out == nil {
+			out = map[string]netip.Prefix{}
+		}
+		out[pools[i].Name] = p
+	}
+	return out, problems
+}
+
 // NodeIP is the node's IPv4 InternalIP.
 func NodeIP(n *corev1.Node) (netip.Addr, bool) {
 	for _, a := range n.Status.Addresses {
@@ -359,14 +522,18 @@ func NodeIP(n *corev1.Node) (netip.Addr, bool) {
 	return netip.Addr{}, false
 }
 
-func podIPs(p *corev1.Pod) []netip.Addr {
-	var out []netip.Addr
+// addPod adds a selected pod's addresses, IPv4 and IPv6.
+func (st *Steer) addPod(p *corev1.Pod) {
 	for _, a := range p.Status.PodIPs {
-		if ip, err := netip.ParseAddr(a.IP); err == nil && ip.Is4() {
-			out = append(out, ip)
+		ip, err := netip.ParseAddr(a.IP)
+		switch {
+		case err != nil:
+		case ip.Is4():
+			st.Sources = append(st.Sources, ip)
+		case ip.Is6() && !ip.Is4In6() && ip.Zone() == "":
+			st.Sources6 = append(st.Sources6, ip)
 		}
 	}
-	return out
 }
 
 func prefixes(in []string) []netip.Prefix {

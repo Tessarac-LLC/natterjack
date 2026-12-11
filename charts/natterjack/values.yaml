@@ -106,6 +106,8 @@ agent:
   steering: auto
   # -- Destinations never steered, in addition to private, shared,
   # link-local and reserved ranges. Add any public ranges your VPC uses.
+  # IPv6 entries exclude NAT64 destinations (an IPv4 range is excluded in
+  # every NAT64 prefix as well).
   excludedCIDRs: []
   # -- Packet mark bits the agent owns: one contiguous run of at least four
   # bits that no other component on the node uses. The default suits the AWS
@@ -133,8 +135,42 @@ agent:
   probePort: 6086
   # -- Link-local /30 between the host and gateway namespaces.
   gatewayLink: 169.254.73.0/30
-  # -- TCP MSS ceiling for flows leaving a slot.
+  # -- TCP MSS ceiling for flows leaving a slot. NAT64 flows get 20 less,
+  # for the larger IPv6 header on their side of the translator.
   mss: 1460
+  # -- MTU of the tunnel devices between nodes and gateways. 0 derives it
+  # from the node interface's MTU minus the tunnel's overhead (36 bytes for
+  # GENEVE, 60 for WireGuard); set it only when the path between nodes is
+  # narrower than their interfaces. At least 1280, and it must fit the
+  # interface less that overhead: an agent refuses a value that does not,
+  # for WireGuard as well when a pool is encrypted.
+  tunnelMTU: 0
+  nat64:
+    # -- Address NAT64 flows are translated to inside a gateway namespace,
+    # before they become IPv4. It is never seen outside the namespace, but
+    # must not be a destination anyone uses.
+    translatorIPv6: fd6e:6a36:3400::2
+    # -- IPv4 form of translatorIPv6, translated to the slot's address on the
+    # way out. RFC 7335 reserves 192.0.0.0/29 for this use.
+    translatorIPv4: 192.0.0.2
+    # -- IPv6 /96 each node's NAT64 flows are translated into before the
+    # tunnel, the node's IPv4 address in the last 32 bits. It must not
+    # overlap any network the cluster uses.
+    nodePrefix: fd6e:6a36:3400:1::/96
+  conntrack:
+    # -- How long a gateway keeps an idle established TCP flow's
+    # translation. 0s uses the kernel's default (five days), whatever the
+    # node's own setting.
+    tcpEstablishedTimeout: 0s
+    # -- How long a gateway keeps a UDP flow's translation after a packet
+    # that was not answered. 0s uses the kernel's default.
+    udpTimeout: 0s
+    # -- How long a gateway keeps an idle two-way UDP flow's translation.
+    # 0s uses the kernel's default.
+    udpStreamTimeout: 0s
+    # -- How long a gateway keeps an ICMP echo's translation. 0s uses the
+    # kernel's default.
+    icmpTimeout: 0s
   # -- Host directory for the gateway namespace mount and the mark table. It
   # must be on a filesystem a reboot empties (a tmpfs under /run).
   stateDir: /run/natterjack

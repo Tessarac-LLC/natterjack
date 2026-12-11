@@ -20,6 +20,7 @@
 #include <linux/if_ether.h>
 #include <linux/in.h>
 #include <linux/ip.h>
+#include <linux/ipv6.h>
 #include <linux/pkt_cls.h>
 #include <linux/tcp.h>
 #include <linux/udp.h>
@@ -81,6 +82,43 @@ struct {
 	__uint(pinning, LIBBPF_PIN_BY_NAME);
 } nj_inbound SEC(".maps");
 
+// The IPv6 twins, for NAT64: steered pods' IPv6 addresses, the NAT64
+// prefixes their pools translate, and NAT64 destinations never steered (the
+// excluded IPv4 ranges embedded in each prefix). A pod's IPv6 traffic is
+// diverted only to a NAT64 prefix; nothing comes back from one that the pod
+// did not start, so there are no inbound connections to remember.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 65536);
+	__type(key, struct in6_addr);
+	__type(value, __u8);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} nj_steered6 SEC(".maps");
+
+struct prefix6 {
+	__u32 len;
+	struct in6_addr addr;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
+	__uint(max_entries, 64);
+	__type(key, struct prefix6);
+	__type(value, __u8);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} nj_nat64 SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
+	__uint(max_entries, 16384);
+	__type(key, struct prefix6);
+	__type(value, __u8);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} nj_excluded6 SEC(".maps");
+
 // Packets diverted, for the agent's metrics.
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
@@ -125,29 +163,28 @@ static __always_inline int excluded(__u32 addr)
 	return bpf_map_lookup_elem(&nj_excluded, &key) != NULL;
 }
 
-SEC("tc")
-int nj_egress(struct __sk_buff *skb)
+// steer6 reports whether an IPv6 packet goes to be steered: from a steered
+// pod to a NAT64 prefix, and not to an excluded NAT64 address.
+static __always_inline int steer6(struct __sk_buff *skb)
 {
-	struct iphdr ip;
-	__u16 sport, dport;
+	void *data = (void *)(long)skb->data;
+	void *end = (void *)(long)skb->data_end;
+	struct ethhdr *eth = data;
+	struct ipv6hdr *h = (void *)(eth + 1);
 
-	// A packet the divert device already sent through the stack, which
-	// nftables left unsteered, goes out as it is.
-	if (skb->ingress_ifindex == divert_ifindex)
-		return NJ_TCX_NEXT;
-	if (!parse(skb, &ip, &sport, &dport))
-		return NJ_TCX_NEXT;
-	if (!bpf_map_lookup_elem(&nj_steered, &ip.saddr))
-		return NJ_TCX_NEXT;
-	if (excluded(ip.daddr))
-		return NJ_TCX_NEXT;
-	struct flow reply = {
-		.remote = ip.daddr, .pod = ip.saddr,
-		.remote_port = dport, .pod_port = sport, .proto = ip.protocol,
-	};
-	if (bpf_map_lookup_elem(&nj_inbound, &reply))
-		return NJ_TCX_NEXT;
+	if ((void *)(h + 1) > end)
+		return 0;
+	struct in6_addr src = h->saddr;
+	struct prefix6 dst = {.len = 128, .addr = h->daddr};
+	if (!bpf_map_lookup_elem(&nj_steered6, &src))
+		return 0;
+	return bpf_map_lookup_elem(&nj_nat64, &dst) && !bpf_map_lookup_elem(&nj_excluded6, &dst);
+}
 
+// divert sends a packet back into the host's stack through the divert
+// device.
+static __always_inline int divert(struct __sk_buff *skb)
+{
 	// Byte by byte: a memcpy would drop the volatile and let the compiler
 	// fold in the zero the constant starts as.
 	__u8 mac[ETH_ALEN];
@@ -165,6 +202,33 @@ int nj_egress(struct __sk_buff *skb)
 	if (n)
 		*n += 1;
 	return bpf_redirect(divert_ifindex, BPF_F_INGRESS);
+}
+
+SEC("tc")
+int nj_egress(struct __sk_buff *skb)
+{
+	struct iphdr ip;
+	__u16 sport, dport;
+
+	// A packet the divert device already sent through the stack, which
+	// nftables left unsteered, goes out as it is.
+	if (skb->ingress_ifindex == divert_ifindex)
+		return NJ_TCX_NEXT;
+	if (skb->protocol == bpf_htons(ETH_P_IPV6))
+		return steer6(skb) ? divert(skb) : NJ_TCX_NEXT;
+	if (!parse(skb, &ip, &sport, &dport))
+		return NJ_TCX_NEXT;
+	if (!bpf_map_lookup_elem(&nj_steered, &ip.saddr))
+		return NJ_TCX_NEXT;
+	if (excluded(ip.daddr))
+		return NJ_TCX_NEXT;
+	struct flow reply = {
+		.remote = ip.daddr, .pod = ip.saddr,
+		.remote_port = dport, .pod_port = sport, .proto = ip.protocol,
+	};
+	if (bpf_map_lookup_elem(&nj_inbound, &reply))
+		return NJ_TCX_NEXT;
+	return divert(skb);
 }
 
 SEC("tc")

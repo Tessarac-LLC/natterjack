@@ -50,10 +50,10 @@ generate: $(CONTROLLER_GEN) bpf ## Regenerate deepcopy code, CRDs and the eBPF o
 	cp config/crd/*.yaml charts/natterjack/files/crds/
 
 .PHONY: bpf
-bpf: ## Build the eBPF objects: the fast path and the probe responder (needs Docker)
+bpf: ## Build the eBPF objects: the fast path, the probe responder and the NAT64 translator (needs Docker)
 	docker run --rm --platform linux/amd64 --network none -u "$$(id -u):$$(id -g)" \
 		-v "$(CURDIR)/$(BPF_DIR):/src" -w /src $(BPF_BUILDER) sh -ec '\
-		for p in steer respond; do \
+		for p in steer respond nat64; do \
 			clang-22 -O2 -g -Wall -Werror -target bpfel -mcpu=v3 -I/usr/include/x86_64-linux-gnu -c $$p.c -o $${p}_bpfel.o; \
 			llvm-strip-22 -g $${p}_bpfel.o; \
 		done'
@@ -105,12 +105,14 @@ chart-e2e: chart-tools ## Install the chart on a throwaway kind cluster and prov
 
 CNI ?= kindnet
 MESH ?=
+IPFAMILY ?= ipv4
+TUNNEL ?= geneve
 
 .PHONY: datapath-e2e
-datapath-e2e: chart-tools ## Send real egress traffic through a kind cluster and a fake EC2 under CNI=kindnet|cilium|calico, optionally MESH=istio|ambient|linkerd (needs Docker)
+datapath-e2e: chart-tools ## Send real egress traffic through a kind cluster and a fake EC2 under CNI=kindnet|cilium|calico, optionally MESH=istio|ambient|linkerd, or IPFAMILY=ipv6 for NAT64 on an IPv6 cluster, and TUNNEL=wireguard for an encrypted pool (needs Docker)
 	PATH="$(CHART_PATH)" CILIUM_VERSION=$(CILIUM_VERSION) CALICO_VERSION=$(CALICO_VERSION) \
 		ISTIO_VERSION=$(ISTIO_VERSION) LINKERD_VERSION=$(LINKERD_VERSION) GATEWAY_API_VERSION=$(GATEWAY_API_VERSION) \
-		MESH=$(MESH) ./hack/datapath-e2e.sh $(CNI) $(KIND_NODE_IMAGE)
+		MESH=$(MESH) IPFAMILY=$(IPFAMILY) TUNNEL=$(TUNNEL) ./hack/datapath-e2e.sh $(CNI) $(KIND_NODE_IMAGE)
 
 .PHONY: eks-e2e
 eks-e2e: chart-tools ## Run the end-to-end suite on the EKS cluster test/eks built (needs AWS credentials, OUT, TF_VAR_run_id, TF_VAR_api_allowed_cidrs)
@@ -149,14 +151,18 @@ TERRAFORM_DOCS := $(BIN)/terraform-docs-$(TERRAFORM_DOCS_VERSION)
 TF_MODULES := $(wildcard deploy/terraform/*)
 
 .PHONY: terraform-check
-terraform-check: $(TERRAFORM_DOCS) ## Format, validate, test and document the Terraform modules
-	terraform fmt -check -recursive deploy/terraform
+terraform-check: $(TERRAFORM_DOCS) ## Format, validate, test and document the Terraform modules, and the EKS test environment
+	terraform fmt -check -recursive deploy/terraform test/eks
 	set -e; for m in $(TF_MODULES); do \
 		terraform -chdir=$$m init -backend=false -input=false >/dev/null; \
 		terraform -chdir=$$m validate; \
 		terraform -chdir=$$m test; \
 		$(TERRAFORM_DOCS) $$m >/dev/null; \
 	done
+	# Both variants of the EKS environment plan against a mock AWS.
+	terraform -chdir=test/eks init -backend=false -input=false >/dev/null
+	terraform -chdir=test/eks validate
+	terraform -chdir=test/eks test
 	git diff --exit-code -- $(addsuffix /README.md,$(TF_MODULES)) || { echo "A module README is stale: run 'make terraform-check' and commit"; exit 1; }
 
 .PHONY: cfn-check

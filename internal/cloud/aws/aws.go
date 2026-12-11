@@ -126,15 +126,17 @@ func (p *Provider) Slots(ctx context.Context, d cloud.Discovery) ([]cloud.Slot, 
 	for i := range enis {
 		e := &enis[i]
 		s := cloud.Slot{
-			ID:            aws.ToString(e.NetworkInterfaceId),
-			Zone:          aws.ToString(e.AvailabilityZone),
-			PrivateIP:     aws.ToString(e.PrivateIpAddress),
-			MAC:           aws.ToString(e.MacAddress),
-			SubnetID:      aws.ToString(e.SubnetId),
-			SubnetCIDR:    cidrs[aws.ToString(e.SubnetId)],
-			RouteTarget:   routeTargets[aws.ToString(e.NetworkInterfaceId)],
-			RoutedSources: ins.routedSources(e),
-			Tags:          make(map[string]string, len(e.TagSet)),
+			ID:             aws.ToString(e.NetworkInterfaceId),
+			Zone:           aws.ToString(e.AvailabilityZone),
+			PrivateIP:      aws.ToString(e.PrivateIpAddress),
+			MAC:            aws.ToString(e.MacAddress),
+			SubnetID:       aws.ToString(e.SubnetId),
+			SubnetCIDR:     cidrs[aws.ToString(e.SubnetId)],
+			RouteTarget:    routeTargets[aws.ToString(e.NetworkInterfaceId)],
+			RoutedSources:  ins.routedSources(e, false),
+			RoutedSources6: ins.routedSources(e, true),
+			Router6:        Router6,
+			Tags:           make(map[string]string, len(e.TagSet)),
 		}
 		for _, t := range e.TagSet {
 			s.Tags[aws.ToString(t.Key)] = aws.ToString(t.Value)
@@ -152,6 +154,11 @@ func (p *Provider) Slots(ctx context.Context, d cloud.Discovery) ([]cloud.Slot, 
 	sort.Slice(slots, func(i, j int) bool { return slots[i].ID < slots[j].ID })
 	return slots, nil
 }
+
+// Router6 is the IPv6 address every VPC router answers on in every subnet:
+// a static link-local address (the VPC user guide's subnet sizing page
+// lists it with the subnet's ::1 and an EUI-64 link-local address).
+const Router6 = "fe80:ec2::1"
 
 // problems returns every failed safety check for an ENI (design section 7.4).
 func problems(e *types.NetworkInterface, inbound, igw map[string]bool, cidrs map[string]string) []string {
@@ -176,7 +183,7 @@ func problems(e *types.NetworkInterface, inbound, igw map[string]bool, cidrs map
 	}
 	for _, g := range e.Groups {
 		if inbound[aws.ToString(g.GroupId)] {
-			out = append(out, fmt.Sprintf("security group %s allows inbound traffic from outside the VPC; a slot's security groups may admit only the VPC's own IPv4 blocks", aws.ToString(g.GroupId)))
+			out = append(out, fmt.Sprintf("security group %s allows inbound traffic from outside the VPC; a slot's security groups may admit only the VPC's own IPv4 and IPv6 blocks", aws.ToString(g.GroupId)))
 		}
 	}
 	if cidrs[aws.ToString(e.SubnetId)] == "" {
@@ -205,13 +212,19 @@ type groupRules struct {
 	blocks map[string][]netip.Prefix
 }
 
-// routedSources are the sources a route table may send through e: its VPC's
-// blocks when one of its groups admits them, and none otherwise, since
-// nothing routed can then reach it.
-func (in groupRules) routedSources(e *types.NetworkInterface) []string {
+// routedSources are the sources of one family a route table may send
+// through e: its VPC's blocks when one of its groups admits them, and none
+// otherwise, since nothing routed can then reach it.
+func (in groupRules) routedSources(e *types.NetworkInterface, v6 bool) []string {
 	for _, g := range e.Groups {
 		if in.ruled[aws.ToString(g.GroupId)] {
-			return prefixStrings(in.blocks[aws.ToString(e.VpcId)])
+			var family []netip.Prefix
+			for _, b := range in.blocks[aws.ToString(e.VpcId)] {
+				if b.Addr().Is6() == v6 {
+					family = append(family, b)
+				}
+			}
+			return prefixStrings(family)
 		}
 	}
 	return nil
@@ -273,7 +286,7 @@ func (p *Provider) inboundRules(ctx context.Context, enis []types.NetworkInterfa
 	return in, nil
 }
 
-// vpcBlocks returns each VPC's associated IPv4 blocks, sorted.
+// vpcBlocks returns each VPC's associated IPv4 and IPv6 blocks.
 func (p *Provider) vpcBlocks(ctx context.Context, ids []string) (map[string][]netip.Prefix, error) {
 	vpcs := slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return id == "" })
 	out := map[string][]netip.Prefix{}
@@ -292,6 +305,16 @@ func (p *Provider) vpcBlocks(ctx context.Context, ids []string) (map[string][]ne
 					continue
 				}
 				if b, err := netip.ParsePrefix(aws.ToString(a.CidrBlock)); err == nil {
+					out[aws.ToString(v.VpcId)] = append(out[aws.ToString(v.VpcId)], b.Masked())
+				}
+			}
+			// NAT64 flows a route table sends through a slot come from the
+			// VPC's IPv6 blocks.
+			for _, a := range v.Ipv6CidrBlockAssociationSet {
+				if a.Ipv6CidrBlockState == nil || a.Ipv6CidrBlockState.State != types.VpcCidrBlockStateCodeAssociated {
+					continue
+				}
+				if b, err := netip.ParsePrefix(aws.ToString(a.Ipv6CidrBlock)); err == nil && b.Addr().Is6() {
 					out[aws.ToString(v.VpcId)] = append(out[aws.ToString(v.VpcId)], b.Masked())
 				}
 			}
@@ -316,18 +339,27 @@ func prefixStrings(ps []netip.Prefix) []string {
 	return slices.Compact(out)
 }
 
-// withinVPC reports whether every inbound source is an IPv4 CIDR inside one
-// of blocks. IPv6 ranges, prefix lists and group references never are.
+// withinVPC reports whether every inbound source is an IPv4 or IPv6 CIDR
+// inside one of the VPC's blocks of its family. Prefix lists and group
+// references never are.
 func withinVPC(perms []types.IpPermission, blocks []netip.Prefix) bool {
+	inside := func(cidr string) bool {
+		src, err := netip.ParsePrefix(cidr)
+		return err == nil && slices.ContainsFunc(blocks, func(b netip.Prefix) bool {
+			return b.Addr().Is4() == src.Addr().Is4() && b.Bits() <= src.Bits() && b.Contains(src.Addr())
+		})
+	}
 	for _, perm := range perms {
-		if len(perm.IpRanges) == 0 || len(perm.Ipv6Ranges) > 0 || len(perm.PrefixListIds) > 0 || len(perm.UserIdGroupPairs) > 0 {
+		if len(perm.IpRanges)+len(perm.Ipv6Ranges) == 0 || len(perm.PrefixListIds) > 0 || len(perm.UserIdGroupPairs) > 0 {
 			return false
 		}
 		for _, r := range perm.IpRanges {
-			src, err := netip.ParsePrefix(aws.ToString(r.CidrIp))
-			if err != nil || !slices.ContainsFunc(blocks, func(b netip.Prefix) bool {
-				return b.Bits() <= src.Bits() && b.Contains(src.Addr())
-			}) {
+			if !inside(aws.ToString(r.CidrIp)) {
+				return false
+			}
+		}
+		for _, r := range perm.Ipv6Ranges {
+			if !inside(aws.ToString(r.CidrIpv6)) {
 				return false
 			}
 		}

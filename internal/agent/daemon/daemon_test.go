@@ -93,6 +93,7 @@ type fakeDataplane struct {
 	applied []agent.Desired
 	status  dataplane.Status
 	fail    error
+	dialed  []string
 }
 
 func (f *fakeDataplane) Apply(want *agent.Desired) (dataplane.Status, error) {
@@ -104,7 +105,17 @@ func (f *fakeDataplane) Apply(want *agent.Desired) (dataplane.Status, error) {
 
 func (*fakeDataplane) WireGuardKey() string { return "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=" }
 
-func (*fakeDataplane) DialGateway(context.Context, string, string) (net.Conn, error) {
+func (*fakeDataplane) NodeIPv4(internal netip.Addr) (netip.Addr, error) {
+	if internal.Is4() {
+		return internal, nil
+	}
+	return netip.MustParseAddr("10.99.0.195"), nil
+}
+
+func (f *fakeDataplane) DialGateway(_ context.Context, network, addr string) (net.Conn, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.dialed = append(f.dialed, network+" "+addr)
 	return nil, errors.New("not used")
 }
 

@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Runs the data path tests that change a kernel, each in throwaway
 # privileged containers so the machine running them is left alone.
-#   1. One node: a gateway serving its own pods and itself.
+#   1. One node: a gateway serving its own pods and itself, over IPv4 and
+#      NAT64, and the NAT64 translator alone with its performance against
+#      IPv4 NAT.
 #   2. The eBPF fast path, with a CNI that bypasses netfilter emulated.
 #   3. Three containers on one network: a gateway node, a source node that
-#      steers through the tunnel (GENEVE, then WireGuard), and an outsider that tries to.
+#      steers IPv4 and NAT64 flows through the tunnel (GENEVE, then
+#      WireGuard), and an outsider that tries to.
 set -euo pipefail
 
 image="alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f"
@@ -41,8 +44,12 @@ echo "--- one node"
 run "$net-gateway" "" -- -test.run 'TestSingleNodeGateway|TestStaleFlowsAreFlushed|TestMarkUse|TestMarkUseJumps|TestOwnRulesStayInTheMask|TestMarkConflicts|TestRulesAhead'
 docker rm "$net-gateway" >/dev/null
 
+echo "--- NAT64"
+run "$net-gateway" "" -- -test.run 'TestSingleNodeNAT64|TestNAT64Translator|TestTranslatorEdges|TestNAT64Performance|TestGatewayConntrackTimeouts'
+docker rm "$net-gateway" >/dev/null
+
 echo "--- eBPF fast path"
-run "$net-gateway" "" -- -test.run 'TestSteerPrograms|TestEBPFFastPath|TestRemoveEBPFReadOnly'
+run "$net-gateway" "" -- -test.run 'TestSteerPrograms|TestEBPFFastPath|TestEBPFFastPathNAT64|TestRemoveEBPFReadOnly'
 docker rm "$net-gateway" >/dev/null
 
 status=0

@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -40,6 +41,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "github.com/Tessarac-LLC/natterjack/api/v1alpha1"
+	"github.com/Tessarac-LLC/natterjack/internal/agent"
 )
 
 // MinKubernetes is the oldest Kubernetes minor version Natterjack supports:
@@ -305,6 +307,9 @@ func (r *run) agents(ctx context.Context) {
 	}
 	selector := labels.SelectorFromSet(sets.Items[0].Spec.Template.Spec.NodeSelector)
 	healthy, total := 0, 0
+	// Every node's IPv4 address, from its InternalIP or, where that is
+	// IPv6, from its agent: two nodes with one address confuse the tunnel.
+	byIPv4 := map[string][]string{}
 	for _, n := range nodes.Items {
 		if !selector.Matches(labels.Set(n.Labels)) {
 			continue
@@ -319,6 +324,21 @@ func (r *run) agents(ctx context.Context) {
 			r.add("agents", Fail, "node %s: agent %s is not ready: %s", n.Name, p.Name, notReady(p, "the data path is not applied yet"))
 			continue
 		}
+		if ip, ok := nodeIPv4(&n); ok {
+			byIPv4[ip] = append(byIPv4[ip], n.Name)
+		} else if ip, ok := agent.PublishedIPv4(p); ok {
+			byIPv4[ip.String()] = append(byIPv4[ip.String()], n.Name)
+		} else {
+			msg := "not reported yet"
+			if c := podCondition(p, v1.ConditionNodeIPv4); c != nil {
+				msg = c.Message
+				if c.Status == corev1.ConditionTrue {
+					msg = fmt.Sprintf("it published %q, which is not a global IPv4 address", c.Message)
+				}
+			}
+			r.add("agents", Fail, "node %s has no IPv4 InternalIP and its agent found no IPv4 address on it (%s); the node takes part in nothing", n.Name, msg)
+			continue
+		}
 		c := podCondition(p, v1.ConditionDataplaneReady)
 		switch {
 		case c == nil:
@@ -327,6 +347,17 @@ func (r *run) agents(ctx context.Context) {
 			r.add("agents", Fail, "node %s: data path not applied: %s", n.Name, c.Message)
 		default:
 			healthy++
+		}
+	}
+	addrs := make([]string, 0, len(byIPv4))
+	for ip := range byIPv4 {
+		addrs = append(addrs, ip)
+	}
+	slices.Sort(addrs)
+	for _, ip := range addrs {
+		if names := byIPv4[ip]; len(names) > 1 {
+			slices.Sort(names)
+			r.add("agents", Fail, "nodes %s all have the IPv4 address %s; their tunnel traffic would be confused", strings.Join(names, ", "), ip)
 		}
 	}
 	if total > 0 && healthy == total {
@@ -434,6 +465,9 @@ func (r *run) pool(p *v1.EgressPool) {
 	} else {
 		r.add(check, OK, "%s; public IPs %s", ready.Message, cmp.Or(strings.Join(p.Status.PublicIPs, ", "), "none"))
 	}
+	if prefix := p.Spec.NAT64Prefix(); prefix != "" {
+		r.add(check, OK, "NAT64 on: IPv6 flows to %s leave as IPv4 through its gateways", prefix)
+	}
 	for _, t := range []string{v1.ConditionDegraded, v1.ConditionCrossZoneEgress, v1.ConditionSlotsQuarantined, v1.ConditionSlotsUnschedulable, v1.ConditionForeignSlots} {
 		if c := meta.FindStatusCondition(conds, t); c != nil && c.Status == metav1.ConditionTrue {
 			r.add(check, Warn, "%s: %s", t, c.Message)
@@ -512,6 +546,16 @@ func notReady(p *corev1.Pod, fallback string) string {
 		return "phase " + string(p.Status.Phase)
 	}
 	return fallback
+}
+
+// nodeIPv4 is a node's IPv4 InternalIP.
+func nodeIPv4(n *corev1.Node) (string, bool) {
+	for _, a := range n.Status.Addresses {
+		if ip, err := netip.ParseAddr(a.Address); a.Type == corev1.NodeInternalIP && err == nil && ip.Is4() {
+			return ip.String(), true
+		}
+	}
+	return "", false
 }
 
 func podCondition(p *corev1.Pod, t corev1.PodConditionType) *corev1.PodCondition {

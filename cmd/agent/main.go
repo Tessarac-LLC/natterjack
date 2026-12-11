@@ -74,7 +74,7 @@ func run() error {
 		namespace     = flag.String("namespace", os.Getenv("POD_NAMESPACE"), "namespace of the agent pods")
 		podName       = flag.String("pod-name", os.Getenv("POD_NAME"), "name of this agent's pod")
 		agentSelector = flag.String("agent-selector", "app.kubernetes.io/name=natterjack-agent,app.kubernetes.io/component=agent", "label selector of the agent pods")
-		excluded      = flag.String("excluded-cidrs", "", "comma-separated destinations never steered, in addition to private, shared, link-local and reserved ranges")
+		excluded      = flag.String("excluded-cidrs", "", "comma-separated destinations never steered, in addition to private, shared, link-local and reserved ranges: IPv4 CIDRs, and IPv6 CIDRs within NAT64 prefixes")
 		markMask      = flag.String("mark-mask", fmt.Sprintf("%#08x", def.MarkMask), "packet mark bits the agent owns; one contiguous run of at least 4 bits")
 		tableBase     = flag.Int("route-table-base", def.TableBase, "first policy routing table the agent owns")
 		rulePriority  = flag.Int("rule-priority", def.RulePriority, "priority of the agent's policy routing rules")
@@ -83,7 +83,15 @@ func run() error {
 		probePort     = flag.Uint("probe-port", uint(def.ProbePort), "UDP port gateways answer probes on, inside their namespace")
 		link          = flag.String("gateway-link", def.Link.String(), "link-local /30 between the host and gateway namespaces")
 		stateDir      = flag.String("state-dir", def.StateDir, "directory that survives agent restarts and is emptied by a reboot (a tmpfs under /run)")
-		mss           = flag.Uint("mss", uint(def.MSS), "TCP MSS ceiling for flows leaving a slot")
+		mss           = flag.Uint("mss", uint(def.MSS), "TCP MSS ceiling for flows leaving a slot; NAT64 flows get 20 less")
+		tunnelMTU     = flag.Int("tunnel-mtu", def.TunnelMTU, "MTU of the tunnel devices; 0 derives it from the node interface's MTU minus the tunnel's overhead")
+		xlat6         = flag.String("nat64-translator-ipv6", def.Xlat6.String(), "address NAT64 flows are translated to inside a gateway namespace; never seen outside it")
+		xlat4         = flag.String("nat64-translator-ipv4", def.Xlat4.String(), "IPv4 form of --nat64-translator-ipv6; never seen outside the gateway namespace")
+		nodePrefix6   = flag.String("nat64-node-prefix", def.NodePrefix6.String(), "IPv6 /96 a node's NAT64 flows are translated into before the tunnel, its IPv4 address in the last 32 bits")
+		ctTCP         = flag.Duration("conntrack-tcp-established-timeout", 0, "how long a gateway keeps an idle established TCP flow's translation; 0 uses the kernel's default")
+		ctUDP         = flag.Duration("conntrack-udp-timeout", 0, "how long a gateway keeps a UDP flow's translation after one packet; 0 uses the kernel's default")
+		ctUDPStream   = flag.Duration("conntrack-udp-stream-timeout", 0, "how long a gateway keeps an idle two-way UDP flow's translation; 0 uses the kernel's default")
+		ctICMP        = flag.Duration("conntrack-icmp-timeout", 0, "how long a gateway keeps an ICMP echo's translation; 0 uses the kernel's default")
 		mode          = flag.String("steering", string(def.Mode), "how pod traffic is steered: auto (eBPF when the CNI bypasses netfilter), nftables or ebpf")
 		bpfDir        = flag.String("bpf-dir", def.BPFDir, "directory on the host's BPF filesystem for the eBPF fast path's pins")
 		selfTestURL   = flag.String("self-test-url", "https://checkip.amazonaws.com", "URL that answers with the caller's public IPv4 address")
@@ -125,15 +133,25 @@ func run() error {
 	}
 	cfg.MarkMask, cfg.TableBase, cfg.RulePriority, cfg.StateDir = uint32(mask), *tableBase, *rulePriority, *stateDir
 	cfg.TunnelPort, cfg.WireGuardPort, cfg.ProbePort, cfg.MSS = uint16(*tunnelPort), uint16(*wgPort), uint16(*probePort), uint16(*mss)
-	cfg.Mode, cfg.BPFDir = dataplane.Mode(*mode), *bpfDir
+	cfg.Mode, cfg.BPFDir, cfg.TunnelMTU = dataplane.Mode(*mode), *bpfDir, *tunnelMTU
+	if cfg.Xlat6, err = netip.ParseAddr(*xlat6); err != nil {
+		return fmt.Errorf("--nat64-translator-ipv6: %w", err)
+	}
+	if cfg.Xlat4, err = netip.ParseAddr(*xlat4); err != nil {
+		return fmt.Errorf("--nat64-translator-ipv4: %w", err)
+	}
+	if cfg.NodePrefix6, err = netip.ParsePrefix(*nodePrefix6); err != nil {
+		return fmt.Errorf("--nat64-node-prefix: %w", err)
+	}
+	cfg.Conntrack = dataplane.ConntrackTimeouts{TCPEstablished: *ctTCP, UDP: *ctUDP, UDPStream: *ctUDPStream, ICMP: *ctICMP}
 	exclude := append([]netip.Prefix(nil), agent.DefaultExcluded...)
 	for _, s := range strings.Split(*excluded, ",") {
 		if s = strings.TrimSpace(s); s == "" {
 			continue
 		}
 		p, err := netip.ParsePrefix(s)
-		if err != nil || !p.Addr().Is4() {
-			return fmt.Errorf("--excluded-cidrs: %q is not an IPv4 CIDR", s)
+		if err != nil || p.Addr().Is4In6() || p.Addr().Zone() != "" {
+			return fmt.Errorf("--excluded-cidrs: %q is not an IPv4 or IPv6 CIDR", s)
 		}
 		exclude = append(exclude, p.Masked())
 	}

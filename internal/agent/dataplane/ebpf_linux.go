@@ -61,15 +61,23 @@ func (d *Dataplane) mode() Mode {
 }
 
 // uplinks are the devices pod traffic can leave the node by: the one with
-// the node's address and every device a default route uses.
-func uplinks(underlay netlink.Link) ([]netlink.Link, error) {
+// the node's address and every device a default route uses, IPv4 and, for
+// NAT64, IPv6.
+func uplinks(underlay netlink.Link, v6 bool) ([]netlink.Link, error) {
 	byIndex := map[int]netlink.Link{underlay.Attrs().Index: underlay}
 	routes, err := netlink.RouteListFiltered(netlink.FAMILY_V4, &netlink.Route{Table: unix.RT_TABLE_UNSPEC}, netlink.RT_FILTER_TABLE)
 	if err != nil {
 		return nil, fmt.Errorf("list routes: %w", err)
 	}
+	if v6 && ipv6Available() {
+		r6, err := netlink.RouteListFiltered(netlink.FAMILY_V6, &netlink.Route{Table: unix.RT_TABLE_UNSPEC}, netlink.RT_FILTER_TABLE)
+		if err != nil {
+			return nil, fmt.Errorf("list IPv6 routes: %w", err)
+		}
+		routes = append(routes, r6...)
+	}
 	for _, r := range routes {
-		if r.Dst != nil && r.Dst.String() != "0.0.0.0/0" {
+		if dstString(r.Dst) != "default" {
 			continue
 		}
 		idx := []int{r.LinkIndex}
@@ -108,6 +116,12 @@ func (d *Dataplane) applyEBPF(want *agent.Desired, ups []netlink.Link) (uint64, 
 	if err != nil {
 		return 0, err
 	}
+	if nat64(want) {
+		// NAT64 flows re-enter the stack through it too.
+		if err := enableIPv6(DivertLink); err != nil {
+			return 0, err
+		}
+	}
 	coll, err := d.loadSteer(divert)
 	if err != nil {
 		return 0, err
@@ -138,6 +152,9 @@ func (d *Dataplane) applyEBPF(want *agent.Desired, ups []netlink.Link) (uint64, 
 		return 0, err
 	}
 	if err := syncExcluded(coll.Maps["nj_excluded"], want.Excluded); err != nil {
+		return 0, err
+	}
+	if err := syncNAT64(coll, want); err != nil {
 		return 0, err
 	}
 	return diverted(coll.Maps["nj_diverted"])
@@ -407,6 +424,42 @@ func mapName(m *ebpf.Map) string {
 		return info.Name
 	}
 	return m.String()
+}
+
+type lpmKey6 struct {
+	Len  uint32
+	Addr [16]byte
+}
+
+// syncNAT64 fills the IPv6 maps: the IPv6 addresses of pods steered to a
+// pool that translates, the NAT64 prefixes of those pools, and the NAT64
+// addresses never steered. Without NAT64 they are empty.
+func syncNAT64(coll *ebpf.Collection, want *agent.Desired) error {
+	steered := map[[16]byte]bool{}
+	nat := map[lpmKey6]bool{}
+	var prefixes []netip.Prefix
+	for _, st := range want.Steers {
+		p, ok := want.NAT64[st.Pool]
+		if !ok {
+			continue
+		}
+		for _, a := range st.Sources6 {
+			steered[a.As16()] = true
+		}
+		nat[lpmKey6{Len: 96, Addr: p.Addr().As16()}] = true
+		prefixes = append(prefixes, p)
+	}
+	excluded := map[lpmKey6]bool{}
+	for _, p := range embedExcluded(want.Excluded, prefixes) {
+		excluded[lpmKey6{Len: uint32(p.Bits()), Addr: p.Addr().As16()}] = true // #nosec G115 -- 0 to 128
+	}
+	if err := syncMap(coll.Maps["nj_steered6"], steered); err != nil {
+		return err
+	}
+	if err := syncMap(coll.Maps["nj_nat64"], nat); err != nil {
+		return err
+	}
+	return syncMap(coll.Maps["nj_excluded6"], excluded)
 }
 
 // diverted sums the per-CPU count of diverted packets.

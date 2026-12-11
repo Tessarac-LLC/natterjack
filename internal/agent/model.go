@@ -30,13 +30,16 @@ const Buckets = 64
 // Desired is the complete data path one node should have.
 type Desired struct {
 	// NodeIP is this node's IPv4 address. Steered flows are translated to it
-	// before they enter the tunnel, so replies find their way back.
+	// (NAT64 flows to the IPv6 address embedding it) before they enter the
+	// tunnel, so replies find their way back.
 	NodeIP netip.Addr
 	// Nodes are the IPv4 addresses of every node in the cluster: the only
 	// sources a gateway accepts tunnel traffic from, and the destinations it
 	// returns replies to.
 	Nodes []netip.Addr
-	// Excluded destinations are never steered.
+	// Excluded destinations are never steered: IPv4 prefixes, and IPv6
+	// ones within NAT64 prefixes. An IPv4 prefix also excludes the NAT64
+	// addresses that embed it.
 	Excluded []netip.Prefix
 	// Steers select traffic, one per policy that applies to this node.
 	Steers []Steer
@@ -57,6 +60,9 @@ type Desired struct {
 	Failed []uint32
 	// Gateway is set when this node serves a slot.
 	Gateway *GatewayRole
+	// NAT64 holds the NAT64 prefix of every pool that translates IPv6 to
+	// IPv4. A pool not in it has no IPv6 anywhere in the data path.
+	NAT64 map[string]netip.Prefix
 }
 
 // Steer selects traffic for one pool.
@@ -67,9 +73,13 @@ type Steer struct {
 	Pool string
 	// Sources are the IPv4 addresses of selected pods on this node.
 	Sources []netip.Addr
+	// Sources6 are their IPv6 addresses, steered to the pool's NAT64
+	// prefix when the pool translates.
+	Sources6 []netip.Addr
 	// Node steers the node's own traffic, including host-network pods.
 	Node bool
-	// Excluded destinations, in addition to Desired.Excluded.
+	// Excluded destinations, in addition to Desired.Excluded: IPv4
+	// prefixes, and IPv6 ones within NAT64 prefixes.
 	Excluded []netip.Prefix
 }
 
@@ -87,10 +97,17 @@ type GatewayRole struct {
 	Router netip.Addr
 	// Public is the address traffic leaves from, checked by the self-test.
 	Public netip.Addr
-	// Routed are the only sources a route table may send through the slot.
-	// Traffic arriving on the slot from anywhere else is dropped, so a
-	// packet with a forged source is never translated and sent out.
+	// Routed are the only sources a route table may send through the slot,
+	// IPv4 and (for NAT64) IPv6. Traffic arriving on the slot from anywhere
+	// else is dropped, so a packet with a forged source is never translated
+	// and sent out.
 	Routed []netip.Prefix
+	// Router6 is the subnet router's IPv6 address, where replies to routed
+	// IPv6 sources go.
+	Router6 netip.Addr
+	// NAT64 is the pool's NAT64 prefix; invalid when the pool does not
+	// translate.
+	NAT64 netip.Prefix
 	// Draining is set when the gateway must stop taking new flows.
 	Draining bool
 	// WireGuard is set when the pool encrypts its tunnel. The gateway then
