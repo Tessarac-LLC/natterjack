@@ -1032,7 +1032,14 @@ steered_without_cloud() {
 	done
 	return 1
 }
-steered_without_cloud || fail "traffic stopped while the controller had no cloud access"
+if ! steered_without_cloud; then
+	# Which layer: whether outside still serves, and the same request from a
+	# zone gateway's node (its own traffic is steered too, to a gateway).
+	echo "outside serves itself: $(ssm "$outside_id" "curl -sS --max-time 5 http://127.0.0.1/ 2>&1" 2>&1 || true)" >&2
+	echo "from gateway node $(gw_in "${zones[0]}"): $(node_exec "$(gw_in "${zones[0]}")" "curl -sS --max-time 5 http://$outside_ip/ 2>&1" 2>&1 || true)" >&2
+	echo "steered-a's node conntrack to $outside_ip: $(node_exec "$(kubectl -n e2e get pod steered-a -o jsonpath='{.spec.nodeName}')" "conntrack -L -d $outside_ip 2>/dev/null | tail -5" 2>&1 || true)" >&2
+	fail "traffic stopped while the controller had no cloud access"
+fi
 tf_apply
 # EKS injects credentials when a pod is admitted, and a new association
 # takes a moment to reach the admission webhook: restart until every
