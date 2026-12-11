@@ -77,7 +77,7 @@ func TestNodeAddrs(t *testing.T) {
 		withNodeIPv4(agentPod("gone"), "10.0.0.5"), // an agent pod outliving its node
 		withNodeIPv4(agentPod("v6-unpublished"), "not an address"),
 	}
-	got := NodeAddrs(nodes, agents)
+	got := NodeAddrs(nodes, agents, nil)
 	want := map[string]netip.Addr{"v4": ip("10.0.0.1"), "v6": ip("10.0.0.2")}
 	if len(got) != len(want) {
 		t.Fatalf("NodeAddrs = %v, want %v", got, want)
@@ -93,15 +93,32 @@ func TestNodeAddrs(t *testing.T) {
 	dupes := NodeAddrs(
 		[]corev1.Node{node("real", "z", "10.0.0.7"), node("liar", "z", "2600:1f18::9"), node("a", "z", "2600:1f18::a"), node("b", "z", "2600:1f18::b")},
 		[]corev1.Pod{withNodeIPv4(agentPod("liar"), "10.0.0.7"), withNodeIPv4(agentPod("a"), "10.0.0.8"), withNodeIPv4(agentPod("b"), "10.0.0.8")},
+		nil,
 	)
 	if len(dupes) != 1 || dupes["real"] != ip("10.0.0.7") {
 		t.Fatalf("NodeAddrs with colliding claims = %v; want only the InternalIP owner", dupes)
 	}
 
+	// While a node's agent pod is replaced, its remembered address keeps
+	// it in; a fresh publication wins over a remembered one; a remembered
+	// address another node has is still refused.
+	restarting := NodeAddrs(
+		[]corev1.Node{node("v6", "z", "2600:1f18::1"), node("moved", "z", "2600:1f18::2"), node("other", "z", "10.0.0.3")},
+		[]corev1.Pod{withNodeIPv4(agentPod("moved"), "10.0.0.22")},
+		map[string]netip.Addr{"v6": ip("10.0.0.2"), "moved": ip("10.0.0.99"), "gone": ip("10.0.0.5"), "other": ip("10.0.0.9")},
+	)
+	want = map[string]netip.Addr{"v6": ip("10.0.0.2"), "moved": ip("10.0.0.22"), "other": ip("10.0.0.3")}
+	if len(restarting) != len(want) || restarting["v6"] != want["v6"] || restarting["moved"] != want["moved"] || restarting["other"] != want["other"] {
+		t.Fatalf("NodeAddrs with remembered addresses = %v, want %v", restarting, want)
+	}
+	if clash := NodeAddrs([]corev1.Node{node("v6", "z", "2600:1f18::1"), node("v4", "z", "10.0.0.2")}, nil, map[string]netip.Addr{"v6": ip("10.0.0.2")}); len(clash) != 1 {
+		t.Fatalf("a remembered address another node holds was used: %v", clash)
+	}
+
 	// A condition that is not true is not an address.
 	p := withNodeIPv4(agentPod("v6"), "10.0.0.2")
 	p.Status.Conditions[0].Status = corev1.ConditionFalse
-	if got := NodeAddrs(nodes[1:2], []corev1.Pod{p}); len(got) != 0 {
+	if got := NodeAddrs(nodes[1:2], []corev1.Pod{p}, nil); len(got) != 0 {
 		t.Fatalf("a false condition counted: %v", got)
 	}
 }

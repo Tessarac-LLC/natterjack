@@ -151,3 +151,33 @@ func TestIPv6ClusterNAT64Gateway(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+// A node keeps its published IPv4 address in other agents' view while its
+// agent pod is replaced, for gatewayHold, and loses it with its node.
+func TestRememberIPv4(t *testing.T) {
+	a := &Agent{AgentSelector: labels.SelectorFromSet(agentLabels)}
+	nodes := []corev1.Node{{ObjectMeta: metav1.ObjectMeta{Name: "v6"}}, {ObjectMeta: metav1.ObjectMeta{Name: "other"}}}
+	published := func(node, addr string) corev1.Pod {
+		p := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "agent-" + node, Labels: agentLabels}, Spec: corev1.PodSpec{NodeName: node}}
+		p.Status.Conditions = []corev1.PodCondition{{Type: v1.ConditionNodeIPv4, Status: corev1.ConditionTrue, Message: addr}}
+		return p
+	}
+	impostor := published("other", "10.0.0.9")
+	impostor.Labels = map[string]string{"app": "not-an-agent"}
+	t0 := time.Now()
+	got := a.rememberIPv4(nodes, []corev1.Pod{published("v6", "10.0.0.2"), impostor}, t0)
+	if got["v6"] != netip.MustParseAddr("10.0.0.2") || len(got) != 1 {
+		t.Fatalf("remembered %v; want only the agent pod's address", got)
+	}
+	// The agent pod is gone; the address stays for the hold.
+	if got := a.rememberIPv4(nodes, nil, t0.Add(gatewayHold-time.Second)); got["v6"] != netip.MustParseAddr("10.0.0.2") {
+		t.Fatalf("forgot the address during the agent's restart: %v", got)
+	}
+	if got := a.rememberIPv4(nodes, nil, t0.Add(gatewayHold+time.Second)); len(got) != 0 {
+		t.Fatalf("still remembered %v past the hold", got)
+	}
+	a.rememberIPv4(nodes, []corev1.Pod{published("v6", "10.0.0.2")}, t0)
+	if got := a.rememberIPv4(nodes[1:], nil, t0.Add(time.Second)); len(got) != 0 {
+		t.Fatalf("remembered %v for a node that is gone", got)
+	}
+}

@@ -75,6 +75,10 @@ type Snapshot struct {
 	// NodeIPv4 is this node's IPv4 address as the agent found it on the
 	// host, for a node whose InternalIP is IPv6.
 	NodeIPv4 netip.Addr
+	// RememberedIPv4 are the IPv4 addresses nodes' agents published lately,
+	// by node: a node keeps its address while its agent pod is replaced and
+	// the new one has not published yet.
+	RememberedIPv4 map[string]netip.Addr
 }
 
 // Compute derives the node's data path. Problems are reported, not fatal:
@@ -83,7 +87,7 @@ func Compute(s *Snapshot, marks *Marks) (Desired, []string) {
 	var problems []string
 	d := Desired{Excluded: s.Excluded, Rings: map[string][Buckets]uint32{}}
 
-	ipOf := NodeAddrs(s.Nodes, s.Agents)
+	ipOf := NodeAddrs(s.Nodes, s.Agents, s.RememberedIPv4)
 	if ip, ok := NodeIP(s.Node); ok {
 		d.NodeIP = ip
 	} else if s.NodeIPv4.Is4() {
@@ -369,12 +373,13 @@ func ShuttingDown(n *corev1.Node) bool {
 }
 
 // NodeAddrs maps every node to its IPv4 address: its IPv4 InternalIP, or,
-// on an IPv6 cluster, the address its agent publishes. A node with neither
+// on an IPv6 cluster, the address its agent publishes, or, while its agent
+// pod is replaced, the one it published last (remembered). A node with none
 // is left out, so it takes part in nothing. So is a published address
 // another node already has: an InternalIP wins over a published address,
 // and two published addresses that collide are both left out, so one node
 // can never take another's place in the tunnel.
-func NodeAddrs(nodes []corev1.Node, agents []corev1.Pod) map[string]netip.Addr {
+func NodeAddrs(nodes []corev1.Node, agents []corev1.Pod, remembered map[string]netip.Addr) map[string]netip.Addr {
 	out := map[string]netip.Addr{}
 	owner := map[netip.Addr]string{}
 	for i := range nodes {
@@ -389,8 +394,19 @@ func NodeAddrs(nodes []corev1.Node, agents []corev1.Pod) map[string]netip.Addr {
 		if _, ok := out[p.Spec.NodeName]; ok || p.Spec.NodeName == "" || p.DeletionTimestamp != nil {
 			continue
 		}
-		if ip, err := netip.ParseAddr(v1.NodeIPv4(p)); err == nil && ip.Is4() && ip.IsGlobalUnicast() {
+		if ip, ok := PublishedIPv4(p); ok {
 			claims[ip] = append(claims[ip], p.Spec.NodeName)
+		}
+	}
+	claimed := map[string]bool{}
+	for _, names := range claims {
+		for _, n := range names {
+			claimed[n] = true
+		}
+	}
+	for name, ip := range remembered {
+		if _, ok := out[name]; !ok && !claimed[name] && ip.Is4() {
+			claims[ip] = append(claims[ip], name)
 		}
 	}
 	for ip, names := range claims {
@@ -410,6 +426,12 @@ func NodeAddrs(nodes []corev1.Node, agents []corev1.Pod) map[string]netip.Addr {
 		}
 	}
 	return out
+}
+
+// PublishedIPv4 is the node IPv4 address an agent pod publishes, if valid.
+func PublishedIPv4(p *corev1.Pod) (netip.Addr, bool) {
+	ip, err := netip.ParseAddr(v1.NodeIPv4(p))
+	return ip, err == nil && ip.Is4() && ip.IsGlobalUnicast()
 }
 
 // nat64Prefixes reads the NAT64 prefix of every pool that translates.

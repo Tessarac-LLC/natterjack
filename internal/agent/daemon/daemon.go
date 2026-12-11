@@ -131,6 +131,9 @@ type Agent struct {
 	savedRole string
 	roleSaved bool
 	hold      agent.Hold
+	// nodeIPv4 remembers the IPv4 address each node's agent last published,
+	// and when, so a node keeps its place while its agent pod is replaced.
+	remembered map[string]rememberedIPv4
 }
 
 // selfTest is the self-test of the slot being served.
@@ -380,11 +383,54 @@ func (a *Agent) snapshot(ctx context.Context) (*agent.Snapshot, []v1.EgressPool,
 	if s.Self != nil && !a.AgentSelector.Matches(labels.Set(s.Self.Labels)) {
 		return nil, nil, fmt.Errorf("own pod %s/%s does not match the agent selector %s", a.Namespace, a.Pod, a.AgentSelector)
 	}
+	s.RememberedIPv4 = a.rememberIPv4(s.Nodes, agents.Items, time.Now())
 	s.Namespaces = nss.Items
 	s.Policies = pols.Items
 	s.ClusterPolicies = cpols.Items
 	s.Pools = pools.Items
 	return s, pools.Items, nil
+}
+
+// rememberedIPv4 is a node IPv4 address an agent published, and when it was
+// last seen.
+type rememberedIPv4 struct {
+	ip   netip.Addr
+	seen time.Time
+}
+
+// rememberIPv4 records the addresses agent pods publish, terminating ones
+// included, and returns those seen within gatewayHold for nodes that still
+// exist. A node whose agent restarts keeps its address in every other
+// node's data path meanwhile; without it, gateways would drop the node's
+// tunnel traffic until the new agent publishes again.
+func (a *Agent) rememberIPv4(nodes []corev1.Node, agents []corev1.Pod, now time.Time) map[string]netip.Addr {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.remembered == nil {
+		a.remembered = map[string]rememberedIPv4{}
+	}
+	for i := range agents {
+		p := &agents[i]
+		if !a.AgentSelector.Matches(labels.Set(p.Labels)) || p.Spec.NodeName == "" {
+			continue
+		}
+		if ip, ok := agent.PublishedIPv4(p); ok {
+			a.remembered[p.Spec.NodeName] = rememberedIPv4{ip: ip, seen: now}
+		}
+	}
+	exists := map[string]bool{}
+	for i := range nodes {
+		exists[nodes[i].Name] = true
+	}
+	out := map[string]netip.Addr{}
+	for name, r := range a.remembered {
+		if !exists[name] || now.Sub(r.seen) > gatewayHold {
+			delete(a.remembered, name)
+			continue
+		}
+		out[name] = r.ip
+	}
+	return out
 }
 
 // targets probes every gateway with a mark, draining ones too: their
@@ -394,7 +440,7 @@ func (a *Agent) targets(s *agent.Snapshot, d *agent.Desired, pools []v1.EgressPo
 	for i := range pools {
 		byName[pools[i].Name] = &pools[i]
 	}
-	ipOf := agent.NodeAddrs(s.Nodes, s.Agents)
+	ipOf := agent.NodeAddrs(s.Nodes, s.Agents, s.RememberedIPv4)
 	poolOf := map[netip.Addr]string{}
 	for i := range s.Gateways {
 		if ip, ok := ipOf[s.Gateways[i].Spec.NodeName]; ok {
