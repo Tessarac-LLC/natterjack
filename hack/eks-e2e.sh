@@ -549,7 +549,9 @@ if $v6; then
 	control_ip="$(node_ipv4 "$src_a")" || fail "could not read $src_a's IPv4 address"
 	kubelet_ip="$(node_ipv4 "$src_b")" || fail "could not read $src_b's IPv4 address"
 	kubelet6="$(nat64 "$kubelet_ip")"
-	cap="$(ssm_start "$attacker_id" "timeout 60 tcpdump -n -i any -c 40 'port 7777' 2>&1; true")"
+	# Only what arrives for port 7777, with numeric ports: tcpdump -n still
+	# names 7777 "cbt", which the source parsing below would not strip.
+	cap="$(ssm_start "$attacker_id" "timeout 60 tcpdump -nn -i any -c 40 'dst port 7777' 2>&1; true")"
 	sleep 10
 	kubectl -n e2e exec node-a -- curl -sS --max-time 3 "http://$attacker_private:7777/" >/dev/null 2>&1 || true
 	for p in steered-a routed-a; do
@@ -563,7 +565,7 @@ if $v6; then
 		[[ "$code" == 000 || -z "$code" ]] || fail "$p reached the kubelet of $src_b at $kubelet6 (HTTP $code)"
 	done
 	captured="$(ssm_result "$cap" "$attacker_id")"
-	# Every source the capture saw, the attacker's own replies left out.
+	# Every source the capture saw, the attacker's own address left out.
 	srcs="$(awk '{ for (i = 1; i < NF; i++) if ($i == "IP") { print $(i + 1); break } }' <<<"$captured" |
 		sed -E 's/\.[0-9]+:?$//' | sort -u | grep -vxF "$attacker_private" || true)"
 	[[ "$srcs" == *"$control_ip"* ]] ||
