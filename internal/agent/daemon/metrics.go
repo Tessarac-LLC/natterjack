@@ -56,8 +56,9 @@ var (
 		Name: "natterjack_agent_ebpf_diverted_packets_total",
 		Help: "Pod packets the eBPF fast path sent to be steered.",
 	}, func() float64 { return float64(divertedPackets.Load()) })
-	// The NAT64 translator's counters, since this agent loaded it. They
-	// keep their last values while the gateway does not serve.
+	// The NAT64 translator's counters, since it was loaded: a reload starts
+	// them again from 0. They keep their last values while the gateway does
+	// not serve.
 	nat64SixToFour, nat64FourToSix atomic.Uint64
 	nat64Dropped                   sync.Map // reason -> *atomic.Uint64
 )
@@ -68,11 +69,11 @@ func init() {
 }
 
 var nat64PacketsDesc = prometheus.NewDesc("natterjack_agent_nat64_packets_total",
-	"Packets this gateway's NAT64 translator translated since the agent started, by direction: ipv6_to_ipv4 (requests) or ipv4_to_ipv6 (replies).",
+	"Packets this gateway's NAT64 translator translated since it was loaded, by direction: ipv6_to_ipv4 (requests) or ipv4_to_ipv6 (replies). It starts again from 0 when the translator is reloaded (an agent restart, a new prefix) and stays at its last value while the node serves no slot.",
 	[]string{"direction"}, nil)
 
 var nat64DroppedDesc = prometheus.NewDesc("natterjack_agent_nat64_dropped_packets_total",
-	"Packets this gateway's NAT64 translator dropped since the agent started, by reason: not_translated (not a translated flow), unsupported (IP options, extension headers, ICMP types and fragmented ICMP it does not translate, UDP without a checksum), malformed (truncated or inconsistent lengths), failed (a kernel helper failed).",
+	"Packets this gateway's NAT64 translator dropped since it was loaded, by reason: not_translated (not a translated flow), unsupported (IP options, extension headers, ICMP types and fragmented ICMP it does not translate, UDP without a checksum), malformed (truncated or inconsistent lengths), failed (a kernel helper failed).",
 	[]string{"reason"}, nil)
 
 // nat64Collector reports the translator's packets by direction and its

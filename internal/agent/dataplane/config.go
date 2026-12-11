@@ -246,6 +246,23 @@ func (c Config) tunnelMTU(underlay int) (int, error) {
 	return c.TunnelMTU, nil
 }
 
+// wireGuardPerPacket is the WireGuard over IPv4 overhead: outer IPv4, UDP,
+// and WireGuard's header and authentication tag.
+const wireGuardPerPacket = 20 + 8 + 32
+
+// wireGuardMTU is the MTU of the WireGuard devices over an interface with
+// MTU underlay: the override, which must fit, or what fits.
+func (c Config) wireGuardMTU(underlay int) (int, error) {
+	fits := min(underlay-wireGuardPerPacket, geneveMaxMTU)
+	if c.TunnelMTU == 0 {
+		return fits, nil
+	}
+	if c.TunnelMTU > fits {
+		return 0, fmt.Errorf("tunnel MTU %d does not fit the node interface's MTU %d less WireGuard's %d bytes: at most %d for an encrypted pool", c.TunnelMTU, underlay, wireGuardPerPacket, fits)
+	}
+	return c.TunnelMTU, nil
+}
+
 // NodeAddr6 is the address a node with IPv4 address n gives its NAT64 flows
 // before they enter the tunnel.
 func (c Config) NodeAddr6(n netip.Addr) netip.Addr { return embed(c.NodePrefix6, n) }
@@ -300,7 +317,7 @@ type Status struct {
 }
 
 // XlatStats are the NAT64 translator's packet counters, summed over CPUs,
-// since this agent loaded it.
+// since the translator was loaded.
 type XlatStats struct {
 	SixToFour, FourToSix uint64
 	// Dropped counts packets the translator refused, by reason.

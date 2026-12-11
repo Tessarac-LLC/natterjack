@@ -141,7 +141,9 @@ agent:
   # -- MTU of the tunnel devices between nodes and gateways. 0 derives it
   # from the node interface's MTU minus the tunnel's overhead (36 bytes for
   # GENEVE, 60 for WireGuard); set it only when the path between nodes is
-  # narrower than their interfaces. At least 1280.
+  # narrower than their interfaces. At least 1280, and it must fit the
+  # interface less that overhead: an agent refuses a value that does not,
+  # for WireGuard as well when a pool is encrypted.
   tunnelMTU: 0
   nat64:
     # -- Address NAT64 flows are translated to inside a gateway namespace,

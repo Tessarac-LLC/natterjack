@@ -143,7 +143,7 @@ type NAT64 struct {
 	// +optional
 	// +kubebuilder:default="64:ff9b::/96"
 	// +kubebuilder:validation:MaxLength=43
-	// +kubebuilder:validation:XValidation:rule="isCIDR(self) && cidr(self).ip().family() == 6 && cidr(self).prefixLength() == 96 && cidr(self).masked() == cidr(self)",message="prefix must be an IPv6 /96 network, such as 64:ff9b::/96"
+	// +kubebuilder:validation:XValidation:rule="isCIDR(self) && cidr(self).ip().family() == 6 && cidr(self).prefixLength() == 96 && cidr(self).masked() == cidr(self) && cidr(self).ip().isGlobalUnicast()",message="prefix must be a global unicast IPv6 /96 network, such as 64:ff9b::/96"
 	Prefix string `json:"prefix,omitempty"`
 }
 

@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -53,6 +54,12 @@ func TestIPv6ClusterNAT64Gateway(t *testing.T) {
 	}, netip.MustParseAddrPort("169.254.73.2:6086"))
 	// Self-test results, for the plain one and the one through NAT64.
 	tests := struct{ plain, nat64 chan error }{plain: make(chan error, 16), nat64: make(chan error, 16)}
+	var nat64Starved atomic.Int64
+	defer func() {
+		if left := nat64Starved.Load(); left != 0 {
+			t.Errorf("the NAT64 self-test ran with %s of its deadline left; want its own %s", time.Duration(left), selfTestTimeout)
+		}
+	}()
 	dp := &fakeDataplane{status: dataplane.Status{Serving: true}}
 	a := &Agent{
 		Client: k8s, Agents: k8s, AgentSelector: labels.SelectorFromSet(agentLabels),
@@ -68,9 +75,19 @@ func TestIPv6ClusterNAT64Gateway(t *testing.T) {
 			ch := tests.plain
 			if strings.HasPrefix(last, "tcp6 [64:ff9b::c000:201]") {
 				ch = tests.nat64
+				// The NAT64 test has a deadline of its own, not what the
+				// plain one left of a shared one.
+				if dl, ok := ctx.Deadline(); ok {
+					if left := time.Until(dl); left < selfTestTimeout-40*time.Millisecond {
+						nat64Starved.Store(int64(left))
+					}
+				}
 			}
 			select {
 			case err := <-ch:
+				if ch == tests.plain {
+					time.Sleep(50 * time.Millisecond) // a slow plain self-test
+				}
 				return err
 			case <-ctx.Done():
 				return ctx.Err() //nolint:wrapcheck // test double

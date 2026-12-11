@@ -159,9 +159,10 @@ func TestNAT64Pools(t *testing.T) {
 		nat64Pool("local", "64:ff9b:1::/96", true),
 		nat64Pool("off", "64:ff9b::/96", false),
 		nat64Pool("bad", "64:ff9b::/64", true),
+		nat64Pool("loopback", "::/96", true),
 	}
 	d, problems := Compute(s, mustMarks(t))
-	if len(problems) != 1 || !strings.Contains(problems[0], "EgressPool bad") {
+	if len(problems) != 2 || !strings.Contains(strings.Join(problems, "\n"), "EgressPool bad") || !strings.Contains(strings.Join(problems, "\n"), "EgressPool loopback") {
 		t.Fatalf("problems %v", problems)
 	}
 	want := map[string]netip.Prefix{"web": netip.MustParsePrefix("64:ff9b::/96"), "local": netip.MustParsePrefix("64:ff9b:1::/96")}
@@ -234,5 +235,27 @@ func TestPolicySelectsIPv6Pods(t *testing.T) {
 	}
 	if len(st.Excluded) != 2 {
 		t.Fatalf("excluded %v", st.Excluded)
+	}
+}
+
+// A node whose own IPv4 address another node has or publishes steers
+// nothing and says why: every other node refuses its tunnel traffic. An
+// agent pod that outlived its node does not count.
+func TestOwnIPv4Claimed(t *testing.T) {
+	s := ipv6Cluster()
+	gone := withNodeIPv4(agentPod("gone"), s.NodeIPv4.String())
+	s.Agents = append(s.Agents, gone)
+	d, problems := Compute(s, mustMarks(t))
+	if !d.NodeIP.IsValid() || slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, "also claimed") }) {
+		t.Fatalf("an agent pod without a node took the address: NodeIP %s, problems %v", d.NodeIP, problems)
+	}
+	other := s.Nodes[0].Name
+	s.Agents = append(s.Agents, withNodeIPv4(agentPod(other), s.NodeIPv4.String()))
+	d, problems = Compute(s, mustMarks(t))
+	if d.NodeIP.IsValid() {
+		t.Fatalf("NodeIP %s with the address claimed by %s", d.NodeIP, other)
+	}
+	if !slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, "also claimed by node "+other) }) {
+		t.Fatalf("problems %v; want one naming %s", problems, other)
 	}
 }

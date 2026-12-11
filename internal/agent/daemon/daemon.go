@@ -571,14 +571,17 @@ func (a *Agent) selfTestLoop(ctx context.Context, key string, public netip.Addr,
 	for {
 		tctx, cancel := context.WithTimeout(ctx, selfTestTimeout)
 		err := a.SelfTest(tctx, a.Dataplane.DialGateway, a.SelfTestURL, public)
+		cancel()
 		if err == nil && nat64.IsValid() {
 			// A gateway of a translating pool serves only when NAT64 works
-			// too: the same check, over IPv6 through the translator.
+			// too: the same check, over IPv6 through the translator, with a
+			// deadline of its own.
+			tctx, cancel = context.WithTimeout(ctx, selfTestTimeout)
 			if err = a.SelfTest(tctx, agent.NAT64Dialer(a.Dataplane.DialGateway, nat64), a.SelfTestURL, public); err != nil {
 				err = fmt.Errorf("NAT64: %w", err)
 			}
+			cancel()
 		}
-		cancel()
 		if ctx.Err() != nil {
 			return
 		}

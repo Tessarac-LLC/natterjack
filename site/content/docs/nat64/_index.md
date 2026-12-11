@@ -105,6 +105,10 @@ starting `NAT64:`.
 | `natterjack_agent_nat64_packets_total{direction="ipv4_to_ipv6"}` | Replies translated back |
 | `natterjack_agent_nat64_dropped_packets_total{reason}` | Packets the translator refused: `not_translated` (nothing but translated flows belongs on its device), `unsupported`, `malformed`, `failed` |
 
+The counters count from when the translator was loaded, so they start again
+from 0 when it is reloaded (an agent restart or a new prefix); `rate()` and
+`increase()` handle that as a counter reset.
+
 ## Settings
 
 | Setting | Default | What it is for |

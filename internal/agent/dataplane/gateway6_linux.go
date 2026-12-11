@@ -50,10 +50,16 @@ var conntrackSysctls = []struct {
 // for one, shortens the host's TCP timeout to a day, which must not reach a
 // gateway that never had it. Going back to 0 restores the default.
 func (d *Dataplane) conntrackValues() (map[string]string, error) {
-	if d.ctDefaults == nil {
+	if len(d.ctDefaults) < len(conntrackSysctls) {
+		// Read again until every default is known: a setting is missing
+		// while its conntrack module is not loaded yet, and without its
+		// default a timeout set earlier could not go back to it.
 		defaults, err := conntrackDefaults()
 		if err != nil {
 			return nil, err
+		}
+		if len(defaults) < len(conntrackSysctls) {
+			d.log.Info("some kernel conntrack defaults are not readable yet; a timeout set back to 0 keeps its old value until they are", "read", len(defaults), "of", len(conntrackSysctls))
 		}
 		d.ctDefaults = defaults
 	}

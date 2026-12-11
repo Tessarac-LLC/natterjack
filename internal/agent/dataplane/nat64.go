@@ -40,10 +40,16 @@ func Embedded(a netip.Addr) netip.Addr {
 }
 
 // ValidNAT64Prefix reports why p cannot be a NAT64 prefix: the translator
-// embeds IPv4 addresses in the last 32 bits, so only a /96 works.
+// embeds IPv4 addresses in the last 32 bits, so only a /96 works, and it
+// must be unicast space no host uses itself (not ::/96, which holds :: and
+// ::1, nor link-local or multicast), or steering it would capture the
+// node's own traffic.
 func ValidNAT64Prefix(p netip.Prefix) error {
 	if !p.Addr().Is6() || p.Addr().Is4In6() || p.Bits() != 96 || p.Masked() != p {
 		return fmt.Errorf("NAT64 prefix %s must be an IPv6 /96 network", p)
+	}
+	if !p.Addr().IsGlobalUnicast() {
+		return fmt.Errorf("NAT64 prefix %s must be global unicast space, such as %s", p, WellKnownPrefix)
 	}
 	return nil
 }

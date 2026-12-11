@@ -599,9 +599,11 @@ func (d *Dataplane) applyGateway(want *agent.Desired, underlayMTU int) (Status, 
 	}
 	defer nh.Close()
 
-	// The translator first: if it cannot be set up (a kernel whose verifier
-	// refuses it, say), this gateway serves without NAT64 rather than not at
-	// all, and its NAT64 self-test keeps it out of its pool's rings.
+	// The translator first. If it cannot be set up (a kernel whose verifier
+	// refuses it, say), the rest of the gateway is still set up without it
+	// and the reason reported, but its NAT64 self-test fails and keeps it out
+	// of its pool's rings: source nodes steer NAT64 flows to every gateway
+	// of the pool, and this one would drop them.
 	translates := want.Gateway.NAT64.IsValid()
 	var nat64Err string
 	if translates {

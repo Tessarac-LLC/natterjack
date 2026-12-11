@@ -33,10 +33,6 @@ import (
 	"github.com/Tessarac-LLC/natterjack/internal/agent"
 )
 
-// wireGuardPerPacket is the WireGuard over IPv4 overhead: outer IPv4, UDP,
-// and WireGuard's header and authentication tag.
-const wireGuardPerPacket = 20 + 8 + 32
-
 // keyFile holds the node's WireGuard private key. It lives in the state
 // directory, so it survives agent restarts and a reboot makes a new one.
 const keyFile = "wireguard.key"
@@ -82,9 +78,9 @@ func (d *Dataplane) wireGuardName(m uint32) string {
 // only its own address. It returns the source devices by mark and the
 // gateway device, or nil.
 func (d *Dataplane) applyWireGuard(want *agent.Desired, underlayMTU int) (map[uint32]netlink.Link, netlink.Link, error) {
-	mtu := min(underlayMTU-wireGuardPerPacket, geneveMaxMTU)
-	if d.cfg.TunnelMTU != 0 {
-		mtu = min(d.cfg.TunnelMTU, underlayMTU-wireGuardPerPacket)
+	mtu, err := d.cfg.wireGuardMTU(underlayMTU)
+	if err != nil && (len(want.WireGuard) > 0 || want.Gateway != nil && want.Gateway.WireGuard) {
+		return nil, nil, err
 	}
 	keep := map[string]bool{}
 	var wg *wgctrl.Client

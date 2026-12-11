@@ -151,9 +151,10 @@ spec:
                     maxLength: 43
                     type: string
                     x-kubernetes-validations:
-                    - message: prefix must be an IPv6 /96 network, such as 64:ff9b::/96
+                    - message: prefix must be a global unicast IPv6 /96 network, such
+                        as 64:ff9b::/96
                       rule: isCIDR(self) && cidr(self).ip().family() == 6 && cidr(self).prefixLength()
-                        == 96 && cidr(self).masked() == cidr(self)
+                        == 96 && cidr(self).masked() == cidr(self) && cidr(self).ip().isGlobalUnicast()
                 type: object
               probe:
                 description: Probe sets how fast source nodes detect a failed gateway.

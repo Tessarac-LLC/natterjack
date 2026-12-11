@@ -104,10 +104,13 @@ func TestEgressPoolValidation(t *testing.T) {
 		{name: "drain too long", obj: pool(v1.EgressPoolSpec{DrainSeconds: 3601}), wantErr: "spec.drainSeconds"},
 		{name: "nat64 default prefix", obj: pool(v1.EgressPoolSpec{NAT64: v1.NAT64{Enabled: true}})},
 		{name: "nat64 local-use prefix", obj: pool(v1.EgressPoolSpec{NAT64: v1.NAT64{Enabled: true, Prefix: "64:ff9b:1:aa::/96"}})},
-		{name: "nat64 /64", obj: pool(v1.EgressPoolSpec{NAT64: v1.NAT64{Enabled: true, Prefix: "64:ff9b::/64"}}), wantErr: "prefix must be an IPv6 /96 network"},
-		{name: "nat64 host bits", obj: pool(v1.EgressPoolSpec{NAT64: v1.NAT64{Enabled: true, Prefix: "64:ff9b::1/96"}}), wantErr: "prefix must be an IPv6 /96 network"},
-		{name: "nat64 ipv4", obj: pool(v1.EgressPoolSpec{NAT64: v1.NAT64{Enabled: true, Prefix: "10.0.0.0/8"}}), wantErr: "prefix must be an IPv6 /96 network"},
-		{name: "nat64 garbage", obj: pool(v1.EgressPoolSpec{NAT64: v1.NAT64{Prefix: "nope"}}), wantErr: "prefix must be an IPv6 /96 network"},
+		{name: "nat64 /64", obj: pool(v1.EgressPoolSpec{NAT64: v1.NAT64{Enabled: true, Prefix: "64:ff9b::/64"}}), wantErr: "prefix must be a global unicast IPv6 /96 network"},
+		{name: "nat64 host bits", obj: pool(v1.EgressPoolSpec{NAT64: v1.NAT64{Enabled: true, Prefix: "64:ff9b::1/96"}}), wantErr: "prefix must be a global unicast IPv6 /96 network"},
+		{name: "nat64 ipv4", obj: pool(v1.EgressPoolSpec{NAT64: v1.NAT64{Enabled: true, Prefix: "10.0.0.0/8"}}), wantErr: "prefix must be a global unicast IPv6 /96 network"},
+		{name: "nat64 unspecified and loopback", obj: pool(v1.EgressPoolSpec{NAT64: v1.NAT64{Enabled: true, Prefix: "::/96"}}), wantErr: "prefix must be a global unicast IPv6 /96 network"},
+		{name: "nat64 link-local", obj: pool(v1.EgressPoolSpec{NAT64: v1.NAT64{Enabled: true, Prefix: "fe80::/96"}}), wantErr: "prefix must be a global unicast IPv6 /96 network"},
+		{name: "nat64 multicast", obj: pool(v1.EgressPoolSpec{NAT64: v1.NAT64{Enabled: true, Prefix: "ff0e::/96"}}), wantErr: "prefix must be a global unicast IPv6 /96 network"},
+		{name: "nat64 garbage", obj: pool(v1.EgressPoolSpec{NAT64: v1.NAT64{Prefix: "nope"}}), wantErr: "prefix must be a global unicast IPv6 /96 network"},
 	})
 }
 

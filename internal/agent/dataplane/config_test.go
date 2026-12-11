@@ -100,6 +100,25 @@ func TestTunnelMTU(t *testing.T) {
 	}
 }
 
+func TestWireGuardMTU(t *testing.T) {
+	cfg := DefaultConfig()
+	for _, c := range []struct {
+		override, underlay, want int
+		ok                       bool
+	}{
+		{0, 9001, 8941, true},
+		{0, 1500, 1440, true},
+		{1440, 1500, 1440, true},
+		{1464, 1500, 0, false}, // fits GENEVE, not WireGuard
+	} {
+		cfg.TunnelMTU = c.override
+		got, err := cfg.wireGuardMTU(c.underlay)
+		if (err == nil) != c.ok || got != c.want {
+			t.Errorf("override %d over %d: %d, %v; want %d, ok=%v", c.override, c.underlay, got, err, c.want, c.ok)
+		}
+	}
+}
+
 func TestNAT64Conflict(t *testing.T) {
 	cfg := DefaultConfig()
 	for p, ok := range map[string]bool{
@@ -108,6 +127,9 @@ func TestNAT64Conflict(t *testing.T) {
 		"fd6e:6a36:3400:1::/96": false, // the node prefix
 		"fd6e:6a36:3400::/96":   false, // holds the translator address
 		"64:ff9b::/64":          false,
+		"::/96":                 false, // holds :: and ::1
+		"fe80::/96":             false,
+		"ff0e::/96":             false,
 	} {
 		if err := cfg.NAT64Conflict(netip.MustParsePrefix(p)); (err == nil) != ok {
 			t.Errorf("NAT64Conflict(%s) = %v, want ok=%v", p, err, ok)

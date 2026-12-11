@@ -90,6 +90,10 @@ func Compute(s *Snapshot, marks *Marks) (Desired, []string) {
 	ipOf := NodeAddrs(s.Nodes, s.Agents, s.RememberedIPv4)
 	if ip, ok := NodeIP(s.Node); ok {
 		d.NodeIP = ip
+	} else if other := ipv4Claimant(s, ipOf); other != "" {
+		// Every other node refuses this node's tunnel traffic while two
+		// nodes claim one address: steering into the tunnel would drop it.
+		problems = append(problems, fmt.Sprintf("node %s's IPv4 address %s is also claimed by node %s; until one of them changes, neither steers traffic or serves as a gateway", s.Node.Name, s.NodeIPv4, other))
 	} else if s.NodeIPv4.Is4() {
 		d.NodeIP = s.NodeIPv4
 		ipOf[s.Node.Name] = s.NodeIPv4
@@ -435,6 +439,38 @@ func NodeAddrs(nodes []corev1.Node, agents []corev1.Pod, remembered map[string]n
 	return out
 }
 
+// ipv4Claimant names another node that has or publishes this node's own
+// IPv4 address, s.NodeIPv4, or returns "".
+func ipv4Claimant(s *Snapshot, ipOf map[string]netip.Addr) string {
+	if !s.NodeIPv4.Is4() {
+		return ""
+	}
+	exists := map[string]bool{}
+	for i := range s.Nodes {
+		exists[s.Nodes[i].Name] = true
+	}
+	var others []string
+	for name, ip := range ipOf {
+		if ip == s.NodeIPv4 && name != s.Node.Name {
+			others = append(others, name)
+		}
+	}
+	for i := range s.Agents {
+		p := &s.Agents[i]
+		if p.Spec.NodeName == s.Node.Name || p.DeletionTimestamp != nil || !exists[p.Spec.NodeName] {
+			continue
+		}
+		if ip, ok := PublishedIPv4(p); ok && ip == s.NodeIPv4 {
+			others = append(others, p.Spec.NodeName)
+		}
+	}
+	if len(others) == 0 {
+		return ""
+	}
+	slices.Sort(others)
+	return others[0]
+}
+
 // PublishedIPv4 is the node IPv4 address an agent pod publishes, if valid.
 func PublishedIPv4(p *corev1.Pod) (netip.Addr, bool) {
 	ip, err := netip.ParseAddr(v1.NodeIPv4(p))
@@ -450,8 +486,8 @@ func nat64Prefixes(pools []v1.EgressPool, problems []string) (map[string]netip.P
 			continue
 		}
 		p, err := netip.ParsePrefix(raw)
-		if err != nil || !p.Addr().Is6() || p.Addr().Is4In6() || p.Bits() != 96 || p.Masked() != p {
-			problems = append(problems, fmt.Sprintf("EgressPool %s: NAT64 prefix %q is not an IPv6 /96 network", pools[i].Name, raw))
+		if err != nil || !p.Addr().Is6() || p.Addr().Is4In6() || p.Bits() != 96 || p.Masked() != p || !p.Addr().IsGlobalUnicast() {
+			problems = append(problems, fmt.Sprintf("EgressPool %s: NAT64 prefix %q is not a global unicast IPv6 /96 network", pools[i].Name, raw))
 			continue
 		}
 		if out == nil {
