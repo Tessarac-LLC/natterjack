@@ -290,9 +290,14 @@ static __always_inline int icmp6to4(struct icmp6hdr *in, struct icmphdr *out)
 
 		out->type = ICMP_DEST_UNREACH;
 		out->code = ICMP_FRAG_NEEDED;
-		mtu = mtu > 0xffff + 20 ? 0xffff : mtu - 20;
-		if (mtu < MIN_IPV4_MTU)
+		// Less 20 for the smaller header, within IPv4's limits: an MTU too
+		// small to subtract from gets IPv4's minimum.
+		if (mtu < MIN_IPV4_MTU + 20)
 			mtu = MIN_IPV4_MTU;
+		else if (mtu > 0xffff + 20)
+			mtu = 0xffff;
+		else
+			mtu -= 20;
 		out->un.frag.__unused = 0;
 		out->un.frag.mtu = bpf_htons(mtu);
 		return 2;
@@ -363,8 +368,9 @@ static __always_inline int icmp4to6(struct icmphdr *in, struct icmp6hdr *out)
 		case ICMP_FRAG_NEEDED: {
 			__u32 mtu = bpf_ntohs(in->un.frag.mtu);
 
-			// RFC 7915 section 4.2. A router that reports no MTU
-			// (RFC 1191 plateaus) gets the IPv6 minimum.
+			// RFC 7915 section 4.2. A router that reports no MTU is
+			// answered from the RFC 1191 plateaus once the inner packet
+			// is known (xlat4to6); the IPv6 minimum until then.
 			mtu = mtu ? mtu + 20 : MIN_IPV6_MTU;
 			if (mtu < MIN_IPV6_MTU)
 				mtu = MIN_IPV6_MTU;
@@ -439,7 +445,9 @@ static __always_inline int xlat6to4(struct __sk_buff *skb)
 	if (!is_xlat6(h6.saddr.in6_u.u6_addr32) || !in_prefix(h6.daddr.in6_u.u6_addr32))
 		return drop();
 	__u32 payload = bpf_ntohs(h6.payload_len);
-	if (skb->len < L3 + IP6_LEN + payload)
+	// A payload length of 0 is a jumbogram or a big-TCP super-packet, whose
+	// length IPv4 cannot carry.
+	if (!payload || skb->len < L3 + IP6_LEN + payload)
 		return drop();
 
 	__u8 proto = h6.nexthdr;
@@ -569,6 +577,31 @@ static __always_inline int xlat6to4(struct __sk_buff *skb)
 
 // --- 4 to 6 --------------------------------------------------------------
 
+// plateau is the RFC 1191 plateau below a packet's length: the MTU to
+// assume when a router asks for fragmentation without saying what fits.
+static __always_inline __u32 plateau(__u32 len)
+{
+	if (len > 32000)
+		return 32000;
+	if (len > 17914)
+		return 17914;
+	if (len > 8166)
+		return 8166;
+	if (len > 4352)
+		return 4352;
+	if (len > 2002)
+		return 2002;
+	if (len > 1492)
+		return 1492;
+	if (len > 1006)
+		return 1006;
+	if (len > 508)
+		return 508;
+	if (len > 296)
+		return 296;
+	return MIN_IPV4_MTU;
+}
+
 static __always_inline int xlat4to6(struct __sk_buff *skb)
 {
 	struct iphdr h4;
@@ -605,7 +638,6 @@ static __always_inline int xlat4to6(struct __sk_buff *skb)
 		if (!kind)
 			return drop();
 		proto = IPPROTO_ICMPV6;
-		diff = bpf_csum_diff((__be32 *)&e4.icmp, sizeof(e4.icmp), (__be32 *)&e6.icmp, sizeof(e6.icmp), 0);
 		if (kind == 2) {
 			if (payload < ICMP_HDR + IP4_LEN + INNER_L4 ||
 			    bpf_skb_load_bytes(skb, L3 + IP4_LEN + ICMP_HDR, &e4.inner, IP4_LEN + INNER_L4))
@@ -626,7 +658,13 @@ static __always_inline int xlat4to6(struct __sk_buff *skb)
 			diff = bpf_csum_diff((__be32 *)&e4.inner, IP4_LEN + INNER_L4, (__be32 *)&e6.inner,
 					     IP6_LEN + INNER_L4, diff);
 			payload += IP6_LEN - IP4_LEN;
+			if (e4.icmp.type == ICMP_DEST_UNREACH && e4.icmp.code == ICMP_FRAG_NEEDED && !e4.icmp.un.frag.mtu) {
+				__u32 mtu = plateau(itotal) + 20;
+
+				e6.icmp.icmp6_dataun.un_data32[0] = bpf_htonl(mtu < MIN_IPV6_MTU ? MIN_IPV6_MTU : mtu);
+			}
 		}
+		diff = bpf_csum_diff((__be32 *)&e4.icmp, sizeof(e4.icmp), (__be32 *)&e6.icmp, sizeof(e6.icmp), diff);
 		break;
 	default:
 		return drop();

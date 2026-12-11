@@ -45,7 +45,7 @@ run "$net-gateway" "" -- -test.run 'TestSingleNodeGateway|TestStaleFlowsAreFlush
 docker rm "$net-gateway" >/dev/null
 
 echo "--- NAT64"
-run "$net-gateway" "" -- -test.run 'TestSingleNodeNAT64|TestNAT64Translator|TestNAT64Performance|TestGatewayConntrackTimeouts'
+run "$net-gateway" "" -- -test.run 'TestSingleNodeNAT64|TestNAT64Translator|TestTranslatorEdges|TestNAT64Performance|TestGatewayConntrackTimeouts'
 docker rm "$net-gateway" >/dev/null
 
 echo "--- eBPF fast path"
