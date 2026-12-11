@@ -794,6 +794,9 @@ func (d *Dataplane) configureSlot(nh *netlink.Handle, slot netlink.Link, want *a
 			}
 		}
 	}
+	if err := d.gw.Do(func() error { return slotIPv6(g.NAT64.IsValid()) }); err != nil {
+		return err
+	}
 	if err := nh.LinkSetUp(slot); err != nil {
 		return fmt.Errorf("set %s up: %w", EgressLink, err)
 	}

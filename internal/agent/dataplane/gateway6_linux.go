@@ -154,6 +154,24 @@ func gatewaySysctls(translates bool, ct map[string]string) error {
 	return errors.Join(errs...)
 }
 
+// slotIPv6 sets up IPv6 on the slot interface before it comes up, or keeps
+// it off. There is no duplicate address detection on it: its link-local
+// address comes from a MAC the cloud assigned to it alone, and a slot that
+// has just moved must reach its router at once, or routed NAT64 replies
+// wait on detection. Run in the gateway namespace.
+func slotIPv6(on bool) error {
+	if !ipv6Available() {
+		return nil
+	}
+	if !on {
+		return writeSysctl("net/ipv6/conf/"+EgressLink+"/disable_ipv6", "1")
+	}
+	if err := writeSysctl("net/ipv6/conf/"+EgressLink+"/accept_dad", "0"); err != nil {
+		return err
+	}
+	return enableIPv6(EgressLink)
+}
+
 // configureSlot6 gives a translating gateway its IPv6 routes: back to the
 // nodes' NAT64 addresses through the veth, and, for flows a route table sent
 // to the slot, out of the slot to the subnet's IPv6 router. A gateway that
@@ -168,7 +186,7 @@ func (d *Dataplane) configureSlot6(nh *netlink.Handle, slot netlink.Link, g *age
 	var wantRules []netlink.Rule
 	var want6 []netlink.Route
 	if g.NAT64.IsValid() {
-		if err := d.gw.Do(func() error { return enableIPv6(EgressLink) }); err != nil {
+		if err := d.gw.Do(func() error { return slotIPv6(true) }); err != nil {
 			return err
 		}
 		peer, err := nh.LinkByName(VethGateway)

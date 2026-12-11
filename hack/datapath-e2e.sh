@@ -101,6 +101,14 @@ fail() {
 		printf -- '--- %s\n' "$p" >&2
 		kubectl -n "$ns" logs "$p" --tail=60 >&2 || true
 	done
+	# Every node's gateway namespace, if it has one: what its addresses,
+	# neighbours, rules and routes were when the check failed.
+	for n in $(kind get nodes --name "$cluster" 2>/dev/null); do
+		docker exec "$n" test -e /run/natterjack/netns/gateway 2>/dev/null || continue
+		printf -- '--- gateway namespace on %s\n' "$n" >&2
+		docker exec "$n" nsenter --net=/run/natterjack/netns/gateway sh -c \
+			'ip addr; ip -6 neigh; ip rule; ip -6 rule; ip route show table all; ip -6 route show table all' >&2 || true
+	done
 	printf -- '--- fake cloud\n' >&2
 	docker logs --tail=60 "$cloud" >&2 || true
 	fake_state >&2 || true

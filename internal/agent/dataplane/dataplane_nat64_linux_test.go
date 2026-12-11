@@ -237,6 +237,31 @@ func TestSingleNodeNAT64(t *testing.T) {
 		}
 	}
 
+	// The slot's link-local address is usable at once: nothing waits on
+	// duplicate address detection after a slot moves.
+	gwDo(t, dp, func() error {
+		l, err := netlink.LinkByName(EgressLink)
+		if err != nil {
+			return err
+		}
+		addrs, err := netlink.AddrList(l, netlink.FAMILY_V6)
+		if err != nil {
+			return err
+		}
+		ll := 0
+		for _, a := range addrs {
+			if a.IP.IsLinkLocalUnicast() {
+				ll++
+				if a.Flags&(unix.IFA_F_TENTATIVE|unix.IFA_F_DADFAILED) != 0 {
+					t.Errorf("the slot's link-local address %s is tentative or failed detection (flags %#x)", a.IP, a.Flags)
+				}
+			}
+		}
+		if ll == 0 {
+			t.Error("the slot has no link-local address to reach its router with")
+		}
+		return nil
+	})
 	target := synth64(internet)
 	var fromPod string
 	inNS(t, p, func() error { fromPod = echo6(t, seen, target, "hi"); return nil })
