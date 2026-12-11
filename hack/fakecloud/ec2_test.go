@@ -288,9 +288,13 @@ func TestProviderIPv6AgainstFake(t *testing.T) {
 	if !a1.RouteTarget {
 		t.Error("eni-a1 is the NAT64 route's target, yet not a route target")
 	}
-	wantSources := []string{"10.250.1.0/24", "10.250.2.0/24", "10.250.3.0/24", "2001:db8:4e4a::/56"}
-	if !slices.Equal(a1.RoutedSources, wantSources) {
-		t.Errorf("eni-a1 routed sources %q, want %q", a1.RoutedSources, wantSources)
+	// IPv4 and IPv6 sources apart: agents that predate NAT64 refuse an
+	// IPv6 entry in the IPv4 list.
+	if want := []string{"10.250.1.0/24", "10.250.2.0/24", "10.250.3.0/24"}; !slices.Equal(a1.RoutedSources, want) {
+		t.Errorf("eni-a1 IPv4 routed sources %q, want %q", a1.RoutedSources, want)
+	}
+	if want := []string{"2001:db8:4e4a::/56"}; !slices.Equal(a1.RoutedSources6, want) {
+		t.Errorf("eni-a1 IPv6 routed sources %q, want %q", a1.RoutedSources6, want)
 	}
 	if a1.Router6 != "fe80:ec2::1" {
 		t.Errorf("eni-a1 IPv6 router %q", a1.Router6)
