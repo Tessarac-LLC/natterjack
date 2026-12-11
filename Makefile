@@ -106,12 +106,13 @@ chart-e2e: chart-tools ## Install the chart on a throwaway kind cluster and prov
 CNI ?= kindnet
 MESH ?=
 IPFAMILY ?= ipv4
+TUNNEL ?= geneve
 
 .PHONY: datapath-e2e
-datapath-e2e: chart-tools ## Send real egress traffic through a kind cluster and a fake EC2 under CNI=kindnet|cilium|calico, optionally MESH=istio|ambient|linkerd, or IPFAMILY=ipv6 for NAT64 on an IPv6 cluster (needs Docker)
+datapath-e2e: chart-tools ## Send real egress traffic through a kind cluster and a fake EC2 under CNI=kindnet|cilium|calico, optionally MESH=istio|ambient|linkerd, or IPFAMILY=ipv6 for NAT64 on an IPv6 cluster, and TUNNEL=wireguard for an encrypted pool (needs Docker)
 	PATH="$(CHART_PATH)" CILIUM_VERSION=$(CILIUM_VERSION) CALICO_VERSION=$(CALICO_VERSION) \
 		ISTIO_VERSION=$(ISTIO_VERSION) LINKERD_VERSION=$(LINKERD_VERSION) GATEWAY_API_VERSION=$(GATEWAY_API_VERSION) \
-		MESH=$(MESH) IPFAMILY=$(IPFAMILY) ./hack/datapath-e2e.sh $(CNI) $(KIND_NODE_IMAGE)
+		MESH=$(MESH) IPFAMILY=$(IPFAMILY) TUNNEL=$(TUNNEL) ./hack/datapath-e2e.sh $(CNI) $(KIND_NODE_IMAGE)
 
 .PHONY: eks-e2e
 eks-e2e: chart-tools ## Run the end-to-end suite on the EKS cluster test/eks built (needs AWS credentials, OUT, TF_VAR_run_id, TF_VAR_api_allowed_cidrs)

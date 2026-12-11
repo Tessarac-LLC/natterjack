@@ -639,6 +639,29 @@ flows_in_zone() {
 	return 1
 }
 
+# routed_check STEP SLOT SECONDS: after a gateway failure, routed-a's NAT64
+# flows, which its subnet's route table sends to the zone's first slot
+# wherever it is attached. They may wait while that slot moves (SECONDS, how
+# long the move took, and 15s for the attach to settle), but not otherwise,
+# and every answered request left from that slot's Elastic IP.
+routed_check() {
+	local gap bound ip bad
+	stop_flows routed-a
+	gap="$(flow_gap routed-a)"
+	ip="$(slot0_ip "${zones[0]}")"
+	if [[ "$2" == "$(slot0_eni "${zones[0]}")" ]]; then
+		bound=$((($3 + 15) * 1000))
+	else
+		bound=3000
+	fi
+	((gap <= bound)) || gap_fail routed-a "$1: routed NAT64 failed for ${gap}ms (bound ${bound}ms; slot $2 moved in ${3}s)"
+	bad="$(awk -v ip="$ip" '$2 != "FAIL" && $2 != ip' "$work/flows-routed-a" | head -n 5)"
+	[[ -z "$bad" ]] || gap_fail routed-a "$1: routed NAT64 left from somewhere other than $ip: $bad"
+	eventually 120 "$1: routed-a leaves from $ip again" leaves_from routed-a "$ip"
+	keep_flows routed-a
+	record "$1: routed NAT64 through ${zones[0]}'s route, longest run of failed new connections ${gap}ms (slot $2 moved: $([[ "$2" == "$(slot0_eni "${zones[0]}")" ]] && echo yes || echo no))"
+}
+
 step "agent restart"
 stream() {
 	kubectl -n e2e exec "$1" -- curl -gfsSN --max-time 900 "http://$(url_host "$1")/stream?seconds=900" \
@@ -690,6 +713,7 @@ spare="$(spare_in "${zones[0]}")"
 id="$(kubectl get egresspool default -o jsonpath="{.status.slots[?(@.node==\"$gw\")].id}")"
 # The test pods are on the source nodes, so draining a gateway leaves them.
 watch_flows steered-a 300
+if $v6; then watch_flows routed-a 300; fi
 start=$(date +%s)
 cordoned+=("$gw")
 kubectl drain "$gw" --ignore-daemonsets --delete-emptydir-data --timeout=300s >/dev/null || fail "drain of $gw failed"
@@ -706,6 +730,7 @@ gap="$(flow_gap steered-a)"
 flows_in_zone steered-a "${zones[0]}" || fail "a connection left outside ${zones[0]} during the drain"
 kubectl uncordon "$gw" >/dev/null
 record "drain: $id moved from $gw to $(slot "$id" node) after ${moved_after}s (drainSeconds 20); no new connection failed"
+if $v6; then routed_check drain "$id" "$moved_after"; fi
 if ((moved_after > 90)); then
   # EC2 waits for the guest to release the interface; keep what the guest
   # said about it while the node still exists.
@@ -789,6 +814,7 @@ step "gateway instance terminated"
 gw="$(gw_in "${zones[0]}")"
 id="$(kubectl get egresspool default -o jsonpath="{.status.slots[?(@.node==\"$gw\")].id}")"
 watch_flows steered-a 420
+if $v6; then watch_flows routed-a 420; fi
 sleep 5
 start=$(date +%s)
 aws ec2 terminate-instances --instance-ids "$(node_instance "$gw")" >/dev/null
@@ -802,6 +828,7 @@ gap="$(flow_gap steered-a)"
 ((gap <= 3000)) || gap_fail steered-a "new connections failed for ${gap}ms after the gateway died"
 flows_in_zone steered-a "${zones[0]}" || fail "a new connection left outside ${zones[0]} after the gateway died"
 record "failover: longest run of failed new connections ${gap}ms; $id active on $(slot "$id" node) after ${moved_after}s"
+if $v6; then routed_check "gateway terminated" "$id" "$moved_after"; fi
 eventually 900 "the node group replaces the terminated node" nodes_ready
 label_gateways
 
@@ -831,6 +858,7 @@ unmanaged() {
 gw="$(gw_in "${zones[0]}")"
 id="$(kubectl get egresspool default -o jsonpath="{.status.slots[?(@.node==\"$gw\")].id}")"
 watch_flows steered-a 600
+if $v6; then watch_flows routed-a 600; fi
 sleep 5
 start=$(date +%s)
 aws ec2 reboot-instances --instance-ids "$(node_instance "$gw")" >/dev/null
@@ -849,6 +877,7 @@ gap="$(flow_gap steered-a)"
 flows_in_zone steered-a "${zones[0]}" || fail "a new connection left outside ${zones[0]} after $gw rebooted"
 unmanaged || fail "the VPC CNI added addresses to a slot interface after the reboot"
 record "reboot: $gw back after ${up_after}s; $id on $(slot "$id" node); longest run of failed new connections ${gap}ms; no slot interface gained a secondary address"
+if $v6; then routed_check reboot "$id" "$up_after"; fi
 
 step "slot deleted"
 id="$(jq -r --arg z "${zones[1]}" '.slots.value[$z + "/1"].network_interface_id' <<<"$outputs")"

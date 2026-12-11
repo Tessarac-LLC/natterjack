@@ -42,13 +42,23 @@
 #      leave from its zone's Elastic IP;
 #  12. uninstalling leaves no IPv6 table, rule, route or translator.
 #
-# Usage: [MESH=istio|ambient|linkerd] [IPFAMILY=ipv4|ipv6] hack/datapath-e2e.sh [kindnet|cilium|calico] [kindest/node image]
+# With TUNNEL=wireguard the pool encrypts its tunnel: every check above,
+# the failover included, then runs through WireGuard, and the run also
+# proves that steered flows cross the source node's WireGuard device.
+#
+# Usage: [MESH=istio|ambient|linkerd] [IPFAMILY=ipv4|ipv6] [TUNNEL=geneve|wireguard] hack/datapath-e2e.sh [kindnet|cilium|calico] [kindest/node image]
 set -euo pipefail
 
 cni="${1:-kindnet}"
 node_image="${2:-kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5}"
 mesh="${MESH:-}"
 family="${IPFAMILY:-ipv4}"
+tunnel="${TUNNEL:-geneve}"
+case "$tunnel" in geneve | wireguard) ;; *)
+	echo "unknown tunnel $tunnel; want geneve or wireguard" >&2
+	exit 2
+	;;
+esac
 case "$cni" in kindnet | cilium | calico) ;; *)
 	echo "unknown CNI $cni; want kindnet, cilium or calico" >&2
 	exit 2
@@ -71,9 +81,11 @@ case "$family" in ipv4) ;; ipv6)
 	;;
 esac
 v6() { [[ "$family" == ipv6 ]]; }
+wg() { [[ "$tunnel" == wireguard ]]; }
 root="$(cd "$(dirname "$0")/.." && pwd)"
 suffix=""
 if v6; then suffix=-v6; fi
+if wg; then suffix="$suffix-wg"; fi
 cluster="nj-dp-$cni${mesh:+-$mesh}$suffix-$$"
 cloud="$cluster-cloud"
 ns=natterjack
@@ -457,6 +469,8 @@ kubectl -n "$ns" rollout status "ds/$ds" --timeout=300s >/dev/null || fail "agen
 step "slots"
 nat64=""
 if v6; then nat64="nat64: {enabled: true}"; fi
+encrypt=""
+if wg; then encrypt="tunnel: WireGuard"; fi
 kubectl apply -f - <<EOF >/dev/null
 apiVersion: natterjack.io/v1alpha1
 kind: EgressPool
@@ -464,6 +478,7 @@ metadata: {name: default}
 spec:
   probe: {intervalMilliseconds: 200, failureThreshold: 5}
   $nat64
+  $encrypt
 EOF
 if v6; then
 	prefix="$(kubectl get egresspool default -o jsonpath='{.spec.nat64.prefix}')"
@@ -616,6 +631,16 @@ from_is plain-a 203.0.113.9 198.51.100.200 || fail "an unselected pod was steere
 from_is steered-a 203.0.113.1 198.51.100.200 || fail "an excluded destination was steered: $(http steered-a 203.0.113.1)"
 [[ "$(whoami_from "$pod_a")" == 198.51.100.200 ]] || fail "node traffic was steered without nodeTraffic"
 echo "steered-a: $(http steered-a 203.0.113.9), steered-b: $(http steered-b 203.0.113.9), plain-a: $(http plain-a 203.0.113.9)"
+if wg; then
+	# The pool encrypts: steered flows leave the source node through its
+	# WireGuard device to the gateway.
+	wg_tx() { docker exec "$pod_a" sh -c 'cat /sys/class/net/njw-*/statistics/tx_bytes 2>/dev/null' | awk '{ s += $1 } END { print s + 0 }'; }
+	before="$(wg_tx)"
+	for _ in 1 2 3 4 5; do from_is steered-a 203.0.113.9 198.51.100.11 || fail "steered-a did not leave from zone-a's Elastic IP over WireGuard"; done
+	sent=$(($(wg_tx) - before))
+	((sent >= 1000)) || fail "five steered requests sent ${sent} bytes through $pod_a's WireGuard devices"
+	echo "five steered requests crossed $pod_a's WireGuard devices (${sent} bytes)"
+fi
 if v6; then
 	[[ "$(whoami6_from "$pod_a" 203.0.113.9)" == 198.51.100.200 ]] || fail "a node's NAT64 traffic was steered without nodeTraffic"
 	# 203.0.113.13 is excluded by its IPv6 NAT64 range alone.
