@@ -430,8 +430,14 @@ func TestInboundFromTheVPCIsAllowed(t *testing.T) {
 			}
 			// The gateway forwards routed traffic only from these, so a
 			// packet spoofing any other source is dropped.
-			if want := []string{"10.0.0.0/16", "100.64.0.0/16", "2600:1f18:29d5:1300::/56"}; !slices.Equal(s.RoutedSources, want) {
-				t.Fatalf("RoutedSources = %v, want the VPC's associated blocks %v", s.RoutedSources, want)
+			// IPv4 only in RoutedSources: agents that predate NAT64 refuse
+			// an assignment with anything else, which would take their
+			// gateway out of service during an upgrade.
+			if want := []string{"10.0.0.0/16", "100.64.0.0/16"}; !slices.Equal(s.RoutedSources, want) {
+				t.Fatalf("RoutedSources = %v, want the VPC's associated IPv4 blocks %v", s.RoutedSources, want)
+			}
+			if want := []string{"2600:1f18:29d5:1300::/56"}; !slices.Equal(s.RoutedSources6, want) {
+				t.Fatalf("RoutedSources6 = %v, want the VPC's associated IPv6 blocks %v", s.RoutedSources6, want)
 			}
 			if s.Router6 != "fe80:ec2::1" {
 				t.Fatalf("Router6 = %q", s.Router6)

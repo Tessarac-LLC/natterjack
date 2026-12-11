@@ -316,12 +316,14 @@ func gatewayRole(p *corev1.Pod) (*GatewayRole, error) {
 		return nil, fmt.Errorf("gateway assignment for %s is incomplete or inconsistent: private %q, subnet %q, public %q", g.SlotID, g.PrivateIP, g.SubnetCIDR, g.PublicIP)
 	}
 	var routed []netip.Prefix
-	for _, s := range g.RoutedSources {
-		r, err := netip.ParsePrefix(s)
-		if err != nil || r.Addr().Zone() != "" || r.Addr().Is4In6() {
-			return nil, fmt.Errorf("gateway assignment for %s has an invalid routed source %q", g.SlotID, s)
+	for i, list := range [][]string{g.RoutedSources, g.RoutedSources6} {
+		for _, s := range list {
+			r, err := netip.ParsePrefix(s)
+			if err != nil || r.Addr().Is6() != (i == 1) || r.Addr().Zone() != "" || r.Addr().Is4In6() {
+				return nil, fmt.Errorf("gateway assignment for %s has an invalid routed source %q", g.SlotID, s)
+			}
+			routed = append(routed, r.Masked())
 		}
-		routed = append(routed, r.Masked())
 	}
 	var router6 netip.Addr
 	if g.Router6 != "" {

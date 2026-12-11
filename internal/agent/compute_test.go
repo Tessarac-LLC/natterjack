@@ -334,7 +334,7 @@ func TestGatewayRole(t *testing.T) {
 
 	// A routed source the agent cannot read would otherwise be dropped from
 	// the set silently; refusing the role keeps the old ruleset in place.
-	for _, bad := range []string{"10.0.0.0", "::ffff:10.0.0.0/104", "10.0.0.0/33", "2001:db8::/129"} {
+	for _, bad := range []string{"10.0.0.0", "2001:db8::/32", "::ffff:10.0.0.0/104", "10.0.0.0/33"} {
 		self.Annotations[v1.AnnotationGateway] = gatewayAnnotation(t, v1.Gateway{
 			Pool: "web", SlotID: "eni-1", PrivateIP: "10.0.9.20", SubnetCIDR: "10.0.9.0/24", PublicIP: "203.0.113.9", RoutedSources: []string{bad},
 		})

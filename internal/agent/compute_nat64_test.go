@@ -146,13 +146,27 @@ func TestNAT64Pools(t *testing.T) {
 	self := withNodeIPv4(gatewayPod("src", false), "10.0.1.50")
 	self.Annotations[v1.AnnotationGateway] = gatewayAnnotation(t, v1.Gateway{
 		Pool: "web", SlotID: "eni-1", MAC: "02:aa:00:00:00:01", PrivateIP: "10.0.9.20", SubnetCIDR: "10.0.9.0/24", PublicIP: "203.0.113.9",
-		RoutedSources: []string{"10.0.0.0/16", "2600:1f18:29d5:1300::/56"}, Router6: "fe80:ec2::1",
+		RoutedSources: []string{"10.0.0.0/16"}, RoutedSources6: []string{"2600:1f18:29d5:1300::/56"}, Router6: "fe80:ec2::1",
 	})
 	s.Self = &self
 	d, _ = Compute(s, mustMarks(t))
 	if d.Gateway == nil || d.Gateway.NAT64 != want["web"] || d.Gateway.Router6 != ip("fe80:ec2::1") ||
 		!slices.Contains(d.Gateway.Routed, netip.MustParsePrefix("2600:1f18:29d5:1300::/56")) {
 		t.Fatalf("role %+v", d.Gateway)
+	}
+	// Each list holds its own family only: an agent that predates NAT64
+	// refuses an IPv6 entry in routedSources, so the controller never sends
+	// one there, and this agent holds it to the same contract.
+	for _, mixed := range []v1.Gateway{
+		{RoutedSources: []string{"2600:1f18:29d5:1300::/56"}},
+		{RoutedSources6: []string{"10.0.0.0/16"}},
+	} {
+		mixed.Pool, mixed.SlotID, mixed.PrivateIP, mixed.SubnetCIDR, mixed.PublicIP = "web", "eni-1", "10.0.9.20", "10.0.9.0/24", "203.0.113.9"
+		self.Annotations[v1.AnnotationGateway] = gatewayAnnotation(t, mixed)
+		d, problems = Compute(s, mustMarks(t))
+		if d.Gateway != nil || !slices.ContainsFunc(problems, func(p string) bool { return strings.Contains(p, "invalid routed source") }) {
+			t.Fatalf("routed sources %v / %v of the wrong family: role %+v problems %v", mixed.RoutedSources, mixed.RoutedSources6, d.Gateway, problems)
+		}
 	}
 	for _, bad := range []string{"10.0.0.1", "fe80::1%eth0", "::ffff:10.0.0.1", "ff02::1", "nope"} {
 		self.Annotations[v1.AnnotationGateway] = gatewayAnnotation(t, v1.Gateway{

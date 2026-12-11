@@ -133,8 +133,9 @@ func (p *Provider) Slots(ctx context.Context, d cloud.Discovery) ([]cloud.Slot, 
 			SubnetID:      aws.ToString(e.SubnetId),
 			SubnetCIDR:    cidrs[aws.ToString(e.SubnetId)],
 			RouteTarget:   routeTargets[aws.ToString(e.NetworkInterfaceId)],
-			RoutedSources: ins.routedSources(e),
-			Router6:       Router6,
+			RoutedSources:  ins.routedSources(e, false),
+			RoutedSources6: ins.routedSources(e, true),
+			Router6:        Router6,
 			Tags:          make(map[string]string, len(e.TagSet)),
 		}
 		for _, t := range e.TagSet {
@@ -211,13 +212,19 @@ type groupRules struct {
 	blocks map[string][]netip.Prefix
 }
 
-// routedSources are the sources a route table may send through e: its VPC's
-// blocks when one of its groups admits them, and none otherwise, since
-// nothing routed can then reach it.
-func (in groupRules) routedSources(e *types.NetworkInterface) []string {
+// routedSources are the sources of one family a route table may send
+// through e: its VPC's blocks when one of its groups admits them, and none
+// otherwise, since nothing routed can then reach it.
+func (in groupRules) routedSources(e *types.NetworkInterface, v6 bool) []string {
 	for _, g := range e.Groups {
 		if in.ruled[aws.ToString(g.GroupId)] {
-			return prefixStrings(in.blocks[aws.ToString(e.VpcId)])
+			var family []netip.Prefix
+			for _, b := range in.blocks[aws.ToString(e.VpcId)] {
+				if b.Addr().Is6() == v6 {
+					family = append(family, b)
+				}
+			}
+			return prefixStrings(family)
 		}
 	}
 	return nil
