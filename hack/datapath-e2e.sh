@@ -71,7 +71,7 @@ fail() {
 # eventually SECONDS DESCRIPTION COMMAND...: retries COMMAND every second.
 # Release hosts and chart repositories answer 5xx now and then; every
 # download is retried rather than failing the run.
-istio_charts=https://istio-release.storage.googleapis.com/charts
+istio_charts=https://blob.istio.io/istio-release/charts
 linkerd_charts=https://helm.linkerd.io/edge
 # fetch URL: the document at URL, saved under $work; prints its path.
 fetch() {

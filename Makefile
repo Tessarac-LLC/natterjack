@@ -5,21 +5,21 @@ SHELL := /usr/bin/env bash -o pipefail -e
 BIN := $(CURDIR)/bin
 CONTROLLER_GEN_VERSION := v0.23.0
 SETUP_ENVTEST_VERSION := release-0.25
-GOVULNCHECK_VERSION := v1.9.0
+GOVULNCHECK_VERSION := v1.11.0
 ENVTEST_K8S_VERSION := 1.37.0
-HELM_VERSION := v4.3.2
+HELM_VERSION := v4.3.3
 KUBECONFORM_VERSION := v0.8.0
 KIND_VERSION := v0.33.0
 KO_VERSION := v0.19.1
-HELM_DOCS_VERSION := v1.14.2
-CFN_LINT_VERSION := 1.60.1
+HELM_DOCS_VERSION := v1.15.1
+CFN_LINT_VERSION := 1.63.0
 CRANE_VERSION := v0.22.1
 # The CNIs the data-path end-to-end test runs under, besides kindnet.
-CILIUM_VERSION := 1.20.4
-CALICO_VERSION := v3.33.0
+CILIUM_VERSION := 1.20.5
+CALICO_VERSION := v3.33.1
 # The service meshes it runs under, and the Gateway API CRDs Linkerd needs.
-ISTIO_VERSION := 1.30.8
-LINKERD_VERSION := 2026.11.2
+ISTIO_VERSION := 1.32.1
+LINKERD_VERSION := 2026.12.1
 GATEWAY_API_VERSION := v1.7.0
 # clang and libbpf for the eBPF fast path, pinned so every build of the
 # object is byte for byte the same.
