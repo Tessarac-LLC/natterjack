@@ -64,6 +64,9 @@ traffic leaves from.
 | `SlotIndexes` | `0,1` | One entry per slot, from 0. Two slots give the zone a second gateway. |
 | `BootstrapRouteTableId` | | A private route table in this zone whose `0.0.0.0/0` route should point at slot 0. |
 | `BootstrapSourceCidr` | | Required with a route table: the source the slots admit, the VPC's CIDR or the block behind that route table. |
+| `Nat64RouteTableId` | | A route table in this zone whose `Nat64Prefix` route should point at slot 0, for IPv6 clusters. |
+| `Nat64Prefix` | `64:ff9b::/96` | The NAT64 prefix DNS64 synthesizes addresses in. |
+| `Nat64SourceCidr` | | Required with a NAT64 route table: the IPv6 source the slots admit, the VPC's IPv6 block. |
 
 ## The bootstrap route
 
@@ -76,6 +79,17 @@ controller quarantines a slot whose security group admits anything else.
 A route table holds one `0.0.0.0/0` route. Remove the NAT gateway's route
 first, then update the stack with the route table; see
 [Moving off a NAT gateway](https://natterjack.io/docs/migrate/).
+
+## The NAT64 route
+
+On an EKS cluster with the IPv6 family and DNS64 on its subnets, IPv6 pods
+and nodes reach IPv4-only destinations through the `64:ff9b::/96` route.
+With `Nat64RouteTableId`, that route points at slot 0, the slots admit
+`Nat64SourceCidr` (the VPC's IPv6 block; anything wider quarantines them),
+and each slot gets an IPv6 address from `SubnetId`, which therefore needs an
+IPv6 block. Every pool enables NAT64 with the same prefix
+(`spec.nat64: {enabled: true}`). Remove the NAT gateway's `64:ff9b::/96`
+route first.
 
 ## Removing
 

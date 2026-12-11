@@ -2,7 +2,8 @@
 # with, whose IDs are unknown until apply.
 
 resource "aws_vpc" "this" {
-  cidr_block = "10.0.0.0/16"
+  cidr_block                       = "10.0.0.0/16"
+  assign_generated_ipv6_cidr_block = true
 }
 
 resource "aws_subnet" "public" {
@@ -29,5 +30,6 @@ module "natterjack" {
   cluster_name              = "prod-east"
   slot_subnets              = { for z, s in aws_subnet.public : z => s.id }
   bootstrap_route_table_ids = { for z, r in aws_route_table.private : z => r.id }
+  nat64_route_table_ids     = { for z, r in aws_route_table.private : z => r.id }
   node_security_group_ids   = [aws_security_group.nodes.id]
 }

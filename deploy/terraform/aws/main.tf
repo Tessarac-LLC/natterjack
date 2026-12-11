@@ -32,8 +32,21 @@ locals {
 # --- Slots -------------------------------------------------------------------
 
 data "aws_vpc" "slot" {
-  count = length(var.bootstrap_route_table_ids) > 0 && var.bootstrap_source_cidrs == null ? 1 : 0
+  count = (length(var.bootstrap_route_table_ids) > 0 && var.bootstrap_source_cidrs == null) || (local.nat64 && var.nat64_source_cidrs == null) ? 1 : 0
   id    = one(local.vpc_ids)
+}
+
+locals {
+  # NAT64 is on when a route table sends the NAT64 prefix to the slots.
+  nat64     = length(var.nat64_route_table_ids) > 0
+  slot_ipv6 = coalesce(var.slot_ipv6, local.nat64)
+  # Counted, as the IPv4 sources are, so it plans before a new VPC exists.
+  nat64_source_count = local.nat64 ? (var.nat64_source_cidrs == null ? 1 : length(var.nat64_source_cidrs)) : 0
+  # Without nat64_source_cidrs, the VPC's one IPv6 block.
+  vpc_ipv6_blocks = local.nat64 && var.nat64_source_cidrs == null ? sort([
+    for a in data.aws_vpc.slot[0].ipv6_cidr_block_associations : a.ipv6_cidr_block if a.state == "associated"
+  ]) : []
+  nat64_sources = var.nat64_source_cidrs == null ? local.vpc_ipv6_blocks : var.nat64_source_cidrs
 }
 
 resource "aws_security_group" "slot" {
@@ -63,11 +76,12 @@ resource "aws_vpc_security_group_egress_rule" "slot_ipv4" {
 resource "aws_network_interface" "slot" {
   for_each = local.slots
 
-  subnet_id         = each.value.subnet_id
-  security_groups   = [aws_security_group.slot.id]
-  source_dest_check = false
-  description       = "Natterjack egress slot for ${var.cluster_name}"
-  tags              = merge(var.tags, { Name = "natterjack-${var.cluster_name}-${each.key}" }, local.slot_tags)
+  subnet_id          = each.value.subnet_id
+  security_groups    = [aws_security_group.slot.id]
+  source_dest_check  = false
+  ipv6_address_count = local.slot_ipv6 ? 1 : null
+  description        = "Natterjack egress slot for ${var.cluster_name}"
+  tags               = merge(var.tags, { Name = "natterjack-${var.cluster_name}-${each.key}" }, local.slot_tags)
 
   # The controller attaches and detaches slots. An attachment block here would
   # fight it.
@@ -131,6 +145,57 @@ resource "aws_vpc_security_group_ingress_rule" "slot_routed" {
   ip_protocol       = "-1"
   cidr_ipv4         = var.bootstrap_source_cidrs == null ? data.aws_vpc.slot[0].cidr_block : var.bootstrap_source_cidrs[count.index]
   tags              = var.tags
+}
+
+# The NAT64 route sends the prefix DNS64 synthesizes addresses in to the
+# zone's first slot, as the bootstrap route sends 0.0.0.0/0: IPv6 pods and
+# nodes reach IPv4-only destinations through it before their agent runs, and
+# whenever no policy selects them. It stays valid when the ENI moves.
+resource "aws_route" "nat64" {
+  for_each = var.nat64_route_table_ids
+
+  route_table_id              = each.value
+  destination_ipv6_cidr_block = var.nat64_prefix
+  network_interface_id        = aws_network_interface.slot["${each.key}/0"].id
+}
+
+# The IPv6 twin of slot_routed: the VPC's IPv6 blocks, and nothing wider,
+# may send through a slot.
+resource "aws_vpc_security_group_ingress_rule" "slot_routed6" {
+  count = local.nat64_source_count
+
+  security_group_id = aws_security_group.slot.id
+  description       = "IPv6 traffic routed to the slot by a NAT64 route."
+  ip_protocol       = "-1"
+  cidr_ipv6         = try(local.nat64_sources[count.index], null)
+  tags              = var.tags
+
+  lifecycle {
+    precondition {
+      condition     = length(local.nat64_sources) == local.nat64_source_count
+      error_message = "nat64_route_table_ids needs a VPC with exactly one IPv6 CIDR block, or nat64_source_cidrs listing the blocks of the pods and nodes behind those route tables."
+    }
+  }
+}
+
+# Replies to routed NAT64 flows leave the slot as IPv6 for the VPC. Security
+# groups are stateful, so this matters only if AWS does not track routed
+# IPv6 flows; it reaches no further than the routed sources.
+resource "aws_vpc_security_group_egress_rule" "slot_routed6" {
+  count = local.nat64_source_count
+
+  security_group_id = aws_security_group.slot.id
+  description       = "Replies to IPv6 traffic routed to the slot by a NAT64 route."
+  ip_protocol       = "-1"
+  cidr_ipv6         = try(local.nat64_sources[count.index], null)
+  tags              = var.tags
+
+  lifecycle {
+    precondition {
+      condition     = length(local.nat64_sources) == local.nat64_source_count
+      error_message = "nat64_route_table_ids needs a VPC with exactly one IPv6 CIDR block, or nat64_source_cidrs."
+    }
+  }
 }
 
 resource "aws_vpc_security_group_ingress_rule" "tunnel" {

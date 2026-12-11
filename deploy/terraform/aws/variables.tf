@@ -74,6 +74,52 @@ variable "bootstrap_source_cidrs" {
   }
 }
 
+variable "nat64_route_table_ids" {
+  description = "Route tables, keyed by zone name as in slot_subnets, whose nat64_prefix route should point at that zone's first slot, for IPv6 pods and nodes (an EKS cluster with ip_family ipv6, DNS64 on its subnets) reaching IPv4-only destinations through Natterjack instead of a NAT gateway. Pools must enable NAT64 with the same prefix. Leave empty to keep another NAT64 route."
+  type        = map(string)
+  default     = {}
+
+  validation {
+    condition     = alltrue([for z in keys(var.nat64_route_table_ids) : contains(keys(var.slot_subnets), z)])
+    error_message = "Every nat64_route_table_ids key must also be a slot_subnets key."
+  }
+}
+
+variable "nat64_prefix" {
+  description = "The NAT64 prefix nat64_route_table_ids route to the slots: the /96 DNS64 synthesizes addresses in. The Route 53 Resolver uses the well-known prefix."
+  type        = string
+  default     = "64:ff9b::/96"
+
+  validation {
+    condition = (
+      can(cidrhost(var.nat64_prefix, 0))
+      && strcontains(var.nat64_prefix, ":")
+      && endswith(var.nat64_prefix, "/96")
+      && try(cidrhost(var.nat64_prefix, 0) == split("/", lower(var.nat64_prefix))[0], false)
+    )
+    error_message = "nat64_prefix must be an IPv6 /96 in canonical form, such as 64:ff9b::/96."
+  }
+}
+
+variable "nat64_source_cidrs" {
+  description = "IPv6 sources the slots admit when nat64_route_table_ids is set: the addresses of the pods and nodes behind those route tables. Null admits the VPC's primary IPv6 CIDR; list the blocks yourself if the VPC has more than one."
+  type        = list(string)
+  default     = null
+
+  validation {
+    condition = var.nat64_source_cidrs == null || alltrue([
+      for c in coalesce(var.nat64_source_cidrs, []) : can(cidrhost(c, 0)) && strcontains(c, ":") && can(regex("/[0-9]+$", c)) && tonumber(split("/", c)[1]) >= 32
+    ])
+    error_message = "nat64_source_cidrs must be IPv6 CIDRs no wider than /32."
+  }
+}
+
+variable "slot_ipv6" {
+  description = "Give every slot ENI an IPv6 address from its subnet, which must then have an IPv6 CIDR block. Null gives them one exactly when nat64_route_table_ids is set: AWS asks that an appliance receiving routed IPv6 traffic support IPv6."
+  type        = bool
+  default     = null
+}
+
 variable "node_security_group_ids" {
   description = "Security groups of the cluster's nodes. The module allows the agent tunnels (UDP) from each of these groups to each. Empty to manage the rules yourself."
   type        = list(string)
