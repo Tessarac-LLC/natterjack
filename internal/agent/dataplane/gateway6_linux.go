@@ -20,11 +20,13 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"runtime"
 	"slices"
 	"strconv"
 	"time"
 
 	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
 
 	"github.com/Tessarac-LLC/natterjack/internal/agent"
@@ -43,20 +45,67 @@ var conntrackSysctls = []struct {
 }
 
 // conntrackValues are the values to write in the gateway namespace: the
-// configured ones, and the node's own where none is configured. They are
-// read here, in the host namespace.
-func conntrackValues(ct ConntrackTimeouts) map[string]string {
+// configured ones, and the kernel's defaults where none is configured. A
+// namespace starts with the kernel's defaults, not the host's: kube-proxy,
+// for one, shortens the host's TCP timeout to a day, which must not reach a
+// gateway that never had it. Going back to 0 restores the default.
+func (d *Dataplane) conntrackValues() (map[string]string, error) {
+	if d.ctDefaults == nil {
+		defaults, err := conntrackDefaults()
+		if err != nil {
+			return nil, err
+		}
+		d.ctDefaults = defaults
+	}
 	out := map[string]string{}
 	for _, s := range conntrackSysctls {
-		if d := s.get(ct); d > 0 {
-			out[s.name] = strconv.FormatInt(int64(d/time.Second), 10)
-			continue
-		}
-		if v, err := readSysctl("net/netfilter/" + s.name); err == nil {
+		if v := s.get(d.cfg.Conntrack); v > 0 {
+			out[s.name] = strconv.FormatInt(int64(v/time.Second), 10)
+		} else if v, ok := d.ctDefaults[s.name]; ok {
 			out[s.name] = v
 		}
 	}
-	return out
+	return out, nil
+}
+
+// conntrackDefaults reads the kernel's default timeouts from a namespace made
+// for the purpose and thrown away.
+func conntrackDefaults() (map[string]string, error) {
+	type result struct {
+		v   map[string]string
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		runtime.LockOSThread()
+		host, err := netns.Get()
+		if err != nil {
+			runtime.UnlockOSThread()
+			ch <- result{err: fmt.Errorf("open host namespace: %w", err)}
+			return
+		}
+		defer func() { _ = host.Close() }()
+		ns, err := netns.New()
+		if err != nil {
+			ch <- result{err: fmt.Errorf("create a namespace to read conntrack defaults: %w", err)}
+			return // the thread may be in an unknown namespace: let it die
+		}
+		defer func() { _ = ns.Close() }()
+		out := map[string]string{}
+		for _, s := range conntrackSysctls {
+			if v, err := readSysctl("net/netfilter/" + s.name); err == nil {
+				out[s.name] = v
+			}
+		}
+		if err := netns.Set(host); err != nil {
+			ch <- result{err: fmt.Errorf("return to host namespace: %w", err)}
+			return
+		}
+		runtime.UnlockOSThread()
+		ch <- result{v: out}
+	}()
+	r := <-ch
+	return r.v, r.err
 }
 
 // gatewaySysctls sets the gateway namespace's kernel: IPv4 forwarding with

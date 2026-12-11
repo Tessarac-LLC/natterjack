@@ -157,14 +157,14 @@ agent:
     nodePrefix: fd6e:6a36:3400:1::/96
   conntrack:
     # -- How long a gateway keeps an idle established TCP flow's
-    # translation. 0s uses the node's own setting (the kernel default is
-    # five days).
+    # translation. 0s uses the kernel's default (five days), whatever the
+    # node's own setting.
     tcpEstablishedTimeout: 0s
     # -- How long a gateway keeps a UDP flow's translation after a packet
-    # that was not answered. 0s uses the node's setting.
+    # that was not answered. 0s uses the kernel's default.
     udpTimeout: 0s
     # -- How long a gateway keeps an idle two-way UDP flow's translation.
-    # 0s uses the node's setting.
+    # 0s uses the kernel's default.
     udpStreamTimeout: 0s
     # -- How long a gateway keeps an ICMP echo's translation. 0s uses the
     # node's setting.

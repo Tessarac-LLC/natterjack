@@ -382,3 +382,68 @@ func ownRules(cfg Config, rules []netlink.Rule) []netlink.Rule {
 	}
 	return out
 }
+
+// TestGatewayConntrackTimeouts checks a gateway's conntrack timeouts: the
+// kernel's defaults unless set, whatever the host has (kube-proxy shortens
+// the host's TCP timeout to a day), the configured ones when set, and the
+// defaults again when the setting goes.
+func TestGatewayConntrackTimeouts(t *testing.T) {
+	privileged(t)
+	must(t, writeSysctl("net/ipv4/ip_forward", "1"))
+	must(t, writeSysctl("net/ipv4/conf/all/rp_filter", "2"))
+	const tcp = "net/netfilter/nf_conntrack_tcp_timeout_established"
+	hostWas, err := readSysctl(tcp)
+	must(t, err)
+	must(t, writeSysctl(tcp, "86400"))
+	t.Cleanup(func() { _ = writeSysctl(tcp, hostWas) })
+	defaults, err := conntrackDefaults()
+	must(t, err)
+	if defaults["nf_conntrack_tcp_timeout_established"] == "86400" || defaults["nf_conntrack_tcp_timeout_established"] == "" {
+		t.Fatalf("defaults read %v; want the kernel's, not the host's 86400", defaults)
+	}
+
+	_, _ = world(t)
+	node := nodeAddr(t)
+	// One state directory: each step is the agent restarting with new
+	// settings, on the same gateway namespace.
+	state := t.TempDir()
+	var last *Dataplane
+	t.Cleanup(func() {
+		if last != nil {
+			gwDo(t, last, func() error {
+				if l, err := netlink.LinkByName(EgressLink); err == nil {
+					return netlink.LinkDel(l)
+				}
+				return nil
+			})
+			_ = last.Teardown()
+		}
+	})
+	gatewayTimeout := func(cfg Config) string {
+		t.Helper()
+		cfg.StateDir = state
+		dp, err := New(cfg, testr.New(t))
+		must(t, err)
+		last = dp
+		st, err := dp.Apply(desired(node))
+		must(t, err)
+		if !st.Serving {
+			t.Fatalf("not serving: %s", st.Reason)
+		}
+		var v string
+		gwDo(t, dp, func() error { v, err = readSysctl(tcp); return err })
+		return v
+	}
+	cfg := DefaultConfig()
+	if got := gatewayTimeout(cfg); got != defaults["nf_conntrack_tcp_timeout_established"] {
+		t.Fatalf("gateway TCP timeout %s with none set, want the kernel's %s (the host has 86400)", got, defaults["nf_conntrack_tcp_timeout_established"])
+	}
+	cfg.Conntrack.TCPEstablished = 2 * time.Hour
+	if got := gatewayTimeout(cfg); got != "7200" {
+		t.Fatalf("gateway TCP timeout %s, want the configured 7200", got)
+	}
+	cfg.Conntrack.TCPEstablished = 0
+	if got := gatewayTimeout(cfg); got != defaults["nf_conntrack_tcp_timeout_established"] {
+		t.Fatalf("gateway TCP timeout %s after the setting went, want the kernel's %s back", got, defaults["nf_conntrack_tcp_timeout_established"])
+	}
+}

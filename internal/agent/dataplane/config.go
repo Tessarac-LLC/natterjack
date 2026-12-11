@@ -115,7 +115,8 @@ type Config struct {
 	// into before the tunnel: the node's IPv4 address in its last 32 bits.
 	NodePrefix6 netip.Prefix
 	// Conntrack sets the gateway namespace's connection tracking timeouts;
-	// zero keeps the kernel's.
+	// zero uses the kernel's default (not the host's, which kube-proxy
+	// changes).
 	Conntrack ConntrackTimeouts
 }
 

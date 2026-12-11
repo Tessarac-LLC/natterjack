@@ -64,6 +64,8 @@ type Dataplane struct {
 	// for.
 	xlat       *ebpf.Collection
 	xlatParams xlatParams
+	// ctDefaults are the kernel's conntrack timeouts, read once.
+	ctDefaults map[string]string
 }
 
 // New checks the configuration; nothing is changed until Apply.
@@ -594,7 +596,10 @@ func (d *Dataplane) applyGateway(want *agent.Desired, underlayMTU int) (Status, 
 	defer nh.Close()
 
 	translates := want.Gateway.NAT64.IsValid()
-	ct := conntrackValues(d.cfg.Conntrack)
+	ct, err := d.conntrackValues()
+	if err != nil {
+		return Status{}, err
+	}
 	if err := d.gw.Do(func() error { return gatewaySysctls(translates, ct) }); err != nil {
 		return Status{}, err
 	}

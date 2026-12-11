@@ -114,7 +114,7 @@ starting `NAT64:`.
 | `agent.nat64.nodePrefix` | `fd6e:6a36:3400:1::/96` | The prefix nodes' NAT64 flows use in the tunnel |
 | `agent.mss` | `1460` | TCP MSS ceiling out of the slot; NAT64 flows get 20 less |
 | `agent.tunnelMTU` | `0` (derived) | Tunnel MTU, when the path between nodes is narrower than their interfaces |
-| `agent.conntrack.*` | the node's | How long a gateway keeps idle translations |
+| `agent.conntrack.*` | the kernel's | How long a gateway keeps idle translations |
 | `excludedCIDRs` on policies and `agent.excludedCIDRs` | none | IPv6 entries exclude NAT64 destinations; an IPv4 entry excludes its NAT64 addresses too |
 
 The [Helm values reference](../reference/helm-values/) documents every agent
