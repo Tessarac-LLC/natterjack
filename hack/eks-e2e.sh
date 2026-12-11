@@ -301,7 +301,7 @@ agent_caps='for d in /proc/[0-9]*; do
 	case "$cmd" in *ko-app/agent*--prepare*) ;; */ko-app/agent*) grep -E "^(CapEff|CapBnd|Seccomp|NoNewPrivs):" "$d/status"; exit 0 ;; esac
 done
 exit 1'
-want_caps="CapEff:000000c000201000 CapBnd:000000c000201000 Seccomp:2 NoNewPrivs:1 "
+want_caps="CapEff:000000c000201000 CapBnd:000000c000201000 NoNewPrivs:1 Seccomp:2 "
 
 step "cluster $cluster in $region"
 # A run that failed part-way may have left the infrastructure changed (a

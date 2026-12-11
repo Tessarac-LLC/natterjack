@@ -506,7 +506,7 @@ done
 exit 1'
 for n in $(kind get nodes --name "$cluster"); do
 	got="$(docker exec "$n" sh -c "$agent_caps" | awk '{ printf "%s%s ", $1, $2 }')" || fail "no agent process on $n"
-	[[ "$got" == "CapEff:000000c000201000 CapBnd:000000c000201000 Seccomp:2 NoNewPrivs:1 " ]] ||
+	[[ "$got" == "CapEff:000000c000201000 CapBnd:000000c000201000 NoNewPrivs:1 Seccomp:2 " ]] ||
 		fail "the agent on $n runs with $got; want exactly NET_ADMIN, SYS_ADMIN, PERFMON and BPF, seccomp and no new privileges"
 done
 echo "every agent runs unprivileged: NET_ADMIN, SYS_ADMIN, PERFMON and BPF only, under seccomp, without new privileges"
