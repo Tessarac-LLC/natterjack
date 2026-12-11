@@ -2,6 +2,8 @@
 title: Helm values
 weight: 10
 description: Every value the Natterjack chart takes, with annotated examples for common installations.
+# Lets the site's stylesheet fit the wide values table (assets/scss/_styles_project.scss).
+body_class: nj-helm-values
 ---
 
 <!-- Generated from charts/natterjack/values.yaml by 'make chart-docs'. Edit

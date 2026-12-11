@@ -1,0 +1,7 @@
+{{/* Return the RelPermalink of the page at the given path, and fail the
+     build when it does not exist, so a moved page cannot leave a dead link. */ -}}
+{{ $p := site.GetPage . -}}
+{{ if not $p -}}
+  {{ errorf "nj/ref: no page at %q" . -}}
+{{ end -}}
+{{ return $p.RelPermalink -}}

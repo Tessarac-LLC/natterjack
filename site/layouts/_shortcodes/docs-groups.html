@@ -1,0 +1,28 @@
+{{/* The documentation home's grouped table of contents, from
+     data/docs_groups.yaml. A missing page fails the build, unless its entry
+     is marked reserved: then it is listed once it exists. */ -}}
+<div class="nj-docs-groups">
+{{ range $g := hugo.Data.docs_groups -}}
+  {{ $pages := slice -}}
+  {{ range $g.pages -}}
+    {{ $path := . }}{{ $reserved := false -}}
+    {{ if reflect.IsMap . -}}
+      {{ $path = .page | default "" }}{{ $reserved = .reserved -}}
+      {{ if not $path }}{{ errorf "data/docs_groups.yaml: an entry in %q has no page key" $g.title }}{{ end -}}
+    {{ end -}}
+    {{ $p := site.GetPage $path -}}
+    {{ if $p }}{{ $pages = $pages | append $p }}{{ else if not $reserved }}{{ errorf "data/docs_groups.yaml: no page at %q" $path }}{{ end -}}
+  {{ end -}}
+  {{ with $pages -}}
+  <section class="nj-docs-group">
+    <h2><i class="{{ $g.icon }}" aria-hidden="true"></i> {{ $g.title }}</h2>
+    <p>{{ $g.text }}</p>
+    <ul>
+      {{ range . -}}
+      <li><a href="{{ .RelPermalink }}">{{ .LinkTitle }}</a>{{ with .Description }}<span>{{ . }}</span>{{ end }}</li>
+      {{- end }}
+    </ul>
+  </section>
+  {{- end }}
+{{ end -}}
+</div>

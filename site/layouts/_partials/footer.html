@@ -1,0 +1,48 @@
+{{/* Site footer: brand, documentation, project and security links. Replaces
+     Docsy's three-column icon footer. */ -}}
+{{ $repo := site.Params.github_repo -}}
+<footer class="nj-footer d-print-none">
+  <div class="container-lg">
+    <div class="nj-footer__grid">
+      <div class="nj-footer__brand">
+        <a class="nj-footer__logo" href="{{ site.Home.RelPermalink }}">
+          {{- /* An <img>, not the inline SVG the navbar uses, so its gradient id is not duplicated. */}}
+          <img src="{{ "favicon.svg" | relURL }}" alt="" width="28" height="28">
+          <span>{{ site.Title }}</span>
+        </a>
+        <p>{{ site.Params.description }}</p>
+        <p class="nj-footer__small">Open source under the <a href="{{ $repo }}/blob/main/LICENSE" rel="noopener">Apache License 2.0</a>.</p>
+      </div>
+      <nav class="nj-footer__col" aria-label="Documentation">
+        <h2>Documentation</h2>
+        <ul>
+          {{ range slice "/docs/overview" "/docs/install" "/docs/migrate" "/docs/troubleshooting" "/docs/reference/helm-values" -}}
+          <li><a href="{{ partial "nj/ref" . }}">{{ (site.GetPage .).LinkTitle }}</a></li>
+          {{- end }}
+        </ul>
+      </nav>
+      <nav class="nj-footer__col" aria-label="Project">
+        <h2>Project</h2>
+        <ul>
+          <li><a href="{{ $repo }}" rel="noopener">GitHub</a></li>
+          <li><a href="{{ $repo }}/releases" rel="noopener">Releases</a></li>
+          <li><a href="{{ $repo }}/discussions" rel="noopener">Discussions</a></li>
+          <li><a href="{{ $repo }}/blob/main/CONTRIBUTING.md" rel="noopener">Contributing</a></li>
+          <li><a href="{{ $repo }}/blob/main/GOVERNANCE.md" rel="noopener">Governance</a></li>
+        </ul>
+      </nav>
+      <nav class="nj-footer__col" aria-label="Security">
+        <h2>Security</h2>
+        <ul>
+          <li><a href="{{ partial "nj/ref" "/docs/security" }}">Security model</a></li>
+          <li><a href="{{ partial "nj/ref" "/docs/security/verify" }}">Verify a release</a></li>
+          <li><a href="{{ $repo }}/security/advisories/new" rel="noopener">Report a vulnerability</a></li>
+          <li><a href="{{ $repo }}/blob/main/SECURITY.md" rel="noopener">Security policy</a></li>
+        </ul>
+      </nav>
+    </div>
+    <div class="nj-footer__bottom">
+      <span>&copy; {{ now.Year }} {{ site.Params.copyright }}</span>
+    </div>
+  </div>
+</footer>

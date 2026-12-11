@@ -13,8 +13,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:
-  HUGO_VERSION: 0.170.0
-  HUGO_SHA256: 0930754ec22ad2dd1a252f8c31a5e57faccc9d15f1c3d381ddafcb96eeb8aef0
+  HUGO_VERSION: 0.172.0
+  HUGO_SHA256: 6c945801f805c730c37dfc6ab98a06f98bd75f105bb5f9d8ce8ad4c1b7f15034
 
 jobs:
   build:

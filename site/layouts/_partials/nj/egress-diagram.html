@@ -1,0 +1,53 @@
+{{/* How traffic leaves: pods tunnel to a gateway in their own zone, which
+     translates to its slot's Elastic IP. Colours come from CSS (nj-dg-*), so
+     the drawing follows light and dark mode.
+
+     Context: dict "zones" (1 or 2) and "id" (unique prefix for element ids).
+     The one-zone drawing is for phones, where two zones would shrink the
+     labels below a readable size. */ -}}
+{{ $n := .zones -}}
+{{ $id := .id -}}
+{{ $w := cond (eq $n 2) 560 280 -}}
+{{ $mid := div $w 2 -}}
+{{ $x0 := cond (eq $n 2) 30 20 -}}
+<svg class="nj-diagram" viewBox="0 0 {{ $w }} 430" role="img" aria-labelledby="{{ $id }}-title {{ $id }}-desc" xmlns="http://www.w3.org/2000/svg">
+  <title id="{{ $id }}-title">Egress through Natterjack gateways</title>
+  <desc id="{{ $id }}-desc">{{ if eq $n 2 }}Inside a VPC, each of two availability zones has workload nodes and a gateway node.{{ else }}Inside a VPC, an availability zone has workload nodes and a gateway node; every zone has its own.{{ end }} Pods on the workload nodes send internet traffic through a tunnel to the gateway in their own zone. The gateway translates it to its slot's Elastic IP, and it leaves for the internet.</desc>
+  <defs>
+    <marker id="{{ $id }}-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 10 5 0 10z" class="nj-dg-arrowhead"/>
+    </marker>
+  </defs>
+
+  <rect x="{{ sub $mid 75 }}" y="12" width="150" height="40" rx="20" class="nj-dg-internet"/>
+  <text x="{{ $mid }}" y="37" text-anchor="middle" class="nj-dg-label nj-dg-label--strong">Internet</text>
+
+  <rect x="10" y="96" width="{{ sub $w 20 }}" height="324" rx="14" class="nj-dg-vpc"/>
+  <text x="28" y="120" class="nj-dg-caption">VPC</text>
+
+  {{ range $i := seq 0 (sub $n 1) -}}
+  {{ $x := add $x0 (mul $i 260) -}}
+  {{ $cx := add $x 120 -}}
+  <g>
+    <rect x="{{ $x }}" y="132" width="240" height="274" rx="10" class="nj-dg-zone"/>
+    <text x="{{ add $x 14 }}" y="154" class="nj-dg-caption">{{ if eq $n 2 }}Zone {{ index (slice "a" "b") $i }}{{ else }}Each zone{{ end }}</text>
+
+    <path d="M{{ $cx }} 164 V58" class="nj-dg-flow" marker-end="url(#{{ $id }}-arrow)"/>
+
+    <rect x="{{ add $x 20 }}" y="176" width="200" height="74" rx="8" class="nj-dg-gw"/>
+    <rect x="{{ add $x 46 }}" y="164" width="148" height="24" rx="12" class="nj-dg-slot"/>
+    <text x="{{ $cx }}" y="176" text-anchor="middle" class="nj-dg-slot-text">slot · Elastic IP</text>
+    <text x="{{ $cx }}" y="212" text-anchor="middle" class="nj-dg-label nj-dg-label--strong">Gateway node</text>
+    <text x="{{ $cx }}" y="232" text-anchor="middle" class="nj-dg-label nj-dg-muted">translates to the slot's address</text>
+
+    <path d="M{{ $cx }} 318 V256" class="nj-dg-tunnel" marker-end="url(#{{ $id }}-arrow)"/>
+    <text x="{{ add $cx 8 }}" y="292" class="nj-dg-caption">tunnel</text>
+
+    <rect x="{{ add $x 20 }}" y="318" width="200" height="72" rx="8" class="nj-dg-node"/>
+    <text x="{{ $cx }}" y="342" text-anchor="middle" class="nj-dg-label">Workload nodes</text>
+    {{ range $j := seq 0 4 -}}
+    <rect x="{{ add (add $x 46) (mul $j 32) }}" y="356" width="22" height="22" rx="5" class="nj-dg-pod"/>
+    {{ end -}}
+  </g>
+  {{ end -}}
+</svg>
