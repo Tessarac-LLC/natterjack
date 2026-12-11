@@ -69,7 +69,7 @@ jobs:
         run: make chart-e2e
 
   datapath:
-    name: datapath / e2e (${{ matrix.cni }}${{ matrix.mesh && format(', {0}', matrix.mesh) || '' }})
+    name: datapath / e2e (${{ matrix.cni }}${{ matrix.mesh && format(', {0}', matrix.mesh) || '' }}${{ matrix.family == 'ipv6' && ', ipv6' || '' }})
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     permissions:
@@ -81,12 +81,17 @@ jobs:
         # bypass netfilter and take the eBPF fast path.
         cni: [kindnet, cilium, calico]
         mesh: [""]
-        # Service meshes redirect pod traffic to their proxies and mark
-        # their own sockets.
+        family: [ipv4]
         include:
+          # Service meshes redirect pod traffic to their proxies and mark
+          # their own sockets.
           - {cni: kindnet, mesh: istio}
           - {cni: kindnet, mesh: ambient}
           - {cni: kindnet, mesh: linkerd}
+          # An IPv6 cluster, whose pods reach the IPv4 internet by NAT64.
+          # The script also runs Cilium on IPv6 (the eBPF fast path); it
+          # joins the matrix once its agent-restart check holds.
+          - {cni: kindnet, family: ipv6}
     steps:
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
@@ -105,7 +110,8 @@ jobs:
         env:
           CNI: ${{ matrix.cni }}
           MESH: ${{ matrix.mesh }}
-        run: make datapath-e2e CNI="$CNI" MESH="$MESH"
+          IPFAMILY: ${{ matrix.family }}
+        run: make datapath-e2e CNI="$CNI" MESH="$MESH" IPFAMILY="${IPFAMILY:-ipv4}"
 
   release-dry-run:
     name: release / dry-run

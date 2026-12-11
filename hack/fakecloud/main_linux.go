@@ -98,6 +98,9 @@ func run(configPath, listen, out string, detachDelay time.Duration) error {
 		return fmt.Errorf("listen: %w", err)
 	}
 	go func() { errs <- (&http.Server{Handler: fake, ReadHeaderTimeout: 10 * time.Second}).Serve(apiLn) }()
+	if _, err := world.serveNAT64Gateway(ctx); err != nil {
+		return err
+	}
 	if err := os.WriteFile(filepath.Join(out, "ready"), nil, 0o600); err != nil {
 		return fmt.Errorf("write ready marker: %w", err)
 	}

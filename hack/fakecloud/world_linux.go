@@ -67,6 +67,9 @@ func NewWorld(ctx context.Context, cfg *Config) (*World, error) {
 	if err := os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1"), 0o600); err != nil {
 		return nil, fmt.Errorf("enable forwarding: %w", err)
 	}
+	if err := w.enableIPv6(); err != nil {
+		return nil, err
+	}
 	for i := range cfg.Subnets {
 		if err := w.bridge(i); err != nil {
 			return nil, err
@@ -81,6 +84,9 @@ func NewWorld(ctx context.Context, cfg *Config) (*World, error) {
 		return nil, err
 	}
 	if err := w.nat(ctx); err != nil {
+		return nil, err
+	}
+	if err := w.ipv6(ctx); err != nil {
 		return nil, err
 	}
 	return w, nil

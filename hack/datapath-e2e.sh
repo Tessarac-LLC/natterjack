@@ -19,12 +19,36 @@
 # redirect their traffic and mark their own sockets: istio (sidecars),
 # ambient (Istio's ztunnel) or linkerd.
 #
-# Usage: [MESH=istio|ambient|linkerd] hack/datapath-e2e.sh [kindnet|cilium|calico] [kindest/node image]
+# With IPFAMILY=ipv6 the cluster is an IPv6 kind cluster, as EKS builds
+# with ipFamily ipv6: pods have only IPv6 addresses, nodes have an IPv6
+# InternalIP and an IPv4 address on the same interface, which their agents
+# publish. The pool translates NAT64 and the pods reach the IPv4-only
+# internet host at its address in 64:ff9b::/96, as DNS64 would give it.
+# The fake VPC has an IPv6 block; each subnet's route table sends
+# 64:ff9b::/96 to its zone's slot, and the nodes' to a NAT gateway that
+# translates it to the node address. Every check above then runs over
+# NAT64, and the run also proves:
+#   7. every node's InternalIP is IPv6, and every agent publishes its
+#      node's IPv4 address;
+#   8. a slot whose security group admits every IPv6 address is
+#      quarantined; the gateways' NAT64 self-test passes, through the
+#      translator;
+#   9. NAT64 to an address that embeds a private IPv4 address, or to an
+#      excluded IPv4 or IPv6 range, is not steered, and a gateway drops it
+#      when a route table sends it there;
+#  10. an instance in each subnet reaches the internet through the routed
+#      path, from its zone's Elastic IP, before and after its slot moves;
+#  11. with node traffic selected, a node's IPv4 and NAT64 flows both
+#      leave from its zone's Elastic IP;
+#  12. uninstalling leaves no IPv6 table, rule, route or translator.
+#
+# Usage: [MESH=istio|ambient|linkerd] [IPFAMILY=ipv4|ipv6] hack/datapath-e2e.sh [kindnet|cilium|calico] [kindest/node image]
 set -euo pipefail
 
 cni="${1:-kindnet}"
 node_image="${2:-kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5}"
 mesh="${MESH:-}"
+family="${IPFAMILY:-ipv4}"
 case "$cni" in kindnet | cilium | calico) ;; *)
 	echo "unknown CNI $cni; want kindnet, cilium or calico" >&2
 	exit 2
@@ -35,8 +59,22 @@ case "$mesh" in "" | istio | ambient | linkerd) ;; *)
 	exit 2
 	;;
 esac
+case "$family" in ipv4) ;; ipv6)
+	if [[ "$cni" == calico || -n "$mesh" ]]; then
+		echo "IPFAMILY=ipv6 runs with kindnet or cilium, and no mesh" >&2
+		exit 2
+	fi
+	;;
+*)
+	echo "unknown IP family $family; want ipv4 or ipv6" >&2
+	exit 2
+	;;
+esac
+v6() { [[ "$family" == ipv6 ]]; }
 root="$(cd "$(dirname "$0")/.." && pwd)"
-cluster="nj-dp-$cni${mesh:+-$mesh}-$$"
+suffix=""
+if v6; then suffix=-v6; fi
+cluster="nj-dp-$cni${mesh:+-$mesh}$suffix-$$"
 cloud="$cluster-cloud"
 ns=natterjack
 release=dp
@@ -116,12 +154,19 @@ step "cluster $cluster ($cni${mesh:+, $mesh}) on $node_image"
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 EOF
+	if [[ "$cni" != kindnet ]] || v6; then
+		echo "networking:"
+	fi
 	if [[ "$cni" != kindnet ]]; then
 		cat <<EOF
-networking:
   disableDefaultCNI: true
   kubeProxyMode: none
 EOF
+	fi
+	# Nodes keep their IPv4 address on the kind network, as EKS nodes keep
+	# theirs on dual-stack subnets; only their InternalIP is IPv6.
+	if v6; then
+		echo "  ipFamily: ipv6"
 	fi
 	cat <<EOF
 nodes:
@@ -159,10 +204,17 @@ cilium)
 	api_ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$(node control-plane)")"
 	# kube-proxy-free with eBPF host routing: pod traffic goes from the
 	# pod's device to the uplink without the host's netfilter hooks.
+	families=(--set ipv4NativeRoutingCIDR=10.244.0.0/16)
+	if v6; then
+		# The API server's certificate names its IPv6 address alone.
+		api_ip="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.GlobalIPv6Address}}{{end}}' "$(node control-plane)")"
+		families=(--set ipv4.enabled=false --set ipv6.enabled=true --set ipv6NativeRoutingCIDR=fd00:10:244::/56
+			--set enableIPv6Masquerade=true)
+	fi
 	helm install cilium "$(chart https://helm.cilium.io cilium "${CILIUM_VERSION:?set CILIUM_VERSION}")" -n kube-system \
 		--set kubeProxyReplacement=true --set k8sServiceHost="$api_ip" --set k8sServicePort=6443 \
 		--set bpf.masquerade=true --set routingMode=native --set autoDirectNodeRoutes=true \
-		--set ipv4NativeRoutingCIDR=10.244.0.0/16 --set ipam.mode=kubernetes \
+		"${families[@]}" --set ipam.mode=kubernetes \
 		--set image.pullPolicy=IfNotPresent --set operator.replicas=1 --wait --timeout 10m
 	;;
 calico)
@@ -201,6 +253,17 @@ kubectl wait --for=condition=Ready nodes --all --timeout=600s >/dev/null || fail
 # The agent refuses strict reverse-path filtering, which the Docker host
 # hands down to kind nodes; EKS AMIs ship loose mode.
 for n in $(kind get nodes --name "$cluster"); do docker exec "$n" sysctl -qw net.ipv4.conf.all.rp_filter=2; done
+if v6; then
+	# The agents must find each node's IPv4 address themselves: no node may
+	# have an IPv4 InternalIP, and every node must have an IPv4 address.
+	for n in $(kind get nodes --name "$cluster"); do
+		internal="$(kubectl get node "$n" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')"
+		[[ "$internal" == *:* && "$internal" != *.* ]] || fail "$n's InternalIP is $internal, not IPv6 alone"
+		ipv4="$(docker exec "$n" ip -4 -o addr show dev eth0 scope global)"
+		[[ -n "$ipv4" ]] || fail "$n has no IPv4 address"
+		echo "$n: InternalIP $internal, IPv4 $(awk '{print $4}' <<<"$ipv4")"
+	done
+fi
 
 if [[ -n "$mesh" ]]; then
 	step "mesh"
@@ -242,24 +305,40 @@ if [[ -n "$mesh" ]]; then
 fi
 
 step "fake cloud"
+tags='"tags": {"natterjack.io/egress": "true", "natterjack.io/cluster": "e2e", "node.k8s.amazonaws.com/no_manage": "true"}'
+# IPv6: the VPC has an IPv6 block, each subnet a /64 of it, and each
+# subnet's route table sends 64:ff9b::/96 to its zone's usable slot, whose
+# security group admits the VPC's blocks, as a NAT64 route needs. A slot
+# whose group admits every IPv6 address must be quarantined.
+vpc6="" subnet6a="" subnet6b="" groups6="" usable='"groups": ["sg-closed"]' open6=""
+if v6; then
+	vpc6='"ipv6CIDR": "2001:db8:4e4a::/56",'
+	subnet6a=', "ipv6CIDR": "2001:db8:4e4a:1::/64"'
+	subnet6b=', "ipv6CIDR": "2001:db8:4e4a:2::/64"'
+	groups6=', {"id": "sg-vpc", "inboundFromVPC": true}, {"id": "sg-open6", "inboundIPv6": true}'
+	usable='"groups": ["sg-vpc"], "nat64Route": true'
+	open6=",
+    {\"id\": \"eni-b9\", \"subnet\": \"subnet-b\", \"privateIP\": \"10.250.2.99\", \"publicIP\": \"198.51.100.29\",
+     \"mac\": \"02:4e:4a:02:00:63\", \"groups\": [\"sg-open6\"], $tags}"
+fi
 cat >"$work/config.json" <<EOF
 {
-  "cluster": "e2e", "vpc": "vpc-fake", "nodePublicIP": "198.51.100.200",
+  "cluster": "e2e", "vpc": "vpc-fake", "nodePublicIP": "198.51.100.200", $vpc6
   "subnets": [
-    {"id": "subnet-a", "zone": "zone-a", "cidr": "10.250.1.0/24"},
-    {"id": "subnet-b", "zone": "zone-b", "cidr": "10.250.2.0/24"}
+    {"id": "subnet-a", "zone": "zone-a", "cidr": "10.250.1.0/24"$subnet6a},
+    {"id": "subnet-b", "zone": "zone-b", "cidr": "10.250.2.0/24"$subnet6b}
   ],
-  "securityGroups": [{"id": "sg-closed"}],
+  "securityGroups": [{"id": "sg-closed"}$groups6],
   "slots": [
     {"id": "eni-a1", "subnet": "subnet-a", "privateIP": "10.250.1.10", "publicIP": "198.51.100.11",
-     "mac": "02:4e:4a:01:00:0a", "groups": ["sg-closed"],
-     "tags": {"natterjack.io/egress": "true", "natterjack.io/cluster": "e2e", "node.k8s.amazonaws.com/no_manage": "true"}},
+     "mac": "02:4e:4a:01:00:0a", $usable,
+     $tags},
     {"id": "eni-a9", "subnet": "subnet-a", "privateIP": "10.250.1.99",
      "mac": "02:4e:4a:01:00:63", "groups": ["sg-closed"], "sourceDestCheck": true,
-     "tags": {"natterjack.io/egress": "true", "natterjack.io/cluster": "e2e", "node.k8s.amazonaws.com/no_manage": "true"}},
+     $tags},
     {"id": "eni-b1", "subnet": "subnet-b", "privateIP": "10.250.2.10", "publicIP": "198.51.100.21",
-     "mac": "02:4e:4a:02:00:0a", "groups": ["sg-closed"],
-     "tags": {"natterjack.io/egress": "true", "natterjack.io/cluster": "e2e", "node.k8s.amazonaws.com/no_manage": "true"}}
+     "mac": "02:4e:4a:02:00:0a", $usable,
+     $tags}$open6
   ],
   "instances": [
 $(for i in "${!workers[@]}"; do
@@ -275,9 +354,11 @@ arch="$(docker version --format '{{.Server.Arch}}')"
 mkdir -p "$work/out"
 # Privileged in the host's process namespace: it moves interfaces into the
 # kind nodes' network namespaces, as EC2 moves an ENI to an instance.
+packages="nftables iproute2"
+if v6; then packages="$packages curl"; fi
 docker run -d --name "$cloud" --privileged --pid=host --network kind \
 	-v "$work:/fakecloud" "$alpine" \
-	sh -c 'apk add -q --no-progress nftables iproute2 >/dev/null && exec /fakecloud/fakecloud' >/dev/null
+	sh -c "apk add -q --no-progress $packages >/dev/null && exec /fakecloud/fakecloud" >/dev/null
 cloud_ip="$(docker inspect -f '{{.NetworkSettings.Networks.kind.IPAddress}}' "$cloud")"
 eventually 120 "fake cloud ready" test -f "$work/out/ready"
 for n in $(kind get nodes --name "$cluster"); do
@@ -288,6 +369,34 @@ whoami_from() { docker exec "$1" curl -fsS --max-time 5 http://203.0.113.1/; }
 # routable from the host on every platform (Docker Desktop on macOS).
 fake_state() { docker exec "$cluster-control-plane" curl -fsS --max-time 5 "http://$cloud_ip:4566/_fake/state"; }
 [[ "$(whoami_from "$(node worker)")" == 198.51.100.200 ]] || fail "a node does not reach the fake internet through the fake NAT"
+# at IPV4: where a client dials an IPv4 internet address: the address
+# itself, or on IPv6 its NAT64 address, as DNS64 synthesizes it.
+at() {
+	if v6; then
+		local a b c d
+		IFS=. read -r a b c d <<<"$1"
+		printf '[64:ff9b::%x:%x]' $((a << 8 | b)) $((c << 8 | d))
+	else
+		printf '%s' "$1"
+	fi
+}
+if v6; then
+	# The nodes' route table sends NAT64 to the VPC's NAT gateway, which
+	# translates it to the node public address.
+	cloud_ip6="$(docker inspect -f '{{.NetworkSettings.Networks.kind.GlobalIPv6Address}}' "$cloud")"
+	[[ -n "$cloud_ip6" ]] || fail "the fake cloud has no IPv6 address on the kind network"
+	for n in $(kind get nodes --name "$cluster"); do
+		docker exec "$n" ip -6 route replace 64:ff9b::/96 via "$cloud_ip6"
+	done
+	whoami6_from() { docker exec "$1" curl -fsS -g --max-time 5 "http://$(at "$2")/"; }
+	[[ "$(whoami6_from "$(node worker)" 203.0.113.1)" == 198.51.100.200 ]] ||
+		fail "a node does not reach the fake internet through the fake NAT gateway's NAT64"
+	# vpc_from SUBNET IPV4: what the internet host sees of the instance in
+	# SUBNET reaching IPV4 by NAT64, through its route table's slot.
+	vpc_from() { docker exec "$cloud" ip netns exec "vpc-$1" curl -fsS -g --max-time 5 "http://$(at "$2")/"; }
+	vpc_from subnet-a 203.0.113.1 && fail "an instance reached the internet by NAT64 before any slot was attached"
+	echo "nodes reach $(at 203.0.113.1) through the NAT gateway; the subnets' NAT64 routes are blackholes until their slots attach"
+fi
 
 step "images"
 export KO_DOCKER_REPO=ko.local GOWORK=off VERSION=v0.0.0-e2e
@@ -312,7 +421,11 @@ helm install "$release" "$root/charts/natterjack" -n "$ns" --create-namespace \
 ds="natterjack-$release-agent"
 deploy="natterjack-$release-controller"
 # Test only: the controller talks to the fake, and the agents trust its CA.
-kubectl -n "$ns" set env "deploy/$deploy" AWS_ENDPOINT_URL_EC2="http://$cloud_ip:4566" \
+# An IPv6 kind pod has no IPv4 address (an EKS IPv6 pod has an egress-only
+# one), so there the controller reaches the fake over IPv6.
+endpoint="http://$cloud_ip:4566"
+if v6; then endpoint="http://[$cloud_ip6]:4566"; fi
+kubectl -n "$ns" set env "deploy/$deploy" AWS_ENDPOINT_URL_EC2="$endpoint" \
 	AWS_ACCESS_KEY_ID=fake AWS_SECRET_ACCESS_KEY=fake AWS_EC2_METADATA_DISABLED=true >/dev/null
 kubectl -n "$ns" create configmap fakecloud-ca --from-file=ca.crt="$work/out/ca.crt" >/dev/null
 kubectl -n "$ns" patch ds "$ds" --type=json -p '[
@@ -334,13 +447,35 @@ kubectl -n "$ns" rollout status "deploy/$deploy" --timeout=180s >/dev/null || fa
 kubectl -n "$ns" rollout status "ds/$ds" --timeout=300s >/dev/null || fail "agents did not become ready"
 
 step "slots"
+nat64=""
+if v6; then nat64="nat64: {enabled: true}"; fi
 kubectl apply -f - <<EOF >/dev/null
 apiVersion: natterjack.io/v1alpha1
 kind: EgressPool
 metadata: {name: default}
 spec:
   probe: {intervalMilliseconds: 200, failureThreshold: 5}
+  $nat64
 EOF
+if v6; then
+	prefix="$(kubectl get egresspool default -o jsonpath='{.spec.nat64.prefix}')"
+	[[ "$prefix" == 64:ff9b::/96 ]] || fail "the pool's NAT64 prefix defaulted to \"$prefix\", not 64:ff9b::/96"
+	# Every agent finds its node's IPv4 address and publishes it.
+	node_ipv4() {
+		local want got
+		want="$(kind get nodes --name "$cluster" | wc -l | tr -d ' ')"
+		got="$(kubectl -n "$ns" get pods -l app.kubernetes.io/component=agent \
+			-o jsonpath='{range .items[*]}{.status.conditions[?(@.type=="natterjack.io/node-ipv4")].status}={.status.conditions[?(@.type=="natterjack.io/node-ipv4")].message}{"\n"}{end}')"
+		[[ "$(grep -cE '^True=([0-9]+\.){3}[0-9]+$' <<<"$got")" == "$want" ]]
+	}
+	eventually 120 "every agent publishes its node's IPv4 address" node_ipv4
+	while read -r n published; do
+		have="$(docker exec "$n" ip -4 -o addr show dev eth0 scope global | awk '{sub("/.*", "", $4); print $4}')"
+		[[ "$published" == "$have" ]] || fail "$n's agent published $published, but the node's IPv4 address is $have"
+		echo "$n: published $published"
+	done < <(kubectl -n "$ns" get pods -l app.kubernetes.io/component=agent \
+		-o jsonpath='{range .items[*]}{.spec.nodeName} {.status.conditions[?(@.type=="natterjack.io/node-ipv4")].message}{"\n"}{end}')
+fi
 slot() { kubectl get egresspool default -o jsonpath="{.status.slots[?(@.id==\"$1\")].$2}"; }
 slot_is() { [[ "$(slot "$1" state)" == "$2" ]]; }
 eventually 180 "eni-a1 active" slot_is eni-a1 Active
@@ -360,6 +495,33 @@ gw_ready() {
 }
 eventually 120 "the zone-a gateway passes its self-test" gw_ready "$gw_a"
 eventually 60 "the zone-b gateway passes its self-test" gw_ready "$gw_b"
+if v6; then
+	eventually 60 "eni-b9 quarantined" slot_is eni-b9 Quarantined
+	grep -q "allows inbound traffic from outside the VPC" <<<"$(slot eni-b9 reason)" ||
+		fail "eni-b9's reason does not name its open IPv6 rule: $(slot eni-b9 reason)"
+	grep -q '"eni-b9"' <<<"$(fake_state)" && fail "the quarantined eni-b9 was attached: $(fake_state)"
+	# A gateway of a translating pool is ready only once its NAT64 self-test
+	# passed, and that test's packets went through the translator: before
+	# any pod sends NAT64, each gateway's translator has carried both ways.
+	kubectl create serviceaccount -n "$ns" e2e-metrics >/dev/null
+	kubectl create clusterrole e2e-metrics --verb=get --non-resource-url=/metrics >/dev/null
+	kubectl create clusterrolebinding e2e-metrics --clusterrole=e2e-metrics --serviceaccount="${ns}:e2e-metrics" >/dev/null
+	# agent_metric NODE NAME: the agent's samples of metric NAME on NODE.
+	agent_metric() {
+		docker exec "$1" curl -fsSk --max-time 5 -H "Authorization: Bearer $(kubectl create token -n "$ns" e2e-metrics --duration=10m)" \
+			https://127.0.0.1:9751/metrics | grep "^$2"
+	}
+	translated() { # NODE DIRECTION: packets the translator on NODE carried in DIRECTION.
+		agent_metric "$1" natterjack_agent_nat64_packets_total | awk -v d="direction=\"$2\"" 'index($0, d) {print $2}'
+	}
+	for gw in "$gw_a" "$gw_b"; do
+		for d in ipv6_to_ipv4 ipv4_to_ipv6; do
+			n="$(translated "$gw" "$d" || true)"
+			[[ -n "$n" && "$n" != 0 ]] || fail "$gw is ready, but its translator carried no $d packets: the NAT64 self-test did not run through it"
+		done
+		echo "$gw: NAT64 self-test passed; translator $(translated "$gw" ipv6_to_ipv4) packets out, $(translated "$gw" ipv4_to_ipv6) back"
+	done
+fi
 
 step "traffic"
 # A selected and an unselected pod on a non-gateway worker in each zone.
@@ -415,6 +577,16 @@ meshed() {
 if [[ -n "$mesh" ]]; then
 	for p in steered-a steered-b plain-a; do meshed "$p" || fail "$p is not in the $mesh mesh"; done
 fi
+if v6; then
+	for p in steered-a steered-b plain-a; do
+		ips="$(kubectl -n app get pod "$p" -o jsonpath='{.status.podIPs[*].ip}')"
+		[[ "$ips" == *:* && "$ips" != *.* ]] || fail "$p has addresses $ips, not IPv6 alone"
+	done
+	echo "the test pods have IPv6 addresses alone: $(kubectl -n app get pods -o jsonpath='{.items[*].status.podIP}')"
+fi
+# 64:ff9b::cb00:710c/126 is 203.0.113.12-15 in the NAT64 prefix.
+excluded="203.0.113.0/30"
+if v6; then excluded="$excluded, 64:ff9b::cb00:710c/126"; fi
 kubectl apply -f - >/dev/null <<EOF
 apiVersion: natterjack.io/v1alpha1
 kind: EgressPolicy
@@ -422,13 +594,13 @@ metadata: {name: egress, namespace: app}
 spec:
   poolName: default
   podSelector: {matchLabels: {egress: "yes"}}
-  excludedCIDRs: [203.0.113.0/30]
+  excludedCIDRs: [$excluded]
 EOF
 # 203.0.113.0/30 holds the internet host, so it is excluded; the HTTPS
 # check goes through the same host's 203.0.113.1 and must therefore leave
 # unsteered. A second address on the host is not excluded.
 docker exec "$cloud" ip netns exec internet ip addr add 203.0.113.9/24 dev eth0
-http() { kubectl -n app exec "$1" -c c -- wget -qO- -T 5 "http://$2/"; }
+http() { kubectl -n app exec "$1" -c c -- wget -qO- -T 5 "http://$(at "$2")/"; }
 from_is() { [[ "$(http "$1" "$2")" == "$3" ]]; }
 eventually 60 "steered-a leaves from zone-a's Elastic IP" from_is steered-a 203.0.113.9 198.51.100.11
 eventually 30 "steered-b leaves from zone-b's Elastic IP" from_is steered-b 203.0.113.9 198.51.100.21
@@ -436,6 +608,51 @@ from_is plain-a 203.0.113.9 198.51.100.200 || fail "an unselected pod was steere
 from_is steered-a 203.0.113.1 198.51.100.200 || fail "an excluded destination was steered: $(http steered-a 203.0.113.1)"
 [[ "$(whoami_from "$pod_a")" == 198.51.100.200 ]] || fail "node traffic was steered without nodeTraffic"
 echo "steered-a: $(http steered-a 203.0.113.9), steered-b: $(http steered-b 203.0.113.9), plain-a: $(http plain-a 203.0.113.9)"
+if v6; then
+	[[ "$(whoami6_from "$pod_a" 203.0.113.9)" == 198.51.100.200 ]] || fail "a node's NAT64 traffic was steered without nodeTraffic"
+	# 203.0.113.13 is excluded by its IPv6 NAT64 range alone.
+	docker exec "$cloud" ip netns exec internet ip addr add 203.0.113.13/24 dev eth0
+	from_is steered-a 203.0.113.13 198.51.100.200 || fail "an excluded NAT64 range was steered: $(http steered-a 203.0.113.13)"
+	# 10.99.0.1, a private address, answers on the internet host; the NAT
+	# gateway reaches it, but no gateway may: RFC 6052 forbids translating
+	# the well-known prefix to a private address.
+	docker exec "$cloud" ip netns exec internet ip addr add 10.99.0.1/32 dev eth0
+	docker exec "$cloud" ip route add 10.99.0.1/32 via 203.0.113.1
+	from_is steered-a 10.99.0.1 198.51.100.200 || fail "NAT64 to a private address was steered: $(http steered-a 10.99.0.1)"
+
+	step "routed NAT64"
+	# An instance in each subnet, outside the cluster, reaches the internet
+	# through its route table's slot: the gateway takes NAT64 from the VPC's
+	# IPv6 block and answers through the subnet router at fe80:ec2::1.
+	vpc_is() { [[ "$(vpc_from "$1" "$2")" == "$3" ]]; }
+	eventually 30 "the instance in subnet-a leaves from zone-a's Elastic IP" vpc_is subnet-a 203.0.113.9 198.51.100.11
+	eventually 30 "the instance in subnet-b leaves from zone-b's Elastic IP" vpc_is subnet-b 203.0.113.9 198.51.100.21
+	if got="$(vpc_from subnet-a 10.99.0.1 2>&1)"; then
+		fail "a gateway translated routed NAT64 to a private address: $got"
+	fi
+	echo "subnet-a: $(vpc_from subnet-a 203.0.113.9), subnet-b: $(vpc_from subnet-b 203.0.113.9); NAT64 to a private address dropped ($got)"
+
+	step "node traffic"
+	# With node traffic selected, a node's own IPv4 flows and its NAT64
+	# flows both leave from its zone's Elastic IP.
+	kubectl apply -f - >/dev/null <<EOF
+apiVersion: natterjack.io/v1alpha1
+kind: ClusterEgressPolicy
+metadata: {name: nodes}
+spec:
+  poolName: default
+  nodeTraffic: true
+EOF
+	node_from_is() { [[ "$(docker exec "$1" curl -fsS --max-time 5 http://203.0.113.9/)" == "$2" ]]; }
+	node6_from_is() { [[ "$(whoami6_from "$1" 203.0.113.9)" == "$2" ]]; }
+	eventually 60 "a zone-a node's IPv4 flows leave from zone-a's Elastic IP" node_from_is "$pod_a" 198.51.100.11
+	eventually 60 "a zone-a node's NAT64 flows leave from zone-a's Elastic IP" node6_from_is "$pod_a" 198.51.100.11
+	eventually 60 "a zone-b node's NAT64 flows leave from zone-b's Elastic IP" node6_from_is "$pod_b" 198.51.100.21
+	kubectl delete clusteregresspolicy nodes >/dev/null
+	eventually 60 "a node's IPv4 flows leave unsteered once the policy is gone" node_from_is "$pod_a" 198.51.100.200
+	eventually 60 "a node's NAT64 flows leave unsteered once the policy is gone" node6_from_is "$pod_a" 198.51.100.200
+	echo "node traffic: IPv4 and NAT64 left from each zone's Elastic IP, and unsteered again once the policy was gone"
+fi
 
 step "agent restart"
 # Every agent restarts, as in an upgrade. The gateways' kernel state stays,
@@ -443,7 +660,7 @@ step "agent restart"
 # new flows keep leaving from their own zone's Elastic IP throughout.
 # stream sends a line every 200ms; wget gives up after 3s without one.
 stream() {
-	kubectl -n app exec "$1" -c c -- wget -qO- -T 3 "http://203.0.113.9/stream?seconds=900" \
+	kubectl -n app exec "$1" -c c -- wget -qO- -T 3 "http://$(at 203.0.113.9)/stream?seconds=900" \
 		>"$work/stream-$1.out" 2>"$work/stream-$1.err"
 }
 lines() { wc -l <"$work/stream-$1.out" | tr -d ' '; }
@@ -504,6 +721,12 @@ moved() { [[ "$(slot eni-a1 state)" == Active && "$(slot eni-a1 node)" != "$gw_a
 eventually 240 "eni-a1 moves off the dead node" moved
 eventually 120 "steered-a leaves from the same Elastic IP" from_is steered-a 203.0.113.9 198.51.100.11
 echo "new flows left through zone-b after ${fallback}s; eni-a1 moved from $gw_a to $(slot eni-a1 node), zone-a's Elastic IP back after $(($(date +%s) - start))s"
+if v6; then
+	# The route still names the slot, wherever it is attached now.
+	eventually 60 "the instance in subnet-a leaves through the moved slot" vpc_is subnet-a 203.0.113.9 198.51.100.11
+	vpc_is subnet-b 203.0.113.9 198.51.100.21 || fail "the instance in subnet-b lost its route: $(vpc_from subnet-b 203.0.113.9)"
+	echo "routed NAT64 follows the slot to $(slot eni-a1 node)"
+fi
 docker start "$gw_a" >/dev/null
 
 step "uninstall"
@@ -514,9 +737,13 @@ eventually 120 "every slot is detached once the pool is gone" none_attached
 # Helm names the resource it could not delete only in its debug output.
 helm uninstall "$release" -n "$ns" --wait --cascade foreground --timeout 180s --debug >"$work/uninstall.log" 2>&1 ||
 	fail "uninstall failed: $(grep -iE 'error|fail' "$work/uninstall.log" | tail -n 20)"
+# No table in any family (ip, ip6, inet), no link, and no rule at the
+# agent's priorities (1000-1002) or route in its tables (7700 on) in either
+# family.
 for n in $(kind get nodes --name "$cluster"); do
-	if docker exec "$n" sh -c 'nft list tables; ip link; ip rule' | grep -E 'natterjack|nj(gw|tun|wg|d0)'; then
+	if docker exec "$n" sh -c 'nft list tables; ip link; ip -4 rule; ip -6 rule; ip -4 route show table all; ip -6 route show table all' |
+		grep -E 'natterjack|nj(gw|tun|wg|d0|64)|^100[0-2]:|table 77[0-9][0-9]\b'; then
 		fail "$n still holds Natterjack kernel objects"
 	fi
 done
-echo "PASS ($cni${mesh:+, $mesh})"
+echo "PASS ($cni${mesh:+, $mesh}, $family)"

@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -42,7 +43,16 @@ type Config struct {
 	// NodePublicIP is the address node traffic that no gateway carries
 	// leaves from, as a NAT gateway would give it.
 	NodePublicIP string `json:"nodePublicIP"`
+	// IPv6CIDR is the VPC's IPv6 block. With it, the VPC routes IPv6: each
+	// subnet with an IPv6 block gets an instance at its ::100 address, the
+	// subnet router answers at fe80:ec2::1 as in EC2, and the NAT gateway
+	// translates NAT64Prefix for everything else, such as the nodes.
+	IPv6CIDR string `json:"ipv6CIDR,omitempty"`
 }
+
+// NAT64Prefix is the prefix DNS64 synthesizes addresses in, which a VPC
+// route sends to a NAT gateway or a slot.
+const NAT64Prefix = "64:ff9b::/96"
 
 // Subnet is a subnet and the router at its first address.
 type Subnet struct {
@@ -51,14 +61,17 @@ type Subnet struct {
 	CIDR string `json:"cidr"`
 	// NoInternet gives the subnet a route table without an internet gateway.
 	NoInternet bool `json:"noInternet,omitempty"`
+	// IPv6CIDR is the subnet's IPv6 block, a /64 inside the VPC's.
+	IPv6CIDR string `json:"ipv6CIDR,omitempty"`
 }
 
 // SecurityGroup is a security group. Inbound gives it an inbound rule from
-// anywhere; InboundFromVPC one from the VPC's own blocks, as a bootstrap
-// route needs.
+// anywhere; InboundIPv6 one from every IPv6 address; InboundFromVPC one from
+// the VPC's own IPv4 and IPv6 blocks, as a bootstrap or NAT64 route needs.
 type SecurityGroup struct {
 	ID             string `json:"id"`
 	Inbound        bool   `json:"inbound,omitempty"`
+	InboundIPv6    bool   `json:"inboundIPv6,omitempty"`
 	InboundFromVPC bool   `json:"inboundFromVPC,omitempty"`
 }
 
@@ -77,6 +90,9 @@ type Slot struct {
 	Tags             map[string]string `json:"tags"`
 	// RouteTarget makes a route table send traffic to the slot.
 	RouteTarget bool `json:"routeTarget,omitempty"`
+	// NAT64Route makes its subnet's route table send NAT64Prefix to the
+	// slot, and the fake VPC route that subnet's NAT64 traffic to it.
+	NAT64Route bool `json:"nat64Route,omitempty"`
 }
 
 // Instance is a node's machine. Node is the kind node container's hostname.
@@ -139,9 +155,30 @@ func NewEC2(cfg Config, links Links) (*EC2, error) {
 
 func (c *Config) validate() error {
 	subnets := map[string]bool{}
+	var vpc6 netip.Prefix
+	if c.IPv6CIDR != "" {
+		p, err := netip.ParsePrefix(c.IPv6CIDR)
+		if err != nil || !p.Addr().Is6() || p.Addr().Is4In6() || p.Masked() != p || p.Bits() > 64 {
+			return fmt.Errorf("VPC IPv6 block %q is not an IPv6 network of at most /64", c.IPv6CIDR)
+		}
+		vpc6 = p
+	}
+	ipv6Subnets := map[string]bool{}
 	for _, s := range c.Subnets {
 		subnets[s.ID] = true
+		if s.IPv6CIDR == "" {
+			continue
+		}
+		p, err := netip.ParsePrefix(s.IPv6CIDR)
+		if err != nil || p.Bits() != 64 || p.Masked() != p || !vpc6.IsValid() || !vpc6.Contains(p.Addr()) {
+			return fmt.Errorf("subnet %s: IPv6 block %q is not a /64 inside the VPC's %q", s.ID, s.IPv6CIDR, c.IPv6CIDR)
+		}
+		if s.NoInternet {
+			return fmt.Errorf("subnet %s: an IPv6 subnet without internet is not modeled", s.ID)
+		}
+		ipv6Subnets[s.ID] = true
 	}
+	nat64Routes := map[string]string{}
 	groups := map[string]bool{}
 	for _, g := range c.SecurityGroups {
 		groups[g.ID] = true
@@ -149,6 +186,16 @@ func (c *Config) validate() error {
 	for _, s := range c.Slots {
 		if !subnets[s.Subnet] {
 			return fmt.Errorf("slot %s: unknown subnet %q", s.ID, s.Subnet)
+		}
+		if s.NAT64Route {
+			// A route table holds one route per destination.
+			if other := nat64Routes[s.Subnet]; other != "" {
+				return fmt.Errorf("slot %s: subnet %s already routes %s to %s", s.ID, s.Subnet, NAT64Prefix, other)
+			}
+			nat64Routes[s.Subnet] = s.ID
+			if !ipv6Subnets[s.Subnet] {
+				return fmt.Errorf("slot %s: subnet %s has no IPv6 block to route %s from", s.ID, s.Subnet, NAT64Prefix)
+			}
 		}
 		for _, g := range s.Groups {
 			if !groups[g] {
@@ -434,9 +481,13 @@ func (f *EC2) describeGroups(q query) (any, error) {
 	type rangeXML struct {
 		CIDR string `xml:"cidrIp"`
 	}
+	type range6XML struct {
+		CIDR string `xml:"cidrIpv6"`
+	}
 	type permXML struct {
-		Protocol string     `xml:"ipProtocol"`
-		Ranges   []rangeXML `xml:"ipRanges>item"`
+		Protocol string      `xml:"ipProtocol"`
+		Ranges   []rangeXML  `xml:"ipRanges>item"`
+		Ranges6  []range6XML `xml:"ipv6Ranges>item"`
 	}
 	type sgXML struct {
 		ID    string    `xml:"groupId"`
@@ -451,12 +502,18 @@ func (f *EC2) describeGroups(q query) (any, error) {
 		}
 		g := sgXML{ID: id, VPC: f.cfg.VPC}
 		if f.cfg.SecurityGroups[i].Inbound {
-			g.Perms = append(g.Perms, permXML{"tcp", []rangeXML{{"0.0.0.0/0"}}})
+			g.Perms = append(g.Perms, permXML{Protocol: "tcp", Ranges: []rangeXML{{"0.0.0.0/0"}}})
+		}
+		if f.cfg.SecurityGroups[i].InboundIPv6 {
+			g.Perms = append(g.Perms, permXML{Protocol: "tcp", Ranges6: []range6XML{{"::/0"}}})
 		}
 		if f.cfg.SecurityGroups[i].InboundFromVPC {
 			p := permXML{Protocol: "-1"}
 			for _, sn := range f.cfg.Subnets {
 				p.Ranges = append(p.Ranges, rangeXML{sn.CIDR})
+			}
+			if f.cfg.IPv6CIDR != "" {
+				p.Ranges6 = append(p.Ranges6, range6XML{f.cfg.IPv6CIDR})
 			}
 			g.Perms = append(g.Perms, p)
 		}
@@ -477,7 +534,8 @@ func (f *EC2) describeRouteTables(q query) (any, error) {
 		Subnet string `xml:"subnetId,omitempty"`
 	}
 	type routeXML struct {
-		Dest    string `xml:"destinationCidrBlock"`
+		Dest    string `xml:"destinationCidrBlock,omitempty"`
+		Dest6   string `xml:"destinationIpv6CidrBlock,omitempty"`
 		Gateway string `xml:"gatewayId,omitempty"`
 		ENI     string `xml:"networkInterfaceId,omitempty"`
 		State   string `xml:"state"`
@@ -518,6 +576,26 @@ func (f *EC2) describeRouteTables(q query) (any, error) {
 		}
 	}
 	tables := []rtXML{main}
+	// A subnet whose route table sends NAT64 to a slot has a table of its
+	// own: a table holds one route per destination, and each zone's
+	// subnets send NAT64 to that zone's slot.
+	for _, s := range f.cfg.Slots {
+		if !s.NAT64Route {
+			continue
+		}
+		state := "blackhole"
+		if f.attached[s.ID] != nil {
+			state = "active"
+		}
+		tables = append(tables, rtXML{
+			ID: "rtb-" + s.Subnet, VPC: f.cfg.VPC,
+			Assocs: []assocXML{{ID: "rtbassoc-" + s.Subnet, Subnet: s.Subnet}},
+			Routes: []routeXML{
+				{Dest: "0.0.0.0/0", Gateway: "igw-fake", State: "active"},
+				{Dest6: NAT64Prefix, ENI: s.ID, State: state},
+			},
+		})
+	}
 	for _, sn := range f.cfg.Subnets {
 		if sn.NoInternet {
 			tables = append(tables, rtXML{
@@ -612,7 +690,7 @@ func (f *EC2) describeSubnets(q query) (any, error) {
 	}{Xmlns: xmlns, RequestID: f.requestID(), Items: out}, nil
 }
 
-// describeVPCs gives the fake VPC its subnets' blocks.
+// describeVPCs gives the fake VPC its subnets' blocks and its IPv6 block.
 func (f *EC2) describeVPCs(q query) (any, error) {
 	type stateXML struct {
 		State string `xml:"state"`
@@ -621,9 +699,14 @@ func (f *EC2) describeVPCs(q query) (any, error) {
 		CIDR  string   `xml:"cidrBlock"`
 		State stateXML `xml:"cidrBlockState"`
 	}
+	type assoc6XML struct {
+		CIDR  string   `xml:"ipv6CidrBlock"`
+		State stateXML `xml:"ipv6CidrBlockState"`
+	}
 	type vpcXML struct {
-		ID     string     `xml:"vpcId"`
-		Blocks []assocXML `xml:"cidrBlockAssociationSet>item"`
+		ID      string      `xml:"vpcId"`
+		Blocks  []assocXML  `xml:"cidrBlockAssociationSet>item"`
+		Blocks6 []assoc6XML `xml:"ipv6CidrBlockAssociationSet>item"`
 	}
 	var out []vpcXML
 	for _, id := range q.list("VpcId") {
@@ -633,6 +716,9 @@ func (f *EC2) describeVPCs(q query) (any, error) {
 		v := vpcXML{ID: id}
 		for _, sn := range f.cfg.Subnets {
 			v.Blocks = append(v.Blocks, assocXML{sn.CIDR, stateXML{"associated"}})
+		}
+		if f.cfg.IPv6CIDR != "" {
+			v.Blocks6 = append(v.Blocks6, assoc6XML{f.cfg.IPv6CIDR, stateXML{"associated"}})
 		}
 		out = append(out, v)
 	}
