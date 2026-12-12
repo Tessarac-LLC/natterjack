@@ -63,3 +63,57 @@ imagePullSecrets:
 {{- end }}
 {{- end }}
 {{- end -}}
+
+{{/*
+The agent's flags, shared by its init container (--prepare) and the agent,
+so both see the same configuration.
+*/}}
+{{- define "natterjack.agent.args" -}}
+- --agent-selector={{ include "natterjack.agentSelector" . }}
+{{- with .Values.agent.excludedCIDRs }}
+- --excluded-cidrs={{ join "," . }}
+{{- end }}
+- --steering={{ .Values.agent.steering }}
+- --bpf-dir=/sys/fs/bpf/natterjack
+- --mark-mask={{ .Values.agent.markMask }}
+- --route-table-base={{ .Values.agent.routeTableBase }}
+- --rule-priority={{ .Values.agent.rulePriority }}
+- --tunnel-port={{ .Values.agent.tunnelPort }}
+- --wireguard-port={{ .Values.agent.wireguardPort }}
+- --probe-port={{ .Values.agent.probePort }}
+- --gateway-link={{ .Values.agent.gatewayLink }}
+- --state-dir={{ .Values.agent.stateDir }}
+- --mss={{ .Values.agent.mss }}
+- --tunnel-mtu={{ .Values.agent.tunnelMTU }}
+- --nat64-translator-ipv6={{ .Values.agent.nat64.translatorIPv6 }}
+- --nat64-translator-ipv4={{ .Values.agent.nat64.translatorIPv4 }}
+- --nat64-node-prefix={{ .Values.agent.nat64.nodePrefix }}
+- --conntrack-tcp-established-timeout={{ .Values.agent.conntrack.tcpEstablishedTimeout }}
+- --conntrack-udp-timeout={{ .Values.agent.conntrack.udpTimeout }}
+- --conntrack-udp-stream-timeout={{ .Values.agent.conntrack.udpStreamTimeout }}
+- --conntrack-icmp-timeout={{ .Values.agent.conntrack.icmpTimeout }}
+- --self-test-url={{ .Values.agent.selfTest.url }}
+- --self-test-interval={{ .Values.agent.selfTest.interval }}
+- --resync={{ .Values.agent.resync }}
+- --metrics-bind-address=:{{ .Values.agent.ports.metrics }}
+- --health-probe-bind-address=:{{ .Values.agent.ports.health }}
+- --zap-log-level={{ .Values.agent.logLevel }}
+{{- end }}
+
+{{/*
+The node and pod the agent runs as, from the downward API.
+*/}}
+{{- define "natterjack.agent.env" -}}
+- name: NODE_NAME
+  valueFrom:
+    fieldRef:
+      fieldPath: spec.nodeName
+- name: POD_NAME
+  valueFrom:
+    fieldRef:
+      fieldPath: metadata.name
+- name: POD_NAMESPACE
+  valueFrom:
+    fieldRef:
+      fieldPath: metadata.namespace
+{{- end }}

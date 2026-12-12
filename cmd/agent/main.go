@@ -94,6 +94,9 @@ func run() error {
 		ctICMP        = flag.Duration("conntrack-icmp-timeout", 0, "how long a gateway keeps an ICMP echo's translation; 0 uses the kernel's default")
 		mode          = flag.String("steering", string(def.Mode), "how pod traffic is steered: auto (eBPF when the CNI bypasses netfilter), nftables or ebpf")
 		bpfDir        = flag.String("bpf-dir", def.BPFDir, "directory on the host's BPF filesystem for the eBPF fast path's pins")
+		sysctlDir     = flag.String("sysctl-dir", def.SysctlDir, "where the kernel's network settings are written: /proc/sys, or, in an unprivileged container, a directory holding the host's /proc/sys/net at net")
+		hostMounts    = flag.Bool("host-mounts", def.HostMounts, "the agent pins the gateway namespace and mounts the BPF filesystem itself (a privileged container with shared state and BPF directories); false leaves both to --prepare")
+		prepare       = flag.Bool("prepare", false, "mount the BPF filesystem and pin the gateway namespace, then exit: the agent pod's privileged init container")
 		selfTestURL   = flag.String("self-test-url", "https://checkip.amazonaws.com", "URL that answers with the caller's public IPv4 address")
 		selfTestEvery = flag.Duration("self-test-interval", 30*time.Second, "how often a gateway tests its slot")
 		resync        = flag.Duration("resync", 30*time.Second, "how often the data path is re-applied when nothing changes")
@@ -134,6 +137,7 @@ func run() error {
 	cfg.MarkMask, cfg.TableBase, cfg.RulePriority, cfg.StateDir = uint32(mask), *tableBase, *rulePriority, *stateDir
 	cfg.TunnelPort, cfg.WireGuardPort, cfg.ProbePort, cfg.MSS = uint16(*tunnelPort), uint16(*wgPort), uint16(*probePort), uint16(*mss)
 	cfg.Mode, cfg.BPFDir, cfg.TunnelMTU = dataplane.Mode(*mode), *bpfDir, *tunnelMTU
+	cfg.SysctlDir, cfg.HostMounts = *sysctlDir, *hostMounts
 	if cfg.Xlat6, err = netip.ParseAddr(*xlat6); err != nil {
 		return fmt.Errorf("--nat64-translator-ipv6: %w", err)
 	}
@@ -157,6 +161,14 @@ func run() error {
 	}
 	if *selfTestEvery < time.Second || *resync < time.Second {
 		return errors.New("--self-test-interval and --resync must be at least a second")
+	}
+
+	if *prepare {
+		if err := dataplane.Prepare(cfg); err != nil {
+			return fmt.Errorf("prepare the node: %w", err)
+		}
+		log.Info("node prepared", "gatewayNamespace", cfg.StateDir, "bpf", cfg.BPFDir)
+		return nil
 	}
 
 	marks, err := agent.NewMarks(cfg.MarkMask)

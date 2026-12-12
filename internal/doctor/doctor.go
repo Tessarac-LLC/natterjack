@@ -534,6 +534,15 @@ func podReady(p *corev1.Pod) bool {
 // notReady explains why a pod is not ready, from its containers, or falls
 // back to the given reason.
 func notReady(p *corev1.Pod, fallback string) string {
+	// An init container that has not finished is why the others wait.
+	for _, s := range p.Status.InitContainerStatuses {
+		if w := s.State.Waiting; w != nil && w.Reason != "PodInitializing" {
+			return strings.TrimSuffix(fmt.Sprintf("init container %s: %s: %s", s.Name, w.Reason, w.Message), ": ")
+		}
+		if t := s.State.Terminated; t != nil && t.ExitCode != 0 {
+			return strings.TrimSuffix(fmt.Sprintf("init container %s: %s (exit %d): %s", s.Name, t.Reason, t.ExitCode, t.Message), ": ")
+		}
+	}
 	for _, s := range p.Status.ContainerStatuses {
 		if w := s.State.Waiting; w != nil {
 			return strings.TrimSuffix(w.Reason+": "+w.Message, ": ")

@@ -73,7 +73,10 @@ the role the module outputs:
 --set-string 'controller.serviceAccount.annotations.eks\.amazonaws\.com/role-arn=<controller_role_arn>'
 ```
 
-The agent runs privileged, so the namespace must allow privileged pods. If
+The agent is not privileged, but its pod uses host networking, holds
+network capabilities and has a short-lived privileged init container (see
+[the agent's privileges](../security/#the-agents-privileges)), so the
+namespace must allow Pod Security's `privileged` level. If
 your cluster enforces Pod Security on new namespaces, install with
 `--set namespace.create=true` and without `--create-namespace`: the chart then
 creates the namespace with the `privileged` label. The chart refuses to

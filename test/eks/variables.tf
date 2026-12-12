@@ -19,6 +19,17 @@ variable "ip_family" {
   }
 }
 
+variable "node_os" {
+  description = "The nodes' operating system: \"al2023\" (Amazon Linux 2023) or \"bottlerocket\", whose SELinux confines containers the agent must work under."
+  type        = string
+  default     = "al2023"
+
+  validation {
+    condition     = contains(["al2023", "bottlerocket"], var.node_os)
+    error_message = "node_os must be \"al2023\" or \"bottlerocket\"."
+  }
+}
+
 variable "region" {
   description = "Region to test in. It needs four free Elastic IPs."
   type        = string

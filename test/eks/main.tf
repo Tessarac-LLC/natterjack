@@ -344,8 +344,8 @@ resource "aws_launch_template" "node" {
 
 resource "aws_eks_node_group" "this" {
   for_each = {
-    amd64 = { ami_type = "AL2023_x86_64_STANDARD", instance_type = var.amd64_instance_type, size = 6 }
-    arm64 = { ami_type = "AL2023_ARM_64_STANDARD", instance_type = var.arm64_instance_type, size = 2 }
+    amd64 = { ami_type = var.node_os == "bottlerocket" ? "BOTTLEROCKET_x86_64" : "AL2023_x86_64_STANDARD", instance_type = var.amd64_instance_type, size = 6 }
+    arm64 = { ami_type = var.node_os == "bottlerocket" ? "BOTTLEROCKET_ARM_64" : "AL2023_ARM_64_STANDARD", instance_type = var.arm64_instance_type, size = 2 }
   }
 
   cluster_name    = aws_eks_cluster.this.name

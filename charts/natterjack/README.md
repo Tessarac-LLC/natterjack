@@ -37,7 +37,10 @@ Before installing:
 | ClusterRoles and Roles | Exactly the API calls each binary makes. |
 | ValidatingAdmissionPolicies | An agent may change only its own pod's status. The controller may change only `natterjack.io/` labels and annotations, and only on agent pods. |
 
-The release namespace must allow privileged pods. With `namespace.create=true`
+The release namespace must allow Pod Security's `privileged` level: the agent
+is not privileged, but uses host networking and network capabilities, and its
+init container is privileged while it pins the gateway namespace. With
+`namespace.create=true`
 the chart creates the namespace with the Pod Security `privileged` label.
 Otherwise it refuses to install into a namespace that enforces a stricter
 level. Do not combine `namespace.create=true` with Helm's `--create-namespace`.
@@ -83,6 +86,7 @@ Annotated examples for common installations are in the
 | `agent.resync` | string | `"30s"` | How often the data path is re-applied when nothing changes. |
 | `agent.routeTableBase` | int | `7700` | First policy routing table the agent owns. |
 | `agent.rulePriority` | int | `1000` | Priority of the agent's policy routing rules; they use this and the next two. They must sort ahead of any rule that routes pod traffic by its source or by a mark carried on every packet of a connection, such as the AWS VPC CNI's (1024 and 1536). An agent that finds such a rule ahead of its own reports its node's data path not ready and names the rule. |
+| `agent.seLinuxOptions` | object | `{"level":"s0","type":"spc_t"}` | SELinux label of the agent container, which is not privileged. On nodes that enforce SELinux (Bottlerocket, RHEL) an unprivileged container gets container_t, which may not change the host's network settings; spc_t (on Bottlerocket an alias of control_t, a privileged container's label) may. Nodes without SELinux ignore it. Set {} to use the runtime's default label. |
 | `agent.selfTest.interval` | string | `"30s"` | How often a gateway tests its slot. |
 | `agent.selfTest.url` | string | `"https://checkip.amazonaws.com"` | URL that answers with the caller's public IPv4 address. |
 | `agent.serviceAccount.name` | string | `""` | ServiceAccount name. Defaults to `<release>-agent`. |

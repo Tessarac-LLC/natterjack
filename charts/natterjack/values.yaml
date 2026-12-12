@@ -183,6 +183,15 @@ agent:
   resync: 30s
   # -- Log level: debug, info or error.
   logLevel: info
+  # -- SELinux label of the agent container, which is not privileged. On
+  # nodes that enforce SELinux (Bottlerocket, RHEL) an unprivileged container
+  # gets container_t, which may not change the host's network settings;
+  # spc_t (on Bottlerocket an alias of control_t, a privileged container's
+  # label) may. Nodes without SELinux ignore it. Set {} to use the runtime's
+  # default label.
+  seLinuxOptions:
+    type: spc_t
+    level: s0
   # -- Agent container resources. A gateway node's forwarding happens in the
   # kernel and is not counted here.
   resources:

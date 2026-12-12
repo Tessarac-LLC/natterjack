@@ -261,6 +261,55 @@ scan_valid() {
 	! grep -q INVALID <<<"$1" || fail "$2 proves nothing: $(grep INVALID <<<"$1" | head -n 3 | tr '\n' ' ')"
 }
 
+# node_exec NODE SCRIPT: runs SCRIPT as root in NODE's host network and
+# process namespaces, from a throwaway privileged pod of the test image, and
+# prints its output. It works the same on Amazon Linux and on Bottlerocket,
+# whose SSM agent lands in a control container instead of the host.
+node_exec() {
+	local pod
+	pod="node-exec-$(date +%s)-$RANDOM"
+	kubectl -n e2e apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: $pod}
+spec:
+  nodeName: $1
+  hostNetwork: true
+  hostPID: true
+  restartPolicy: Never
+  tolerations: [{operator: Exists}]
+  containers:
+    - name: exec
+      image: $test_image
+      command: [sh, -c, $(jq -Rn --arg s "$2" '$s')]
+      securityContext: {privileged: true}
+EOF
+	# Done either way as soon as the pod ends; only success counts.
+	local phase="" i
+	for ((i = 0; i < 150; i++)); do
+		phase="$(kubectl -n e2e get pod "$pod" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+		[[ "$phase" == Succeeded || "$phase" == Failed ]] && break
+		sleep 2
+	done
+	if [[ "$phase" != Succeeded ]]; then
+		kubectl -n e2e logs "$pod" >&2 || true
+		kubectl -n e2e delete pod "$pod" --wait=false >/dev/null 2>&1 || true
+		return 1
+	fi
+	kubectl -n e2e logs "$pod"
+	kubectl -n e2e delete pod "$pod" --wait=false >/dev/null
+}
+# What the kernel says about the running agent, not what the chart asks for:
+# exactly NET_ADMIN, SYS_ADMIN, PERFMON and BPF (bits 12, 21, 38, 39),
+# seccomp filtering, and no way to gain privileges.
+# shellcheck disable=SC2016 # expanded on the node, not here
+agent_caps='for d in /proc/[0-9]*; do
+	cmd="$(tr "\0" " " <"$d/cmdline" 2>/dev/null)" || continue
+	case "$cmd" in *ko-app/agent*--prepare*) ;; */ko-app/agent*) grep -E "^(CapEff|CapBnd|Seccomp|NoNewPrivs):" "$d/status"; exit 0 ;; esac
+done
+exit 1'
+want_caps="CapEff:000000c000201000 CapBnd:000000c000201000 NoNewPrivs:1 Seccomp:2 "
+
 step "cluster $cluster in $region"
 # A run that failed part-way may have left the infrastructure changed (a
 # deleted identity association, a deleted slot); start from what Terraform
@@ -369,6 +418,11 @@ ds=natterjack-agent
 deploy=natterjack-controller
 kubectl -n "$ns" rollout status "deploy/$deploy" --timeout=300s >/dev/null || fail "controllers did not roll out"
 kubectl -n "$ns" rollout status "ds/$ds" --timeout=600s >/dev/null || fail "agents did not become ready"
+for n in $(kubectl get nodes -o jsonpath='{.items[*].metadata.name}'); do
+	got="$(node_exec "$n" "$agent_caps" | awk '{ printf "%s%s ", $1, $2 }')" || fail "no agent process found on $n"
+	[[ "$got" == "$want_caps" ]] || fail "the agent on $n runs with $got; want $want_caps"
+done
+record "install: every agent runs unprivileged on $(kubectl get nodes -o jsonpath='{.items[0].status.nodeInfo.osImage}'): NET_ADMIN, SYS_ADMIN, PERFMON and BPF only, under seccomp, without new privileges"
 # The IPv6 variant's pool translates NAT64 for the prefix the module routes.
 nat64_spec=""
 $v6 && nat64_spec="nat64: {enabled: true, prefix: \"$nat64_prefix\"}"
@@ -985,7 +1039,14 @@ steered_without_cloud() {
 	done
 	return 1
 }
-steered_without_cloud || fail "traffic stopped while the controller had no cloud access"
+if ! steered_without_cloud; then
+	# Which layer: whether outside still serves, and the same request from a
+	# zone gateway's node (its own traffic is steered too, to a gateway).
+	echo "outside serves itself: $(ssm "$outside_id" "curl -sS --max-time 5 http://127.0.0.1/ 2>&1" 2>&1 || true)" >&2
+	echo "from gateway node $(gw_in "${zones[0]}"): $(node_exec "$(gw_in "${zones[0]}")" "curl -sS --max-time 5 http://$outside_ip/ 2>&1" 2>&1 || true)" >&2
+	echo "steered-a's node conntrack to $outside_ip: $(node_exec "$(kubectl -n e2e get pod steered-a -o jsonpath='{.spec.nodeName}')" "conntrack -L -d $outside_ip 2>/dev/null | tail -5" 2>&1 || true)" >&2
+	fail "traffic stopped while the controller had no cloud access"
+fi
 tf_apply
 # EKS injects credentials when a pod is admitted, and a new association
 # takes a moment to reach the admission webhook: restart until every
@@ -1266,9 +1327,10 @@ for n in $(kubectl get nodes -o jsonpath='{.items[*].metadata.name}'); do
 	# policy routing rules (priorities 1000 to 1002) and tables (from 7700)
 	# are the chart's defaults, which the suite installs; eBPF programs are
 	# named nj_*, listed where the node has bpftool.
-	# Filtered on the node: SSM returns at most 24,000 characters of output.
+	# The gateway namespace's pin stays, empty: the unprivileged agent cannot
+	# unmount it, and the next install reuses it.
 	ours='natterjack|nj(gw|tun|wg|d0|64|w-)|(^|[^[:alnum:]])nj0([^[:alnum:]]|$)|^100[0-2]:|table 77[0-9][0-9]([^0-9]|$)|name nj_'
-	left="$(ssm "$(node_instance "$n")" "{ nft list tables; ip -br link; ip rule; ip -6 rule; ip route show table all; ip -6 route show table all;
+	left="$(node_exec "$n" "{ nft list tables; ip -br link; ip rule; ip -6 rule; ip route show table all; ip -6 route show table all;
 		command -v bpftool >/dev/null && bpftool prog show; } 2>&1 | grep -E '$ours'; true")" ||
 		fail "could not list $n's kernel objects"
 	[[ -z "$left" ]] || fail "$n still holds Natterjack kernel objects: $left"

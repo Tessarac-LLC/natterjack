@@ -118,6 +118,17 @@ type Config struct {
 	// zero uses the kernel's default (not the host's, which kube-proxy
 	// changes).
 	Conntrack ConntrackTimeouts
+	// SysctlDir is where the kernel's network settings are read and
+	// written: /proc/sys, or, for an agent in an unprivileged container,
+	// whose own /proc/sys is read-only, a directory holding the host's
+	// /proc/sys/net at net. Writing them takes NET_ADMIN either way.
+	SysctlDir string
+	// HostMounts lets the agent mount on the host itself: pin and unpin the
+	// gateway namespace, and mount the BPF filesystem. It needs a privileged
+	// container whose state and BPF directories propagate to the host.
+	// Without it, the pod's init container does both with Prepare, and the
+	// agent empties the gateway namespace instead of unpinning it.
+	HostMounts bool
 }
 
 // ConntrackTimeouts are how long the gateway keeps a flow's translation
@@ -135,6 +146,7 @@ func DefaultConfig() Config {
 		StateDir: "/run/natterjack", MSS: 1460, Mode: ModeAuto, BPFDir: "/sys/fs/bpf/natterjack",
 		Xlat6: netip.MustParseAddr("fd6e:6a36:3400::2"), Xlat4: netip.MustParseAddr("192.0.0.2"),
 		NodePrefix6: netip.MustParsePrefix("fd6e:6a36:3400:1::/96"),
+		SysctlDir:   "/proc/sys", HostMounts: true,
 	}
 }
 
@@ -158,7 +170,7 @@ func (c Config) Validate() error {
 	if !c.TunnelAddr().IsLinkLocalUnicast() {
 		return fmt.Errorf("gateway link %s leaves no link-local address after it for the tunnel device", c.Link)
 	}
-	if c.TunnelPort == 0 || c.WireGuardPort == 0 || c.ProbePort == 0 || c.StateDir == "" || c.MSS < 536 {
+	if c.TunnelPort == 0 || c.WireGuardPort == 0 || c.ProbePort == 0 || c.StateDir == "" || c.SysctlDir == "" || c.MSS < 536 {
 		return fmt.Errorf("tunnel port, WireGuard port, probe port, state directory and an MSS of at least 536 are required")
 	}
 	if c.TunnelPort == c.WireGuardPort {

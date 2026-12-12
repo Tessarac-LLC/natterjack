@@ -31,61 +31,57 @@ spec:
       {{- include "natterjack.pullSecrets" . | nindent 6 }}
       priorityClassName: {{ .Values.agent.priorityClassName }}
       # The agent programs the node's own network: nftables, routes, rules,
-      # GENEVE links and conntrack (CAP_NET_ADMIN), and creates and pins the
-      # gateway network namespace and the eBPF fast path's programs
-      # (CAP_SYS_ADMIN and CAP_BPF, with bidirectional mount propagation,
-      # which Kubernetes allows only to privileged containers).
+      # GENEVE and WireGuard links and conntrack (CAP_NET_ADMIN), enters the
+      # gateway network namespace (CAP_SYS_ADMIN) and loads the eBPF fast
+      # path and NAT64 translator (CAP_BPF, CAP_PERFMON). It runs without
+      # privileged: only the init container below is, for the two host
+      # mounts nothing else can make.
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
       # Uninstall removes the data path before the agent exits.
       terminationGracePeriodSeconds: 30
+      initContainers:
+        # Mounts the BPF filesystem if the node has none and pins the gateway
+        # namespace, both on the host, which takes bidirectional mount
+        # propagation and so privileged; then exits. It runs the agent's own
+        # binary with --prepare and changes nothing already in place.
+        - name: prepare
+          image: {{ include "natterjack.image" (dict "root" . "image" .Values.agent.image) }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          args:
+            - --prepare
+            {{- include "natterjack.agent.args" . | nindent 12 }}
+          env:
+            {{- include "natterjack.agent.env" . | nindent 12 }}
+          securityContext:
+            privileged: true
+            runAsUser: 0
+            runAsGroup: 0
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: state
+              mountPath: {{ .Values.agent.stateDir }}
+              mountPropagation: Bidirectional
+            - name: bpf
+              mountPath: /sys/fs/bpf
+              mountPropagation: Bidirectional
+          {{- with .Values.agent.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
       containers:
         - name: agent
           image: {{ include "natterjack.image" (dict "root" . "image" .Values.agent.image) }}
           imagePullPolicy: {{ .Values.images.pullPolicy }}
           args:
-            - --agent-selector={{ include "natterjack.agentSelector" . }}
-            {{- with .Values.agent.excludedCIDRs }}
-            - --excluded-cidrs={{ join "," . }}
-            {{- end }}
-            - --steering={{ .Values.agent.steering }}
-            - --bpf-dir=/sys/fs/bpf/natterjack
-            - --mark-mask={{ .Values.agent.markMask }}
-            - --route-table-base={{ .Values.agent.routeTableBase }}
-            - --rule-priority={{ .Values.agent.rulePriority }}
-            - --tunnel-port={{ .Values.agent.tunnelPort }}
-            - --wireguard-port={{ .Values.agent.wireguardPort }}
-            - --probe-port={{ .Values.agent.probePort }}
-            - --gateway-link={{ .Values.agent.gatewayLink }}
-            - --state-dir={{ .Values.agent.stateDir }}
-            - --mss={{ .Values.agent.mss }}
-            - --tunnel-mtu={{ .Values.agent.tunnelMTU }}
-            - --nat64-translator-ipv6={{ .Values.agent.nat64.translatorIPv6 }}
-            - --nat64-translator-ipv4={{ .Values.agent.nat64.translatorIPv4 }}
-            - --nat64-node-prefix={{ .Values.agent.nat64.nodePrefix }}
-            - --conntrack-tcp-established-timeout={{ .Values.agent.conntrack.tcpEstablishedTimeout }}
-            - --conntrack-udp-timeout={{ .Values.agent.conntrack.udpTimeout }}
-            - --conntrack-udp-stream-timeout={{ .Values.agent.conntrack.udpStreamTimeout }}
-            - --conntrack-icmp-timeout={{ .Values.agent.conntrack.icmpTimeout }}
-            - --self-test-url={{ .Values.agent.selfTest.url }}
-            - --self-test-interval={{ .Values.agent.selfTest.interval }}
-            - --resync={{ .Values.agent.resync }}
-            - --metrics-bind-address=:{{ .Values.agent.ports.metrics }}
-            - --health-probe-bind-address=:{{ .Values.agent.ports.health }}
-            - --zap-log-level={{ .Values.agent.logLevel }}
+            {{- include "natterjack.agent.args" . | nindent 12 }}
+            # The init container pins the gateway namespace and mounts the BPF
+            # filesystem; this container cannot, and only writes network
+            # settings through the host's /proc/sys/net.
+            - --host-mounts=false
+            - --sysctl-dir=/host/proc/sys
           env:
-            - name: NODE_NAME
-              valueFrom:
-                fieldRef:
-                  fieldPath: spec.nodeName
-            - name: POD_NAME
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.name
-            - name: POD_NAMESPACE
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.namespace
+            {{- include "natterjack.agent.env" . | nindent 12 }}
           ports:
             - name: metrics
               containerPort: {{ .Values.agent.ports.metrics }}
@@ -104,19 +100,34 @@ spec:
               port: health
             periodSeconds: 10
           securityContext:
-            privileged: true
+            privileged: false
+            allowPrivilegeEscalation: false
             runAsUser: 0
             runAsGroup: 0
             readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+              add: [NET_ADMIN, SYS_ADMIN, BPF, PERFMON]
+            seccompProfile:
+              type: RuntimeDefault
+            {{- with .Values.agent.seLinuxOptions }}
+            seLinuxOptions:
+              {{- toYaml . | nindent 14 }}
+            {{- end }}
           volumeMounts:
+            # Sees the namespace the init container pinned.
             - name: state
               mountPath: {{ .Values.agent.stateDir }}
-              mountPropagation: Bidirectional
+              mountPropagation: HostToContainer
             # The fast path pins its programs and maps here so they outlive
             # the agent's restarts.
             - name: bpf
               mountPath: /sys/fs/bpf
-              mountPropagation: Bidirectional
+              mountPropagation: HostToContainer
+            # The container's own /proc/sys is read-only; network settings
+            # are written here, which takes CAP_NET_ADMIN all the same.
+            - name: sysctl-net
+              mountPath: /host/proc/sys/net
           {{- with .Values.agent.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
@@ -130,6 +141,10 @@ spec:
           hostPath:
             path: /sys/fs/bpf
             type: DirectoryOrCreate
+        - name: sysctl-net
+          hostPath:
+            path: /proc/sys/net
+            type: Directory
       {{- with .Values.agent.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

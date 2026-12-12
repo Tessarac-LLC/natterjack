@@ -37,7 +37,10 @@ Before installing:
 | ClusterRoles and Roles | Exactly the API calls each binary makes. |
 | ValidatingAdmissionPolicies | An agent may change only its own pod's status. The controller may change only `natterjack.io/` labels and annotations, and only on agent pods. |
 
-The release namespace must allow privileged pods. With `namespace.create=true`
+The release namespace must allow Pod Security's `privileged` level: the agent
+is not privileged, but uses host networking and network capabilities, and its
+init container is privileged while it pins the gateway namespace. With
+`namespace.create=true`
 the chart creates the namespace with the Pod Security `privileged` label.
 Otherwise it refuses to install into a namespace that enforces a stricter
 level. Do not combine `namespace.create=true` with Helm's `--create-namespace`.

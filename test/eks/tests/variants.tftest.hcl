@@ -176,3 +176,16 @@ run "unknown_ip_family_is_refused" {
 
   expect_failures = [var.ip_family]
 }
+
+run "bottlerocket_nodes" {
+  command = plan
+
+  variables {
+    node_os = "bottlerocket"
+  }
+
+  assert {
+    condition     = aws_eks_node_group.this["amd64"].ami_type == "BOTTLEROCKET_x86_64" && aws_eks_node_group.this["arm64"].ami_type == "BOTTLEROCKET_ARM_64"
+    error_message = "node_os bottlerocket builds Bottlerocket node groups for both architectures."
+  }
+}
