@@ -15,9 +15,11 @@
 # This script destroys nothing, and the release it installs attaches slot
 # interfaces to the gateway nodes, which Terraform cannot delete while they
 # are attached. Tear the bench down in the same workspace and TF_VAR_*
-# settings it was applied with: run hack/eks-e2e-sweep.sh (it detaches the
-# slots), then `terraform -chdir=test/eks destroy` (retry once if it fails),
-# then confirm through the API that no cluster `natterjack-e2e-$TF_VAR_run_id`
+# settings it was applied with: run `REGION=$TF_VAR_region
+# hack/eks-e2e-sweep.sh` (it detaches the slots; it reads REGION, not the
+# Terraform variable), then `terraform -chdir=test/eks destroy`; if that
+# fails, sweep again and retry, as CI does up to three times. Then
+# confirm through the API that no cluster `natterjack-e2e-$TF_VAR_run_id`
 # and no instance tagged natterjack.io/e2e=$TF_VAR_run_id remains: the
 # gateway, source and receiver hosts are large and billed by the hour.
 #
