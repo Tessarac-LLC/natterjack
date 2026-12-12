@@ -51,6 +51,9 @@ jobs:
       - name: Install site dependencies (lockfile, no install scripts)
         working-directory: site
         run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Calculator tests
+        working-directory: site
+        run: node --test assets/js/calculator/
       - name: Build
         working-directory: site
         env:
