@@ -193,6 +193,19 @@ The controller records events on the pool:
 | `RouteMoved` | Normal | A route-table entry moved off a slot whose gateway stopped serving, or back to its zone; the message names the table, the route, both slots and why |
 | `RouteMoveFailed` | Warning | The cloud refused to repoint a route; the message has its error |
 
+And on its own pods, when one runs on a gateway node, where the node's death
+would also make route-table failover wait for a new leader:
+
+| Reason | Type | When |
+| --- | --- | --- |
+| `ControllerMoved` | Normal | A replica was evicted off a gateway node; another, ready on a node without a gateway, leads |
+| `ControllerMoveRefused` | Warning | The eviction was refused, by the PodDisruptionBudget (expected while a replica is not ready) or by admission or RBAC (a fault); retried after a wait that doubles, up to 30 minutes |
+| `ControllerOnGateway` | Warning | A replica on a gateway node is left there: no other replica is ready on a node without a gateway, or no node it can be scheduled on is free of gateways. Once per replica and reason |
+
+`natterjack_controller_on_gateway` is 1 while a replica runs on a gateway
+node, and `natterjack_controller_evictions_total` counts attempts by result:
+`evicted`, `budget`, `denied` (alert on it) or `error`.
+
 `UnclaimedSlots` usually means a slot has a `natterjack.io/pool` tag that names
 no pool, or the pool requires a tag the slot lacks. Slots tagged for another
 cluster are ignored; if they are meant for this one, fix their

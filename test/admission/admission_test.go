@@ -100,15 +100,24 @@ func TestControllerEvictsOnlyItsOwnReplicas(t *testing.T) {
 			if err := evict(ctx, ctl, own); err != nil {
 				t.Fatalf("the controller may not evict its own replica %s: %v", own.Name, err)
 			}
-			for _, other := range []*corev1.Pod{
+			others := []*corev1.Pod{
 				pod(t, admin, ns, "", r.fullname+"-agent-"),
 				// Names that share the prefix but not the shape, kept under 63
 				// characters, which only a cut generated name reaches.
 				pod(t, admin, ns, lookalike(r.deployment, "-agent-lookalike"), ""),
 				pod(t, admin, ns, lookalike(r.deployment, "-canary-agent-x1y2z"), ""),
 				pod(t, admin, ns, lookalike(r.deployment, "-abcde"), ""),
+				// 63 characters with the prefix. For a short release, whose
+				// names are never cut, even in the safe alphabet; for a long
+				// one, out of it (in it, the name is a cut name's exact shape).
+				pod(t, admin, ns, pad63(r.deployment+"-", padding(r.deployment)), ""),
 				pod(t, admin, "elsewhere", "", r.deployment+"-7f688dcf7f-"),
-			} {
+			}
+			if strings.Contains(r.deployment, ".") {
+				// A dot in the release name matches only a dot.
+				others = append(others, pod(t, admin, ns, "", strings.ReplaceAll(r.deployment, ".", "x")+"-7f688dcf7f-"))
+			}
+			for _, other := range others {
 				err := evict(ctx, ctl, other)
 				if err == nil || !strings.Contains(err.Error(), "only evict its own replicas") {
 					t.Errorf("evicting %s/%s: %v; want refused by the policy", other.Namespace, other.Name, err)
@@ -116,6 +125,24 @@ func TestControllerEvictsOnlyItsOwnReplicas(t *testing.T) {
 			}
 		})
 	}
+}
+
+// pad63 pads s to 63 characters with c, cutting it first if it is longer.
+func pad63(s, c string) string {
+	if len(s) > 62 {
+		s = s[:62]
+	}
+	return s + strings.Repeat(c, 63-len(s))
+}
+
+// padding is "b", in Kubernetes' safe alphabet for generated names, for a
+// release whose names are never cut (a prefix under 48 characters), and
+// "a", outside it, for one whose are.
+func padding(deployment string) string {
+	if len(deployment)+1 < 48 {
+		return "b"
+	}
+	return "a"
 }
 
 // lookalike is a pod name made of the deployment's name, cut so the whole

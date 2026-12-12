@@ -78,7 +78,9 @@ echo "== the agent selector the binaries use matches the agent pods"
 rendered="$(helm template lint "$chart" -n natterjack "${required[@]}")"
 selector="$(grep -m1 -oE -- '--agent-selector=[^"]+' <<<"$rendered" | cut -d= -f2-)"
 for pair in ${selector//,/ }; do
-	grep -qE "^\s+${pair%%=*}: ${pair#*=}$" <<<"$rendered" || fail "selector term $pair matches no label"
+	# A label value may be quoted, as the release name is so that one of
+	# digits alone stays a string.
+	grep -qE "^\s+${pair%%=*}: \"?${pair#*=}\"?$" <<<"$rendered" || fail "selector term $pair matches no label"
 done
 # The controller, the agent and the agent's init container all carry it.
 [[ "$(grep -oE -- '--agent-selector=[^"]+' <<<"$rendered" | sort -u | wc -l | tr -d ' ')" == 1 ]] || fail "controller and agent use different selectors"
@@ -92,7 +94,7 @@ echo "== the admission policies hold on an API server, for short and long releas
 repo="$(cd "$chart/../.." && pwd)"
 rendered_dir="$repo/bin/rendered"
 mkdir -p "$rendered_dir"
-for rel in natterjack e2e prod-egress-us-east-2-abcdefghijklmn production-egress-gateway-us-east-2-aaaaaa; do
+for rel in natterjack e2e a.b 12345 prod-egress-us-east-2-abcdefghijklmn production-egress-gateway-us-east-2-aaaaaa; do
 	helm template "$rel" "$chart" -n natterjack "${required[@]}" >"$rendered_dir/$rel.yaml"
 done
 (cd "$repo" && NATTERJACK_RENDERED="$rendered_dir" GOWORK=off go test -count=1 ./test/admission/) ||
