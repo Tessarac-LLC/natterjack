@@ -122,6 +122,12 @@ func Compute(s *Snapshot, marks *Marks) (Desired, []string) {
 	for i := range s.Agents {
 		p := &s.Agents[i]
 		ip, ok := ipOf[p.Spec.NodeName]
+		if ports := v1.TunnelPorts(p); ok && len(ports) > 0 && p.DeletionTimestamp == nil {
+			if d.TunnelPorts == nil {
+				d.TunnelPorts = map[netip.Addr][]uint16{}
+			}
+			d.TunnelPorts[ip] = ports
+		}
 		key := v1.WireGuardKey(p)
 		if !ok || key == "" || p.DeletionTimestamp != nil {
 			continue

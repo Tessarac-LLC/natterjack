@@ -457,3 +457,37 @@ func TestWireGuardPeerThroughAgentRestart(t *testing.T) {
 		t.Fatalf("peers %v; want none", d.Gateway.Peers)
 	}
 }
+
+// withPorts publishes the tunnel ports an agent's node receives on.
+func withPorts(p corev1.Pod, ports ...uint16) corev1.Pod {
+	p.Status.Conditions = append(p.Status.Conditions, corev1.PodCondition{Type: v1.ConditionTunnelPorts, Status: corev1.ConditionTrue, Message: v1.FormatTunnelPorts(ports)})
+	return p
+}
+
+// Every node's published tunnel ports reach the data path by node address,
+// so it can send to a peer's next port; a node that publishes nothing, an
+// agent being deleted and an agent without a known node address do not.
+func TestTunnelPortsByNode(t *testing.T) {
+	s := cluster()
+	src := withPorts(pod("", "agent-src", "", nil), 6081, 6181)
+	src.Spec.NodeName = "src"
+	gone := withPorts(pod("", "agent-a2", "", nil), 6081, 6181)
+	gone.Spec.NodeName = "a2"
+	gone.DeletionTimestamp = &metav1.Time{}
+	nowhere := withPorts(pod("", "agent-x", "", nil), 6081, 6181)
+	nowhere.Spec.NodeName = "no-such-node"
+	s.Agents = []corev1.Pod{withPorts(s.Gateways[0], 6081, 6181), s.Gateways[1], src, gone, nowhere}
+	d, problems := Compute(s, mustMarks(t))
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	want := map[netip.Addr][]uint16{ip("10.0.1.10"): {6081, 6181}, ip("10.0.1.50"): {6081, 6181}}
+	if len(d.TunnelPorts) != len(want) {
+		t.Fatalf("tunnel ports %v, want %v", d.TunnelPorts, want)
+	}
+	for addr, ports := range want {
+		if !slices.Equal(d.TunnelPorts[addr], ports) {
+			t.Fatalf("tunnel ports %v, want %v", d.TunnelPorts, want)
+		}
+	}
+}
