@@ -342,18 +342,30 @@ resource "aws_launch_template" "node" {
   }
 }
 
-resource "aws_eks_node_group" "this" {
-  for_each = {
-    amd64 = { ami_type = var.node_os == "bottlerocket" ? "BOTTLEROCKET_x86_64" : "AL2023_x86_64_STANDARD", instance_type = var.amd64_instance_type, size = 6 }
-    arm64 = { ami_type = var.node_os == "bottlerocket" ? "BOTTLEROCKET_ARM_64" : "AL2023_ARM_64_STANDARD", instance_type = var.arm64_instance_type, size = 2 }
+locals {
+  # The suite's nodes, or the bench's: gateways and one source in the first
+  # zone, labelled for hack/eks-bench.sh.
+  arm64_ami     = var.node_os == "bottlerocket" ? "BOTTLEROCKET_ARM_64" : "AL2023_ARM_64_STANDARD"
+  first_private = [aws_subnet.private[local.zones[0]].id]
+  node_groups = var.bench ? {
+    gateway = { ami_type = local.arm64_ami, instance_type = var.bench_instance_type, size = var.bench_gateways, subnets = local.first_private, labels = { "natterjack-bench/role" = "gateway" } }
+    source  = { ami_type = local.arm64_ami, instance_type = var.bench_instance_type, size = 1, subnets = local.first_private, labels = { "natterjack-bench/role" = "source" } }
+    } : {
+    amd64 = { ami_type = var.node_os == "bottlerocket" ? "BOTTLEROCKET_x86_64" : "AL2023_x86_64_STANDARD", instance_type = var.amd64_instance_type, size = 6, subnets = [for s in aws_subnet.private : s.id], labels = {} }
+    arm64 = { ami_type = local.arm64_ami, instance_type = var.arm64_instance_type, size = 2, subnets = [for s in aws_subnet.private : s.id], labels = {} }
   }
+}
+
+resource "aws_eks_node_group" "this" {
+  for_each = local.node_groups
 
   cluster_name    = aws_eks_cluster.this.name
   node_group_name = each.key
   node_role_arn   = aws_iam_role.node.arn
-  subnet_ids      = [for s in aws_subnet.private : s.id]
+  subnet_ids      = each.value.subnets
   ami_type        = each.value.ami_type
   instance_types  = [each.value.instance_type]
+  labels          = each.value.labels
 
   launch_template {
     id      = aws_launch_template.node.id
@@ -508,7 +520,8 @@ resource "aws_vpc_security_group_ingress_rule" "outside" {
   cidr_ipv4         = "${module.natterjack.slots[each.value[0]].public_ip}/32"
   ip_protocol       = each.value[1][0]
   from_port         = each.value[1][1]
-  to_port           = each.value[1][1]
+  # The bench's receivers serve iperf3 on 5201 to 5232.
+  to_port = var.bench && each.value[1][1] == 5201 ? 5232 : each.value[1][1]
 }
 
 resource "aws_vpc_security_group_egress_rule" "outside" {
@@ -543,6 +556,34 @@ resource "aws_instance" "outside" {
   tags = { Name = "${local.name}-outside" }
 
   depends_on = [aws_route.outside_internet, aws_route.outside_internet6]
+}
+
+# The bench's receivers: iperf3 servers outside the VPC, reached from the
+# slots' Elastic IPs only, like "outside".
+data "aws_ssm_parameter" "al2023_arm64" {
+  count = var.bench ? 1 : 0
+  name  = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64"
+}
+
+resource "aws_instance" "receiver" {
+  count = var.bench ? var.bench_receivers : 0
+
+  ami                         = data.aws_ssm_parameter.al2023_arm64[0].value
+  instance_type               = var.bench_instance_type
+  subnet_id                   = aws_subnet.outside.id
+  vpc_security_group_ids      = [aws_security_group.outside.id]
+  associate_public_ip_address = true
+  iam_instance_profile        = aws_iam_instance_profile.instance.name
+  user_data_replace_on_change = true
+  user_data                   = file("${path.module}/receiver.sh")
+
+  metadata_options {
+    http_tokens = "required"
+  }
+
+  tags = { Name = "${local.name}-receiver-${count.index}" }
+
+  depends_on = [aws_route.outside_internet]
 }
 
 # A name with only an A record, for "outside": the IPv6 variant's pods reach

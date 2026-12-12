@@ -189,3 +189,30 @@ run "bottlerocket_nodes" {
     error_message = "node_os bottlerocket builds Bottlerocket node groups for both architectures."
   }
 }
+
+run "bench" {
+  command = plan
+
+  variables {
+    run_id            = "bench"
+    api_allowed_cidrs = ["198.51.100.1/32"]
+    bench             = true
+  }
+
+  assert {
+    condition = (
+      length(aws_eks_node_group.this) == 2
+      && aws_eks_node_group.this["gateway"].scaling_config[0].desired_size == 2
+      && aws_eks_node_group.this["gateway"].instance_types[0] == "c7gn.16xlarge"
+      && aws_eks_node_group.this["gateway"].labels["natterjack-bench/role"] == "gateway"
+      && aws_eks_node_group.this["source"].scaling_config[0].desired_size == 1
+      && length(aws_eks_node_group.this["gateway"].subnet_ids) == 1
+    )
+    error_message = "The bench runs two Graviton gateway nodes and one source node, labelled, in the first zone."
+  }
+
+  assert {
+    condition     = length(aws_instance.receiver) == 2 && aws_instance.receiver[0].instance_type == "c7gn.16xlarge"
+    error_message = "The bench has two receivers outside the VPC."
+  }
+}

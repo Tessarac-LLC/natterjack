@@ -84,3 +84,8 @@ output "node_groups" {
   description = "Managed node group names."
   value       = [for g in aws_eks_node_group.this : g.node_group_name]
 }
+
+output "receivers" {
+  description = "The bench's receivers: instance ID and public IPv4 address."
+  value       = [for r in aws_instance.receiver : { id = r.id, public_ip = r.public_ip }]
+}
