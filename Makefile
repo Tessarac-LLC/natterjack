@@ -151,8 +151,8 @@ TERRAFORM_DOCS := $(BIN)/terraform-docs-$(TERRAFORM_DOCS_VERSION)
 TF_MODULES := $(wildcard deploy/terraform/*)
 
 .PHONY: terraform-check
-terraform-check: $(TERRAFORM_DOCS) ## Format, validate, test and document the Terraform modules, and the EKS test environment
-	terraform fmt -check -recursive deploy/terraform test/eks
+terraform-check: $(TERRAFORM_DOCS) ## Format, validate, test and document the Terraform modules, and the EKS and GWLB test environments
+	terraform fmt -check -recursive deploy/terraform test/eks test/gwlb-proto
 	set -e; for m in $(TF_MODULES); do \
 		terraform -chdir=$$m init -backend=false -input=false >/dev/null; \
 		terraform -chdir=$$m validate; \
@@ -163,6 +163,8 @@ terraform-check: $(TERRAFORM_DOCS) ## Format, validate, test and document the Te
 	terraform -chdir=test/eks init -backend=false -input=false >/dev/null
 	terraform -chdir=test/eks validate
 	terraform -chdir=test/eks test
+	terraform -chdir=test/gwlb-proto init -backend=false -input=false >/dev/null
+	terraform -chdir=test/gwlb-proto validate
 	git diff --exit-code -- $(addsuffix /README.md,$(TF_MODULES)) || { echo "A module README is stale: run 'make terraform-check' and commit"; exit 1; }
 
 .PHONY: cfn-check
