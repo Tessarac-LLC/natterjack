@@ -611,3 +611,27 @@ func TestConditionClearsItsMessage(t *testing.T) {
 		t.Fatalf("condition %+v; want its reason cleared", c)
 	}
 }
+
+// A node's published tunnel ports are remembered through its agent pod's
+// replacement, and a finished pod's are never recorded.
+func TestRememberPorts(t *testing.T) {
+	sel := labels.SelectorFromSet(labels.Set{"app": "agent"})
+	a := &Agent{AgentSelector: sel}
+	nodes := []corev1.Node{{ObjectMeta: metav1.ObjectMeta{Name: "n1"}}, {ObjectMeta: metav1.ObjectMeta{Name: "n2"}}}
+	agentOn := func(node string, phase corev1.PodPhase, ports ...uint16) corev1.Pod {
+		p := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "agent-" + node, Labels: map[string]string{"app": "agent"}}, Spec: corev1.PodSpec{NodeName: node}}
+		p.Status.Phase = phase
+		p.Status.Conditions = []corev1.PodCondition{{Type: v1.ConditionTunnelPorts, Status: corev1.ConditionTrue, Message: v1.FormatTunnelPorts(ports)}}
+		return p
+	}
+	now := time.Unix(1000, 0)
+	got := a.rememberPorts(nodes, []corev1.Pod{agentOn("n1", corev1.PodRunning, 6081, 6181), agentOn("n2", corev1.PodFailed, 6081, 6181)}, now)
+	if !slices.Equal(got["n1"], []uint16{6081, 6181}) || got["n2"] != nil {
+		t.Fatalf("remembered %v; want n1's ports and nothing from n2's failed pod", got)
+	}
+	// n1's agent is replaced: its ports are still known a moment later.
+	got = a.rememberPorts(nodes, nil, now.Add(time.Second))
+	if !slices.Equal(got["n1"], []uint16{6081, 6181}) {
+		t.Fatalf("remembered %v while n1's agent is replaced; want its last ports", got)
+	}
+}

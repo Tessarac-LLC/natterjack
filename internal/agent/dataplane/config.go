@@ -89,15 +89,21 @@ type Config struct {
 	// local table (0) and ahead of any rule that routes pod traffic by its
 	// mark or source, such as the AWS VPC CNI's (1024 and 1536).
 	RulePriority int
-	// TunnelPort is the GENEVE UDP port the node sends to and receives on.
+	// TunnelPort is the GENEVE UDP port every node receives on, and sends to
+	// unless sendsNext says otherwise.
 	TunnelPort uint16
 	// NextTunnelPort, when not zero, is a second GENEVE port every node
 	// receives on, published to the other agents. The tunnel is moving off
 	// 6081, which the Gateway Load Balancer and Cilium's GENEVE also use,
-	// in stages that keep a cluster of mixed versions working: nodes listen
-	// on both ports first; a later release sends to a peer's next port only
-	// once that peer publishes it; a last one stops listening on the old.
+	// in releases that keep a cluster of mixed versions working: nodes
+	// listen on both ports; then they send to a peer's next port once that
+	// peer publishes it (SendNextTunnelPort, off until node firewalls are
+	// known to allow the port); last, they stop listening on the old.
 	NextTunnelPort uint16
+	// SendNextTunnelPort sends to a peer's NextTunnelPort once the peer
+	// publishes it. Off by default in this release: a network that allows
+	// only TunnelPort between nodes would otherwise lose the tunnel.
+	SendNextTunnelPort bool
 	// WireGuardPort is the UDP port a gateway's WireGuard device listens on.
 	WireGuardPort uint16
 	// Link is the /30 between the host and gateway namespaces.
@@ -366,7 +372,8 @@ func (x XlatStats) DroppedTotal() uint64 {
 }
 
 // GeneveLinks are the node's GENEVE devices: every one receives tunnel
-// packets, TunnelLink alone sends them.
+// packets, and NextTunnelLink also sends them to peers that receive on its
+// port (see sendsNext).
 func (c Config) GeneveLinks() []string {
 	if c.NextTunnelPort == 0 {
 		return []string{TunnelLink}
@@ -374,12 +381,13 @@ func (c Config) GeneveLinks() []string {
 	return []string{TunnelLink, NextTunnelLink}
 }
 
-// sendsNext reports whether this node sends to a peer on NextTunnelPort: the
-// peer published that it receives there. Otherwise it sends to TunnelPort,
+// sendsNext reports whether this node sends to a peer on NextTunnelPort:
+// SendNextTunnelPort is on and the peer published that it receives there.
+// Otherwise it sends to TunnelPort,
 // which every release receives on, so a peer on an older release, or one
 // whose agent has not published yet, is always reached.
 func (c Config) sendsNext(peer []uint16) bool {
-	return c.NextTunnelPort != 0 && slices.Contains(peer, c.NextTunnelPort)
+	return c.SendNextTunnelPort && c.NextTunnelPort != 0 && slices.Contains(peer, c.NextTunnelPort)
 }
 
 // ListenPorts are the GENEVE ports the node receives on, in the order the

@@ -142,6 +142,8 @@ type Agent struct {
 	remembered map[string]remembered[netip.Addr]
 	// rememberedKeys does the same for the WireGuard keys agents publish.
 	rememberedKeys map[string]remembered[string]
+	// rememberedPorts does the same for the tunnel ports agents publish.
+	rememberedPorts map[string]remembered[[]uint16]
 }
 
 // selfTest is the self-test of the slot being served.
@@ -411,6 +413,7 @@ func (a *Agent) snapshot(ctx context.Context) (*agent.Snapshot, []v1.EgressPool,
 	now := time.Now()
 	s.RememberedIPv4 = a.rememberIPv4(s.Nodes, agents.Items, now)
 	s.RememberedKeys = a.rememberKeys(s.Nodes, agents.Items, now)
+	s.RememberedPorts = a.rememberPorts(s.Nodes, agents.Items, now)
 	s.Namespaces = nss.Items
 	s.Policies = pols.Items
 	s.ClusterPolicies = cpols.Items
@@ -451,6 +454,22 @@ func (a *Agent) rememberKeys(nodes []corev1.Node, agents []corev1.Pod, now time.
 	return remember(a.rememberedKeys, a.AgentSelector, nodes, agents, now, func(p *corev1.Pod) (string, bool) {
 		k := v1.WireGuardKey(p)
 		return k, agent.ValidWireGuardKey(k)
+	})
+}
+
+// rememberPorts is rememberIPv4 for the tunnel ports agents publish: a
+// node's peers keep sending on its next tunnel port while its agent is
+// replaced, rather than switching to the first port and back. A finished
+// pod's ports are not recorded.
+func (a *Agent) rememberPorts(nodes []corev1.Node, agents []corev1.Pod, now time.Time) map[string][]uint16 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.rememberedPorts == nil {
+		a.rememberedPorts = map[string]remembered[[]uint16]{}
+	}
+	return remember(a.rememberedPorts, a.AgentSelector, nodes, agents, now, func(p *corev1.Pod) ([]uint16, bool) {
+		ports := v1.TunnelPorts(p)
+		return ports, len(ports) > 0 && !agent.Finished(p)
 	})
 }
 

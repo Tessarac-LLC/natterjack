@@ -25,6 +25,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -442,6 +443,23 @@ func TestSingleNodeGateway(t *testing.T) {
 	if _, err := netlink.LinkByName("eni-test"); err == nil {
 		t.Fatal("slot interface is still in the host namespace")
 	}
+	// Without NAT64, no tunnel device may carry IPv6, the one on the next
+	// port included, whether or not this node sends through it.
+	if ipv6Available() {
+		for _, dev := range []string{TunnelLink, NextTunnelLink} {
+			if v, err := readSysctl("net/ipv6/conf/" + dev + "/disable_ipv6"); err != nil || strings.TrimSpace(v) != "1" {
+				t.Errorf("IPv6 on %s: disable_ipv6 is %q (%v); want 1 without NAT64", dev, v, err)
+			}
+		}
+	}
+	// TCP leaving through either GENEVE device has its MSS clamped to the
+	// route, or large segments stall in the tunnel.
+	ruleset := nftDump()
+	for _, dev := range []string{TunnelLink, NextTunnelLink} {
+		if !regexp.MustCompile(`(?s)chain mss \{.*oifname "` + dev + `" tcp flags syn.*maxseg size set rt mtu`).MatchString(ruleset) {
+			t.Errorf("no MSS clamp for TCP leaving %s:\n%s", dev, ruleset)
+		}
+	}
 
 	if got := echo(t, seen); got != slotIP {
 		t.Fatalf("node traffic reached the internet from %q, want %s\n%s", got, slotIP, nftDump())
@@ -719,12 +737,12 @@ func TestTunnel(t *testing.T) {
 	if nextPort && role == "outsider" {
 		cfg.TunnelPort, cfg.NextTunnelPort = cfg.NextTunnelPort, cfg.TunnelPort
 	}
-	// published is what the peer's agent would publish: both ports in the
-	// second stage, nothing (an older release) otherwise.
+	// Sending to the next port is switched on only in that variant; in the
+	// others it stays off, as in this release, though every peer publishes it.
+	cfg.SendNextTunnelPort = nextPort
+	// published is what the peer's agent publishes: both ports, as every
+	// node that receives on the next one does.
 	published := func(peer netip.Addr) map[netip.Addr][]uint16 {
-		if !nextPort {
-			return nil
-		}
 		return map[netip.Addr][]uint16{peer: {cfg.TunnelPort, cfg.NextTunnelPort}}
 	}
 	// sendLink is the GENEVE device the source sends to the gateway through.
@@ -746,7 +764,7 @@ func TestTunnel(t *testing.T) {
 		case nextPort && (next == 0 || first != 0):
 			t.Errorf("the %s received %d packets on the next tunnel port and %d on the first; want all on the next, which its peer was told to use", who, next, first)
 		case !nextPort && !encrypted && (next != 0 || first == 0):
-			t.Errorf("the %s received %d packets on the next tunnel port and %d on the first; want all on the first, as no peer published the next", who, next, first)
+			t.Errorf("the %s received %d packets on the next tunnel port and %d on the first; want all on the first: sending to the next is off, though the peer publishes it", who, next, first)
 		}
 	}
 	// Not t.TempDir: the gateway namespace stays pinned at exit, with the

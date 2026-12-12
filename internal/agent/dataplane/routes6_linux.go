@@ -107,8 +107,10 @@ func gatewayNAT64(want *agent.Desired, serving bool) netip.Prefix {
 // tunnelDevs names the node's tunnel devices.
 func tunnelDevs(tun tunnels) []string {
 	devs := []string{tun.geneve.Attrs().Name}
-	if tun.next != nil {
-		devs = append(devs, tun.next.Attrs().Name)
+	// nj1 whether or not it sends: it receives, and without NAT64 IPv6 must be
+	// off on it too.
+	if tun.nextDev != nil {
+		devs = append(devs, tun.nextDev.Attrs().Name)
 	}
 	for _, l := range tun.wireGuard {
 		devs = append(devs, l.Attrs().Name)

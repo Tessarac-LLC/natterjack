@@ -143,9 +143,14 @@ agent:
   # -- Second GENEVE UDP port every node also receives on, for the staged
   # move of the tunnel off 6081 (which the AWS Gateway Load Balancer and
   # Cilium's GENEVE also use). Node security groups must allow it between
-  # nodes. A node sends to a peer on it once the peer publishes that it
-  # receives there, and on 6081 otherwise; 0 turns it off.
+  # nodes. 0 turns it off.
   nextTunnelPort: 6181
+  # -- Send the tunnel to a peer on `nextTunnelPort` once the peer publishes
+  # that it receives there (on `tunnelPort` otherwise): the second stage of
+  # the move off 6081. Off in this release, so an upgrade never sends to a
+  # port node security groups may still block. Open `nextTunnelPort` between
+  # nodes before turning it on; a later release turns it on by default.
+  sendNextTunnelPort: false
   # -- WireGuard UDP port between nodes, for pools with `tunnel: WireGuard`.
   # Must differ from tunnelPort. Node security groups must allow it between
   # nodes.

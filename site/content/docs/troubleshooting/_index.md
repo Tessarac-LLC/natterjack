@@ -259,7 +259,12 @@ steered.
 
 `True`, reason `Published`: the message lists the GENEVE ports the node
 receives on now, for example `6081,6181`. The tunnel is moving off UDP 6081
-in stages; a node sends to a peer's next port only once the peer lists it.
+in stages. In this release nodes only receive on the next port: they send to
+it only with `agent.sendNextTunnelPort` on, and then only to a peer that
+lists it. Allow UDP `agent.nextTunnelPort` between nodes (the Terraform
+module and CloudFormation stacks do, from this release) before turning it
+on; a node whose network still blocks it would lose its tunnel. A later
+release turns it on by default.
 If a node lists only `6081` while `agent.nextTunnelPort` is set, the agent
 could not open that port (another process on the node may hold it): the
 agent's log says why, and the node keeps working on 6081.

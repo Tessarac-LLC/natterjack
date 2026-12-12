@@ -245,6 +245,9 @@
           "minimum": 0,
           "maximum": 65535
         },
+        "sendNextTunnelPort": {
+          "type": "boolean"
+        },
         "steering": {
           "type": "string",
           "enum": [

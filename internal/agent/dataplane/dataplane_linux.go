@@ -162,6 +162,11 @@ func (d *Dataplane) Apply(want *agent.Desired) (Status, error) {
 		return st, err
 	}
 	tun := tunnels{geneve: tunnel, next: d.nextTunnel(), wireGuard: wg, gateway: wgGateway}
+	// The device on the next port whatever its state, so IPv6 is switched off
+	// on it with the others when no pool translates.
+	if l, err := netlink.LinkByName(NextTunnelLink); err == nil {
+		tun.nextDev = l
+	}
 	if err := d.applyRoutes(want, tun, serving); err != nil {
 		return st, err
 	}
@@ -393,6 +398,8 @@ type tunnels struct {
 	geneve netlink.Link
 	// next is nj1, on the next tunnel port; nil when it could not be opened.
 	next netlink.Link
+	// nextDev is nj1 if it exists at all, up or not.
+	nextDev netlink.Link
 	// wireGuard are this node's devices to encrypted gateways, by mark.
 	wireGuard map[uint32]netlink.Link
 	// gateway is njwg when this node serves an encrypted pool.
@@ -462,7 +469,7 @@ func (d *Dataplane) applyRoutes(want *agent.Desired, tun tunnels, serving bool) 
 		}
 		if r.Table != 0 {
 			// The tunnel looks up its outer packet with the inner packet's
-			// mark: send it past this table, or it loops back into nj0.
+			// mark: send it past this table, or it loops back into the tunnel.
 			routes[t] = append(routes[t], r, netlink.Route{Table: t, Dst: hostPrefix(ip), Type: unix.RTN_THROW})
 		}
 		rule := netlink.NewRule()

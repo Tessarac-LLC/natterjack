@@ -72,6 +72,7 @@ refuse "agent.wireguardPort must differ from agent.tunnelPort" "${required[@]}" 
 refuse "agent.nextTunnelPort must differ from agent.tunnelPort" "${required[@]}" --set agent.nextTunnelPort=6081
 refuse "controller.leaderElection needs leaseDuration > renewDeadline > retryPeriod" "${required[@]}" --set controller.leaderElection.renewDeadline=6s
 refuse "agent.nextTunnelPort must differ from agent.tunnelPort" "${required[@]}" --set agent.nextTunnelPort=6086
+refuse "agent.sendNextTunnelPort needs agent.nextTunnelPort" "${required[@]}" --set agent.nextTunnelPort=0 --set agent.sendNextTunnelPort=true
 refuse "/controller/image/digest" "${required[@]}" --set controller.image.digest=latest
 refuse "/doctor/timeout" "${required[@]}" --set doctor.timeout=60
 refuse "/doctor/image/digest" "${required[@]}" --set doctor.image.digest=latest

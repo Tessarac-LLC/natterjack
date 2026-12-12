@@ -614,3 +614,42 @@ func TestTunnelPortsByNode(t *testing.T) {
 		}
 	}
 }
+
+// A node keeps its published tunnel ports in the data path while its agent
+// pod is replaced, by the ports it published last; ports a live agent
+// publishes win. Without it, every agent restart would switch its peers'
+// routes to the first port and back.
+func TestTunnelPortsThroughAgentRestart(t *testing.T) {
+	s := cluster()
+	src := withPorts(pod("", "agent-src", "", nil), 6081)
+	src.Spec.NodeName = "src"
+	s.Agents = []corev1.Pod{src}
+	s.RememberedPorts = map[string][]uint16{"a1": {6081, 6181}, "src": {6081, 6181}}
+	d, problems := Compute(s, mustMarks(t))
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	if got := d.TunnelPorts[ip("10.0.1.10")]; !slices.Equal(got, []uint16{6081, 6181}) {
+		t.Fatalf("a1, whose agent is being replaced, has ports %v; want its last published 6081,6181", got)
+	}
+	if got := d.TunnelPorts[ip("10.0.1.50")]; !slices.Equal(got, []uint16{6081}) {
+		t.Fatalf("src has ports %v; want what its live agent publishes now, 6081", got)
+	}
+}
+
+// A finished agent pod, as one left over from another release, publishes
+// nothing that counts.
+func TestTunnelPortsIgnoreFinishedPods(t *testing.T) {
+	s := cluster()
+	failed := withPorts(pod("", "agent-old", "", nil), 6081, 6181)
+	failed.Spec.NodeName = "src"
+	failed.Status.Phase = corev1.PodFailed
+	s.Agents = []corev1.Pod{failed}
+	d, problems := Compute(s, mustMarks(t))
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	if got, ok := d.TunnelPorts[ip("10.0.1.50")]; ok {
+		t.Fatalf("a failed agent pod published ports %v", got)
+	}
+}
