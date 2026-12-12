@@ -50,6 +50,12 @@ type fakeEC2 struct {
 	vpcCalls    int
 	// attachErr, when set, is what AttachNetworkInterface returns.
 	attachErr error
+	replaced  []ec2.ReplaceRouteInput
+}
+
+func (f *fakeEC2) ReplaceRoute(_ context.Context, in *ec2.ReplaceRouteInput, _ ...func(*ec2.Options)) (*ec2.ReplaceRouteOutput, error) {
+	f.replaced = append(f.replaced, *in)
+	return &ec2.ReplaceRouteOutput{}, nil
 }
 
 func notFound(code string) error { return &smithy.GenericAPIError{Code: code, Message: "not found"} }
@@ -112,6 +118,10 @@ func (f *fakeEC2) DescribeSubnets(_ context.Context, in *ec2.DescribeSubnetsInpu
 	out := &ec2.DescribeSubnetsOutput{}
 	for _, id := range in.SubnetIds {
 		sn := types.Subnet{SubnetId: aws.String(id)}
+		// Fixture subnets end in their zone: subnet-private-us-east-2a.
+		if parts := strings.Split(id, "-"); len(parts) >= 3 {
+			sn.AvailabilityZone = aws.String(strings.Join(parts[len(parts)-3:], "-"))
+		}
 		if !strings.Contains(id, "ipv6only") {
 			sn.CidrBlock = aws.String("10.0.1.0/24")
 		}
@@ -360,6 +370,50 @@ func TestRouteToADetachedSlotCounts(t *testing.T) {
 	}
 	if s := slots(t, f)["eni-a"]; !s.RouteTarget {
 		t.Fatal("a blackholed route to a detached slot must still make it a route target")
+	}
+}
+
+// Only routes in tables tagged for this cluster are the controller's to
+// move; others still make the slot a route target.
+func TestRoutesInTablesTaggedForThisCluster(t *testing.T) {
+	f := newFake(goodENI("eni-a", "us-east-2a"))
+	if s := slots(t, f)["eni-a"]; !s.RouteTarget || len(s.Routes) != 0 {
+		t.Fatalf("an untagged table's route: target %v, routes %v; want a target with no routes to move", s.RouteTarget, s.Routes)
+	}
+	f.tables[1].Tags = []types.Tag{{Key: aws.String(v1.TagRoutes), Value: aws.String("someone-else")}}
+	if s := slots(t, f)["eni-a"]; len(s.Routes) != 0 {
+		t.Fatalf("another cluster's table gave routes %v", s.Routes)
+	}
+	f.tables[1].RouteTableId = aws.String("rtb-private")
+	f.tables[1].Tags = []types.Tag{{Key: aws.String(v1.TagRoutes), Value: aws.String(cluster)}}
+	f.tables[1].Routes = append(f.tables[1].Routes, types.Route{DestinationIpv6CidrBlock: aws.String("64:ff9b::/96"), NetworkInterfaceId: aws.String("eni-a")})
+	// The table serves subnet-private-us-east-2a only: that zone is its home.
+	want := []cloud.Route{{Table: "rtb-private", Destination: "0.0.0.0/0", Zone: "us-east-2a"}, {Table: "rtb-private", Destination: "64:ff9b::/96", Zone: "us-east-2a"}}
+	if s := slots(t, f)["eni-a"]; !slices.Equal(s.Routes, want) {
+		t.Fatalf("routes %v; want %v", s.Routes, want)
+	}
+}
+
+func TestReplaceRoute(t *testing.T) {
+	f := newFake(goodENI("eni-a", "us-east-2a"))
+	p := newProvider(f)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(p.ReplaceRoute(context.Background(), "rtb-1", "0.0.0.0/0", "eni-b"))
+	must(p.ReplaceRoute(context.Background(), "rtb-1", "64:ff9b::/96", "eni-b"))
+	if len(f.replaced) != 2 {
+		t.Fatalf("calls %d", len(f.replaced))
+	}
+	v4, v6 := f.replaced[0], f.replaced[1]
+	if aws.ToString(v4.RouteTableId) != "rtb-1" || aws.ToString(v4.DestinationCidrBlock) != "0.0.0.0/0" || v4.DestinationIpv6CidrBlock != nil || aws.ToString(v4.NetworkInterfaceId) != "eni-b" {
+		t.Fatalf("IPv4 route %+v", v4)
+	}
+	if aws.ToString(v6.DestinationIpv6CidrBlock) != "64:ff9b::/96" || v6.DestinationCidrBlock != nil {
+		t.Fatalf("IPv6 route %+v", v6)
 	}
 }
 

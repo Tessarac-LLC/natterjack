@@ -38,6 +38,9 @@
 #      when a route table sends it there;
 #  10. an instance in each subnet reaches the internet through the routed
 #      path, from its zone's Elastic IP, before and after its slot moves;
+#      when its gateway dies, the controller repoints the route within
+#      seconds, on the agents' probes, and returns it once the zone's slot
+#      serves again;
 #  11. with node traffic selected, a node's IPv4 and NAT64 flows both
 #      leave from its zone's Elastic IP;
 #  12. uninstalling leaves no IPv6 table, rule, route or translator.
@@ -795,15 +798,26 @@ fallback=$(($(date +%s) - start))
 # The probes need about a second; the rest of the bound is the exec and
 # the client's own timeout.
 ((fallback <= 10)) || fail "new flows took ${fallback}s to leave the dead gateway"
+if v6; then
+	# Route-table traffic: agents in two zones see the dead gateway, and the
+	# controller repoints subnet-a's NAT64 route at a serving slot. Zone a
+	# has no other usable slot, so the route crosses to zone b's until
+	# eni-a1 serves again; Kubernetes has not yet noticed the dead node.
+	eventually 30 "subnet-a's routed NAT64 survives through zone-b's slot" vpc_is subnet-a 203.0.113.9 198.51.100.21
+	routed=$(($(date +%s) - start))
+	((routed <= 15)) || fail "routed NAT64 took ${routed}s to leave the dead gateway"
+	echo "routed NAT64 from subnet-a moved to zone-b's slot after ${routed}s"
+fi
 moved() { [[ "$(slot eni-a1 state)" == Active && "$(slot eni-a1 node)" != "$gw_a" ]]; }
 eventually 240 "eni-a1 moves off the dead node" moved
 eventually 120 "steered-a leaves from the same Elastic IP" from_is steered-a 203.0.113.9 198.51.100.11
 echo "new flows left through zone-b after ${fallback}s; eni-a1 moved from $gw_a to $(slot eni-a1 node), zone-a's Elastic IP back after $(($(date +%s) - start))s"
 if v6; then
-	# The route still names the slot, wherever it is attached now.
-	eventually 60 "the instance in subnet-a leaves through the moved slot" vpc_is subnet-a 203.0.113.9 198.51.100.11
+	# Once eni-a1 serves again, on its new node, the route returns to its
+	# zone.
+	eventually 60 "the instance in subnet-a leaves through zone-a's slot again" vpc_is subnet-a 203.0.113.9 198.51.100.11
 	vpc_is subnet-b 203.0.113.9 198.51.100.21 || fail "the instance in subnet-b lost its route: $(vpc_from subnet-b 203.0.113.9)"
-	echo "routed NAT64 follows the slot to $(slot eni-a1 node)"
+	echo "routed NAT64 back on eni-a1, now on $(slot eni-a1 node)"
 fi
 docker start "$gw_a" >/dev/null
 

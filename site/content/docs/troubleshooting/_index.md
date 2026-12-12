@@ -190,11 +190,18 @@ The controller records events on the pool:
 | `SlotAttached`, `SlotDetached` | Normal | An attach or detach succeeded, with the reason for a detach |
 | `AttachFailed`, `DetachFailed` | Warning | The cloud refused; the message has its error |
 | `UnclaimedSlots` | Warning | Slots of this cluster that no pool claims, or slots tagged for another cluster |
+| `RouteMoved` | Normal | A route-table entry moved off a slot whose gateway stopped serving, or back to its zone; the message names the table, the route, both slots and why |
+| `RouteMoveFailed` | Warning | The cloud refused to repoint a route; the message has its error |
 
 `UnclaimedSlots` usually means a slot has a `natterjack.io/pool` tag that names
 no pool, or the pool requires a tag the slot lacks. Slots tagged for another
 cluster are ignored; if they are meant for this one, fix their
 `natterjack.io/cluster` tag to match `clusterName`.
+
+`RouteMoveFailed` with `UnauthorizedOperation` means the route table lacks the
+`natterjack.io/routes=<clusterName>` tag the controller's policy requires: set
+`repoint_routes = true` in the Terraform module, or tag the table yourself. A
+route in an untagged table never moves; it waits for its slot to move.
 
 ## The agent
 
@@ -238,6 +245,14 @@ receive-only device, `nj1`, on every node, and the older agent neither
 firewalls nor removes it. Remove it on each node after the rollback
 (`ip link del nj1`, or reboot the node), or uninstalling first and then
 installing the older release removes it.
+
+### natterjack.io/gateways-down
+
+`True`, reason `Probing<N>`: the agent probes N gateways, and the message
+lists the node addresses of those it sees as down (empty when none). The
+controller moves route-table traffic off a gateway once agents on two or more
+other nodes, in two zones when the cluster has several, list it. An agent
+listing every gateway is cut off itself; check its node's network.
 
 ### natterjack.io/gateway-ready
 

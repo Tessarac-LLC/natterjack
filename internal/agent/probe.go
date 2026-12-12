@@ -89,6 +89,13 @@ func (p *Prober) Down() map[netip.Addr]bool {
 	return out
 }
 
+// Probed is how many gateways are being probed.
+func (p *Prober) Probed() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.targets)
+}
+
 // Update probes exactly want. A gateway whose target changes starts again
 // as up; a new gateway starts as up, since the cluster already says it is
 // ready.

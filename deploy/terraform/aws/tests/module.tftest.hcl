@@ -168,6 +168,40 @@ run "no_next_tunnel_rule_when_off" {
   }
 }
 
+run "route_tables_tagged_for_the_controller" {
+  command = plan
+
+  variables {
+    bootstrap_route_table_ids = { "us-east-1a" = "rtb-0000000000000000a" }
+    nat64_route_table_ids     = { "us-east-1a" = "rtb-0000000000000000b" }
+  }
+
+  assert {
+    condition = (
+      length(aws_ec2_tag.routes) == 2
+      && aws_ec2_tag.routes["bootstrap/us-east-1a"].resource_id == "rtb-0000000000000000a"
+      && aws_ec2_tag.routes["nat64/us-east-1a"].resource_id == "rtb-0000000000000000b"
+      && aws_ec2_tag.routes["bootstrap/us-east-1a"].key == "natterjack.io/routes"
+      && aws_ec2_tag.routes["bootstrap/us-east-1a"].value == var.cluster_name
+    )
+    error_message = "Each route table the module routes through a slot is tagged for the controller with the cluster's name."
+  }
+}
+
+run "route_tables_untagged_when_repointing_is_off" {
+  command = plan
+
+  variables {
+    bootstrap_route_table_ids = { "us-east-1a" = "rtb-0000000000000000a" }
+    repoint_routes            = false
+  }
+
+  assert {
+    condition     = length(aws_ec2_tag.routes) == 0
+    error_message = "repoint_routes = false tags no route table."
+  }
+}
+
 run "tunnel_rules_between_every_node_group" {
   command = plan
 

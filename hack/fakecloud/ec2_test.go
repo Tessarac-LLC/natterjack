@@ -54,6 +54,13 @@ func (l *recordLinks) Detach(s *Slot) error {
 	return nil
 }
 
+func (l *recordLinks) RepointNAT64(subnet string, s *Slot) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.calls = append(l.calls, "nat64 "+subnet+" "+s.ID)
+	return nil
+}
+
 func (l *recordLinks) got() []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -346,5 +353,53 @@ func TestConfigIPv6Validation(t *testing.T) {
 	cfg.Slots[0].NAT64Route = true
 	if _, err := NewEC2(cfg, &recordLinks{}); err != nil {
 		t.Fatalf("a valid IPv6 VPC: %v", err)
+	}
+}
+
+// The controller repoints a subnet's NAT64 route: the provider sees the
+// route on its slot, in a table tagged for the cluster, with the subnet's
+// zone as its home; ReplaceRoute moves it and the network follows.
+func TestNAT64RouteRepoints(t *testing.T) {
+	cfg := testConfig()
+	cfg.IPv6CIDR = "2001:db8:a::/56"
+	cfg.Subnets[0].IPv6CIDR = "2001:db8:a::/64"
+	cfg.Slots[0].NAT64Route = true
+	links := &recordLinks{}
+	fake, err := NewEC2(cfg, links)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(fake)
+	t.Cleanup(srv.Close)
+	p := awsprovider.New(ec2.New(ec2.Options{Region: "us-east-1", BaseEndpoint: aws.String(srv.URL), Credentials: aws.AnonymousCredentials{}}), "e2e")
+	slots, err := p.Slots(t.Context(), cloud.Discovery{ClusterName: "e2e"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []cloud.Route{{Table: "rtb-subnet-a", Destination: NAT64Prefix, Zone: "zone-a"}}
+	if got := bySlot(slots)["eni-a1"].Routes; !slices.Equal(got, want) {
+		t.Fatalf("eni-a1 routes %v; want %v", got, want)
+	}
+	if err := p.ReplaceRoute(t.Context(), "rtb-subnet-a", NAT64Prefix, "eni-b1"); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(links.got(), "nat64 subnet-a eni-b1") {
+		t.Fatalf("the network did not follow: %v", links.got())
+	}
+	slots, err = p.Slots(t.Context(), cloud.Discovery{ClusterName: "e2e"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := bySlot(slots); len(got["eni-a1"].Routes) != 0 || !slices.Equal(got["eni-b1"].Routes, want) {
+		t.Fatalf("after the move: eni-a1 %v, eni-b1 %v", got["eni-a1"].Routes, got["eni-b1"].Routes)
+	}
+	for _, bad := range [][3]string{
+		{"rtb-subnet-b", NAT64Prefix, "eni-a1"},   // no NAT64 route in that table
+		{"rtb-subnet-a", "0.0.0.0/0", "eni-b1"},   // not a route this fake moves
+		{"rtb-subnet-a", NAT64Prefix, "eni-nope"}, // no such slot
+	} {
+		if err := p.ReplaceRoute(t.Context(), bad[0], bad[1], bad[2]); err == nil {
+			t.Errorf("ReplaceRoute %v succeeded", bad)
+		}
 	}
 }

@@ -134,6 +134,19 @@ Resources:
                       ]
                     }
                   }
+                },
+                {
+                  "Sid": "RepointOnlyThisClustersRouteTables",
+                  "Effect": "Allow",
+                  "Action": [
+                    "ec2:ReplaceRoute"
+                  ],
+                  "Resource": "arn:${AWS::Partition}:ec2:*:*:route-table/*",
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:ResourceTag/natterjack.io/routes": "${ClusterName}"
+                    }
+                  }
                 }
               ]
             }

@@ -22,6 +22,7 @@ package controller
 import (
 	"fmt"
 	"maps"
+	"net/netip"
 	"slices"
 	"sort"
 	"strings"
@@ -56,6 +57,8 @@ type Node struct {
 	// LastServed is the slot the node's last running agent reported ready,
 	// or empty.
 	LastServed string
+	// Addr is the address other nodes' agents probe this node's gateway at.
+	Addr netip.Addr
 }
 
 // Agent is the agent pod on a node.
@@ -76,6 +79,11 @@ type Agent struct {
 	Pending bool
 	// DrainStarted is when the controller asked this gateway to drain.
 	DrainStarted time.Time
+	// Reported is true once the agent has published what its probes see:
+	// Down, the gateways it sees as down, out of Probed it probes.
+	Reported bool
+	Down     []netip.Addr
+	Probed   int
 }
 
 // Pool is an EgressPool as the planner needs it.
@@ -129,6 +137,9 @@ type Plan struct {
 	Unmatched []string
 	// RequeueAfter is when a drain window or a restart grace ends, or zero.
 	RequeueAfter time.Duration
+	// Routes move route-table entries off slots whose gateway is not
+	// serving. They run first: they are the fastest repair.
+	Routes []RouteMove
 }
 
 // AgentWant is the desired gateway state of one agent pod.
@@ -179,6 +190,7 @@ func Compute(in Input) Plan {
 		}
 		p.Detaches = append(p.Detaches, d)
 	}
+	planRoutes(in, &p, byInstance)
 	return p
 }
 

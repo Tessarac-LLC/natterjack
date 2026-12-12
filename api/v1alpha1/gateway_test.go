@@ -17,6 +17,7 @@ limitations under the License.
 package v1alpha1
 
 import (
+	"net/netip"
 	"slices"
 	"testing"
 
@@ -51,5 +52,40 @@ func TestTunnelPorts(t *testing.T) {
 	}
 	if got := TunnelPorts(pod(corev1.ConditionTrue, FormatTunnelPorts([]uint16{6081, 6181}))); !slices.Equal(got, []uint16{6081, 6181}) {
 		t.Fatalf("round trip %v", got)
+	}
+}
+
+func TestGatewaysDown(t *testing.T) {
+	cond := func(status corev1.ConditionStatus, reason, msg string) *corev1.Pod {
+		return &corev1.Pod{Status: corev1.PodStatus{Conditions: []corev1.PodCondition{
+			{Type: ConditionGatewaysDown, Status: status, Reason: reason, Message: msg},
+		}}}
+	}
+	a, b := netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("10.0.0.2")
+	reason, msg := FormatGatewaysDown([]netip.Addr{a, b}, 3)
+	if reason != "Probing3" || msg != "10.0.0.1,10.0.0.2" {
+		t.Fatalf("format: %q %q", reason, msg)
+	}
+	for _, c := range []struct {
+		name   string
+		pod    *corev1.Pod
+		down   []netip.Addr
+		probed int
+		ok     bool
+	}{
+		{"nothing published", &corev1.Pod{}, nil, 0, false},
+		{"round trip", cond(corev1.ConditionTrue, reason, msg), []netip.Addr{a, b}, 3, true},
+		{"none down", cond(corev1.ConditionTrue, "Probing2", ""), nil, 2, true},
+		{"junk addresses skipped", cond(corev1.ConditionTrue, "Probing2", "x,10.0.0.1,"), []netip.Addr{a}, 2, true},
+		{"bad reason", cond(corev1.ConditionTrue, "Nope", "10.0.0.1"), nil, 0, false},
+		{"negative count", cond(corev1.ConditionTrue, "Probing-1", "10.0.0.1"), nil, 0, false},
+		{"not true", cond(corev1.ConditionFalse, "Probing2", "10.0.0.1"), nil, 0, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			down, probed, ok := GatewaysDown(c.pod)
+			if !slices.Equal(down, c.down) || probed != c.probed || ok != c.ok {
+				t.Fatalf("GatewaysDown = %v, %d, %v; want %v, %d, %v", down, probed, ok, c.down, c.probed, c.ok)
+			}
+		})
 	}
 }

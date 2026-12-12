@@ -59,6 +59,17 @@ const (
 	// its message. During the staged move of the tunnel off UDP 6081, a
 	// node sends to a peer's next port only once the peer publishes it.
 	ConditionTunnelPorts corev1.PodConditionType = Group + "/tunnel-ports"
+	// ConditionGatewaysDown is the pod condition in which every agent
+	// publishes the gateways its probes see as down, by node address,
+	// comma-separated, in its message ("" when it sees none down), and how
+	// many it probes in its reason ("Probing<N>"). The controller moves
+	// route-table traffic off a gateway once agents on more than one node
+	// agree it is down, sooner than Kubernetes declares its node gone.
+	ConditionGatewaysDown corev1.PodConditionType = Group + "/gateways-down"
+	// TagRoutes on a route table, with the cluster's name as its value,
+	// lets that cluster's controller repoint the table's routes that
+	// target its slots.
+	TagRoutes = Group + "/routes"
 )
 
 // TunnelType selects the encapsulation between source nodes and gateways.

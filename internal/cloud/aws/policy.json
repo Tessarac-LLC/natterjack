@@ -59,6 +59,19 @@
           ]
         }
       }
+    },
+    {
+      "Sid": "RepointOnlyThisClustersRouteTables",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:ReplaceRoute"
+      ],
+      "Resource": "arn:*:ec2:*:*:route-table/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/natterjack.io/routes": "CLUSTER_NAME"
+        }
+      }
     }
   ]
 }

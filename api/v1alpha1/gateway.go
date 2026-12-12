@@ -17,6 +17,7 @@ limitations under the License.
 package v1alpha1
 
 import (
+	"net/netip"
 	"strconv"
 	"strings"
 
@@ -132,4 +133,35 @@ func FormatTunnelPorts(ports []uint16) string {
 		s[i] = strconv.Itoa(int(p))
 	}
 	return strings.Join(s, ",")
+}
+
+// GatewaysDown is what the pod's agent publishes about the gateways it
+// probes: those it sees as down, and how many it probes. ok is false when
+// the agent has published nothing.
+func GatewaysDown(p *corev1.Pod) (down []netip.Addr, probed int, ok bool) {
+	for _, c := range p.Status.Conditions {
+		if c.Type != ConditionGatewaysDown || c.Status != corev1.ConditionTrue {
+			continue
+		}
+		n, err := strconv.Atoi(strings.TrimPrefix(c.Reason, "Probing"))
+		if err != nil || n < 0 {
+			return nil, 0, false
+		}
+		for _, f := range strings.Split(c.Message, ",") {
+			if a, err := netip.ParseAddr(strings.TrimSpace(f)); err == nil {
+				down = append(down, a)
+			}
+		}
+		return down, n, true
+	}
+	return nil, 0, false
+}
+
+// FormatGatewaysDown is the reason and message an agent publishes.
+func FormatGatewaysDown(down []netip.Addr, probed int) (reason, message string) {
+	s := make([]string, len(down))
+	for i, a := range down {
+		s[i] = a.String()
+	}
+	return "Probing" + strconv.Itoa(probed), strings.Join(s, ",")
 }

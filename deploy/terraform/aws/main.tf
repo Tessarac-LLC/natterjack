@@ -124,13 +124,37 @@ resource "aws_eip_association" "slot" {
 }
 
 # The bootstrap route targets the zone's first slot. It stays valid when the
-# controller moves that ENI between nodes.
+# controller moves that ENI between nodes. When that slot's gateway stops
+# serving, the controller repoints the route at another of the pool's slots
+# (repoint_routes), so Terraform creates the route but leaves its target to
+# the controller afterwards.
 resource "aws_route" "bootstrap" {
   for_each = var.bootstrap_route_table_ids
 
   route_table_id         = each.value
   destination_cidr_block = "0.0.0.0/0"
   network_interface_id   = aws_network_interface.slot["${each.key}/0"].id
+
+  lifecycle {
+    ignore_changes = [network_interface_id]
+  }
+}
+
+# The controller may repoint routes only in route tables carrying this tag
+# with the cluster's name: its IAM policy allows ec2:ReplaceRoute on nothing
+# else, and it moves no route in an untagged table. Keyed by route and zone,
+# which are known at plan time even when the tables are created in the same
+# apply; a table holding both routes is tagged twice with the same value,
+# which EC2 treats as one tag.
+resource "aws_ec2_tag" "routes" {
+  for_each = var.repoint_routes ? merge(
+    { for z, id in var.bootstrap_route_table_ids : "bootstrap/${z}" => id },
+    { for z, id in var.nat64_route_table_ids : "nat64/${z}" => id },
+  ) : {}
+
+  resource_id = each.value
+  key         = "natterjack.io/routes"
+  value       = var.cluster_name
 }
 
 # The VPC applies the slot's security group to traffic a bootstrap route sends
@@ -157,6 +181,11 @@ resource "aws_route" "nat64" {
   route_table_id              = each.value
   destination_ipv6_cidr_block = var.nat64_prefix
   network_interface_id        = aws_network_interface.slot["${each.key}/0"].id
+
+  # As for the bootstrap route: the controller owns the target afterwards.
+  lifecycle {
+    ignore_changes = [network_interface_id]
+  }
 }
 
 # The IPv6 twin of slot_routed: the VPC's IPv6 blocks, and nothing wider,

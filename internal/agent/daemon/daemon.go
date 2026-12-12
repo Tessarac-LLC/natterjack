@@ -209,6 +209,12 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 	if ports := a.Dataplane.ListenPorts(); len(ports) > 0 {
 		a.setCondition(ctx, s.Self, v1.ConditionTunnelPorts, true, corev1.ConditionTrue, "Published", v1.FormatTunnelPorts(ports))
 	}
+	// What this node's probes see, for the controller to move route-table
+	// traffic off a gateway once nodes agree it is down. Published before
+	// the inherited assignment is applied to s.Self: a status patch writes
+	// the server's copy of the pod back into it.
+	reason, msg := v1.FormatGatewaysDown(slices.SortedFunc(maps.Keys(s.Down), netip.Addr.Compare), a.Prober.Probed())
+	a.setCondition(ctx, s.Self, v1.ConditionGatewaysDown, true, corev1.ConditionTrue, reason, msg)
 	// Other agents know a node whose InternalIP is IPv6 by the IPv4 address
 	// its own agent publishes.
 	s.NodeIPv4 = a.nodeIPv4(ctx, s)
