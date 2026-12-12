@@ -743,7 +743,7 @@ func TestTunnel(t *testing.T) {
 	}
 	// Sending to the next port is switched on only in those variants; in the
 	// others it stays off, as in this release, though every peer publishes it.
-	cfg.SendNextTunnelPort = nextPort && !(sourceOnly && role == "gateway")
+	cfg.SendNextTunnelPort = nextPort && (!sourceOnly || role != "gateway")
 	// published is what the peer's agent publishes: both ports, as every
 	// node that receives on the next one does.
 	published := func(peer netip.Addr) map[netip.Addr][]uint16 {
