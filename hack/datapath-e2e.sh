@@ -59,6 +59,11 @@ node_image="${2:-kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a2
 mesh="${MESH:-}"
 family="${IPFAMILY:-ipv4}"
 tunnel="${TUNNEL:-geneve}"
+loops="${RESTART_LOOPS:-1}"
+if [[ ! "$loops" =~ ^[1-9][0-9]*$ ]]; then
+	echo "RESTART_LOOPS must be a whole number from 1, not '$loops'" >&2
+	exit 2
+fi
 case "$tunnel" in geneve | wireguard) ;; *)
 	echo "unknown tunnel $tunnel; want geneve or wireguard" >&2
 	exit 2
@@ -795,11 +800,12 @@ restart_diag() {
 }
 # Every reset the internet host sends, for the diagnostics.
 docker exec -d "$cloud" ip netns exec internet tcpdump -nn -U -i eth0 -w /fakecloud/resets.pcap 'tcp[tcpflags] & tcp-rst != 0'
-loops="${RESTART_LOOPS:-1}"
-[[ "$loops" =~ ^[1-9][0-9]*$ ]] || fail "RESTART_LOOPS must be a whole number from 1, not '$loops'"
 for ((round = 1; round <= loops; round++)); do
 	echo "agent restart, round $round"
 	in_restart=1
+	# This round's flows replace the last round's, so a failure before they
+	# are recorded shows none rather than the last round's.
+	rm -f "$work"/flows-before-*
 	# Follow every agent's log through the restart: a replaced pod's log is
 	# gone with the pod.
 	rm -f "$work"/agent-log-*

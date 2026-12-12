@@ -12,12 +12,14 @@
 # received is reported beside it. Results go to $OUT/bench-100g.json.
 # Re-running against a cluster that already has the release reuses it.
 #
-# This script creates nothing in AWS and destroys nothing: test/eks does.
-# Tear the bench down with `terraform -chdir=test/eks destroy` in the same
-# workspace and TF_VAR_* settings it was applied with, then confirm through
-# the API that no cluster `natterjack-e2e-$TF_VAR_run_id` and no instance
-# tagged natterjack.io/e2e=$TF_VAR_run_id remains: the gateway, source and
-# receiver hosts are large and billed by the hour.
+# This script destroys nothing, and the release it installs attaches slot
+# interfaces to the gateway nodes, which Terraform cannot delete while they
+# are attached. Tear the bench down in the same workspace and TF_VAR_*
+# settings it was applied with: run hack/eks-e2e-sweep.sh (it detaches the
+# slots), then `terraform -chdir=test/eks destroy` (retry once if it fails),
+# then confirm through the API that no cluster `natterjack-e2e-$TF_VAR_run_id`
+# and no instance tagged natterjack.io/e2e=$TF_VAR_run_id remains: the
+# gateway, source and receiver hosts are large and billed by the hour.
 #
 # Usage: OUT=dir TF_VAR_run_id=... [SECONDS_PER_TEST=60] [CLIENTS=32]
 #        [STREAMS=8] [REPEATS=3] hack/eks-bench.sh

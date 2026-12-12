@@ -85,7 +85,7 @@ variable "bench_instance_type" {
   validation {
     # A Graviton family (a "g" after the generation: c7g, c7gn, m8g...) at
     # 12xlarge or larger, which has more than 32 vCPUs.
-    condition     = can(regex("^[a-z]+[0-9]+g[a-z]*\\.(12xlarge|16xlarge|24xlarge|32xlarge|48xlarge|metal(-[0-9]+xl)?)$", var.bench_instance_type))
+    condition     = can(regex("^[a-z]+[0-9]+g[a-z]*\\.(12xlarge|16xlarge|18xlarge|24xlarge|32xlarge|48xlarge|metal(-[0-9]+xl)?)$", var.bench_instance_type))
     error_message = "bench_instance_type must be a Graviton type with more than 32 vCPUs (12xlarge or larger), such as c7gn.16xlarge."
   }
 }
@@ -107,7 +107,8 @@ variable "bench_receivers" {
   default     = 2
 
   validation {
-    condition     = var.bench_receivers >= 1
-    error_message = "bench_receivers must be at least 1."
+    # Checked only for the bench, which is the only user of receivers.
+    condition     = !var.bench || (var.bench_receivers >= 1 && var.bench_receivers == floor(var.bench_receivers))
+    error_message = "bench_receivers must be a whole number of at least 1."
   }
 }

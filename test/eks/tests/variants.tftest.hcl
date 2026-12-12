@@ -275,3 +275,30 @@ run "bench_accepts_large_graviton_types" {
     error_message = "A large Graviton type is accepted."
   }
 }
+
+run "receivers_are_not_checked_without_the_bench" {
+  command = plan
+  variables {
+    run_id            = "suite"
+    api_allowed_cidrs = ["198.51.100.1/32"]
+    bench_receivers   = 0
+  }
+  assert {
+    condition     = length(aws_instance.receiver) == 0
+    error_message = "Without the bench, bench_receivers is ignored."
+  }
+}
+
+run "bench_accepts_18xlarge" {
+  command = plan
+  variables {
+    run_id              = "bench"
+    api_allowed_cidrs   = ["198.51.100.1/32"]
+    bench               = true
+    bench_instance_type = "i8ge.18xlarge"
+  }
+  assert {
+    condition     = aws_eks_node_group.this["gateway"].instance_types[0] == "i8ge.18xlarge"
+    error_message = "A 72-vCPU Graviton type is accepted."
+  }
+}
