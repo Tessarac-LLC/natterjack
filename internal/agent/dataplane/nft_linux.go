@@ -451,7 +451,7 @@ func hostRuleset(c *nftables.Conn, d *agent.Desired, mask uint32, cfg Config, ga
 	// New flows out of a tunnel come only from cluster nodes, and never out
 	// of a device to a gateway, whether to this node or through it: a
 	// gateway only answers.
-	for _, link := range []string{TunnelLink, WireGuardLink} {
+	for _, link := range append(cfg.GeneveLinks(), WireGuardLink) {
 		r.rule(pre, ifIs(true, link, true), ctOriginal(), addrIn(true, nodes, false), verdict(expr.VerdictDrop))
 	}
 	r.rule(pre, ifWireGuard(true), ctOriginal(), verdict(expr.VerdictDrop))
@@ -459,7 +459,7 @@ func hostRuleset(c *nftables.Conn, d *agent.Desired, mask uint32, cfg Config, ga
 
 	// Tunnel packets are accepted only from cluster nodes.
 	input := r.base("input", nftables.ChainTypeFilter, nftables.ChainHookInput, prioFilter-10, nil)
-	for _, port := range []uint16{cfg.TunnelPort, cfg.WireGuardPort} {
+	for _, port := range append(cfg.ListenPorts(), cfg.WireGuardPort) {
 		r.rule(input, l4(unix.IPPROTO_UDP), dport(port), addrIn(true, nodes, false), verdict(expr.VerdictDrop))
 	}
 
@@ -468,8 +468,8 @@ func hostRuleset(c *nftables.Conn, d *agent.Desired, mask uint32, cfg Config, ga
 	// encrypted pool takes nothing over GENEVE. Replies to its own steered
 	// flows pass.
 	fwd := r.base("forward", nftables.ChainTypeFilter, nftables.ChainHookForward, prioFilter-10, nil)
-	for _, link := range []string{TunnelLink, WireGuardLink} {
-		if link == gatewayTunnel {
+	for _, link := range append(cfg.GeneveLinks(), WireGuardLink) {
+		if link == gatewayTunnel || (gatewayTunnel == TunnelLink && link == NextTunnelLink) {
 			r.rule(fwd, ifIs(true, link, true), ctOriginal(), ifIs(false, VethHost, false), verdict(expr.VerdictDrop))
 		} else {
 			r.rule(fwd, ifIs(true, link, true), ctOriginal(), verdict(expr.VerdictDrop))
@@ -488,8 +488,8 @@ func hostRuleset(c *nftables.Conn, d *agent.Desired, mask uint32, cfg Config, ga
 	// address to itself, before the CNI's own source translation, keeps a
 	// masquerade of every destination off the pod network (kindnet's, the AWS
 	// VPC CNI's of addresses outside the VPC) from rewriting it.
-	if gatewayTunnel != "" {
-		r.rule(post, ifIs(true, gatewayTunnel, true), ifIs(false, VethHost, true), keepSource())
+	for _, link := range gatewayLinks(cfg, gatewayTunnel) {
+		r.rule(post, ifIs(true, link, true), ifIs(false, VethHost, true), keepSource())
 	}
 	mss := r.base("mss", nftables.ChainTypeFilter, nftables.ChainHookPostrouting, prioMangle, nil)
 	r.rule(mss, ifIs(false, TunnelLink, true), tcpSyn(), clampToRoute())
@@ -550,4 +550,17 @@ func gatewayRuleset(c *nftables.Conn, d *agent.Desired, cfg Config) error {
 	post := r.base("postrouting", nftables.ChainTypeNAT, nftables.ChainHookPostrouting, prioSrcNAT, nil)
 	r.rule(post, ifIs(false, EgressLink, true), addrIs(true, d.Gateway.Address.Addr(), false), snat(d.Gateway.Address.Addr()))
 	return nil
+}
+
+// gatewayLinks are the devices a serving gateway takes its tunneled flows
+// from: WireGuard's, or every GENEVE device.
+func gatewayLinks(cfg Config, gatewayTunnel string) []string {
+	switch gatewayTunnel {
+	case "":
+		return nil
+	case TunnelLink:
+		return cfg.GeneveLinks()
+	default:
+		return []string{gatewayTunnel}
+	}
 }

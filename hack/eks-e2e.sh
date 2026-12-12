@@ -252,7 +252,7 @@ for t in $targets; do
 done
 settle
 before=$(dropped)
-nmap $fam -Pn -n -sU -p 53,123,4789,6081,8472,10250,51820,51871 --max-retries 1 -oG - $targets | grep -E 'Ports:' || true
+nmap $fam -Pn -n -sU -p 53,123,4789,6081,6181,8472,10250,51820,51871 --max-retries 1 -oG - $targets | grep -E 'Ports:' || true
 [ "$(dropped)" = "$before" ] || echo "INVALID: the UDP scan lost $(($(dropped) - before)) probes to the connection tracking allowance"
 EOS
 }

@@ -712,6 +712,12 @@ func TestTunnel(t *testing.T) {
 	must(t, writeSysctl("net/ipv4/ip_forward", "1"))
 	must(t, writeSysctl("net/ipv4/conf/all/rp_filter", "2"))
 	cfg := DefaultConfig()
+	if os.Getenv("NATTERJACK_TUNNEL_TYPE") == "GeneveNextPort" && role != "gateway" {
+		// The staged tunnel port move: the source sends to the gateway's
+		// next port, as a later release will, still listening on both; the
+		// outsider attacks that port. The gateway keeps today's defaults.
+		cfg.TunnelPort, cfg.NextTunnelPort = cfg.NextTunnelPort, cfg.TunnelPort
+	}
 	// Not t.TempDir: the gateway namespace stays pinned at exit, with the
 	// slot inside, as it would on a node.
 	state, err := os.MkdirTemp("", "natterjack")
@@ -773,6 +779,14 @@ func TestTunnel(t *testing.T) {
 		must(t, err)
 		if !st.Serving {
 			t.Fatalf("not serving: %s", st.Reason)
+		}
+		// Every node receives on both tunnel ports during the move.
+		for name, port := range map[string]uint16{TunnelLink: cfg.TunnelPort, NextTunnelLink: cfg.NextTunnelPort} {
+			l, err := netlink.LinkByName(name)
+			must(t, err)
+			if g, ok := l.(*netlink.Geneve); !ok || g.Dport != port || !g.FlowBased || l.Attrs().OperState == netlink.OperDown {
+				t.Fatalf("%s is %+v; want an up, flow-based GENEVE device on port %d", name, l, port)
+			}
 		}
 		if encrypted {
 			got, err := wireGuardPeerAddrs(WireGuardLink)

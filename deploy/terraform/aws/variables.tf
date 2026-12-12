@@ -137,6 +137,17 @@ variable "tunnel_port" {
   }
 }
 
+variable "next_tunnel_port" {
+  description = "Second UDP port of the agent tunnel, which every node also receives on during the staged move off 6081 (which the AWS Gateway Load Balancer and Cilium's GENEVE also use). Must match the chart's agent.nextTunnelPort; 0 opens no second port."
+  type        = number
+  default     = 6181
+
+  validation {
+    condition     = var.next_tunnel_port >= 0 && var.next_tunnel_port <= 65535 && floor(var.next_tunnel_port) == var.next_tunnel_port && var.next_tunnel_port != var.tunnel_port
+    error_message = "next_tunnel_port must be 0 or a port number different from tunnel_port."
+  }
+}
+
 variable "wireguard_port" {
   description = "UDP port of the agent WireGuard tunnel, used by pools with tunnel WireGuard. Must match the chart's agent.wireguardPort and differ from tunnel_port."
   type        = number

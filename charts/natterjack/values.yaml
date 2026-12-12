@@ -127,6 +127,12 @@ agent:
   # -- GENEVE UDP port between nodes. Node security groups must allow it
   # between nodes.
   tunnelPort: 6081
+  # -- Second GENEVE UDP port every node also receives on, for the staged
+  # move of the tunnel off 6081 (which the AWS Gateway Load Balancer and
+  # Cilium's GENEVE also use). Node security groups must allow it between
+  # nodes. A later release sends to it once every peer publishes it; 0
+  # turns it off.
+  nextTunnelPort: 6181
   # -- WireGuard UDP port between nodes, for pools with `tunnel: WireGuard`.
   # Must differ from tunnelPort. Node security groups must allow it between
   # nodes.

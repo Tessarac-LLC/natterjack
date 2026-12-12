@@ -136,6 +136,7 @@ No modules.
 | [aws_security_group.slot](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/security_group) | resource |
 | [aws_vpc_security_group_egress_rule.slot_ipv4](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_egress_rule) | resource |
 | [aws_vpc_security_group_egress_rule.slot_routed6](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_egress_rule) | resource |
+| [aws_vpc_security_group_ingress_rule.next_tunnel](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_ingress_rule) | resource |
 | [aws_vpc_security_group_ingress_rule.slot_routed](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_ingress_rule) | resource |
 | [aws_vpc_security_group_ingress_rule.slot_routed6](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_ingress_rule) | resource |
 | [aws_vpc_security_group_ingress_rule.tunnel](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_ingress_rule) | resource |
@@ -157,6 +158,7 @@ No modules.
 | nat64\_prefix | The NAT64 prefix nat64\_route\_table\_ids route to the slots: the /96 DNS64 synthesizes addresses in. The Route 53 Resolver uses the well-known prefix. | `string` | `"64:ff9b::/96"` | no |
 | nat64\_route\_table\_ids | Route tables, keyed by zone name as in slot\_subnets, whose nat64\_prefix route should point at that zone's first slot, for IPv6 pods and nodes (an EKS cluster with ip\_family ipv6, DNS64 on its subnets) reaching IPv4-only destinations through Natterjack instead of a NAT gateway. Pools must enable NAT64 with the same prefix. Leave empty to keep another NAT64 route. | `map(string)` | `{}` | no |
 | nat64\_source\_cidrs | IPv6 sources the slots admit when nat64\_route\_table\_ids is set: the addresses of the pods and nodes behind those route tables. Null admits the VPC's primary IPv6 CIDR; list the blocks yourself if the VPC has more than one. | `list(string)` | `null` | no |
+| next\_tunnel\_port | Second UDP port of the agent tunnel, which every node also receives on during the staged move off 6081 (which the AWS Gateway Load Balancer and Cilium's GENEVE also use). Must match the chart's agent.nextTunnelPort; 0 opens no second port. | `number` | `6181` | no |
 | node\_security\_group\_ids | Security groups of the cluster's nodes. The module allows the agent tunnels (UDP) from each of these groups to each. Empty to manage the rules yourself. | `list(string)` | `[]` | no |
 | oidc\_provider\_arn | ARN of the cluster's IAM OIDC provider. Required when identity is "irsa". | `string` | `null` | no |
 | permissions\_boundary | ARN of a permissions boundary for the controller's IAM role, for accounts that require one on every role. Null for none. | `string` | `null` | no |

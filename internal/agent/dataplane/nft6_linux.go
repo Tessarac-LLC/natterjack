@@ -321,15 +321,15 @@ func hostRuleset6(c *nftables.Conn, d *agent.Desired, cfg Config, gatewayTunnel 
 	// As for IPv4: new flows out of a tunnel come only from cluster nodes,
 	// and none out of a device to a gateway.
 	pre := r.base("prerouting", nftables.ChainTypeFilter, nftables.ChainHookPrerouting, prioMangle, nil)
-	for _, link := range []string{TunnelLink, WireGuardLink} {
+	for _, link := range append(cfg.GeneveLinks(), WireGuardLink) {
 		r.rule(pre, ifIs(true, link, true), ctOriginal(), addr6In(true, nodes, false), verdict(expr.VerdictDrop))
 	}
 	r.rule(pre, ifWireGuard(true), ctOriginal(), verdict(expr.VerdictDrop))
 	r.rule(pre, jump("steer"))
 
 	fwd := r.base("forward", nftables.ChainTypeFilter, nftables.ChainHookForward, prioFilter-10, nil)
-	for _, link := range []string{TunnelLink, WireGuardLink} {
-		if link == gatewayTunnel {
+	for _, link := range append(cfg.GeneveLinks(), WireGuardLink) {
+		if link == gatewayTunnel || (gatewayTunnel == TunnelLink && link == NextTunnelLink) {
 			r.rule(fwd, ifIs(true, link, true), ctOriginal(), ifIs(false, VethHost, false), verdict(expr.VerdictDrop))
 		} else {
 			r.rule(fwd, ifIs(true, link, true), ctOriginal(), verdict(expr.VerdictDrop))
@@ -343,8 +343,8 @@ func hostRuleset6(c *nftables.Conn, d *agent.Desired, cfg Config, gatewayTunnel 
 			r.rule(post, markBits(false, mask, expr.CmpOpNeq), ifIs(false, link, true), snat6(self))
 		}
 		r.rule(post, markBits(false, mask, expr.CmpOpNeq), ifWireGuard(false), snat6(self))
-		if gatewayTunnel != "" {
-			r.rule(post, ifIs(true, gatewayTunnel, true), ifIs(false, VethHost, true), keepSource6())
+		for _, link := range gatewayLinks(cfg, gatewayTunnel) {
+			r.rule(post, ifIs(true, link, true), ifIs(false, VethHost, true), keepSource6())
 		}
 	}
 	mss := r.base("mss", nftables.ChainTypeFilter, nftables.ChainHookPostrouting, prioMangle, nil)

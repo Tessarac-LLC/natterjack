@@ -16,7 +16,12 @@ limitations under the License.
 
 package v1alpha1
 
-import corev1 "k8s.io/api/core/v1"
+import (
+	"strconv"
+	"strings"
+
+	corev1 "k8s.io/api/core/v1"
+)
 
 // The controller tells an agent it is a gateway through its own pod: the
 // LabelGateway and LabelPool labels let every agent find it by watching
@@ -97,4 +102,34 @@ func WireGuardKey(p *corev1.Pod) string {
 		}
 	}
 	return ""
+}
+
+// TunnelPorts are the GENEVE ports the pod's agent publishes that its node
+// receives on, or nil when it has published none (agents before the staged
+// tunnel port move, which receive on 6081 only). Entries that are not ports
+// are skipped.
+func TunnelPorts(p *corev1.Pod) []uint16 {
+	for _, c := range p.Status.Conditions {
+		if c.Type != ConditionTunnelPorts || c.Status != corev1.ConditionTrue {
+			continue
+		}
+		var ports []uint16
+		for _, f := range strings.Split(c.Message, ",") {
+			n, err := strconv.ParseUint(strings.TrimSpace(f), 10, 16)
+			if err == nil && n != 0 {
+				ports = append(ports, uint16(n))
+			}
+		}
+		return ports
+	}
+	return nil
+}
+
+// FormatTunnelPorts is the message an agent publishes for its ports.
+func FormatTunnelPorts(ports []uint16) string {
+	s := make([]string, len(ports))
+	for i, p := range ports {
+		s[i] = strconv.Itoa(int(p))
+	}
+	return strings.Join(s, ",")
 }

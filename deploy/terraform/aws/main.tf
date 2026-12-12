@@ -210,6 +210,18 @@ resource "aws_vpc_security_group_ingress_rule" "tunnel" {
   tags                         = var.tags
 }
 
+resource "aws_vpc_security_group_ingress_rule" "next_tunnel" {
+  for_each = var.next_tunnel_port == 0 ? {} : local.node_security_group_pairs
+
+  security_group_id            = each.value.to
+  referenced_security_group_id = each.value.from
+  description                  = "Natterjack agent tunnel between nodes, next port (staged move off 6081)."
+  ip_protocol                  = "udp"
+  from_port                    = var.next_tunnel_port
+  to_port                      = var.next_tunnel_port
+  tags                         = var.tags
+}
+
 resource "aws_vpc_security_group_ingress_rule" "wireguard" {
   for_each = local.node_security_group_pairs
 

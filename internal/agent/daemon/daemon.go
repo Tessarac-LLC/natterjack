@@ -111,6 +111,9 @@ type Agent struct {
 	// Resync re-asserts the kernel state when nothing changes.
 	Resync time.Duration
 	Log    logr.Logger
+	// TunnelPorts are the GENEVE ports this node receives on, published for
+	// the other agents.
+	TunnelPorts []uint16
 	// StateDir keeps the gateway assignment being served across restarts;
 	// empty keeps nothing.
 	StateDir string
@@ -202,6 +205,9 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 	// Publish the key first: gateways of an encrypted pool accept this
 	// node's traffic only once they know it.
 	a.setCondition(ctx, s.Self, v1.ConditionWireGuardKey, true, corev1.ConditionTrue, "Published", a.Dataplane.WireGuardKey())
+	if len(a.TunnelPorts) > 0 {
+		a.setCondition(ctx, s.Self, v1.ConditionTunnelPorts, true, corev1.ConditionTrue, "Published", v1.FormatTunnelPorts(a.TunnelPorts))
+	}
 	// Other agents know a node whose InternalIP is IPv6 by the IPv4 address
 	// its own agent publishes.
 	s.NodeIPv4 = a.nodeIPv4(ctx, s)

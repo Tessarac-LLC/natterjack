@@ -226,7 +226,8 @@ func TestGatewayLifecycle(t *testing.T) {
 		Node: "gw-1", Namespace: ns, Pod: self.Name,
 		Excluded: agent.DefaultExcluded, SelfTestURL: "https://checkip.example", SelfTestInterval: 20 * time.Millisecond,
 		SelfTest: tests.run, Resync: time.Minute, Log: logr.Discard(),
-		wake: make(chan event.GenericEvent, 1),
+		TunnelPorts: []uint16{6081, 6181},
+		wake:        make(chan event.GenericEvent, 1),
 	}
 	defer a.Close()
 	reconcileOnce := func() {
@@ -250,6 +251,9 @@ func TestGatewayLifecycle(t *testing.T) {
 	}
 	if got := v1.WireGuardKey(p); got != dp.WireGuardKey() {
 		t.Fatalf("published WireGuard key %q, want the node's %q", got, dp.WireGuardKey())
+	}
+	if got := v1.TunnelPorts(p); !slices.Equal(got, []uint16{6081, 6181}) {
+		t.Fatalf("published tunnel ports %v; want 6081,6181", got)
 	}
 	d := dp.last()
 	if d.Gateway == nil || d.Gateway.SlotID != "eni-1" || d.Gateway.Public != netip.MustParseAddr("203.0.113.9") {

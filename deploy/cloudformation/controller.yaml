@@ -28,6 +28,13 @@ Parameters:
     Type: Number
     Default: 6081
     Description: UDP port of the agent tunnel; the chart's agent.tunnelPort.
+  NextTunnelPort:
+    Type: Number
+    Default: 6181
+    Description: >-
+      Second UDP port of the agent tunnel, which every node also receives on
+      during the staged move off 6081; the chart's agent.nextTunnelPort.
+      0 opens no second port.
   WireGuardPort:
     Type: Number
     Default: 51871
@@ -39,6 +46,9 @@ Parameters:
 
 Conditions:
   HasNodeGroup: !Not [!Equals [!Ref NodeSecurityGroupId, ""]]
+  HasNextTunnelPort: !And
+    - !Condition HasNodeGroup
+    - !Not [!Equals [!Ref NextTunnelPort, 0]]
   HasBoundary: !Not [!Equals [!Ref PermissionsBoundary, ""]]
 
 Resources:
@@ -146,6 +156,17 @@ Resources:
       IpProtocol: udp
       FromPort: !Ref TunnelPort
       ToPort: !Ref TunnelPort
+
+  NextTunnelRule:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: HasNextTunnelPort
+    Properties:
+      GroupId: !Ref NodeSecurityGroupId
+      SourceSecurityGroupId: !Ref NodeSecurityGroupId
+      Description: Natterjack agent tunnel between nodes, next port (staged move off 6081).
+      IpProtocol: udp
+      FromPort: !Ref NextTunnelPort
+      ToPort: !Ref NextTunnelPort
 
   WireGuardRule:
     Type: AWS::EC2::SecurityGroupIngress

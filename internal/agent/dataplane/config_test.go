@@ -18,6 +18,7 @@ package dataplane
 
 import (
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -32,6 +33,10 @@ func TestConfigValidateNetworkSettings(t *testing.T) {
 		mutate func(*Config)
 		want   string // substring of the error; empty means valid
 	}{
+		{"next tunnel port off", func(c *Config) { c.NextTunnelPort = 0 }, ""},
+		{"next tunnel port is the tunnel port", func(c *Config) { c.NextTunnelPort = c.TunnelPort }, "next tunnel port"},
+		{"next tunnel port is the WireGuard port", func(c *Config) { c.NextTunnelPort = c.WireGuardPort }, "next tunnel port"},
+		{"next tunnel port is the probe port", func(c *Config) { c.NextTunnelPort = c.ProbePort }, "next tunnel port"},
 		{"tunnel MTU derived", func(c *Config) { c.TunnelMTU = 0 }, ""},
 		{"tunnel MTU jumbo", func(c *Config) { c.TunnelMTU = 8965 }, ""},
 		{"tunnel MTU below IPv6 minimum", func(c *Config) { c.TunnelMTU = 1279 }, "tunnel MTU"},
@@ -156,5 +161,22 @@ func TestValidNAT64Prefix(t *testing.T) {
 		if err := ValidNAT64Prefix(netip.MustParsePrefix(p)); (err == nil) != ok {
 			t.Errorf("ValidNAT64Prefix(%s) = %v, want ok=%v", p, err, ok)
 		}
+	}
+}
+
+func TestListenPortsAndLinks(t *testing.T) {
+	cfg := DefaultConfig()
+	if got := cfg.ListenPorts(); !slices.Equal(got, []uint16{6081, 6181}) {
+		t.Fatalf("default listen ports %v; want 6081 then 6181", got)
+	}
+	if got := cfg.GeneveLinks(); !slices.Equal(got, []string{TunnelLink, NextTunnelLink}) {
+		t.Fatalf("default GENEVE links %v", got)
+	}
+	cfg.NextTunnelPort = 0
+	if got := cfg.ListenPorts(); !slices.Equal(got, []uint16{6081}) {
+		t.Fatalf("listen ports without a next port %v", got)
+	}
+	if got := cfg.GeneveLinks(); !slices.Equal(got, []string{TunnelLink}) {
+		t.Fatalf("GENEVE links without a next port %v", got)
 	}
 }

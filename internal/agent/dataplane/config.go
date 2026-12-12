@@ -31,8 +31,12 @@ import (
 const (
 	// TableName is the nftables table, in the host and gateway namespaces.
 	TableName = "natterjack"
-	// TunnelLink is the GENEVE device in the host namespace.
+	// TunnelLink is the GENEVE device in the host namespace. It sends, and
+	// receives on TunnelPort.
 	TunnelLink = "nj0"
+	// NextTunnelLink is a receive-only GENEVE device on NextTunnelPort, for
+	// the staged move of the tunnel off UDP 6081.
+	NextTunnelLink = "nj1"
 	// VethHost is the host end of the link into the gateway namespace.
 	VethHost = "njgw-h"
 	// VethGateway is the gateway namespace end of that link.
@@ -83,8 +87,15 @@ type Config struct {
 	// local table (0) and ahead of any rule that routes pod traffic by its
 	// mark or source, such as the AWS VPC CNI's (1024 and 1536).
 	RulePriority int
-	// TunnelPort is the GENEVE UDP port.
+	// TunnelPort is the GENEVE UDP port the node sends to and receives on.
 	TunnelPort uint16
+	// NextTunnelPort, when not zero, is a second GENEVE port every node
+	// receives on, published to the other agents. The tunnel is moving off
+	// 6081, which the Gateway Load Balancer and Cilium's GENEVE also use,
+	// in stages that keep a cluster of mixed versions working: nodes listen
+	// on both ports first; a later release sends to a peer's next port only
+	// once that peer publishes it; a last one stops listening on the old.
+	NextTunnelPort uint16
 	// WireGuardPort is the UDP port a gateway's WireGuard device listens on.
 	WireGuardPort uint16
 	// Link is the /30 between the host and gateway namespaces.
@@ -141,7 +152,7 @@ type ConntrackTimeouts struct {
 // defaults.
 func DefaultConfig() Config {
 	return Config{
-		MarkMask: 0x00ff0000, TableBase: 7700, RulePriority: 1000, TunnelPort: 6081, WireGuardPort: 51871,
+		MarkMask: 0x00ff0000, TableBase: 7700, RulePriority: 1000, TunnelPort: 6081, NextTunnelPort: 6181, WireGuardPort: 51871,
 		Link: netip.MustParsePrefix("169.254.73.0/30"), ProbePort: 6086,
 		StateDir: "/run/natterjack", MSS: 1460, Mode: ModeAuto, BPFDir: "/sys/fs/bpf/natterjack",
 		Xlat6: netip.MustParseAddr("fd6e:6a36:3400::2"), Xlat4: netip.MustParseAddr("192.0.0.2"),
@@ -175,6 +186,9 @@ func (c Config) Validate() error {
 	}
 	if c.TunnelPort == c.WireGuardPort {
 		return fmt.Errorf("the GENEVE and WireGuard ports must differ")
+	}
+	if p := c.NextTunnelPort; p != 0 && (p == c.TunnelPort || p == c.WireGuardPort || p == c.ProbePort) {
+		return fmt.Errorf("the next tunnel port %d must differ from the tunnel, WireGuard and probe ports", p)
 	}
 	switch c.Mode {
 	case ModeAuto, ModeNFTables, ModeEBPF:
@@ -347,4 +361,22 @@ func (x XlatStats) DroppedTotal() uint64 {
 		n += v
 	}
 	return n
+}
+
+// GeneveLinks are the node's GENEVE devices: every one receives tunnel
+// packets, TunnelLink alone sends them.
+func (c Config) GeneveLinks() []string {
+	if c.NextTunnelPort == 0 {
+		return []string{TunnelLink}
+	}
+	return []string{TunnelLink, NextTunnelLink}
+}
+
+// ListenPorts are the GENEVE ports the node receives on, in the order the
+// agent publishes them.
+func (c Config) ListenPorts() []uint16 {
+	if c.NextTunnelPort == 0 {
+		return []uint16{c.TunnelPort}
+	}
+	return []uint16{c.TunnelPort, c.NextTunnelPort}
 }

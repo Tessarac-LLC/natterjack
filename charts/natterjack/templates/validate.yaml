@@ -10,3 +10,8 @@
 {{- if eq (int .Values.agent.tunnelPort) (int .Values.agent.wireguardPort) }}
 {{- fail "agent.wireguardPort must differ from agent.tunnelPort" }}
 {{- end }}
+{{- with (int .Values.agent.nextTunnelPort) }}
+{{- if has . (list (int $.Values.agent.tunnelPort) (int $.Values.agent.wireguardPort) (int $.Values.agent.probePort)) }}
+{{- fail "agent.nextTunnelPort must differ from agent.tunnelPort, agent.wireguardPort and agent.probePort" }}
+{{- end }}
+{{- end }}
