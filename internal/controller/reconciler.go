@@ -30,6 +30,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -79,6 +80,10 @@ type Reconciler struct {
 	// Namespace and AgentSelector find the agent pods.
 	Namespace     string
 	AgentSelector labels.Selector
+	// ControllerSelector finds the controller's own pods: slots avoid their
+	// nodes, and a replica found on a gateway node is evicted. Nil turns
+	// both off.
+	ControllerSelector labels.Selector
 	// ServiceAccount the controller runs as, named in credential errors.
 	ServiceAccount string
 	// IdentityHint, when set, is added to cloud errors: why this pod may
@@ -90,9 +95,11 @@ type Reconciler struct {
 	Health *Health
 	Now    func() time.Time
 
-	mu     sync.Mutex
-	avoid  map[string]avoided
-	strays string
+	mu    sync.Mutex
+	avoid map[string]avoided
+	// evicted is when a controller replica was last evicted off a gateway.
+	evicted time.Time
+	strays  string
 	// agents remembers, per node, the slot its agent last served and since
 	// when it has had no running agent.
 	agents map[string]agentSeen
@@ -170,6 +177,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 		return reconcile.Result{}, fmt.Errorf("list agent pods: %w", err)
 	}
 
+	controllers, err := r.controllerPods(ctx)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+
 	slots, err := r.Provider.Slots(ctx, cloud.Discovery{ClusterName: r.ClusterName})
 	if err != nil {
 		return reconcile.Result{}, r.cloudDown(ctx, pools.Items, r.cloudError("discover slots", err))
@@ -181,6 +193,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 	r.Health.Set(nil)
 
 	nodes, agents := r.observe(ctx, nodeList.Items, pods.Items, now)
+	onNode := map[string]bool{}
+	for _, c := range controllers {
+		onNode[c.Node] = true
+	}
+	for i := range nodes {
+		nodes[i].Controller = onNode[nodes[i].Name]
+	}
+	r.evictMisplaced(ctx, controllers, nodes, now)
 	in := Input{Slots: slots, Nodes: nodes, Now: now, Avoid: r.avoided(now), AgentGrace: AgentRestartGrace}
 	for i := range pools.Items {
 		in.Pools = append(in.Pools, Pool{Name: pools.Items[i].Name, Spec: pools.Items[i].Spec})
@@ -272,6 +292,75 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 	}
 	log.V(1).Info("reconciled", "slots", len(slots), "attaches", len(plan.Attaches), "detaches", len(plan.Detaches), "requeueAfter", after)
 	return reconcile.Result{RequeueAfter: after}, nil
+}
+
+// evictEvery spaces evictions of controller replicas, so an evicted pod is
+// rescheduled and ready before another is considered.
+const evictEvery = time.Minute
+
+// controllerPods returns the controller's own running pods.
+func (r *Reconciler) controllerPods(ctx context.Context) ([]Replica, error) {
+	if r.ControllerSelector == nil || r.ControllerSelector.Empty() {
+		return nil, nil
+	}
+	var pods corev1.PodList
+	if err := r.Client.List(ctx, &pods, client.InNamespace(r.Namespace), client.MatchingLabelsSelector{Selector: r.ControllerSelector}); err != nil {
+		return nil, fmt.Errorf("list controller pods: %w", err)
+	}
+	var out []Replica
+	for i := range pods.Items {
+		p := &pods.Items[i]
+		if p.DeletionTimestamp == nil && p.Status.Phase == corev1.PodRunning && p.Spec.NodeName != "" {
+			out = append(out, Replica{Name: p.Name, Node: p.Spec.NodeName, Ready: podReady(p)})
+		}
+	}
+	return out, nil
+}
+
+func podReady(p *corev1.Pod) bool {
+	for _, c := range p.Status.Conditions {
+		if c.Type == corev1.PodReady {
+			return c.Status == corev1.ConditionTrue
+		}
+	}
+	return false
+}
+
+// evictMisplaced evicts a controller replica that runs on a gateway node,
+// when another is ready elsewhere (see misplacedController). Placement
+// cannot always prevent this: during a rollout a replica can be scheduled
+// onto a node after a slot went there. The eviction goes through the
+// Eviction API, so the controller's PodDisruptionBudget is respected. A
+// failure is logged and retried later: it never blocks the reconcile.
+func (r *Reconciler) evictMisplaced(ctx context.Context, pods []Replica, nodes []Node, now time.Time) {
+	r.mu.Lock()
+	recent := now.Sub(r.evicted) < evictEvery
+	r.mu.Unlock()
+	if recent {
+		return
+	}
+	gateways := map[string]bool{}
+	for i := range nodes {
+		if a := nodes[i].Agent; a != nil && (a.Gateway != nil || a.Serves != "") {
+			gateways[nodes[i].Name] = true
+		}
+	}
+	p, ok := misplacedController(pods, gateways)
+	if !ok {
+		return
+	}
+	log := logf.FromContext(ctx).WithValues("pod", p.Name, "node", p.Node)
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: p.Name, Namespace: r.Namespace}}
+	ev := &policyv1.Eviction{ObjectMeta: metav1.ObjectMeta{Name: p.Name, Namespace: r.Namespace}}
+	if err := r.Client.SubResource("eviction").Create(ctx, pod, ev); err != nil {
+		log.Info("could not evict a controller replica from a gateway node; will retry", "error", err.Error())
+		return
+	}
+	r.mu.Lock()
+	r.evicted = now
+	r.mu.Unlock()
+	log.Info("evicted a controller replica from a gateway node, so the gateway and the leader cannot die together")
+	r.Recorder.Eventf(pod, nil, corev1.EventTypeNormal, "ControllerMoved", "Evict", "evicted from gateway node %s; another replica is ready on a node with no gateway", p.Node)
 }
 
 // observe turns nodes and agent pods into the planner's view. Nodes the

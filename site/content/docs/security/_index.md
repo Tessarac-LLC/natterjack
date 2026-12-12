@@ -13,7 +13,7 @@ Each claim below names where it is enforced.
 
 | Part | Runs as | Cloud access | Kubernetes access |
 | --- | --- | --- | --- |
-| Controller | Non-root (UID 65532), every capability dropped, read-only root filesystem, `RuntimeDefault` seccomp | Its own IAM role, through EKS Pod Identity or IRSA | Reads nodes, pools, policies and the pods in its namespace; writes pool and policy status; updates only Natterjack labels and annotations on agent pods |
+| Controller | Non-root (UID 65532), every capability dropped, read-only root filesystem, `RuntimeDefault` seccomp | Its own IAM role, through EKS Pod Identity or IRSA | Reads nodes, pools, policies and the pods in its namespace; writes pool and policy status; updates only Natterjack labels and annotations on agent pods; evicts only its own replicas |
 | Agent, one per node | Root with host networking, **not privileged**: four capabilities (below), every other one dropped, `RuntimeDefault` seccomp, no privilege escalation, read-only root filesystem | None | Reads nodes, pods, namespaces, pools and policies; patches only its own pod's status |
 | Agent's init container, `prepare` | Privileged, for the moment it runs at pod start: it makes the two host mounts below and exits. Read-only root filesystem | None | None |
 | `natterjack doctor` | Non-root, during `helm test` only | None | Lists what it checks, through a Role that exists only for the test |
@@ -100,9 +100,14 @@ Two `ValidatingAdmissionPolicies` ship with the chart, both with
 - **The controller may only update agent pods**, may change only
   `natterjack.io/` labels and annotations on them, and may never change a
   pod's spec, create a pod or delete one.
+- **The controller may evict only its own replicas,** in its own namespace.
+  It moves a replica off a gateway node, so that one node's death cannot take
+  both a gateway and the controller leader that would repoint its routes. The
+  eviction goes through the Eviction API, so the controller's
+  PodDisruptionBudget applies.
 
-Both rely on Kubernetes 1.34, where these policies and the pod-name claim are
-generally available. `natterjack doctor` fails when either policy is missing
+All three rely on Kubernetes 1.34, where these policies and the pod-name claim are
+generally available. `natterjack doctor` fails when any of them is missing
 or not enforced.
 
 The metrics endpoints of the controller and agents serve TLS and require a

@@ -33,12 +33,15 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/events"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -48,6 +51,13 @@ import (
 )
 
 var k8s client.Client
+
+// restConfig and testScheme reach the test API server, for a client that
+// reads through the manager's cache as the controller does.
+var (
+	restConfig *rest.Config
+	testScheme *runtime.Scheme
+)
 
 func TestMain(m *testing.M) {
 	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
@@ -59,6 +69,7 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		panic(err)
 	}
+	restConfig = cfg
 	scheme := runtime.NewScheme()
 	if err := clientgoscheme.AddToScheme(scheme); err != nil {
 		panic(err)
@@ -66,6 +77,7 @@ func TestMain(m *testing.M) {
 	if err := v1.AddToScheme(scheme); err != nil {
 		panic(err)
 	}
+	testScheme = scheme
 	if k8s, err = client.New(cfg, client.Options{Scheme: scheme}); err != nil {
 		panic(err)
 	}
@@ -404,6 +416,161 @@ func TestRouteMovesOffAGatewayAgentsSeeDown(t *testing.T) {
 	h.reconcile()
 	if len(h.cloud.routes) != 1 {
 		t.Fatalf("the route moved again: %v", h.cloud.routes)
+	}
+}
+
+// TestSlotAvoidsTheControllersNode checks that the reconciler sees where the
+// controller replicas run and puts a slot on another node in the zone. The
+// controller's node is created first and sorts first, so it would otherwise
+// win as the oldest.
+func TestSlotAvoidsTheControllersNode(t *testing.T) {
+	h := newHarness(t, "ctl")
+	h.r.ControllerSelector = labels.SelectorFromSet(labels.Set{"app": "controller-ctl"})
+	h.create(&v1.EgressPool{ObjectMeta: metav1.ObjectMeta{Name: "lifecycle"}})
+	h.node("ctl-a", "us-east-2a")
+	h.node("ctl-b", "us-east-2a")
+	h.agent("ctl", "ctl-a")
+	h.agent("ctl", "ctl-b")
+	c := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "controller-ctl", Namespace: ns, Labels: map[string]string{"app": "controller-ctl"}},
+		Spec:       corev1.PodSpec{NodeName: "ctl-a", Containers: []corev1.Container{{Name: "controller", Image: "controller"}}},
+	}
+	h.create(c)
+	c.Status.Phase = corev1.PodRunning
+	if err := k8s.Status().Update(h.ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	h.cloud.slots["eni-1"] = &cloud.Slot{ID: "eni-1", Zone: "us-east-2a", PublicIP: "203.0.113.1", MAC: "02:00:00:00:00:01", PrivateIP: "10.0.0.5", SubnetCIDR: "10.0.0.0/24", Tags: map[string]string{}}
+
+	h.reconcile()
+	if got := h.cloud.instanceOf("eni-1"); got != "i-ctl-b" {
+		t.Fatalf("slot on %q, want i-ctl-b, the node without a controller", got)
+	}
+}
+
+// controllerPod creates a running controller pod on node, ready or not.
+func (h *harness) controllerPod(prefix, name, node string, ready bool) {
+	h.t.Helper()
+	p := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: map[string]string{"app": "controller-" + prefix}},
+		Spec:       corev1.PodSpec{NodeName: node, Containers: []corev1.Container{{Name: "controller", Image: "controller"}}},
+	}
+	h.create(p)
+	p.Status.Phase = corev1.PodRunning
+	status := corev1.ConditionFalse
+	if ready {
+		status = corev1.ConditionTrue
+	}
+	p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: status}}
+	if err := k8s.Status().Update(h.ctx, p); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// exists reports whether the pod is there and not being deleted. With no
+// kubelet, an evicted pod stays, marked for deletion.
+func (h *harness) exists(name string) bool {
+	h.t.Helper()
+	p := &corev1.Pod{}
+	err := k8s.Get(h.ctx, client.ObjectKey{Namespace: ns, Name: name}, p)
+	if err != nil && !apierrors.IsNotFound(err) {
+		h.t.Fatal(err)
+	}
+	return err == nil && p.DeletionTimestamp == nil
+}
+
+// TestControllerOnAGatewayIsEvicted checks the case placement alone cannot
+// prevent: a controller replica scheduled onto a node after a slot went
+// there, as during a rollout. The leader evicts it while another replica is
+// ready on a node with no gateway, and leaves it when none is.
+func TestControllerOnAGatewayIsEvicted(t *testing.T) {
+	h := newHarness(t, "evict")
+	h.r.ControllerSelector = labels.SelectorFromSet(labels.Set{"app": "controller-evict"})
+	h.create(&v1.EgressPool{ObjectMeta: metav1.ObjectMeta{Name: "lifecycle"}})
+	h.node("evict-a", "us-east-2a")
+	h.node("evict-b", "us-east-2a")
+	h.agent("evict", "evict-a")
+	h.agent("evict", "evict-b")
+	h.controllerPod("evict", "ctl-safe", "evict-b", true)
+	h.cloud.slots["eni-1"] = &cloud.Slot{ID: "eni-1", Zone: "us-east-2a", PublicIP: "203.0.113.1", MAC: "02:00:00:00:00:01", PrivateIP: "10.0.0.5", SubnetCIDR: "10.0.0.0/24", Tags: map[string]string{}}
+	h.reconcile()
+	if got := h.cloud.instanceOf("eni-1"); got != "i-evict-a" {
+		t.Fatalf("slot on %q, want i-evict-a", got)
+	}
+
+	// A replica lands on the gateway node later. With the other replica not
+	// ready, it stays: evicting it would leave no controller.
+	h.controllerPod("evict", "ctl-late", "evict-a", true)
+	safe := h.pod("ctl-safe")
+	safe.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}}
+	if err := k8s.Status().Update(h.ctx, safe); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile()
+	if !h.exists("ctl-late") {
+		t.Fatal("evicted the replica on the gateway while no other replica was ready")
+	}
+
+	// Once the other replica is ready, the one on the gateway is evicted.
+	safe = h.pod("ctl-safe")
+	safe.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+	if err := k8s.Status().Update(h.ctx, safe); err != nil {
+		t.Fatal(err)
+	}
+	h.now = h.now.Add(evictEvery)
+	h.reconcile()
+	if h.exists("ctl-late") {
+		t.Fatal("the replica on the gateway node was not evicted")
+	}
+	if !h.exists("ctl-safe") {
+		t.Fatal("evicted the replica on the node without a gateway")
+	}
+}
+
+// TestManagerCacheSeesTheControllersPods checks the reconciler through the
+// cache the controller's manager is given, not a direct client: a cache
+// limited to agent pods once hid the controller's own pods, so slots never
+// avoided them and no replica was ever evicted, while tests on a direct
+// client passed.
+func TestManagerCacheSeesTheControllersPods(t *testing.T) {
+	h := newHarness(t, "cache")
+	ctx, cancel := context.WithCancel(h.ctx)
+	defer cancel()
+	c, err := cache.New(restConfig, cache.Options{Scheme: testScheme, ByObject: CacheOptions(ns).ByObject})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = c.Start(ctx) }()
+	if !c.WaitForCacheSync(ctx) {
+		t.Fatal("cache did not sync")
+	}
+	cached, err := client.New(restConfig, client.Options{Scheme: testScheme, Cache: &client.CacheOptions{Reader: c}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.r.Client = cached
+	h.r.ControllerSelector = labels.SelectorFromSet(labels.Set{"app": "controller-cache"})
+	h.node("cache-a", "us-east-2a")
+	h.agent("cache", "cache-a")
+	h.controllerPod("cache", "ctl-cache", "cache-a", true)
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		pods, err := h.r.controllerPods(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(pods) == 1 && pods[0].Node == "cache-a" && pods[0].Ready {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("through the manager's cache the controller sees its pods as %+v; want ctl-cache on cache-a, ready", pods)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	var agents corev1.PodList
+	if err := cached.List(ctx, &agents, client.InNamespace(ns), client.MatchingLabelsSelector{Selector: h.r.AgentSelector}); err != nil || len(agents.Items) != 1 {
+		t.Fatalf("agents through the cache: %d, %v; want the one agent", len(agents.Items), err)
 	}
 }
 

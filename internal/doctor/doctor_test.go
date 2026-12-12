@@ -141,12 +141,14 @@ func healthy() map[string]client.Object {
 			Status:     v1.PolicyStatus{Conditions: []metav1.Condition{condition(v1.ConditionAccepted, metav1.ConditionTrue, "in force")}},
 		},
 	}
-	for _, c := range []string{"agent", "controller"} {
-		name := "nj-" + c
-		objs["vap-"+c] = &admissionv1.ValidatingAdmissionPolicy{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: componentLabels("nj", c)}}
-		objs["binding-"+c] = &admissionv1.ValidatingAdmissionPolicyBinding{
-			ObjectMeta: metav1.ObjectMeta{Name: name, Labels: componentLabels("nj", c)},
-			Spec:       admissionv1.ValidatingAdmissionPolicyBindingSpec{PolicyName: name, ValidationActions: []admissionv1.ValidationAction{admissionv1.Deny}},
+	for c, policies := range admissionPolicies {
+		for _, suffix := range policies {
+			name := "nj" + suffix
+			objs["vap"+suffix] = &admissionv1.ValidatingAdmissionPolicy{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: componentLabels("nj", c)}}
+			objs["binding"+suffix] = &admissionv1.ValidatingAdmissionPolicyBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Labels: componentLabels("nj", c)},
+				Spec:       admissionv1.ValidatingAdmissionPolicyBindingSpec{PolicyName: name, ValidationActions: []admissionv1.ValidationAction{admissionv1.Deny}},
+			}
 		}
 	}
 	return objs
@@ -267,11 +269,12 @@ func TestEveryProblemIsReported(t *testing.T) {
 		{"leader elsewhere", "", func(o map[string]client.Object) {
 			o["lease"].(*coordinationv1.Lease).Spec.HolderIdentity = ptr.To("old-controller_1")
 		}, Fail, "held by old-controller, which is not a running controller pod"},
-		{"admission policy missing", "", func(o map[string]client.Object) { delete(o, "vap-agent") }, Fail, "the agent admission policy is missing"},
-		{"admission binding missing", "", func(o map[string]client.Object) { delete(o, "binding-controller") }, Fail, "the controller admission policy nj-controller has no denying binding"},
+		{"admission policy missing", "", func(o map[string]client.Object) { delete(o, "vap-agent-own-pod") }, Fail, "the agent admission policy *-agent-own-pod is missing"},
+		{"eviction policy missing", "", func(o map[string]client.Object) { delete(o, "vap-controller-evictions") }, Fail, "the controller admission policy *-controller-evictions is missing"},
+		{"admission binding missing", "", func(o map[string]client.Object) { delete(o, "binding-controller-agent-pods") }, Fail, "the controller admission policy nj-controller-agent-pods has no denying binding"},
 		{"admission audit only", "", func(o map[string]client.Object) {
-			o["binding-agent"].(*admissionv1.ValidatingAdmissionPolicyBinding).Spec.ValidationActions = []admissionv1.ValidationAction{admissionv1.Audit}
-		}, Fail, "the agent admission policy nj-agent has no denying binding"},
+			o["binding-agent-own-pod"].(*admissionv1.ValidatingAdmissionPolicyBinding).Spec.ValidationActions = []admissionv1.ValidationAction{admissionv1.Audit}
+		}, Fail, "the agent admission policy nj-agent-own-pod has no denying binding"},
 		{"ipv6 node without its ipv4", "", func(o map[string]client.Object) {
 			n := o["node-2"].(*corev1.Node)
 			n.Status.Addresses = []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "2600:1f18::2"}}

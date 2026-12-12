@@ -59,6 +59,11 @@ rules:
   - apiGroups: [""]
     resources: [pods]
     verbs: [get, list, watch, patch]
+  # To move a replica of its own off a gateway node. The admission policy
+  # limits it to the controller's pods.
+  - apiGroups: [""]
+    resources: [pods/eviction]
+    verbs: [create]
   - apiGroups: [coordination.k8s.io]
     resources: [leases]
     verbs: [create]

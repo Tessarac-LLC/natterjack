@@ -393,6 +393,13 @@ func (r *run) agents(ctx context.Context) {
 	}
 }
 
+// admissionPolicies are, by component, the name suffixes of the chart's
+// admission policies, each of which must be installed and enforced.
+var admissionPolicies = map[string][]string{
+	"agent":      {"-agent-own-pod"},
+	"controller": {"-controller-agent-pods", "-controller-evictions"},
+}
+
 func (r *run) admission(ctx context.Context) {
 	var policies admissionv1.ValidatingAdmissionPolicyList
 	var bindings admissionv1.ValidatingAdmissionPolicyBindingList
@@ -414,16 +421,18 @@ func (r *run) admission(ctx context.Context) {
 		if !r.installed[component] {
 			continue
 		}
-		i := slices.IndexFunc(policies.Items, func(p admissionv1.ValidatingAdmissionPolicy) bool {
-			return p.Labels["app.kubernetes.io/component"] == component
-		})
-		switch {
-		case i < 0:
-			r.add("admission", Fail, "the %s admission policy is missing, so a stolen %s token is not confined; reinstall the chart", component, component)
-		case !bound[policies.Items[i].Name]:
-			r.add("admission", Fail, "the %s admission policy %s has no denying binding; reinstall the chart", component, policies.Items[i].Name)
-		default:
-			r.add("admission", OK, "%s policy %s enforced", component, policies.Items[i].Name)
+		for _, suffix := range admissionPolicies[component] {
+			i := slices.IndexFunc(policies.Items, func(p admissionv1.ValidatingAdmissionPolicy) bool {
+				return p.Labels["app.kubernetes.io/component"] == component && strings.HasSuffix(p.Name, suffix)
+			})
+			switch {
+			case i < 0:
+				r.add("admission", Fail, "the %s admission policy *%s is missing, so a stolen %s token is not confined; reinstall the chart", component, suffix, component)
+			case !bound[policies.Items[i].Name]:
+				r.add("admission", Fail, "the %s admission policy %s has no denying binding; reinstall the chart", component, policies.Items[i].Name)
+			default:
+				r.add("admission", OK, "%s policy %s enforced", component, policies.Items[i].Name)
+			}
 		}
 	}
 }

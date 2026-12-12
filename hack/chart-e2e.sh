@@ -133,6 +133,8 @@ deny "$agent_sa" update daemonsets.apps "$ns"
 allow "$agent_sa" watch daemonsets.apps "$ns"
 deny "$agent_sa" watch daemonsets.apps
 allow "$controller_sa" patch pods "$ns"
+allow "$controller_sa" create pods/eviction "$ns"
+deny "$controller_sa" create pods/eviction default
 allow "$controller_sa" patch egresspools.natterjack.io/status
 deny "$controller_sa" patch pods default
 deny "$controller_sa" delete pods "$ns"
@@ -195,6 +197,25 @@ if out="$(as "$controller_token" -n "$ns" label pod "${controllers[0]}" natterja
 	fail "the controller labelled a pod that is not an agent"
 fi
 grep -q "only change agent pods" <<<"$out" || fail "denied for the wrong reason: $out"
+# Evictions are dry runs: admission decides, nothing is evicted.
+evict() { # token, pod; prints the response, fails unless 2xx
+	local code
+	code="$(curl -sS --cacert "$work/ca.crt" -H "Authorization: Bearer $1" \
+		-H 'Content-Type: application/json' -X POST \
+		--data "{\"apiVersion\":\"policy/v1\",\"kind\":\"Eviction\",\"metadata\":{\"name\":\"$2\",\"namespace\":\"$ns\"}}" \
+		-o "$work/evict.out" -w '%{http_code}' "$server/api/v1/namespaces/$ns/pods/$2/eviction?dryRun=All")"
+	cat "$work/evict.out"
+	[[ "$code" == 2* ]]
+}
+# Admission allowing it is what counts here: with no cloud the replicas are
+# not ready, so the PodDisruptionBudget, checked after admission, may refuse.
+if ! evict "$controller_token" "${controllers[0]}" >/dev/null && ! grep -q '"reason": *"DisruptionBudget"' "$work/evict.out"; then
+	fail "the controller may not evict its own replica: $(cat "$work/evict.out")"
+fi
+if out="$(evict "$controller_token" "${agents[0]}")"; then
+	fail "the controller evicted an agent pod"
+fi
+grep -q "only evict its own replicas" <<<"$out" || fail "denied for the wrong reason: $out"
 echo "ok"
 
 step "an agent recovers within one resync once its node is fixed"
@@ -248,7 +269,7 @@ for kind in clusterrole clusterrolebinding; do
 done
 # The test pod stays for its logs, as the docs say; removing it is the
 # documented step before uninstalling.
-kubectl -n "$ns" get pod -l app.kubernetes.io/component=doctor -o name | grep -q . || fail "the doctor pod was not kept for its logs"
+grep -q . <<<"$(kubectl -n "$ns" get pod -l app.kubernetes.io/component=doctor -o name)" || fail "the doctor pod was not kept for its logs"
 kubectl -n "$ns" delete pod -l "app.kubernetes.io/instance=$release,app.kubernetes.io/component=doctor" --wait=true --timeout=60s >/dev/null
 kubectl delete egresspool e2e --wait=true --timeout=60s >/dev/null
 echo "ok"

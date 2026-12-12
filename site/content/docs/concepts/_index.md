@@ -217,8 +217,14 @@ for the slot:
   once a slot in its own zone serves again.
 - **The controller's leader may die with the gateway.** Its standby replica
   takes over once the dead leader's lease expires: 6 seconds by default
-  (`controller.leaderElection`). The chart keeps controller pods off gateway
-  nodes when it can, which makes that case rare.
+  (`controller.leaderElection`). Natterjack keeps the two apart on its own:
+  the controller puts a slot on a node with no controller replica whenever
+  its zone has one, and controller pods prefer nodes with no gateway. When a
+  replica still lands on a gateway node, as can happen while pods roll out,
+  the leader evicts it once another replica is ready elsewhere; it is
+  rescheduled off gateway nodes. A customer who wants a hard guarantee can
+  run gateways on a dedicated, tainted node group (`gatewayNodeSelector` and
+  `gatewayTolerations`), which the controller never tolerates.
 
 Only routes in route tables tagged `natterjack.io/routes=<cluster>` or
 `natterjack.io/routes-nat64=<cluster>` move (the Terraform module's

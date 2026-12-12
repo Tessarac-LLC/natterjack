@@ -59,6 +59,10 @@ type Node struct {
 	LastServed string
 	// Addr is the address other nodes' agents probe this node's gateway at.
 	Addr netip.Addr
+	// Controller reports that a controller replica runs on the node. A
+	// gateway there is avoided: if the node dies, route-table failover
+	// would wait for the leader's lease as well as the probes.
+	Controller bool
 }
 
 // Agent is the agent pod on a node.
@@ -451,8 +455,10 @@ func (pp *planner) gateway(s cloud.Slot) v1.Gateway {
 }
 
 // choose picks the node for a free slot: an eligible node in the slot's zone
-// with a ready agent and no gateway, oldest first because long-lived nodes
-// are the least likely to be consolidated. It explains an empty result.
+// with a ready agent and no gateway. Nodes without a controller replica come
+// first, so one node dying does not take both a gateway and the leader; then
+// the oldest, because long-lived nodes are the least likely to be
+// consolidated. It explains an empty result.
 func (pp *planner) choose(zone string) (*Node, string) {
 	var best *Node
 	var refused []string
@@ -484,7 +490,7 @@ func (pp *planner) choose(zone string) (*Node, string) {
 			refused = append(refused, n.Name+": "+why)
 			continue
 		}
-		if best == nil || n.Created.Before(best.Created) || (n.Created.Equal(best.Created) && n.Name < best.Name) {
+		if best == nil || better(n, best) {
 			best = n
 		}
 	}
@@ -496,6 +502,18 @@ func (pp *planner) choose(zone string) (*Node, string) {
 	}
 	sort.Strings(refused)
 	return nil, fmt.Sprintf("no eligible node in zone %s (%s)", zone, strings.Join(refused, "; "))
+}
+
+// better reports whether n is a better gateway node than best: no controller
+// replica, then older, then by name so the choice is stable.
+func better(n, best *Node) bool {
+	if n.Controller != best.Controller {
+		return !n.Controller
+	}
+	if !n.Created.Equal(best.Created) {
+		return n.Created.Before(best.Created)
+	}
+	return n.Name < best.Name
 }
 
 func joinReason(a, b string) string {

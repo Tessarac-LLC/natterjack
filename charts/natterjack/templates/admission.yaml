@@ -100,4 +100,43 @@ metadata:
 spec:
   policyName: {{ $fullname }}-controller-agent-pods
   validationActions: [Deny]
+---
+# The controller may evict only its own replicas: it moves one off a gateway
+# node, so a gateway and the leader cannot die together. An eviction names
+# the pod, not its labels; the controller cannot create pods, so no other
+# pod in this namespace can take its replicas' name prefix.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $fullname }}-controller-evictions
+  labels:
+    {{- include "natterjack.componentLabels" (dict "root" . "component" "controller") | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE]
+        resources: [pods/eviction]
+  matchConditions:
+    - name: is-controller
+      expression: >-
+        request.userInfo.username == "system:serviceaccount:{{ .Release.Namespace }}:{{ include "natterjack.controller.serviceAccount" . }}"
+  validations:
+    - expression: >-
+        request.namespace == "{{ .Release.Namespace }}" &&
+        request.name.startsWith("{{ $fullname }}-controller-")
+      message: the controller may only evict its own replicas
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $fullname }}-controller-evictions
+  labels:
+    {{- include "natterjack.componentLabels" (dict "root" . "component" "controller") | nindent 4 }}
+spec:
+  policyName: {{ $fullname }}-controller-evictions
+  validationActions: [Deny]
 {{- end }}
