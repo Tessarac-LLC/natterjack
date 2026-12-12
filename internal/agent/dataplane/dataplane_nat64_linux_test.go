@@ -241,7 +241,11 @@ func TestSingleNodeNAT64(t *testing.T) {
 	// the route.
 	ruleset := nftDump()
 	// The IPv6 table alone: from its header to the next table.
-	ip6 := ruleset[max(strings.Index(ruleset, "table ip6 "), 0):]
+	start := strings.Index(ruleset, "table ip6 ")
+	if start < 0 {
+		t.Fatalf("no IPv6 table with NAT64 on:\n%s", ruleset)
+	}
+	ip6 := ruleset[start:]
 	if i := strings.Index(ip6[1:], "\ntable "); i >= 0 {
 		ip6 = ip6[:i+1]
 	}

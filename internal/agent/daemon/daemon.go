@@ -249,6 +249,12 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 	}
 	// Once applied: until then, new flows still follow the last rings.
 	a.reportRings(&d)
+	// Again, now that the apply has opened the tunnel devices: on a fresh
+	// node they did not exist above, and the ports must be out before the
+	// agent is ready, when its peers stop using what they remembered.
+	if ports := a.Dataplane.ListenPorts(); len(ports) > 0 {
+		a.setCondition(ctx, s.Self, v1.ConditionTunnelPorts, true, corev1.ConditionTrue, "Published", v1.FormatTunnelPorts(ports))
+	}
 	a.ready.Store(true)
 	a.saveRole(s.Self, &d)
 	for _, m := range []dataplane.Mode{dataplane.ModeNFTables, dataplane.ModeEBPF} {

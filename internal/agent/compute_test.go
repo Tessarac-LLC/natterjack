@@ -673,3 +673,21 @@ func TestTunnelPortsOfAReadyAgentOverrideRemembered(t *testing.T) {
 		t.Fatalf("a1, whose ready agent publishes no ports, has %v; want none", got)
 	}
 }
+
+// An agent that is live but not ready yet, as one restarting, has not
+// published its ports: what its node published last still holds.
+func TestTunnelPortsOfAnAgentNotReadyYetKeepRemembered(t *testing.T) {
+	s := cluster()
+	starting := pod("", "agent-a1", "", nil)
+	starting.Spec.NodeName = "a1"
+	starting.Status.Conditions = append(starting.Status.Conditions, corev1.PodCondition{Type: corev1.PodReady, Status: corev1.ConditionFalse})
+	s.Agents = []corev1.Pod{starting}
+	s.RememberedPorts = map[string][]uint16{"a1": {6081, 6181}}
+	d, problems := Compute(s, mustMarks(t))
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	if got := d.TunnelPorts[ip("10.0.1.10")]; !slices.Equal(got, []uint16{6081, 6181}) {
+		t.Fatalf("a1, whose agent is not ready yet, has ports %v; want the remembered 6081,6181", got)
+	}
+}

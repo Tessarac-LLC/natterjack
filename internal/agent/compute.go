@@ -124,7 +124,9 @@ func Compute(s *Snapshot, marks *Marks) (Desired, []string) {
 
 	keyOf := map[netip.Addr]string{}
 	// Nodes whose agent is live and ready: it publishes its ports before it
-	// is ready, so whatever it publishes, nothing included, is the truth.
+	// reports ready, so whatever it publishes, nothing included, is the
+	// truth. (Should that publish fail, peers send on the first port, which
+	// every node receives on.)
 	readyAgent := map[netip.Addr]bool{}
 	for i := range s.Agents {
 		p := &s.Agents[i]
