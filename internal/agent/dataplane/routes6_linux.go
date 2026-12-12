@@ -107,6 +107,9 @@ func gatewayNAT64(want *agent.Desired, serving bool) netip.Prefix {
 // tunnelDevs names the node's tunnel devices.
 func tunnelDevs(tun tunnels) []string {
 	devs := []string{tun.geneve.Attrs().Name}
+	if tun.next != nil {
+		devs = append(devs, tun.next.Attrs().Name)
+	}
 	for _, l := range tun.wireGuard {
 		devs = append(devs, l.Attrs().Name)
 	}
@@ -162,7 +165,6 @@ func (d *Dataplane) applyRoutes6(want *agent.Desired, tun tunnels, serving bool)
 	if !ipv6Available() {
 		return errors.New("a pool translates NAT64, but this kernel has no IPv6")
 	}
-	tunnel := tun.geneve
 	devs := tunnelDevs(tun)
 	prefix := gatewayNAT64(want, serving)
 	veth := 0
@@ -184,7 +186,7 @@ func (d *Dataplane) applyRoutes6(want *agent.Desired, tun tunnels, serving bool)
 	gw := net.IP(gatewayLL.AsSlice())
 	for m, ip := range want.Gateways {
 		t := d.table(m)
-		r := netlink.Route{Table: t, Dst: defaultDst6(), LinkIndex: tunnel.Attrs().Index, Encap: &tunnelEncap{ID: VNI, Dst: ip}}
+		r := netlink.Route{Table: t, Dst: defaultDst6(), LinkIndex: d.geneveTo(tun, want, ip).Attrs().Index, Encap: &tunnelEncap{ID: VNI, Dst: ip}}
 		if _, encrypted := want.WireGuard[m]; encrypted && ip != want.NodeIP {
 			r = netlink.Route{}
 			if l, ok := tun.wireGuard[m]; ok {
@@ -220,7 +222,7 @@ func (d *Dataplane) applyRoutes6(want *agent.Desired, tun tunnels, serving bool)
 			if n == want.NodeIP {
 				continue
 			}
-			r := netlink.Route{Table: d.tret(), Dst: hostPrefix6(d.cfg.NodeAddr6(n)), LinkIndex: tunnel.Attrs().Index, Encap: &tunnelEncap{ID: VNI, Dst: n}}
+			r := netlink.Route{Table: d.tret(), Dst: hostPrefix6(d.cfg.NodeAddr6(n)), LinkIndex: d.geneveTo(tun, want, n).Attrs().Index, Encap: &tunnelEncap{ID: VNI, Dst: n}}
 			if want.Gateway.WireGuard {
 				if _, ok := want.Gateway.Peers[n]; !ok || tun.gateway == nil {
 					continue

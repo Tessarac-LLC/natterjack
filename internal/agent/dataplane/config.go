@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"math/bits"
 	"net/netip"
+	"slices"
 	"time"
 )
 
@@ -34,8 +35,9 @@ const (
 	// TunnelLink is the GENEVE device in the host namespace. It sends, and
 	// receives on TunnelPort.
 	TunnelLink = "nj0"
-	// NextTunnelLink is a receive-only GENEVE device on NextTunnelPort, for
-	// the staged move of the tunnel off UDP 6081.
+	// NextTunnelLink is the GENEVE device on NextTunnelPort, for the staged
+	// move of the tunnel off UDP 6081. It receives, and sends to peers that
+	// publish they receive there.
 	NextTunnelLink = "nj1"
 	// VethHost is the host end of the link into the gateway namespace.
 	VethHost = "njgw-h"
@@ -370,6 +372,14 @@ func (c Config) GeneveLinks() []string {
 		return []string{TunnelLink}
 	}
 	return []string{TunnelLink, NextTunnelLink}
+}
+
+// sendsNext reports whether this node sends to a peer on NextTunnelPort: the
+// peer published that it receives there. Otherwise it sends to TunnelPort,
+// which every release receives on, so a peer on an older release, or one
+// whose agent has not published yet, is always reached.
+func (c Config) sendsNext(peer []uint16) bool {
+	return c.NextTunnelPort != 0 && slices.Contains(peer, c.NextTunnelPort)
 }
 
 // ListenPorts are the GENEVE ports the node receives on, in the order the

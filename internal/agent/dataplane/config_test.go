@@ -180,3 +180,28 @@ func TestListenPortsAndLinks(t *testing.T) {
 		t.Fatalf("GENEVE links without a next port %v", got)
 	}
 }
+
+// A node sends to a peer's next tunnel port only when it has one configured
+// and the peer published that it receives there.
+func TestSendsNext(t *testing.T) {
+	c := DefaultConfig()
+	for _, tc := range []struct {
+		name string
+		next uint16
+		peer []uint16
+		want bool
+	}{
+		{"peer receives on both", 6181, []uint16{6081, 6181}, true},
+		{"peer published nothing: an older release", 6181, nil, false},
+		{"peer receives on the tunnel port only", 6181, []uint16{6081}, false},
+		{"peer's next port is another one", 6181, []uint16{6081, 7000}, false},
+		{"no next port here", 0, []uint16{6081, 6181}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c.NextTunnelPort = tc.next
+			if got := c.sendsNext(tc.peer); got != tc.want {
+				t.Fatalf("sendsNext(%v) with next port %d = %v, want %v", tc.peer, tc.next, got, tc.want)
+			}
+		})
+	}
+}

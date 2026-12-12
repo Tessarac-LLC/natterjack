@@ -53,8 +53,8 @@ run "$net-gateway" "" -- -test.run 'TestSteerPrograms|TestEBPFFastPath|TestEBPFF
 docker rm "$net-gateway" >/dev/null
 
 status=0
-# GeneveNextPort: the source sends to the gateway's next tunnel port, as the
-# second stage of the move off 6081 will; the gateway keeps the defaults.
+# GeneveNextPort: the second stage of the move off 6081: each node sends to
+# the next tunnel port its peer published, and nothing reaches the first.
 for tunnel in Geneve WireGuard GeneveNextPort; do
 	echo "--- tunnel: $tunnel"
 	mkdir "$work/signals-$tunnel"
