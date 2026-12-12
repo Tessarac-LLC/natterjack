@@ -130,6 +130,8 @@ type Agent struct {
 	// down and crossZone are what reportPaths last logged.
 	down      map[netip.Addr]bool
 	crossZone []string
+	// rings is, by pool, the gateways new flows are spread over, as logged.
+	rings     map[string]string
 	savedRole string
 	roleSaved bool
 	hold      agent.Hold
@@ -235,6 +237,7 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 	problemCount.Set(float64(len(problems)))
 	gatewaysDown.Set(float64(len(s.Down)))
 	a.reportPaths(s.Down, d.CrossZone)
+	a.reportRings(&d)
 
 	st, err := a.Dataplane.Apply(&d)
 	if err != nil {
@@ -696,6 +699,40 @@ func (a *Agent) reportPaths(down map[netip.Addr]bool, crossZone []string) {
 	for _, pool := range wasCross {
 		if !slices.Contains(crossZone, pool) {
 			a.Log.Info("a gateway in this node's zone is live again; new flows stay in the zone", "pool", pool)
+		}
+	}
+}
+
+// reportRings logs, when it changes, which gateways each pool spreads this
+// node's new flows over. A change while every gateway is up means the
+// cluster's view of them changed, as when a gateway's agent restarts.
+func (a *Agent) reportRings(d *agent.Desired) {
+	now := map[string]string{}
+	for pool, ring := range d.Rings {
+		ips := map[netip.Addr]bool{}
+		for _, mark := range ring {
+			if ip, ok := d.Gateways[mark]; ok {
+				ips[ip] = true
+			}
+		}
+		var names []string
+		for _, ip := range slices.SortedFunc(maps.Keys(ips), netip.Addr.Compare) {
+			names = append(names, ip.String())
+		}
+		now[pool] = strings.Join(names, ",")
+	}
+	a.mu.Lock()
+	was := a.rings
+	a.rings = now
+	a.mu.Unlock()
+	for _, pool := range slices.Sorted(maps.Keys(now)) {
+		if was[pool] != now[pool] {
+			a.Log.Info("new flows spread over gateways", "pool", pool, "gateways", now[pool])
+		}
+	}
+	for _, pool := range slices.Sorted(maps.Keys(was)) {
+		if _, ok := now[pool]; !ok {
+			a.Log.Info("no gateway for new flows; they use the node's own routes", "pool", pool)
 		}
 	}
 }

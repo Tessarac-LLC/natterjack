@@ -407,7 +407,7 @@ arch="$(docker version --format '{{.Server.Arch}}')"
 mkdir -p "$work/out"
 # Privileged in the host's process namespace: it moves interfaces into the
 # kind nodes' network namespaces, as EC2 moves an ENI to an instance.
-packages="nftables iproute2"
+packages="nftables iproute2 tcpdump"
 if v6; then packages="$packages curl"; fi
 docker run -d --name "$cloud" --privileged --pid=host --network kind \
 	-v "$work:/fakecloud" "$alpine" \
@@ -736,55 +736,104 @@ EOF
 fi
 
 step "agent restart"
-# Every agent restarts, as in an upgrade. The gateways' kernel state stays,
-# so the slots stay where they are, connections through them live on, and
-# new flows keep leaving from their own zone's Elastic IP throughout.
-# stream sends a line every 200ms; wget gives up after 3s without one.
-stream() {
-	kubectl -n app exec "$1" -c c -- wget -qO- -T 3 "http://$(at 203.0.113.9)/stream?seconds=900" \
-		>"$work/stream-$1.out" 2>"$work/stream-$1.err"
+# restart_flows NODE: the stream's flows on NODE, in its host and, if it has
+# one, its gateway namespace, as conntrack sees them.
+restart_flows() {
+	docker exec "$1" sh -c "conntrack -L 2>/dev/null | grep -F 203.0.113.9 || true"
+	if docker exec "$1" test -e /run/natterjack/netns/gateway 2>/dev/null; then
+		echo "(gateway namespace)"
+		docker exec "$1" nsenter --net=/run/natterjack/netns/gateway sh -c "conntrack -L 2>/dev/null | grep -F 203.0.113.9 || true"
+	fi
 }
-lines() { wc -l <"$work/stream-$1.out" | tr -d ' '; }
-stream steered-a &
-stream_a=$!
-stream steered-b &
-stream_b=$!
-eventually 30 "steered-a's stream started" test -s "$work/stream-steered-a.out"
-eventually 30 "steered-b's stream started" test -s "$work/stream-steered-b.out"
-old_agents="$(kubectl -n "$ns" get pods -l app.kubernetes.io/component=agent -o jsonpath='{.items[*].metadata.uid}')"
-kubectl -n "$ns" rollout restart "ds/$ds" >/dev/null
-kubectl -n "$ns" rollout status "ds/$ds" --timeout=600s >/dev/null &
-rollout=$!
-checks=0
-while kill -0 "$rollout" 2>/dev/null; do
-	for s in "eni-a1 $gw_a" "eni-b1 $gw_b"; do
-		read -r id want <<<"$s"
-		[[ "$(slot "$id" state)" == Active && "$(slot "$id" node)" == "$want" ]] ||
-			fail "$id left $want during the restart: $(slot "$id" state) on $(slot "$id" node)"
+# restart_diag: what a connection that died in a restart left behind: its
+# flows before and now on the source and gateway nodes, and the logs of
+# every agent, the replaced ones included.
+restart_diag() {
+	local n p
+	for n in "$pod_a" "$gw_a"; do
+		printf -- '--- flows on %s before the restart\n%s\n--- and now\n' "$n" "$(cat "$work/flows-before-$n" 2>/dev/null)" >&2
+		restart_flows "$n" >&2 || true
 	done
-	from_is steered-a 203.0.113.9 198.51.100.11 || fail "a new flow from steered-a left zone-a's Elastic IP during the restart: $(http steered-a 203.0.113.9)"
-	from_is steered-b 203.0.113.9 198.51.100.21 || fail "a new flow from steered-b left zone-b's Elastic IP during the restart: $(http steered-b 203.0.113.9)"
-	checks=$((checks + 1))
-	sleep 1
+	for p in $(kubectl -n "$ns" get pods -l app.kubernetes.io/component=agent -o name); do
+		printf -- '--- %s (previous container, then current)\n' "$p" >&2
+		kubectl -n "$ns" logs "$p" --previous --tail=200 >&2 2>/dev/null || true
+		kubectl -n "$ns" logs "$p" --tail=200 >&2 || true
+	done
+	# A reset the internet host sent names the address it saw the
+	# connection's packet come from: zone-a's Elastic IP, zone-b's, or the
+	# node's own NAT.
+	printf -- '--- resets the internet host sent\n' >&2
+	docker exec "$cloud" tcpdump -nn -tttt -r /fakecloud/resets.pcap >&2 2>/dev/null || true
+	for f in "$work"/agent-log-*; do
+		[[ -e "$f" ]] || continue
+		printf -- '--- %s, followed through the restart\n' "${f#"$work"/agent-log-}" >&2
+		tail -n 200 "$f" >&2
+	done
+}
+# Every reset the internet host sends, for the diagnostics.
+docker exec -d "$cloud" ip netns exec internet tcpdump -nn -U -i eth0 -w /fakecloud/resets.pcap 'tcp[tcpflags] & tcp-rst != 0'
+# RESTART_LOOPS repeats the step, to catch a rare failure in one run.
+for ((round = 1; round <= ${RESTART_LOOPS:-1}; round++)); do
+	echo "agent restart, round $round"
+	for n in "$pod_a" "$gw_a"; do restart_flows "$n" >"$work/flows-before-$n" 2>&1 || true; done
+	# Follow every agent's log through the restart: a replaced pod's log is
+	# gone with the pod.
+	rm -f "$work"/agent-log-*
+	for p in $(kubectl -n "$ns" get pods -l app.kubernetes.io/component=agent -o jsonpath='{.items[*].metadata.name}'); do
+		kubectl -n "$ns" logs -f "$p" >"$work/agent-log-$p" 2>&1 &
+	done
+	# Every agent restarts, as in an upgrade. The gateways' kernel state stays,
+	# so the slots stay where they are, connections through them live on, and
+	# new flows keep leaving from their own zone's Elastic IP throughout.
+	# stream sends a line every 200ms; wget gives up after 3s without one.
+	stream() {
+		# exec: the background job is kubectl itself, so killing it ends the
+		# stream instead of leaving it writing into the next round's file.
+		exec kubectl -n app exec "$1" -c c -- wget -qO- -T 3 "http://$(at 203.0.113.9)/stream?seconds=900" \
+			>"$work/stream-$1.out" 2>"$work/stream-$1.err"
+	}
+	lines() { wc -l <"$work/stream-$1.out" | tr -d ' '; }
+	stream steered-a &
+	stream_a=$!
+	stream steered-b &
+	stream_b=$!
+	eventually 30 "steered-a's stream started" test -s "$work/stream-steered-a.out"
+	eventually 30 "steered-b's stream started" test -s "$work/stream-steered-b.out"
+	old_agents="$(kubectl -n "$ns" get pods -l app.kubernetes.io/component=agent -o jsonpath='{.items[*].metadata.uid}')"
+	kubectl -n "$ns" rollout restart "ds/$ds" >/dev/null
+	kubectl -n "$ns" rollout status "ds/$ds" --timeout=600s >/dev/null &
+	rollout=$!
+	checks=0
+	while kill -0 "$rollout" 2>/dev/null; do
+		for s in "eni-a1 $gw_a" "eni-b1 $gw_b"; do
+			read -r id want <<<"$s"
+			[[ "$(slot "$id" state)" == Active && "$(slot "$id" node)" == "$want" ]] ||
+				fail "$id left $want during the restart: $(slot "$id" state) on $(slot "$id" node)"
+		done
+		from_is steered-a 203.0.113.9 198.51.100.11 || fail "a new flow from steered-a left zone-a's Elastic IP during the restart: $(http steered-a 203.0.113.9)"
+		from_is steered-b 203.0.113.9 198.51.100.21 || fail "a new flow from steered-b left zone-b's Elastic IP during the restart: $(http steered-b 203.0.113.9)"
+		checks=$((checks + 1))
+		sleep 1
+	done
+	wait "$rollout" || fail "the agents did not roll out again"
+	for uid in $(kubectl -n "$ns" get pods -l app.kubernetes.io/component=agent -o jsonpath='{.items[*].metadata.uid}'); do
+		[[ " $old_agents " != *" $uid "* ]] || fail "agent pod $uid was not restarted"
+	done
+	eventually 120 "the zone-a gateway passes its self-test after the restart" gw_ready "$gw_a"
+	eventually 60 "the zone-b gateway passes its self-test after the restart" gw_ready "$gw_b"
+	for p in steered-a steered-b; do
+		before="$(lines "$p")"
+		sleep 3
+		pid=stream_${p#steered-}
+		kill -0 "${!pid}" 2>/dev/null || { restart_diag; fail "$p's connection through its gateway ended in the restart: $(tail -n 2 "$work/stream-$p.out") $(cat "$work/stream-$p.err")"; }
+		(($(lines "$p") > before)) || { restart_diag; fail "$p's connection through its gateway stalled after the restart"; }
+	done
+	grep -aqv '^198\.51\.100\.11 ' "$work/stream-steered-a.out" && { restart_diag; fail "steered-a's connection changed address: $(grep -av '^198\.51\.100\.11 ' "$work/stream-steered-a.out" | head -n 1)"; }
+	grep -aqv '^198\.51\.100\.21 ' "$work/stream-steered-b.out" && { restart_diag; fail "steered-b's connection changed address: $(grep -av '^198\.51\.100\.21 ' "$work/stream-steered-b.out" | head -n 1)"; }
+	kill "$stream_a" "$stream_b" 2>/dev/null || true
+	wait "$stream_a" "$stream_b" 2>/dev/null || true
+	echo "every agent restarted; slots stayed put through $checks checks, and both connections lived on ($(lines steered-a) and $(lines steered-b) lines)"
 done
-wait "$rollout" || fail "the agents did not roll out again"
-for uid in $(kubectl -n "$ns" get pods -l app.kubernetes.io/component=agent -o jsonpath='{.items[*].metadata.uid}'); do
-	[[ " $old_agents " != *" $uid "* ]] || fail "agent pod $uid was not restarted"
-done
-eventually 120 "the zone-a gateway passes its self-test after the restart" gw_ready "$gw_a"
-eventually 60 "the zone-b gateway passes its self-test after the restart" gw_ready "$gw_b"
-for p in steered-a steered-b; do
-	before="$(lines "$p")"
-	sleep 3
-	pid=stream_${p#steered-}
-	kill -0 "${!pid}" 2>/dev/null || fail "$p's connection through its gateway ended in the restart: $(tail -n 2 "$work/stream-$p.out") $(cat "$work/stream-$p.err")"
-	(($(lines "$p") > before)) || fail "$p's connection through its gateway stalled after the restart"
-done
-grep -qv '^198\.51\.100\.11 ' "$work/stream-steered-a.out" && fail "steered-a's connection changed address: $(grep -v '^198\.51\.100\.11 ' "$work/stream-steered-a.out" | head -n 1)"
-grep -qv '^198\.51\.100\.21 ' "$work/stream-steered-b.out" && fail "steered-b's connection changed address: $(grep -v '^198\.51\.100\.21 ' "$work/stream-steered-b.out" | head -n 1)"
-kill "$stream_a" "$stream_b" 2>/dev/null || true
-wait "$stream_a" "$stream_b" 2>/dev/null || true
-echo "every agent restarted; slots stayed put through $checks checks, and both connections lived on ($(lines steered-a) and $(lines steered-b) lines)"
 
 step "failover"
 # The zone-a gateway node dies without warning. Within the probes' window
