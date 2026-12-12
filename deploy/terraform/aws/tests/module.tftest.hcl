@@ -661,3 +661,61 @@ run "one_elastic_ip_for_two_slots_is_refused" {
 
   expect_failures = [var.slot_eip_allocation_ids]
 }
+
+# BYOIP: the slots' Elastic IPs come from the customer's own address pool.
+run "elastic_ips_from_a_byoip_pool" {
+  command = plan
+
+  variables {
+    eip_public_ipv4_pool = "ipv4pool-ec2-0123456789abcdef0"
+  }
+
+  assert {
+    condition     = alltrue([for e in aws_eip.slot : e.public_ipv4_pool == "ipv4pool-ec2-0123456789abcdef0"])
+    error_message = "Every new slot address is allocated from the BYOIP pool."
+  }
+}
+
+run "elastic_ips_from_an_ipam_pool" {
+  command = plan
+
+  variables {
+    eip_ipam_pool_id = "ipam-pool-0123456789abcdef0"
+  }
+
+  assert {
+    condition     = alltrue([for e in aws_eip.slot : e.ipam_pool_id == "ipam-pool-0123456789abcdef0"])
+    error_message = "Every new slot address is allocated from the IPAM pool."
+  }
+}
+
+run "two_address_pools_are_refused" {
+  command = plan
+
+  variables {
+    eip_public_ipv4_pool = "ipv4pool-ec2-0123456789abcdef0"
+    eip_ipam_pool_id     = "ipam-pool-0123456789abcdef0"
+  }
+
+  expect_failures = [var.eip_ipam_pool_id]
+}
+
+run "malformed_pool_ids_are_refused" {
+  command = plan
+
+  variables {
+    eip_public_ipv4_pool = "pool-0123"
+  }
+
+  expect_failures = [var.eip_public_ipv4_pool]
+}
+
+run "malformed_ipam_pool_ids_are_refused" {
+  command = plan
+
+  variables {
+    eip_ipam_pool_id = "ipv4pool-ec2-0123456789abcdef0"
+  }
+
+  expect_failures = [var.eip_ipam_pool_id]
+}

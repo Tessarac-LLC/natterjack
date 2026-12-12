@@ -50,6 +50,33 @@ variable "slot_eip_allocation_ids" {
   }
 }
 
+variable "eip_public_ipv4_pool" {
+  description = "An EC2 public IPv4 pool of addresses you brought to AWS (BYOIP, ipv4pool-ec2-...) to allocate the slots' new Elastic IPs from. AWS does not charge its hourly public IPv4 fee for BYOIP addresses. Setting or changing it on an existing install replaces those Elastic IPs, so the slots' public addresses change: use slot_eip_allocation_ids to keep addresses others allow-list. Null allocates Amazon's addresses."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.eip_public_ipv4_pool == null || can(regex("^ipv4pool-ec2-[0-9a-f]+$", var.eip_public_ipv4_pool))
+    error_message = "eip_public_ipv4_pool must be an EC2 public IPv4 pool ID, ipv4pool-ec2-..."
+  }
+}
+
+variable "eip_ipam_pool_id" {
+  description = "An Amazon VPC IPAM pool with public IPv4 space (BYOIP or Amazon-provided) to allocate the slots' new Elastic IPs from, instead of eip_public_ipv4_pool. Setting or changing it on an existing install replaces those Elastic IPs, as for eip_public_ipv4_pool. Null allocates Amazon's addresses."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.eip_ipam_pool_id == null || can(regex("^ipam-pool-[0-9a-f]+$", var.eip_ipam_pool_id))
+    error_message = "eip_ipam_pool_id must be an IPAM pool ID, ipam-pool-..."
+  }
+
+  validation {
+    condition     = var.eip_ipam_pool_id == null || var.eip_public_ipv4_pool == null
+    error_message = "Set eip_public_ipv4_pool or eip_ipam_pool_id, not both: an address comes from one pool."
+  }
+}
+
 variable "bootstrap_route_table_ids" {
   description = "Private route tables, keyed by zone name as in slot_subnets, whose 0.0.0.0/0 route should point at that zone's first slot. Nodes then reach the internet before their agent runs. Leave empty if the cluster keeps another default route."
   type        = map(string)

@@ -101,7 +101,10 @@ resource "aws_eip" "slot" {
   for_each = { for k, v in local.slots : k => v if !contains(keys(var.slot_eip_allocation_ids), k) }
 
   domain = "vpc"
-  tags   = merge(var.tags, { Name = "natterjack-${var.cluster_name}-${each.key}" })
+  # The customer's own addresses (BYOIP), when given; Amazon's otherwise.
+  public_ipv4_pool = var.eip_public_ipv4_pool
+  ipam_pool_id     = var.eip_ipam_pool_id
+  tags             = merge(var.tags, { Name = "natterjack-${var.cluster_name}-${each.key}" })
 }
 
 data "aws_eip" "adopted" {

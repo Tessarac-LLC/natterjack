@@ -61,12 +61,36 @@ Parameters:
       With a NAT64 route, the IPv6 source the slots admit: the VPC's IPv6
       block. AWS filters routed traffic by the slot's security group.
     AllowedPattern: "^$|^[0-9a-fA-F:]+/(3[2-9]|[4-9][0-9]|1[01][0-9]|12[0-8])$"
+  PublicIpv4Pool:
+    Type: String
+    Default: ""
+    Description: >-
+      An EC2 public IPv4 pool of addresses you brought to AWS (BYOIP) to
+      allocate the slots' Elastic IPs from; AWS does not charge its hourly
+      public IPv4 fee for them. Changing it replaces the Elastic IPs, so the
+      slots' public addresses change. Empty allocates Amazon's addresses.
+    AllowedPattern: "^$|^ipv4pool-ec2-[0-9a-f]+$"
+  IpamPoolId:
+    Type: String
+    Default: ""
+    Description: >-
+      An Amazon VPC IPAM pool with public IPv4 space to allocate the slots'
+      Elastic IPs from, instead of PublicIpv4Pool. Changing it replaces the
+      Elastic IPs. Empty allocates Amazon's addresses.
+    AllowedPattern: "^$|^ipam-pool-[0-9a-f]+$"
 
 Conditions:
   HasBootstrapRoute: !Not [!Equals [!Ref BootstrapRouteTableId, ""]]
   HasNat64Route: !Not [!Equals [!Ref Nat64RouteTableId, ""]]
+  HasPublicIpv4Pool: !Not [!Equals [!Ref PublicIpv4Pool, ""]]
+  HasIpamPool: !Not [!Equals [!Ref IpamPoolId, ""]]
 
 Rules:
+  OneAddressPool:
+    RuleCondition: !Not [!Equals [!Ref PublicIpv4Pool, ""]]
+    Assertions:
+      - Assert: !Equals [!Ref IpamPoolId, ""]
+        AssertDescription: Set PublicIpv4Pool or IpamPoolId, not both.
   BootstrapNeedsSource:
     RuleCondition: !Not [!Equals [!Ref BootstrapRouteTableId, ""]]
     Assertions:
@@ -154,6 +178,8 @@ Resources:
         Type: AWS::EC2::EIP
         Properties:
           Domain: vpc
+          PublicIpv4Pool: !If [HasPublicIpv4Pool, !Ref PublicIpv4Pool, !Ref AWS::NoValue]
+          IpamPoolId: !If [HasIpamPool, !Ref IpamPoolId, !Ref AWS::NoValue]
           Tags:
             - Key: Name
               Value: !Sub natterjack-${ClusterName}-${Index}
