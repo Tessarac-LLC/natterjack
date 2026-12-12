@@ -33,6 +33,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -433,6 +434,85 @@ func TestSlotAvoidsTheControllersNode(t *testing.T) {
 	h.reconcile()
 	if got := h.cloud.instanceOf("eni-1"); got != "i-ctl-b" {
 		t.Fatalf("slot on %q, want i-ctl-b, the node without a controller", got)
+	}
+}
+
+// controllerPod creates a running controller pod on node, ready or not.
+func (h *harness) controllerPod(prefix, name, node string, ready bool) {
+	h.t.Helper()
+	p := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: map[string]string{"app": "controller-" + prefix}},
+		Spec:       corev1.PodSpec{NodeName: node, Containers: []corev1.Container{{Name: "controller", Image: "controller"}}},
+	}
+	h.create(p)
+	p.Status.Phase = corev1.PodRunning
+	status := corev1.ConditionFalse
+	if ready {
+		status = corev1.ConditionTrue
+	}
+	p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: status}}
+	if err := k8s.Status().Update(h.ctx, p); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// exists reports whether the pod is there and not being deleted. With no
+// kubelet, an evicted pod stays, marked for deletion.
+func (h *harness) exists(name string) bool {
+	h.t.Helper()
+	p := &corev1.Pod{}
+	err := k8s.Get(h.ctx, client.ObjectKey{Namespace: ns, Name: name}, p)
+	if err != nil && !apierrors.IsNotFound(err) {
+		h.t.Fatal(err)
+	}
+	return err == nil && p.DeletionTimestamp == nil
+}
+
+// TestControllerOnAGatewayIsEvicted checks the case placement alone cannot
+// prevent: a controller replica scheduled onto a node after a slot went
+// there, as during a rollout. The leader evicts it while another replica is
+// ready on a node with no gateway, and leaves it when none is.
+func TestControllerOnAGatewayIsEvicted(t *testing.T) {
+	h := newHarness(t, "evict")
+	h.r.ControllerSelector = labels.SelectorFromSet(labels.Set{"app": "controller-evict"})
+	h.create(&v1.EgressPool{ObjectMeta: metav1.ObjectMeta{Name: "lifecycle"}})
+	h.node("evict-a", "us-east-2a")
+	h.node("evict-b", "us-east-2a")
+	h.agent("evict", "evict-a")
+	h.agent("evict", "evict-b")
+	h.controllerPod("evict", "ctl-safe", "evict-b", true)
+	h.cloud.slots["eni-1"] = &cloud.Slot{ID: "eni-1", Zone: "us-east-2a", PublicIP: "203.0.113.1", MAC: "02:00:00:00:00:01", PrivateIP: "10.0.0.5", SubnetCIDR: "10.0.0.0/24", Tags: map[string]string{}}
+	h.reconcile()
+	if got := h.cloud.instanceOf("eni-1"); got != "i-evict-a" {
+		t.Fatalf("slot on %q, want i-evict-a", got)
+	}
+
+	// A replica lands on the gateway node later. With the other replica not
+	// ready, it stays: evicting it would leave no controller.
+	h.controllerPod("evict", "ctl-late", "evict-a", true)
+	safe := h.pod("ctl-safe")
+	safe.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}}
+	if err := k8s.Status().Update(h.ctx, safe); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile()
+	if !h.exists("ctl-late") {
+		t.Fatal("evicted the replica on the gateway while no other replica was ready")
+	}
+
+	// Once the other replica is ready, the one on the gateway is evicted.
+	safe = h.pod("ctl-safe")
+	safe.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+	if err := k8s.Status().Update(h.ctx, safe); err != nil {
+		t.Fatal(err)
+	}
+	h.now = h.now.Add(evictEvery)
+	h.reconcile()
+	if h.exists("ctl-late") {
+		t.Fatal("the replica on the gateway node was not evicted")
+	}
+	if !h.exists("ctl-safe") {
+		t.Fatal("evicted the replica on the node without a gateway")
 	}
 }
 

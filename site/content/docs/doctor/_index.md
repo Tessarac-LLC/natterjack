@@ -53,8 +53,9 @@ Each line is `[ok]`, `[WARN]` or `[FAIL]`, the check, and what was found:
 [FAIL]  controller         no controller replica is ready (0 of 2)
 [ok]    controller leader  natterjack-controller-7d9c6b5f4-x2kqp leads
 [ok]    agents             data path applied on all 6 nodes
-[ok]    admission          agent policy natterjack-agent enforced
-[ok]    admission          controller policy natterjack-controller enforced
+[ok]    admission          agent policy natterjack-agent-own-pod enforced
+[ok]    admission          controller policy natterjack-controller-agent-pods enforced
+[ok]    admission          controller policy natterjack-controller-evictions enforced
 [FAIL]  pool default       the controller cannot read the cloud: discover slots: ... (the controller authenticates as system:serviceaccount:natterjack:natterjack-controller; the cloud role must trust that subject and carry the Natterjack policy)
 
 NO-GO: 2 problem(s) must be fixed before traffic moves; 0 warning(s).

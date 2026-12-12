@@ -60,7 +60,7 @@ func run() error {
 		namespace      = flag.String("namespace", os.Getenv("POD_NAMESPACE"), "namespace of the controller and agent pods")
 		serviceAccount = flag.String("service-account", os.Getenv("SERVICE_ACCOUNT"), "ServiceAccount the controller runs as, named in cloud credential errors")
 		agentSelector  = flag.String("agent-selector", "app.kubernetes.io/name=natterjack-agent,app.kubernetes.io/component=agent", "label selector of the agent pods")
-		ctlSelector    = flag.String("controller-selector", "", "label selector of this controller's own pods; slots avoid their nodes, so a gateway and the leader do not die together (empty: no preference)")
+		ctlSelector    = flag.String("controller-selector", "", "label selector of this controller's own pods: slots avoid their nodes, and a replica on a gateway node is evicted, so a gateway and the leader do not die together (empty: neither)")
 		metricsAddr    = flag.String("metrics-bind-address", ":8443", "HTTPS address for metrics, which require an authorized Kubernetes identity")
 		probeAddr      = flag.String("health-probe-bind-address", ":8081", "address for liveness and readiness probes")
 		leaderElect    = flag.Bool("leader-elect", true, "elect a leader so only one replica acts")
