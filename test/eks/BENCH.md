@@ -38,17 +38,30 @@ up to 100 Gbps?
 - **Two gateway nodes carried about 180 Gbps together,** steady to within
   0.5% across three runs.
 - **One TCP flow tops out at 4.93 Gbps.** AWS limits single-flow traffic to
-  5 Gbps between instances outside one cluster placement group, so every hop
-  of the flow is held to it, the tunnel from the source node included. A NAT
-  gateway's connections are held to the same.
-- **The two gateways were uneven,** about 81 against 99 Gbps. This was not
-  chance: the agent dealt its 64 hash buckets to gateways by plain rendezvous
-  hashing, which gave this pair 28 and 36 buckets for any set of flows. Once
-  the busier gateway reached its 100 Gbps ceiling, the pair could not exceed
-  about 100 / (36/64) ≈ 178 Gbps, which matches the measurement. Since this
-  run, the agent deals the buckets evenly (32 each for two gateways), so a
-  pair is expected to reach about twice one gateway's figure. That has not
-  been measured yet.
+  5 Gbps between instances outside one cluster placement group (ENA Express
+  and placement groups raise it within a zone). Each GENEVE packet stream
+  between the source node and a gateway carries the flow, so the tunnel hop
+  is held to it too. A NAT gateway's connections are held to the same.
+- **An encrypted pool is held to 5 Gbps per node and gateway pair.**
+  WireGuard sends all of a node's traffic to one gateway as a single UDP
+  flow (fixed ports at both ends), which the same AWS limit caps, whatever
+  the number of connections inside. GENEVE pools are not affected. Not
+  measured in this run, which used GENEVE.
+- **The two gateways were uneven,** about 81 against 99 Gbps. A likely
+  cause, not proven by this run: the agent dealt its 64 hash buckets to
+  gateways by plain rendezvous hashing, which gave this pair a fixed 28 and
+  36 buckets. If the busier gateway was held at its 100 Gbps ceiling and
+  flows ran at similar rates, the pair would stop near
+  100 / (36/64) ≈ 178 Gbps, close to the measurement. Two things the run
+  did not record keep this a hypothesis: how many of the 256 flows each
+  gateway carried (random within each gateway's buckets, about ±8 flows),
+  and whether another shared limit near 180 Gbps, such as the single source
+  node, held the pair instead; that would also split 56:44 by bucket share.
+  Since this run the agent deals the buckets evenly. With 32 each, the
+  busier gateway still expects about 134 of 256 flows, so a pair is
+  expected near 190 Gbps, not 200. Not measured yet; the next run records
+  per-gateway flow counts, the ENA allowance counters and the source
+  node's CPU.
 - **The two throughput columns cover different windows.** iperf3's figure
   averages each client's whole run, slow start included; the gateways'
   figure is a 62-second window inside it.

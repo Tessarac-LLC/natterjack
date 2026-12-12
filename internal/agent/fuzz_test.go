@@ -99,11 +99,12 @@ func FuzzGatewayRole(f *testing.F) {
 	})
 }
 
-// FuzzRing checks the properties the data plane relies on: every node
-// computes the same ring, every bucket goes to a live gateway, the gateways'
-// shares differ by at most one bucket, and removing a gateway moves few of
-// the other gateways' buckets (only new flows follow a bucket: established
-// ones keep their gateway).
+// FuzzRing checks the properties the data plane relies on: a ring is the
+// same on every pass, every bucket goes to a live gateway, the gateways'
+// shares differ by at most one bucket, and removing a gateway leaves none of
+// its buckets behind. How few of the others' buckets move is a statistical
+// property, checked by TestRingMovesLittle: no hard bound holds for every
+// gateway set.
 func FuzzRing(f *testing.F) {
 	f.Add([]byte{10, 0, 1, 10, 10, 0, 2, 10, 10, 0, 3, 10}, uint8(1))
 	f.Add([]byte{192, 168, 0, 1}, uint8(0))
@@ -116,8 +117,8 @@ func FuzzRing(f *testing.F) {
 				gws[a] = uint32(len(gws) + 1) //nolint:gosec // < 33
 			}
 		}
-		ring := Ring(gws)
-		if ring != Ring(gws) {
+		ring := Ring(gws, netip.Addr{})
+		if ring != Ring(gws, netip.Addr{}) {
 			t.Fatal("ring is not deterministic")
 		}
 		marks := map[uint32]netip.Addr{}
@@ -148,18 +149,11 @@ func FuzzRing(f *testing.F) {
 		if lo, hi := shares(ring); hi-lo > 1 {
 			t.Fatalf("%d gateways hold between %d and %d buckets each; want within one", len(gws), lo, hi)
 		}
-		after := Ring(rest)
-		moved := 0
+		after := Ring(rest, netip.Addr{})
 		for b := range ring {
-			if ring[b] != gone && after[b] != ring[b] {
-				moved++
-			}
 			if after[b] == gone {
 				t.Fatalf("bucket %d still on removed mark %d", b, gone)
 			}
-		}
-		if moved > Buckets/4 {
-			t.Fatalf("removing mark %d moved %d of the other gateways' buckets; want at most %d", gone, moved, Buckets/4)
 		}
 	})
 }

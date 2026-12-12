@@ -19,6 +19,7 @@ package agent
 import (
 	"encoding/json"
 	"maps"
+	"math/rand/v2"
 	"net/netip"
 	"reflect"
 	"slices"
@@ -248,7 +249,7 @@ func shares(r [Buckets]uint32) (lo, hi int) {
 // within one. The two gateways of the 100 Gbps bench held 28 and 36 under
 // plain rendezvous hashing, which held the pair near 178 Gbps.
 func TestRingIsEven(t *testing.T) {
-	bench := Ring(map[netip.Addr]uint32{ip("10.40.21.120"): 1, ip("10.40.25.127"): 2})
+	bench := Ring(map[netip.Addr]uint32{ip("10.40.21.120"): 1, ip("10.40.25.127"): 2}, netip.Addr{})
 	if lo, hi := shares(bench); lo != 32 || hi != 32 {
 		t.Fatalf("the bench's two gateways hold %d and %d buckets; want 32 each", lo, hi)
 	}
@@ -257,29 +258,79 @@ func TestRingIsEven(t *testing.T) {
 		for i := range n {
 			g[netip.AddrFrom4([4]byte{10, 0, byte(i), byte(3 * i)})] = uint32(i + 1) //nolint:gosec // < 33
 		}
-		if lo, hi := shares(Ring(g)); hi-lo > 1 || hi > (Buckets+n-1)/n {
+		if lo, hi := shares(Ring(g, netip.Addr{})); hi-lo > 1 || hi > (Buckets+n-1)/n {
 			t.Errorf("%d gateways hold between %d and %d buckets each; want within one, at most %d", n, lo, hi, (Buckets+n-1)/n)
 		}
 	}
 }
 
-// Removing a gateway moves its buckets and few of the others'.
+// Removing a gateway moves its buckets and, on average, few of the others':
+// measured at up to 5.2 of 64 over random gateway sets of 2 to 32. No hard
+// bound holds for every set (a searched set of 20 moved 17), so the test
+// bounds the average.
 func TestRingMovesLittle(t *testing.T) {
-	g := map[netip.Addr]uint32{ip("10.0.0.1"): 1, ip("10.0.0.2"): 2, ip("10.0.0.3"): 3, ip("10.0.0.4"): 4}
-	r1 := Ring(g)
-	delete(g, ip("10.0.0.4"))
-	r2 := Ring(g)
-	moved := 0
-	for b := range r1 {
-		if r2[b] == 4 {
-			t.Fatalf("bucket %d stayed on the removed gateway", b)
+	r := rand.New(rand.NewPCG(1, 2))
+	for n := 2; n <= 32; n++ {
+		const trials = 500
+		total := 0
+		for range trials {
+			g := map[netip.Addr]uint32{}
+			for len(g) < n {
+				a := netip.AddrFrom4([4]byte{10, byte(r.IntN(256)), byte(r.IntN(256)), byte(r.IntN(256))})
+				if g[a] == 0 {
+					g[a] = uint32(len(g) + 1) //nolint:gosec // < 33
+				}
+			}
+			self := netip.AddrFrom4([4]byte{10, 99, byte(r.IntN(256)), byte(r.IntN(256))})
+			before := Ring(g, self)
+			gone := uint32(r.IntN(n) + 1) //nolint:gosec // < 33
+			for a, m := range g {
+				if m == gone {
+					delete(g, a)
+				}
+			}
+			after := Ring(g, self)
+			for b := range before {
+				if after[b] == gone {
+					t.Fatalf("bucket %d stayed on the removed gateway", b)
+				}
+				if before[b] != gone && before[b] != after[b] {
+					total++
+				}
+			}
 		}
-		if r1[b] != 4 && r1[b] != r2[b] {
-			moved++
+		if avg := float64(total) / trials; avg > 8 {
+			t.Errorf("%d gateways: removing one moved %.1f of the others' buckets on average; want at most 8", n, avg)
 		}
 	}
-	if moved > Buckets/4 {
-		t.Fatalf("%d of the remaining gateways' buckets moved; want at most %d", moved, Buckets/4)
+}
+
+// The extra buckets (Buckets%n of them) fall on different gateways from node
+// to node, so no gateway carries more than its share cluster-wide.
+func TestRingSpreadsExtrasAcrossNodes(t *testing.T) {
+	g := map[netip.Addr]uint32{}
+	for i := range 24 {
+		g[netip.AddrFrom4([4]byte{10, 0, 1, byte(i + 1)})] = uint32(i + 1) //nolint:gosec // < 25
+	}
+	extra := map[uint32]int{}
+	const nodes = 300
+	for i := range nodes {
+		count := map[uint32]int{}
+		for _, m := range Ring(g, netip.AddrFrom4([4]byte{10, 0, 2, byte(i)})) {
+			count[m]++
+		}
+		for m, c := range count {
+			if c > Buckets/len(g) {
+				extra[m]++
+			}
+		}
+	}
+	// 16 of 24 gateways get an extra bucket on each node: two-thirds of the
+	// nodes on average for each gateway.
+	for m := uint32(1); m <= 24; m++ {
+		if share := float64(extra[m]) / nodes; share < 0.5 || share > 0.85 {
+			t.Errorf("gateway %d got an extra bucket on %.0f%% of nodes; want near two-thirds", m, 100*share)
+		}
 	}
 }
 
@@ -486,5 +537,18 @@ func TestWireGuardPeerThroughAgentRestart(t *testing.T) {
 	d, _ = Compute(s, mustMarks(t))
 	if len(d.Gateway.Peers) != 0 {
 		t.Fatalf("peers %v; want none", d.Gateway.Peers)
+	}
+}
+
+// The bench's two gateways, as one node deals them: pins the dealing order
+// (highest score first), which the balance and movement tests do not.
+func TestRingKnownAnswer(t *testing.T) {
+	got := Ring(map[netip.Addr]uint32{ip("10.40.21.120"): 1, ip("10.40.25.127"): 2}, netip.Addr{})
+	want := [Buckets]uint32{
+		2, 2, 2, 2, 2, 2, 1, 2, 1, 2, 1, 2, 1, 1, 1, 2, 2, 2, 2, 1, 1, 1, 1, 2, 1, 1, 1, 2, 1, 2, 2, 1,
+		2, 2, 2, 1, 1, 2, 1, 1, 1, 1, 2, 2, 1, 2, 1, 1, 1, 2, 2, 2, 1, 1, 2, 2, 2, 1, 1, 2, 1, 1, 1, 2,
+	}
+	if got != want {
+		t.Fatalf("ring %v\nwant %v", got, want)
 	}
 }

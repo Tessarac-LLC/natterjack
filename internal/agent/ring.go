@@ -25,27 +25,37 @@ import (
 	"slices"
 )
 
-// Ring spreads the buckets over gateways evenly, by rendezvous hashing with
-// a quota: each gateway takes Buckets/n of them (the first Buckets%n
-// gateways by address one more), and buckets go out in order of the
+// Ring spreads a node's buckets over gateways evenly, by rendezvous hashing
+// with a quota: each gateway takes Buckets/n of them, and Buckets%n of them,
+// picked by a hash of the gateway and self (the node computing the ring),
+// one more, so the extras fall on different gateways from node to node
+// rather than on the same ones cluster-wide. Buckets go out in order of the
 // highest score any gateway has for them, each to its best-scoring gateway
 // with room left. Plain rendezvous hashing left shares far apart (two
 // gateways at 28 and 36 buckets), and the busiest gateway caps the pool.
-// Every node computes the same ring from the same gateways. Removing a
-// gateway moves its buckets and a few of the others'; only new flows follow
-// a moved bucket, as established ones keep their gateway by their mark.
-func Ring(gateways map[netip.Addr]uint32) [Buckets]uint32 {
+//
+// A ring is a node's own: it steers that node's flows only. It is a
+// function of the gateways and self, so it is the same on every pass.
+// Removing a gateway moves its buckets and a few of the others' (an average
+// of up to about 5 of 64). A moved bucket changes the gateway of new flows,
+// and of a flow whose conntrack entry on this node has expired, such as UDP
+// idle past the node's timeout: that flow then leaves from another public
+// address. An established flow whose entry lives keeps its gateway by its
+// mark.
+func Ring(gateways map[netip.Addr]uint32, self netip.Addr) [Buckets]uint32 {
 	var ring [Buckets]uint32
 	if len(gateways) == 0 {
 		return ring
 	}
 	ips := slices.SortedFunc(maps.Keys(gateways), netip.Addr.Compare)
 	room := make(map[netip.Addr]int, len(ips))
-	for i, ip := range ips {
+	for _, ip := range ips {
 		room[ip] = Buckets / len(ips)
-		if i < Buckets%len(ips) {
-			room[ip]++
-		}
+	}
+	extra := slices.Clone(ips)
+	slices.SortStableFunc(extra, func(x, y netip.Addr) int { return cmp.Compare(rank(self, y), rank(self, x)) })
+	for _, ip := range extra[:Buckets%len(ips)] {
+		room[ip]++
 	}
 	type bid struct {
 		score  uint64
@@ -80,6 +90,15 @@ func Ring(gateways map[netip.Addr]uint32) [Buckets]uint32 {
 	return ring
 }
 
+// rank orders gateways for the extra buckets, differently for each node.
+func rank(self, ip netip.Addr) uint64 {
+	h := fnv.New64a()
+	a, b := self.As16(), ip.As16()
+	_, _ = h.Write(a[:])
+	_, _ = h.Write(b[:])
+	return mix(h.Sum64())
+}
+
 func score(bucket int, ip netip.Addr) uint64 {
 	h := fnv.New64a()
 	var b [2]byte
@@ -87,9 +106,12 @@ func score(bucket int, ip netip.Addr) uint64 {
 	_, _ = h.Write(b[:])
 	a := ip.As16()
 	_, _ = h.Write(a[:])
-	// FNV alone mixes inputs that differ in their last bytes poorly; the
-	// splitmix64 finalizer spreads them.
-	z := h.Sum64()
+	return mix(h.Sum64())
+}
+
+// mix is the splitmix64 finalizer: FNV alone mixes inputs that differ in
+// their last bytes poorly.
+func mix(z uint64) uint64 {
 	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
 	z = (z ^ (z >> 27)) * 0x94d049bb133111eb
 	return z ^ (z >> 31)

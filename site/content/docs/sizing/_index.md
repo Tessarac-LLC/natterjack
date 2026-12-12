@@ -86,8 +86,11 @@ A zone's selected traffic is spread across its gateways by flow: each
 gateway takes an equal share of new flows (within one of the 64 hash buckets
 they are dealt by), so a zone with `n` gateways carries up to `n` times one
 gateway's figure. Bytes follow flows, so a few very large flows can still
-load one gateway more than the others. Size for the zone's peak, then add
-one:
+load one gateway more than the others. A pool with `tunnel: WireGuard`
+sends each node's traffic to a gateway as one UDP flow, which AWS limits to
+5 Gbps between instances outside one cluster placement group: size an
+encrypted pool so no single node sends more than that through one gateway.
+Size for the zone's peak, then add one:
 
 - **Spread.** Each slot is one gateway. `slots_per_subnet` in the Terraform
   module, and `maxGatewaysPerZone` in the pool, set how many a zone runs.

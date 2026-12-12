@@ -23,7 +23,8 @@ public address.
 
 - **Active-active.** All gateways in a zone carry traffic at once. New flows
   are spread evenly across them by a hash of the connection; existing flows
-  stay where they are.
+  stay where they are while the node tracks them (a UDP flow idle past the
+  node's connection-tracking timeout is treated as new).
 - **Zone-local first.** Traffic only crosses zones when its own zone has no
   healthy gateway, so you do not trade the NAT charge for cross-zone charges.
 - **Fast failover, slow repair.** Losing a gateway moves its flows to the
