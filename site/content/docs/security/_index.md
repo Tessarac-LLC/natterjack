@@ -76,7 +76,9 @@ The [Terraform module](../install/) gives the controller one IAM policy:
   members of this cluster (`aws:eks:cluster-name`, or
   `kubernetes.io/cluster/<name>` set to `owned` or `shared`);
 - `ReplaceRoute` only in route tables tagged `natterjack.io/routes=<this
-  cluster>`, which the Terraform module tags when `repoint_routes` is on.
+  cluster>` (for their default route) or `natterjack.io/routes-nat64=<this
+  cluster>` (for their NAT64 route), which the Terraform module tags when
+  `repoint_routes` is on.
   The controller uses it to point a route that targets one of its slots at
   another of the pool's slots, when the first one's gateway stops serving.
 

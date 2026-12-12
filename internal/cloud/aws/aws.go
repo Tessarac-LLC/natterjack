@@ -398,7 +398,8 @@ func (p *Provider) routes(ctx context.Context, enis []types.NetworkInterface, cl
 	for i := range tables {
 		t := &tables[i]
 		ours := slices.ContainsFunc(t.Tags, func(tag types.Tag) bool {
-			return aws.ToString(tag.Key) == v1.TagRoutes && aws.ToString(tag.Value) == cluster
+			k := aws.ToString(tag.Key)
+			return (k == v1.TagRoutes || k == v1.TagRoutesNAT64) && aws.ToString(tag.Value) == cluster
 		})
 		for _, a := range t.Associations {
 			if aws.ToBool(a.Main) {

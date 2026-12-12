@@ -91,10 +91,12 @@ func TestPolicyScopesWrites(t *testing.T) {
 	if _, ok := policy(t)[3].Condition["StringEquals"]["aws:ResourceTag/kubernetes.io/cluster/prod"]; !ok {
 		t.Fatal("cluster name not substituted into the self-managed node tag key")
 	}
-	routes := policy(t)[4]
-	if !slices.Equal(routes.Action, []string{"ec2:ReplaceRoute"}) || routes.Resource != "arn:*:ec2:*:*:route-table/*" ||
-		routes.Condition["StringEquals"]["aws:ResourceTag/"+v1.TagRoutes] != "prod" {
-		t.Fatalf("the route statement must allow only ReplaceRoute, only on route tables tagged %s=prod: %+v", v1.TagRoutes, routes)
+	for i, tag := range []string{v1.TagRoutes, v1.TagRoutesNAT64} {
+		routes := policy(t)[4+i]
+		if !slices.Equal(routes.Action, []string{"ec2:ReplaceRoute"}) || routes.Resource != "arn:*:ec2:*:*:route-table/*" ||
+			len(routes.Condition["StringEquals"]) != 1 || routes.Condition["StringEquals"]["aws:ResourceTag/"+tag] != "prod" {
+			t.Fatalf("a route statement must allow only ReplaceRoute, only on route tables tagged %s=prod: %+v", tag, routes)
+		}
 	}
 }
 

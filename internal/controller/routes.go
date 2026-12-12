@@ -69,7 +69,7 @@ func probedDown(in Input, n *Node) string {
 		return ""
 	}
 	slices.Sort(nodes)
-	return fmt.Sprintf("agents on %d nodes see gateway %s on node %s down", len(nodes), n.Addr, n.Name)
+	return fmt.Sprintf("agents on %d nodes (%s) see gateway %s on node %s down", len(nodes), strings.Join(nodes, ", "), n.Addr, n.Name)
 }
 
 // planRoutes moves every route that targets a slot whose gateway is not
@@ -126,16 +126,23 @@ func planRoutes(in Input, p *Plan, byInstance map[string]*Node) {
 		}
 	}
 	slices.SortFunc(candidates, func(a, b live) int { return strings.Compare(a.slot.ID, b.slot.ID) })
-	// pick is the first serving slot of pool, other than from, in zone
-	// (or outside it, when in is false).
+	// load is how many routes each slot carries, counting the moves this
+	// pass plans, so failed-over routes spread over the serving slots.
+	load := map[string]int{}
+	for _, s := range in.Slots {
+		load[s.ID] = len(s.Routes)
+	}
+	// pick is the least-loaded serving slot of pool, other than from, in
+	// zone (or outside it, when in is false); ties go to the lowest ID.
 	pick := func(pool, from, zone string, in bool) *cloud.Slot {
+		var best *cloud.Slot
 		for i := range candidates {
 			c := &candidates[i]
-			if c.pool == pool && c.slot.ID != from && (c.slot.Zone == zone) == in {
-				return &c.slot
+			if c.pool == pool && c.slot.ID != from && (c.slot.Zone == zone) == in && (best == nil || load[c.slot.ID] < load[best.ID]) {
+				best = &c.slot
 			}
 		}
-		return nil
+		return best
 	}
 	for _, s := range in.Slots {
 		why, ok := serving(s)
@@ -168,6 +175,8 @@ func planRoutes(in Input, p *Plan, byInstance map[string]*Node) {
 				}
 			}
 			p.Routes = append(p.Routes, RouteMove{Table: r.Table, Destination: r.Destination, From: s.ID, To: to.ID, Reason: reason})
+			load[s.ID]--
+			load[to.ID]++
 		}
 	}
 }

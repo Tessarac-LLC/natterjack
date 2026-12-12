@@ -646,7 +646,7 @@ func (f *EC2) describeRouteTables(q query) (any, error) {
 				{Dest: "0.0.0.0/0", Gateway: "igw-fake", State: "active"},
 				{Dest6: NAT64Prefix, ENI: target, State: state},
 			},
-			Tags: []tagXML{{Key: "natterjack.io/routes", Value: f.cfg.Cluster}},
+			Tags: []tagXML{{Key: "natterjack.io/routes-nat64", Value: f.cfg.Cluster}},
 		})
 	}
 	for _, sn := range f.cfg.Subnets {

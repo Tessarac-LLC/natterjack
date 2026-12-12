@@ -101,6 +101,10 @@ type Reconciler struct {
 type agentSeen struct {
 	served string
 	gone   time.Time
+	// addr is the node's last known probe address: on a node whose
+	// InternalIP is IPv6 it comes from its agent pod, which may be gone
+	// when its gateway dies.
+	addr netip.Addr
 }
 
 type avoided struct {
@@ -304,8 +308,13 @@ func (r *Reconciler) observe(ctx context.Context, nodeList []corev1.Node, pods [
 			Name: n.Name, Instance: inst.ID, Zone: inst.Zone, Created: n.CreationTimestamp.Time,
 			Labels: n.Labels, Taints: n.Spec.Taints, Ready: nodeReady(n), Disruption: disruption(n),
 		}
-		node.Addr = probeAddr(n, byNode[n.Name])
 		was := r.agents[n.Name]
+		node.Addr = probeAddr(n, byNode[n.Name])
+		if node.Addr.IsValid() {
+			was.addr = node.Addr
+		} else {
+			node.Addr = was.addr
+		}
 		if p := byNode[n.Name]; p != nil {
 			node.Agent = agentOf(p)
 			switch a := node.Agent; {

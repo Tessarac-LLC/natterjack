@@ -199,8 +199,10 @@ cluster are ignored; if they are meant for this one, fix their
 `natterjack.io/cluster` tag to match `clusterName`.
 
 `RouteMoveFailed` with `UnauthorizedOperation` means the route table lacks the
-`natterjack.io/routes=<clusterName>` tag the controller's policy requires: set
-`repoint_routes = true` in the Terraform module, or tag the table yourself. A
+`natterjack.io/routes=<clusterName>` (default route) or
+`natterjack.io/routes-nat64=<clusterName>` (NAT64 route) tag the controller's
+policy requires: set `repoint_routes = true` in the Terraform module, or tag
+the table yourself. A
 route in an untagged table never moves; it waits for its slot to move.
 
 ## The agent

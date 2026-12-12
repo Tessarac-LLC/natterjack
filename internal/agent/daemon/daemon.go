@@ -133,6 +133,8 @@ type Agent struct {
 	savedRole string
 	roleSaved bool
 	hold      agent.Hold
+	// lastDown is when each gateway was last seen down, for publishing.
+	lastDown map[netip.Addr]time.Time
 	// remembered keeps the IPv4 address each node's agent last published,
 	// and when, so a node keeps its place while its agent pod is replaced.
 	remembered map[string]remembered[netip.Addr]
@@ -213,7 +215,8 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 	// traffic off a gateway once nodes agree it is down. Published before
 	// the inherited assignment is applied to s.Self: a status patch writes
 	// the server's copy of the pod back into it.
-	reason, msg := v1.FormatGatewaysDown(slices.SortedFunc(maps.Keys(s.Down), netip.Addr.Compare), a.Prober.Probed())
+	down, upIn := a.publishedDown(s.Down, time.Now())
+	reason, msg := v1.FormatGatewaysDown(down, a.Prober.Probed())
 	a.setCondition(ctx, s.Self, v1.ConditionGatewaysDown, true, corev1.ConditionTrue, reason, msg)
 	// Other agents know a node whose InternalIP is IPv6 by the IPv4 address
 	// its own agent publishes.
@@ -223,6 +226,9 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 	requeue := a.Resync
 	if left := a.hold.Apply(s, time.Now()); left > 0 && (requeue == 0 || left < requeue) {
 		requeue = left
+	}
+	if upIn > 0 && (requeue == 0 || upIn < requeue) {
+		requeue = upIn
 	}
 	d, problems := agent.Compute(s, a.Marks)
 	a.report(problems)
@@ -706,4 +712,41 @@ func (a *Agent) report(problems []string) {
 			a.Log.Info("problem", "detail", p)
 		}
 	}
+}
+
+// downHold is how long a gateway stays published as down after this node's
+// probes see it back up. A gateway is published down at once, so routes
+// move fast; recovering is published late, so a gateway flapping at the
+// probes' threshold costs at most one status write per hold per agent, not
+// one per flap, and as few controller reconciles.
+const downHold = 10 * time.Second
+
+// publishedDown is what to publish: the gateways down now and those seen
+// down within downHold, sorted, and how long until the next of them may be
+// published up again (zero when none waits).
+func (a *Agent) publishedDown(down map[netip.Addr]bool, now time.Time) ([]netip.Addr, time.Duration) {
+	if a.lastDown == nil {
+		a.lastDown = map[netip.Addr]time.Time{}
+	}
+	for ip := range down {
+		a.lastDown[ip] = now
+	}
+	var out []netip.Addr
+	var next time.Duration
+	for ip, at := range a.lastDown {
+		left := at.Add(downHold).Sub(now)
+		switch {
+		case down[ip]:
+			out = append(out, ip)
+		case left > 0:
+			out = append(out, ip)
+			if next == 0 || left < next {
+				next = left
+			}
+		default:
+			delete(a.lastDown, ip)
+		}
+	}
+	slices.SortFunc(out, netip.Addr.Compare)
+	return out, next
 }

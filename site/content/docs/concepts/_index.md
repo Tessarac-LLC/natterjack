@@ -216,8 +216,11 @@ for the slot:
 - **The route comes home.** A route that crossed to another zone returns
   once a slot in its own zone serves again.
 
-Only routes in route tables tagged `natterjack.io/routes=<cluster>` move
-(the Terraform module's `repoint_routes`, on by default). Each move is an
+Only routes in route tables tagged `natterjack.io/routes=<cluster>` or
+`natterjack.io/routes-nat64=<cluster>` move (the Terraform module's
+`repoint_routes`, on by default). Agents publish a gateway as down at once,
+and as recovered only after it has stayed up for 10 seconds, so a gateway
+that flaps costs few API writes. Each move is an
 event on the pool (`RouteMoved`) and counts in
 `natterjack_route_moves_total`.
 

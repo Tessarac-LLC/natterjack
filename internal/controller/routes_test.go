@@ -87,7 +87,7 @@ func TestRoutesMoveWhenNodesInTwoZonesSeeTheGatewayDown(t *testing.T) {
 	if !slices.Equal(movesOf(p), want) {
 		t.Fatalf("route moves %v; want both routes to the zone's other slot %v", movesOf(p), want)
 	}
-	if !strings.Contains(p.Routes[0].Reason, "agents on 2 nodes see gateway 10.0.0.1") {
+	if !strings.Contains(p.Routes[0].Reason, "agents on 2 nodes (w4, w5) see gateway 10.0.0.1") {
 		t.Fatalf("reason %q", p.Routes[0].Reason)
 	}
 	// Only the routes move on probes: the slot stays until Kubernetes
@@ -221,5 +221,22 @@ func TestAFailedRouteGoesToItsHomeZoneFirst(t *testing.T) {
 	p := run(pool(v1.EgressPoolSpec{}), slots, nodes...)
 	if len(p.Routes) != 2 || p.Routes[0].To != "eni-3" {
 		t.Fatalf("route moves %v; want them home on eni-3", movesOf(p))
+	}
+}
+
+func TestFailedOverRoutesSpreadOverServingSlots(t *testing.T) {
+	// Zone a: eni-1 (two tables' routes) dies; eni-2 already carries one
+	// table, eni-4 none. The two routes split, the first to the emptier slot.
+	slots, nodes := routedCluster()
+	slots[0].Routes = []cloud.Route{{Table: "rtb-1", Destination: "0.0.0.0/0"}, {Table: "rtb-2", Destination: "0.0.0.0/0"}}
+	slots[1].Routes = []cloud.Route{{Table: "rtb-3", Destination: "0.0.0.0/0"}}
+	s4 := attached(slot("eni-4", "a"), "i-w4")
+	slots = append(slots, s4)
+	byName(nodes, "w4").Agent.GatewayReady = true
+	byName(nodes, "w4").Agent.Gateway = &v1.Gateway{Pool: "default", SlotID: "eni-4"}
+	byName(nodes, "gw1").Ready = false
+	p := run(pool(v1.EgressPoolSpec{}), slots, nodes...)
+	if !slices.Equal(movesOf(p), []string{"rtb-1 0.0.0.0/0 eni-1->eni-4", "rtb-2 0.0.0.0/0 eni-1->eni-2"}) {
+		t.Fatalf("route moves %v; want them spread over eni-4 then eni-2", movesOf(p))
 	}
 }

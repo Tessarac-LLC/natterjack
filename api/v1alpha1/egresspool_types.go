@@ -70,6 +70,9 @@ const (
 	// lets that cluster's controller repoint the table's routes that
 	// target its slots.
 	TagRoutes = Group + "/routes"
+	// TagRoutesNAT64 does the same for a table's NAT64 route; a table that
+	// holds both routes carries both tags, so removing one keeps the other.
+	TagRoutesNAT64 = Group + "/routes-nat64"
 )
 
 // TunnelType selects the encapsulation between source nodes and gateways.

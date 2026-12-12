@@ -135,25 +135,41 @@ resource "aws_route" "bootstrap" {
   destination_cidr_block = "0.0.0.0/0"
   network_interface_id   = aws_network_interface.slot["${each.key}/0"].id
 
+  # The target is the controller's once the route exists, but a replaced
+  # first slot (a new ENI ID) recreates the route on it: the controller only
+  # moves routes that target a slot it knows.
   lifecycle {
-    ignore_changes = [network_interface_id]
+    ignore_changes       = [network_interface_id]
+    replace_triggered_by = [terraform_data.first_slot[each.key]]
   }
 }
 
-# The controller may repoint routes only in route tables carrying this tag
-# with the cluster's name: its IAM policy allows ec2:ReplaceRoute on nothing
-# else, and it moves no route in an untagged table. Keyed by route and zone,
-# which are known at plan time even when the tables are created in the same
-# apply; a table holding both routes is tagged twice with the same value,
-# which EC2 treats as one tag.
+# Each zone's first slot, as a value a route can be replaced by.
+resource "terraform_data" "first_slot" {
+  for_each = toset(concat(keys(var.bootstrap_route_table_ids), keys(var.nat64_route_table_ids)))
+
+  input = aws_network_interface.slot["${each.key}/0"].id
+}
+
+# The controller may repoint routes only in route tables carrying one of
+# these tags with the cluster's name: its IAM policy allows ec2:ReplaceRoute
+# on nothing else, and it moves no route in an untagged table. The bootstrap
+# and NAT64 routes each get their own tag key, so a table holding both is
+# tagged twice under different keys, and removing one never strips the
+# other.
 resource "aws_ec2_tag" "routes" {
-  for_each = var.repoint_routes ? merge(
-    { for z, id in var.bootstrap_route_table_ids : "bootstrap/${z}" => id },
-    { for z, id in var.nat64_route_table_ids : "nat64/${z}" => id },
-  ) : {}
+  for_each = var.repoint_routes ? var.bootstrap_route_table_ids : {}
 
   resource_id = each.value
   key         = "natterjack.io/routes"
+  value       = var.cluster_name
+}
+
+resource "aws_ec2_tag" "routes_nat64" {
+  for_each = var.repoint_routes ? var.nat64_route_table_ids : {}
+
+  resource_id = each.value
+  key         = "natterjack.io/routes-nat64"
   value       = var.cluster_name
 }
 
@@ -182,9 +198,11 @@ resource "aws_route" "nat64" {
   destination_ipv6_cidr_block = var.nat64_prefix
   network_interface_id        = aws_network_interface.slot["${each.key}/0"].id
 
-  # As for the bootstrap route: the controller owns the target afterwards.
+  # As for the bootstrap route: the controller owns the target afterwards,
+  # and a replaced first slot recreates the route on it.
   lifecycle {
-    ignore_changes = [network_interface_id]
+    ignore_changes       = [network_interface_id]
+    replace_triggered_by = [terraform_data.first_slot[each.key]]
   }
 }
 

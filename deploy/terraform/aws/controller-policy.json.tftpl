@@ -72,6 +72,19 @@
           "aws:ResourceTag/natterjack.io/routes": "${cluster_name}"
         }
       }
+    },
+    {
+      "Sid": "RepointOnlyThisClustersNAT64RouteTables",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:ReplaceRoute"
+      ],
+      "Resource": "arn:*:ec2:*:*:route-table/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/natterjack.io/routes-nat64": "${cluster_name}"
+        }
+      }
     }
   ]
 }
