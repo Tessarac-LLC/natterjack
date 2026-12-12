@@ -566,3 +566,17 @@ func TestRingKnownAnswerWithExtras(t *testing.T) {
 		t.Fatalf("ring %v\nwant %v", got, want)
 	}
 }
+
+// A second node, whose ranking gives the extra bucket to another gateway:
+// pins the ranking's hash, not only its order.
+func TestRingKnownAnswerAnotherNode(t *testing.T) {
+	g := map[netip.Addr]uint32{ip("10.0.1.10"): 1, ip("10.0.1.11"): 2, ip("10.0.2.10"): 3}
+	got := Ring(g, ip("10.0.3.8"))
+	want := [Buckets]uint32{
+		2, 2, 2, 2, 3, 1, 3, 3, 1, 3, 1, 1, 3, 2, 3, 1, 1, 1, 1, 2, 1, 3, 2, 1, 3, 2, 3, 1, 1, 1, 1, 1,
+		2, 3, 1, 3, 1, 1, 1, 1, 3, 3, 3, 2, 2, 3, 2, 3, 3, 2, 3, 2, 2, 2, 2, 3, 3, 1, 2, 2, 2, 3, 3, 2,
+	}
+	if got != want {
+		t.Fatalf("ring %v\nwant %v", got, want)
+	}
+}
