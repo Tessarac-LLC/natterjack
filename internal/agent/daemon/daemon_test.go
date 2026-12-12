@@ -555,3 +555,28 @@ func TestGatewaysPublishedDownAtOnceAndUpAfterAHold(t *testing.T) {
 		t.Fatalf("after the hold: published %v, next %v; want none", got, next)
 	}
 }
+
+// TestReportRingsLogsChanges checks that the gateways a pool spreads new
+// flows over are logged when they change, and not again while they stay.
+func TestReportRingsLogsChanges(t *testing.T) {
+	var lines []string
+	a := &Agent{Log: funcr.New(func(_, args string) { lines = append(lines, args) }, funcr.Options{})}
+	a1, b1 := netip.MustParseAddr("10.0.1.10"), netip.MustParseAddr("10.0.2.10")
+	both := agent.Ring(map[netip.Addr]uint32{a1: 1, b1: 2})
+	one := agent.Ring(map[netip.Addr]uint32{a1: 1})
+	gws := map[uint32]netip.Addr{1: a1, 2: b1}
+
+	a.reportRings(&agent.Desired{Rings: map[string][agent.Buckets]uint32{"default": both}, Gateways: gws})
+	a.reportRings(&agent.Desired{Rings: map[string][agent.Buckets]uint32{"default": both}, Gateways: gws})
+	a.reportRings(&agent.Desired{Rings: map[string][agent.Buckets]uint32{"default": one}, Gateways: gws})
+	a.reportRings(&agent.Desired{Gateways: gws})
+
+	want := []string{
+		`"level"=0 "msg"="new flows spread over gateways" "pool"="default" "gateways"="10.0.1.10,10.0.2.10"`,
+		`"level"=0 "msg"="new flows spread over gateways" "pool"="default" "gateways"="10.0.1.10"`,
+		`"level"=0 "msg"="no gateway for new flows; they use the node's own routes" "pool"="default"`,
+	}
+	if !slices.Equal(lines, want) {
+		t.Fatalf("logged:\n%s\nwant:\n%s", strings.Join(lines, "\n"), strings.Join(want, "\n"))
+	}
+}
