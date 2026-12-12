@@ -68,7 +68,7 @@ traffic leaves from.
 | `Nat64RouteTableId` | | A route table in this zone whose `Nat64Prefix` route should point at slot 0, for IPv6 clusters. |
 | `Nat64Prefix` | `64:ff9b::/96` | The NAT64 prefix DNS64 synthesizes addresses in. |
 | `Nat64SourceCidr` | | Required with a NAT64 route table: the IPv6 source the slots admit, the VPC's IPv6 block. |
-| `PublicIpv4Pool` | | An EC2 BYOIP pool (`ipv4pool-ec2-…`) to allocate the slots' Elastic IPs from. AWS does not charge its hourly public IPv4 fee for BYOIP addresses. Changing it replaces the Elastic IPs, so the slots' public addresses change. |
+| `PublicIpv4Pool` | | An EC2 BYOIP pool (`ipv4pool-ec2-…`) to allocate the slots' Elastic IPs from. AWS does not charge its hourly public IPv4 fee for BYOIP addresses. It applies when the stack creates the addresses; changing it on an existing stack does not move them, so create a new slot stack instead. |
 | `IpamPoolId` | | An Amazon VPC IPAM pool with public IPv4 space, instead of `PublicIpv4Pool`. Changing it replaces the Elastic IPs. |
 
 ## The bootstrap route

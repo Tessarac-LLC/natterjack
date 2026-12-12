@@ -107,6 +107,22 @@ resource "aws_eip" "slot" {
   tags             = merge(var.tags, { Name = "natterjack-${var.cluster_name}-${each.key}" })
 }
 
+# The BYOIP pool is looked up first: an ID that names no pool in this
+# region fails the plan, before any slot's current address is released.
+data "aws_ec2_public_ipv4_pool" "slot" {
+  count   = var.eip_public_ipv4_pool == null ? 0 : 1
+  pool_id = var.eip_public_ipv4_pool
+}
+
+# A warning, not an error: once the slots hold addresses from the pool, its
+# free count no longer includes them.
+check "byoip_pool_has_room" {
+  assert {
+    condition     = var.eip_public_ipv4_pool == null || try(data.aws_ec2_public_ipv4_pool.slot[0].total_available_address_count, 0) >= length(aws_eip.slot)
+    error_message = "The BYOIP pool has fewer free addresses than the slots' new Elastic IPs need. When first moving slots to the pool, the apply would release their current addresses and then fail to allocate."
+  }
+}
+
 data "aws_eip" "adopted" {
   for_each = var.slot_eip_allocation_ids
   id       = each.value

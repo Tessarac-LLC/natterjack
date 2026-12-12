@@ -45,12 +45,16 @@ with BYOIP ([VPC pricing](https://aws.amazon.com/vpc/pricing/)), so the
 slots' $21.90 a month goes to nothing when their Elastic IPs come from your
 own pool. The Terraform module's `eip_public_ipv4_pool` (or the
 CloudFormation slot stack's `PublicIpv4Pool`) allocates them from an EC2
-BYOIP pool; `eip_ipam_pool_id` (`IpamPoolId`) from an Amazon VPC IPAM pool,
-whose space may be yours or Amazon's: AWS's pricing page does not say how it
-bills an IPAM-allocated BYOIP address, so confirm that with AWS. Setting
-either on an existing install replaces the slots' Elastic IPs, and their
-public addresses change; to keep addresses others allow-list, adopt them
-with `slot_eip_allocation_ids` instead.
+BYOIP pool; `eip_ipam_pool_id` (`IpamPoolId`) from an Amazon VPC IPAM pool.
+An IPAM pool's addresses are free of the fee only if they are BYOIP space:
+Amazon-provided contiguous blocks cost $0.008 per address per hour, every
+address in the block from the moment it is provisioned, and IPAM's Advanced
+Tier adds $0.00027 per active address per hour. Setting the Terraform
+variable on an existing install replaces the slots' Elastic IPs, so their
+public addresses change, and releases each one before allocating its
+replacement: check the pool has room first. To keep addresses others
+allow-list, adopt them with `slot_eip_allocation_ids` instead. In
+CloudFormation the pool applies when the slot stack is created.
 
 ## What Natterjack costs that the table does not show
 

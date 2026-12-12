@@ -670,6 +670,11 @@ run "elastic_ips_from_a_byoip_pool" {
     eip_public_ipv4_pool = "ipv4pool-ec2-0123456789abcdef0"
   }
 
+  override_data {
+    target = data.aws_ec2_public_ipv4_pool.slot[0]
+    values = { total_available_address_count = 16 }
+  }
+
   assert {
     condition     = alltrue([for e in aws_eip.slot : e.public_ipv4_pool == "ipv4pool-ec2-0123456789abcdef0"])
     error_message = "Every new slot address is allocated from the BYOIP pool."
@@ -718,4 +723,21 @@ run "malformed_ipam_pool_ids_are_refused" {
   }
 
   expect_failures = [var.eip_ipam_pool_id]
+}
+
+# A pool without room for the new addresses is warned about before the
+# apply releases the slots' current ones.
+run "a_byoip_pool_without_room_is_flagged" {
+  command = plan
+
+  variables {
+    eip_public_ipv4_pool = "ipv4pool-ec2-0123456789abcdef0"
+  }
+
+  override_data {
+    target = data.aws_ec2_public_ipv4_pool.slot[0]
+    values = { total_available_address_count = 1 }
+  }
+
+  expect_failures = [check.byoip_pool_has_room]
 }

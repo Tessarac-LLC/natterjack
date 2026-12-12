@@ -67,8 +67,10 @@ Parameters:
     Description: >-
       An EC2 public IPv4 pool of addresses you brought to AWS (BYOIP) to
       allocate the slots' Elastic IPs from; AWS does not charge its hourly
-      public IPv4 fee for them. Changing it replaces the Elastic IPs, so the
-      slots' public addresses change. Empty allocates Amazon's addresses.
+      public IPv4 fee for them. It applies when the stack creates the
+      addresses: changing it on an existing stack does not move them to the
+      pool, so create a new slot stack instead. Empty allocates Amazon's
+      addresses.
     AllowedPattern: "^$|^ipv4pool-ec2-[0-9a-f]+$"
   IpamPoolId:
     Type: String
@@ -76,7 +78,8 @@ Parameters:
     Description: >-
       An Amazon VPC IPAM pool with public IPv4 space to allocate the slots'
       Elastic IPs from, instead of PublicIpv4Pool. Changing it replaces the
-      Elastic IPs. Empty allocates Amazon's addresses.
+      Elastic IPs, so the slots' public addresses change. Empty allocates
+      Amazon's addresses.
     AllowedPattern: "^$|^ipam-pool-[0-9a-f]+$"
 
 Conditions:
