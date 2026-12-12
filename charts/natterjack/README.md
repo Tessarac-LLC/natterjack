@@ -75,7 +75,7 @@ Annotated examples for common installations are in the
 | `agent.nat64.nodePrefix` | string | `"fd6e:6a36:3400:1::/96"` | IPv6 /96 each node's NAT64 flows are translated into before the tunnel, the node's IPv4 address in the last 32 bits. It must not overlap any network the cluster uses. |
 | `agent.nat64.translatorIPv4` | string | `"192.0.0.2"` | IPv4 form of translatorIPv6, translated to the slot's address on the way out. RFC 7335 reserves 192.0.0.0/29 for this use. |
 | `agent.nat64.translatorIPv6` | string | `"fd6e:6a36:3400::2"` | Address NAT64 flows are translated to inside a gateway namespace, before they become IPv4. It is never seen outside the namespace, but must not be a destination anyone uses. |
-| `agent.nextTunnelPort` | int | `6181` | Second GENEVE UDP port every node also receives on, for the staged move of the tunnel off 6081 (which the AWS Gateway Load Balancer and Cilium's GENEVE also use). Node security groups must allow it between nodes. A later release sends to it once every peer publishes it; 0 turns it off. |
+| `agent.nextTunnelPort` | int | `6181` | Second GENEVE UDP port every node also receives on, for the staged move of the tunnel off 6081 (which the AWS Gateway Load Balancer and Cilium's GENEVE also use). Node security groups must allow it between nodes. A node sends to a peer on it once the peer publishes that it receives there, and on 6081 otherwise; 0 turns it off. |
 | `agent.nodeSelector` | object | `{"kubernetes.io/os":"linux"}` | The agent runs on every Linux node. Narrow this only if some nodes never send traffic through Natterjack and never serve as gateways. |
 | `agent.podAnnotations` | object | `{}` | Extra annotations on agent pods. |
 | `agent.podLabels` | object | `{}` | Extra labels on agent pods. |

@@ -339,7 +339,9 @@ func hostRuleset6(c *nftables.Conn, d *agent.Desired, cfg Config, gatewayTunnel 
 	if d.NodeIP.IsValid() {
 		self := cfg.NodeAddr6(d.NodeIP)
 		post := r.base("postrouting", nftables.ChainTypeNAT, nftables.ChainHookPostrouting, prioSrcNAT-10, nil)
-		for _, link := range []string{TunnelLink, VethHost} {
+		// Every GENEVE device sends: a node sends to a peer's next tunnel port
+		// through its own.
+		for _, link := range append(cfg.GeneveLinks(), VethHost) {
 			r.rule(post, markBits(false, mask, expr.CmpOpNeq), ifIs(false, link, true), snat6(self))
 		}
 		r.rule(post, markBits(false, mask, expr.CmpOpNeq), ifWireGuard(false), snat6(self))
@@ -348,7 +350,9 @@ func hostRuleset6(c *nftables.Conn, d *agent.Desired, cfg Config, gatewayTunnel 
 		}
 	}
 	mss := r.base("mss", nftables.ChainTypeFilter, nftables.ChainHookPostrouting, prioMangle, nil)
-	r.rule(mss, ifIs(false, TunnelLink, true), tcpSyn(), clampToRoute())
+	for _, link := range cfg.GeneveLinks() {
+		r.rule(mss, ifIs(false, link, true), tcpSyn(), clampToRoute())
+	}
 	r.rule(mss, ifWireGuard(false), tcpSyn(), clampToRoute())
 	return nil
 }

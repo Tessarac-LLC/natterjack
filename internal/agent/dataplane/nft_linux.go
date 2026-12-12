@@ -479,7 +479,9 @@ func hostRuleset(c *nftables.Conn, d *agent.Desired, mask uint32, cfg Config, ga
 	// Steered flows leave with the node's address, so replies return here,
 	// and an encrypted gateway accepts them from this node's key.
 	post := r.base("postrouting", nftables.ChainTypeNAT, nftables.ChainHookPostrouting, prioSrcNAT-10, nil)
-	for _, link := range []string{TunnelLink, VethHost} {
+	// Every GENEVE device sends: a node sends to a peer's next tunnel port
+	// through its own.
+	for _, link := range append(cfg.GeneveLinks(), VethHost) {
 		r.rule(post, markBits(false, mask, expr.CmpOpNeq), ifIs(false, link, true), snat(d.NodeIP))
 	}
 	r.rule(post, markBits(false, mask, expr.CmpOpNeq), ifWireGuard(false), snat(d.NodeIP))
@@ -492,7 +494,9 @@ func hostRuleset(c *nftables.Conn, d *agent.Desired, mask uint32, cfg Config, ga
 		r.rule(post, ifIs(true, link, true), ifIs(false, VethHost, true), keepSource())
 	}
 	mss := r.base("mss", nftables.ChainTypeFilter, nftables.ChainHookPostrouting, prioMangle, nil)
-	r.rule(mss, ifIs(false, TunnelLink, true), tcpSyn(), clampToRoute())
+	for _, link := range cfg.GeneveLinks() {
+		r.rule(mss, ifIs(false, link, true), tcpSyn(), clampToRoute())
+	}
 	r.rule(mss, ifWireGuard(false), tcpSyn(), clampToRoute())
 	return nil
 }

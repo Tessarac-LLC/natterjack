@@ -79,7 +79,7 @@ func run() error {
 		tableBase      = flag.Int("route-table-base", def.TableBase, "first policy routing table the agent owns")
 		rulePriority   = flag.Int("rule-priority", def.RulePriority, "priority of the agent's policy routing rules")
 		tunnelPort     = flag.Uint("tunnel-port", uint(def.TunnelPort), "GENEVE UDP port between nodes")
-		nextTunnelPort = flag.Uint("next-tunnel-port", uint(def.NextTunnelPort), "second GENEVE UDP port every node also receives on, for the staged move off 6081; 0 for none")
+		nextTunnelPort = flag.Uint("next-tunnel-port", uint(def.NextTunnelPort), "second GENEVE UDP port every node also receives on, and sends to on a peer that publishes it, for the staged move off 6081; 0 for none")
 		wgPort         = flag.Uint("wireguard-port", uint(def.WireGuardPort), "UDP port gateways of encrypted pools take WireGuard on")
 		probePort      = flag.Uint("probe-port", uint(def.ProbePort), "UDP port gateways answer probes on, inside their namespace")
 		link           = flag.String("gateway-link", def.Link.String(), "link-local /30 between the host and gateway namespaces")

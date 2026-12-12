@@ -139,8 +139,8 @@ func (d *Dataplane) Apply(want *agent.Desired) (Status, error) {
 	if err != nil {
 		return Status{}, err
 	}
-	// Best effort: the next port only receives in this stage, so a node that
-	// cannot open it keeps working on TunnelPort and does not publish it.
+	// Best effort: a node that cannot open the next port keeps working on
+	// TunnelPort, does not publish the next one, and sends on TunnelPort.
 	if err := d.ensureNextTunnel(tunnelMTU); err != nil {
 		d.log.Error(err, "receive the tunnel on its next port; staying on the tunnel port only", "port", d.cfg.NextTunnelPort)
 	}
@@ -161,7 +161,7 @@ func (d *Dataplane) Apply(want *agent.Desired) (Status, error) {
 	if err != nil {
 		return st, err
 	}
-	tun := tunnels{geneve: tunnel, wireGuard: wg, gateway: wgGateway}
+	tun := tunnels{geneve: tunnel, next: d.nextTunnel(), wireGuard: wg, gateway: wgGateway}
 	if err := d.applyRoutes(want, tun, serving); err != nil {
 		return st, err
 	}
@@ -291,7 +291,7 @@ func linkWithAddr(ip netip.Addr) (netlink.Link, error) {
 	return nil, fmt.Errorf("no interface has the node address %s", ip)
 }
 
-// ensureNextTunnel keeps the receive-only device on the next tunnel port, or
+// ensureNextTunnel keeps the device on the next tunnel port, or
 // removes it when there is none.
 func (d *Dataplane) ensureNextTunnel(mtu int) error {
 	if d.cfg.NextTunnelPort == 0 {
@@ -391,16 +391,43 @@ func isNotFound(err error) bool {
 type tunnels struct {
 	// geneve is nj0.
 	geneve netlink.Link
+	// next is nj1, on the next tunnel port; nil when it could not be opened.
+	next netlink.Link
 	// wireGuard are this node's devices to encrypted gateways, by mark.
 	wireGuard map[uint32]netlink.Link
 	// gateway is njwg when this node serves an encrypted pool.
 	gateway netlink.Link
 }
 
+// nextTunnel is the device on the next tunnel port when it is up and
+// listening where the configuration says, or nil.
+func (d *Dataplane) nextTunnel() netlink.Link {
+	if d.cfg.NextTunnelPort == 0 {
+		return nil
+	}
+	l, err := netlink.LinkByName(NextTunnelLink)
+	if err != nil {
+		return nil
+	}
+	if g, ok := l.(*netlink.Geneve); !ok || g.Dport != d.cfg.NextTunnelPort || l.Attrs().Flags&net.FlagUp == 0 {
+		return nil
+	}
+	return l
+}
+
+// geneveTo is the GENEVE device that sends to the node at ip: the one on the
+// next tunnel port when the node receives there and this node can send from
+// it, else the one on the tunnel port.
+func (d *Dataplane) geneveTo(tun tunnels, want *agent.Desired, ip netip.Addr) netlink.Link {
+	if tun.next != nil && d.cfg.sendsNext(want.TunnelPorts[ip]) {
+		return tun.next
+	}
+	return tun.geneve
+}
+
 // applyRoutes programs one table per gateway mark, the fwmark rules that
 // select them and, on a serving gateway, the tunnel to namespace tables.
 func (d *Dataplane) applyRoutes(want *agent.Desired, tun tunnels, serving bool) error {
-	tunnel := tun.geneve
 	routes := map[int][]netlink.Route{}
 	var rules []netlink.Rule
 	gwAddr := net.IP(d.cfg.GatewayAddr().AsSlice())
@@ -414,7 +441,7 @@ func (d *Dataplane) applyRoutes(want *agent.Desired, tun tunnels, serving bool) 
 	}
 	for m, ip := range want.Gateways {
 		t := d.table(m)
-		r := netlink.Route{Table: t, Dst: defaultDst(), LinkIndex: tunnel.Attrs().Index, Encap: &tunnelEncap{ID: VNI, Dst: ip}}
+		r := netlink.Route{Table: t, Dst: defaultDst(), LinkIndex: d.geneveTo(tun, want, ip).Attrs().Index, Encap: &tunnelEncap{ID: VNI, Dst: ip}}
 		if _, encrypted := want.WireGuard[m]; encrypted && ip != want.NodeIP {
 			// An encrypted gateway is reached only through its WireGuard
 			// device; until the device exists (no key yet) the table stays
@@ -452,7 +479,7 @@ func (d *Dataplane) applyRoutes(want *agent.Desired, tun tunnels, serving bool) 
 			if n == want.NodeIP {
 				continue
 			}
-			r := netlink.Route{Table: d.tret(), Dst: hostPrefix(n), LinkIndex: tunnel.Attrs().Index, Encap: &tunnelEncap{ID: VNI, Dst: n}}
+			r := netlink.Route{Table: d.tret(), Dst: hostPrefix(n), LinkIndex: d.geneveTo(tun, want, n).Attrs().Index, Encap: &tunnelEncap{ID: VNI, Dst: n}}
 			if want.Gateway.WireGuard {
 				// WireGuard picks the node's peer by its address. A node
 				// without a key has no peer and gets no route.

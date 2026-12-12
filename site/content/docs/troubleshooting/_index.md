@@ -242,9 +242,11 @@ If a node lists only `6081` while `agent.nextTunnelPort` is set, the agent
 could not open that port (another process on the node may hold it): the
 agent's log says why, and the node keeps working on 6081.
 
-**Rolling back** to a release from before the next tunnel port leaves its
-receive-only device, `nj1`, on every node, and the older agent neither
-firewalls nor removes it. Remove it on each node after the rollback
+**Rolling back** is safe for traffic: an agent of an older release does not
+publish the next port, so its peers go back to sending to it on 6081, which
+every release receives on. A release from before the next tunnel port leaves
+the device, `nj1`, on every node, and its agent neither firewalls nor
+removes it. Remove it on each node after the rollback
 (`ip link del nj1`, or reboot the node), or uninstalling first and then
 installing the older release removes it.
 
