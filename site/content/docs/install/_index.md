@@ -28,8 +28,8 @@ creates, for one cluster:
   and a security group that admits nothing from the internet;
 - the controller's IAM role, which may attach and detach only this cluster's
   slots, and only on this cluster's instances;
-- optionally, the rule that lets the agent tunnel (UDP 6081) and WireGuard
-  (UDP 51871) pass between nodes, and each zone's bootstrap route (see
+- optionally, the rules that let the agent tunnel (UDP 6081, and 6181 for
+  its staged move off 6081) and WireGuard (UDP 51871) pass between nodes, and each zone's bootstrap route (see
   [step 5](#5-move-traffic-off-the-nat-gateway)).
 
 ```hcl

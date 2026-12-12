@@ -54,6 +54,11 @@ const (
 	// on a node can write it, as only the kubelet on a node can write the
 	// node's InternalIP.
 	ConditionNodeIPv4 corev1.PodConditionType = Group + "/node-ipv4"
+	// ConditionTunnelPorts is the pod condition in which every agent
+	// publishes the GENEVE ports its node receives on, comma-separated, in
+	// its message. During the staged move of the tunnel off UDP 6081, a
+	// node sends to a peer's next port only once the peer publishes it.
+	ConditionTunnelPorts corev1.PodConditionType = Group + "/tunnel-ports"
 )
 
 // TunnelType selects the encapsulation between source nodes and gateways.

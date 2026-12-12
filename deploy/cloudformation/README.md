@@ -5,7 +5,7 @@ for accounts that deploy with CloudFormation:
 
 | Template | Stacks | Creates |
 | --- | --- | --- |
-| [`controller.yaml`](controller.yaml) | one per cluster | The controller's IAM role, which may attach and detach only this cluster's slots and only on this cluster's instances; its EKS Pod Identity association; optionally, the node rules for the agent tunnel (UDP 6081) and WireGuard (UDP 51871). |
+| [`controller.yaml`](controller.yaml) | one per cluster | The controller's IAM role, which may attach and detach only this cluster's slots and only on this cluster's instances; its EKS Pod Identity association; optionally, the node rules for the agent tunnel (UDP 6081 and 6181) and WireGuard (UDP 51871). |
 | [`slots.yaml`](slots.yaml) | one per zone | The zone's slots: ENIs with their own Elastic IPs, the source/destination check off, the tags the controller and the VPC CNI read, and a security group that admits nothing from the internet; optionally, the zone's bootstrap route. |
 
 The role's policy matches the module's statement for statement. Both
@@ -51,6 +51,7 @@ traffic leaves from.
 | `ServiceAccount` | `natterjack-controller` | The controller's ServiceAccount. |
 | `NodeSecurityGroupId` | | Security group shared by the nodes. When set, nodes in it may reach each other on the tunnel and WireGuard ports. |
 | `TunnelPort` | `6081` | The chart's `agent.tunnelPort`. |
+| `NextTunnelPort` | `6181` | The chart's `agent.nextTunnelPort`: a second tunnel port every node also receives on, for the staged move off 6081. `0` opens none. |
 | `WireGuardPort` | `51871` | The chart's `agent.wireguardPort`. |
 | `PermissionsBoundary` | | ARN of a permissions boundary for the role. |
 

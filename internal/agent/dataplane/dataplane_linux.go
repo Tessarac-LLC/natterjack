@@ -135,9 +135,14 @@ func (d *Dataplane) Apply(want *agent.Desired) (Status, error) {
 	if err != nil {
 		return Status{}, err
 	}
-	tunnel, err := d.ensureTunnel(tunnelMTU)
+	tunnel, err := d.ensureTunnel(TunnelLink, d.cfg.TunnelPort, tunnelMTU)
 	if err != nil {
 		return Status{}, err
+	}
+	// Best effort: the next port only receives in this stage, so a node that
+	// cannot open it keeps working on TunnelPort and does not publish it.
+	if err := d.ensureNextTunnel(tunnelMTU); err != nil {
+		d.log.Error(err, "receive the tunnel on its next port; staying on the tunnel port only", "port", d.cfg.NextTunnelPort)
 	}
 
 	var st Status
@@ -286,38 +291,74 @@ func linkWithAddr(ip netip.Addr) (netlink.Link, error) {
 	return nil, fmt.Errorf("no interface has the node address %s", ip)
 }
 
-func (d *Dataplane) ensureTunnel(mtu int) (netlink.Link, error) {
+// ensureNextTunnel keeps the receive-only device on the next tunnel port, or
+// removes it when there is none.
+func (d *Dataplane) ensureNextTunnel(mtu int) error {
+	if d.cfg.NextTunnelPort == 0 {
+		if l, err := netlink.LinkByName(NextTunnelLink); err == nil {
+			if err := netlink.LinkDel(l); err != nil {
+				return fmt.Errorf("remove %s: %w", NextTunnelLink, err)
+			}
+		}
+		return nil
+	}
+	_, err := d.ensureTunnel(NextTunnelLink, d.cfg.NextTunnelPort, mtu)
+	return err
+}
+
+// ListenPorts are the GENEVE ports the node receives on now: each GENEVE
+// device that exists, is up and listens where the configuration says. The
+// agent publishes them; a peer sends to a port only once it is published.
+func (d *Dataplane) ListenPorts() []uint16 {
+	var ports []uint16
+	for name, port := range map[string]uint16{TunnelLink: d.cfg.TunnelPort, NextTunnelLink: d.cfg.NextTunnelPort} {
+		if port == 0 {
+			continue
+		}
+		l, err := netlink.LinkByName(name)
+		if err != nil {
+			continue
+		}
+		if g, ok := l.(*netlink.Geneve); ok && g.Dport == port && l.Attrs().Flags&net.FlagUp != 0 {
+			ports = append(ports, port)
+		}
+	}
+	slices.Sort(ports)
+	return ports
+}
+
+func (d *Dataplane) ensureTunnel(name string, port uint16, mtu int) (netlink.Link, error) {
 	want := &netlink.Geneve{
-		LinkAttrs: netlink.LinkAttrs{Name: TunnelLink, MTU: mtu},
+		LinkAttrs: netlink.LinkAttrs{Name: name, MTU: mtu},
 		// Routes, not ARP, pick the far end: the device carries IP packets
 		// (Linux 5.18 and later) with per-route tunnel metadata.
-		FlowBased: true, InnerProtoInherit: true, Dport: d.cfg.TunnelPort,
+		FlowBased: true, InnerProtoInherit: true, Dport: port,
 	}
-	l, err := netlink.LinkByName(TunnelLink)
+	l, err := netlink.LinkByName(name)
 	switch {
 	case isNotFound(err):
 		l = nil
 	case err != nil:
-		return nil, fmt.Errorf("find %s: %w", TunnelLink, err)
+		return nil, fmt.Errorf("find %s: %w", name, err)
 	default:
-		if g, ok := l.(*netlink.Geneve); !ok || !g.FlowBased || !g.InnerProtoInherit || g.Dport != d.cfg.TunnelPort {
+		if g, ok := l.(*netlink.Geneve); !ok || !g.FlowBased || !g.InnerProtoInherit || g.Dport != port {
 			if err := netlink.LinkDel(l); err != nil {
-				return nil, fmt.Errorf("replace %s: %w", TunnelLink, err)
+				return nil, fmt.Errorf("replace %s: %w", name, err)
 			}
 			l = nil
 		}
 	}
 	if l == nil {
 		if err := netlink.LinkAdd(want); err != nil {
-			return nil, fmt.Errorf("create %s: %w", TunnelLink, err)
+			return nil, fmt.Errorf("create %s: %w", name, err)
 		}
-		if l, err = netlink.LinkByName(TunnelLink); err != nil {
-			return nil, fmt.Errorf("find %s: %w", TunnelLink, err)
+		if l, err = netlink.LinkByName(name); err != nil {
+			return nil, fmt.Errorf("find %s: %w", name, err)
 		}
 		// Kernels before 5.18 drop the attribute and make an Ethernet device.
 		if g, ok := l.(*netlink.Geneve); !ok || !g.InnerProtoInherit {
 			_ = netlink.LinkDel(l)
-			return nil, fmt.Errorf("create %s: this kernel's GENEVE devices cannot carry IP packets; the agent needs Linux 5.18 or later", TunnelLink)
+			return nil, fmt.Errorf("create %s: this kernel's GENEVE devices cannot carry IP packets; the agent needs Linux 5.18 or later", name)
 		}
 	}
 	// The kernel caps a collect-metadata GENEVE device at the IPv6 overhead;
@@ -325,17 +366,17 @@ func (d *Dataplane) ensureTunnel(mtu int) (netlink.Link, error) {
 	mtu = min(mtu, geneveMaxMTU)
 	if l.Attrs().MTU != mtu {
 		if err := netlink.LinkSetMTU(l, mtu); err != nil {
-			return nil, fmt.Errorf("set %s MTU %d: %w", TunnelLink, mtu, err)
+			return nil, fmt.Errorf("set %s MTU %d: %w", name, mtu, err)
 		}
 	}
 	addr := &netlink.Addr{IPNet: hostPrefix(d.cfg.TunnelAddr()), Scope: unix.RT_SCOPE_HOST}
 	if err := netlink.AddrReplace(l, addr); err != nil {
-		return nil, fmt.Errorf("address %s on %s: %w", addr.IPNet, TunnelLink, err)
+		return nil, fmt.Errorf("address %s on %s: %w", addr.IPNet, name, err)
 	}
 	if err := netlink.LinkSetUp(l); err != nil {
-		return nil, fmt.Errorf("set %s up: %w", TunnelLink, err)
+		return nil, fmt.Errorf("set %s up: %w", name, err)
 	}
-	if err := writeSysctl("net/ipv4/conf/"+TunnelLink+"/rp_filter", "2"); err != nil {
+	if err := writeSysctl("net/ipv4/conf/"+name+"/rp_filter", "2"); err != nil {
 		return nil, err
 	}
 	return l, nil
@@ -406,7 +447,7 @@ func (d *Dataplane) applyRoutes(want *agent.Desired, tun tunnels, serving bool) 
 	}
 	if serving {
 		routes[d.tgw()] = []netlink.Route{{Table: d.tgw(), Dst: defaultDst(), LinkIndex: veth, Gw: gwAddr}}
-		in := TunnelLink
+		in := d.cfg.GeneveLinks()
 		for _, n := range want.Nodes {
 			if n == want.NodeIP {
 				continue
@@ -423,14 +464,14 @@ func (d *Dataplane) applyRoutes(want *agent.Desired, tun tunnels, serving bool) 
 			routes[d.tret()] = append(routes[d.tret()], r)
 		}
 		if want.Gateway.WireGuard {
-			in = WireGuardLink
+			in = []string{WireGuardLink}
 		}
-		for i, iif := range []string{in, VethHost} {
+		for _, iif := range append(in, VethHost) {
 			rule := netlink.NewRule()
-			rule.Priority, rule.IifName, rule.Family = d.cfg.RulePriority+i, iif, unix.AF_INET
+			rule.Priority, rule.IifName, rule.Family = d.cfg.RulePriority, iif, unix.AF_INET
 			rule.Table = d.tgw()
 			if iif == VethHost {
-				rule.Table = d.tret()
+				rule.Priority, rule.Table = d.cfg.RulePriority+1, d.tret()
 			}
 			rules = append(rules, *rule)
 		}
@@ -955,9 +996,11 @@ func (d *Dataplane) Teardown() error {
 			}
 		}
 	}
-	if l, err := netlink.LinkByName(TunnelLink); err == nil {
-		if err := netlink.LinkDel(l); err != nil {
-			errs = append(errs, fmt.Errorf("remove %s: %w", TunnelLink, err))
+	for _, name := range []string{TunnelLink, NextTunnelLink} {
+		if l, err := netlink.LinkByName(name); err == nil {
+			if err := netlink.LinkDel(l); err != nil {
+				errs = append(errs, fmt.Errorf("remove %s: %w", name, err))
+			}
 		}
 	}
 	errs = append(errs, d.removeWireGuard(nil))

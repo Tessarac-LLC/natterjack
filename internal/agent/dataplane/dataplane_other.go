@@ -73,5 +73,8 @@ func (*Dataplane) NodeIPv4(netip.Addr) (netip.Addr, error) { return netip.Addr{}
 // WireGuardKey is empty off Linux.
 func (*Dataplane) WireGuardKey() string { return "" }
 
+// ListenPorts reports none outside Linux.
+func (*Dataplane) ListenPorts() []uint16 { return nil }
+
 // Config returns the configuration.
 func (*Dataplane) Config() Config { return Config{} }

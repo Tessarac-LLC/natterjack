@@ -79,6 +79,7 @@ so both see the same configuration.
 - --route-table-base={{ .Values.agent.routeTableBase }}
 - --rule-priority={{ .Values.agent.rulePriority }}
 - --tunnel-port={{ .Values.agent.tunnelPort }}
+- --next-tunnel-port={{ .Values.agent.nextTunnelPort }}
 - --wireguard-port={{ .Values.agent.wireguardPort }}
 - --probe-port={{ .Values.agent.probePort }}
 - --gateway-link={{ .Values.agent.gatewayLink }}

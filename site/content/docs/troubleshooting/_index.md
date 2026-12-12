@@ -224,6 +224,21 @@ steered.
 | `node has no IPv4 address`, `no interface has the node address …` | The node needs an IPv4 InternalIP on an interface. |
 | `pin gateway namespace at … (is the state directory a shared host mount?)` | The chart mounts the state directory from the host. Restore its default if it was changed. |
 
+### natterjack.io/tunnel-ports
+
+`True`, reason `Published`: the message lists the GENEVE ports the node
+receives on now, for example `6081,6181`. The tunnel is moving off UDP 6081
+in stages; a node sends to a peer's next port only once the peer lists it.
+If a node lists only `6081` while `agent.nextTunnelPort` is set, the agent
+could not open that port (another process on the node may hold it): the
+agent's log says why, and the node keeps working on 6081.
+
+**Rolling back** to a release from before the next tunnel port leaves its
+receive-only device, `nj1`, on every node, and the older agent neither
+firewalls nor removes it. Remove it on each node after the rollback
+(`ip link del nj1`, or reboot the node), or uninstalling first and then
+installing the older release removes it.
+
 ### natterjack.io/gateway-ready
 
 Present only on nodes that serve or served a slot.

@@ -231,6 +231,11 @@
           "minimum": 1,
           "maximum": 65535
         },
+        "nextTunnelPort": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535
+        },
         "steering": {
           "type": "string",
           "enum": [

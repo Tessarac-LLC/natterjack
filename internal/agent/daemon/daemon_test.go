@@ -105,6 +105,8 @@ func (f *fakeDataplane) Apply(want *agent.Desired) (dataplane.Status, error) {
 
 func (*fakeDataplane) WireGuardKey() string { return "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=" }
 
+func (*fakeDataplane) ListenPorts() []uint16 { return []uint16{6081, 6181} }
+
 func (*fakeDataplane) NodeIPv4(internal netip.Addr) (netip.Addr, error) {
 	if internal.Is4() {
 		return internal, nil
@@ -250,6 +252,9 @@ func TestGatewayLifecycle(t *testing.T) {
 	}
 	if got := v1.WireGuardKey(p); got != dp.WireGuardKey() {
 		t.Fatalf("published WireGuard key %q, want the node's %q", got, dp.WireGuardKey())
+	}
+	if got := v1.TunnelPorts(p); !slices.Equal(got, []uint16{6081, 6181}) {
+		t.Fatalf("published tunnel ports %v; want 6081,6181", got)
 	}
 	d := dp.last()
 	if d.Gateway == nil || d.Gateway.SlotID != "eni-1" || d.Gateway.Public != netip.MustParseAddr("203.0.113.9") {

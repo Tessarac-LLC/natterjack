@@ -212,9 +212,9 @@ func (d *Dataplane) applyRoutes6(want *agent.Desired, tun tunnels, serving bool)
 		// Only the NAT64 prefix goes into the namespace; nothing else that
 		// arrives through the tunnel has a route there.
 		routes[d.tgw()] = []netlink.Route{{Table: d.tgw(), Dst: ipNet(prefix), LinkIndex: veth, Gw: gw}}
-		in := TunnelLink
+		in := d.cfg.GeneveLinks()
 		if want.Gateway.WireGuard {
-			in = WireGuardLink
+			in = []string{WireGuardLink}
 		}
 		for _, n := range want.Nodes {
 			if n == want.NodeIP {
@@ -229,12 +229,12 @@ func (d *Dataplane) applyRoutes6(want *agent.Desired, tun tunnels, serving bool)
 			}
 			routes[d.tret()] = append(routes[d.tret()], r)
 		}
-		for i, iif := range []string{in, VethHost} {
+		for _, iif := range append(in, VethHost) {
 			rule := netlink.NewRule()
-			rule.Priority, rule.IifName, rule.Family = d.cfg.RulePriority+i, iif, unix.AF_INET6
+			rule.Priority, rule.IifName, rule.Family = d.cfg.RulePriority, iif, unix.AF_INET6
 			rule.Table = d.tgw()
 			if iif == VethHost {
-				rule.Table = d.tret()
+				rule.Priority, rule.Table = d.cfg.RulePriority+1, d.tret()
 			}
 			rules = append(rules, *rule)
 		}
