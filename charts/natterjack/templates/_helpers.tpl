@@ -29,6 +29,11 @@ app.kubernetes.io/instance: {{ .root.Release.Name }}
 app.kubernetes.io/name=natterjack-agent,app.kubernetes.io/component=agent,app.kubernetes.io/instance={{ .Release.Name }}
 {{- end -}}
 
+{{/* The selector the controller finds its own pods with. */}}
+{{- define "natterjack.controllerSelector" -}}
+app.kubernetes.io/name=natterjack-controller,app.kubernetes.io/component=controller,app.kubernetes.io/instance={{ .Release.Name }}
+{{- end -}}
+
 {{/* Object name prefix, unique per release. */}}
 {{- define "natterjack.fullname" -}}
 {{- if contains "natterjack" .Release.Name -}}

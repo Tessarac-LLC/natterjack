@@ -407,6 +407,35 @@ func TestRouteMovesOffAGatewayAgentsSeeDown(t *testing.T) {
 	}
 }
 
+// TestSlotAvoidsTheControllersNode checks that the reconciler sees where the
+// controller replicas run and puts a slot on another node in the zone. The
+// controller's node is created first and sorts first, so it would otherwise
+// win as the oldest.
+func TestSlotAvoidsTheControllersNode(t *testing.T) {
+	h := newHarness(t, "ctl")
+	h.r.ControllerSelector = labels.SelectorFromSet(labels.Set{"app": "controller-ctl"})
+	h.create(&v1.EgressPool{ObjectMeta: metav1.ObjectMeta{Name: "lifecycle"}})
+	h.node("ctl-a", "us-east-2a")
+	h.node("ctl-b", "us-east-2a")
+	h.agent("ctl", "ctl-a")
+	h.agent("ctl", "ctl-b")
+	c := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "controller-ctl", Namespace: ns, Labels: map[string]string{"app": "controller-ctl"}},
+		Spec:       corev1.PodSpec{NodeName: "ctl-a", Containers: []corev1.Container{{Name: "controller", Image: "controller"}}},
+	}
+	h.create(c)
+	c.Status.Phase = corev1.PodRunning
+	if err := k8s.Status().Update(h.ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	h.cloud.slots["eni-1"] = &cloud.Slot{ID: "eni-1", Zone: "us-east-2a", PublicIP: "203.0.113.1", MAC: "02:00:00:00:00:01", PrivateIP: "10.0.0.5", SubnetCIDR: "10.0.0.0/24", Tags: map[string]string{}}
+
+	h.reconcile()
+	if got := h.cloud.instanceOf("eni-1"); got != "i-ctl-b" {
+		t.Fatalf("slot on %q, want i-ctl-b, the node without a controller", got)
+	}
+}
+
 func TestFullNodeIsSkippedAndNamed(t *testing.T) {
 	h := newHarness(t, "full")
 	h.create(&v1.EgressPool{ObjectMeta: metav1.ObjectMeta{Name: "lifecycle"}})

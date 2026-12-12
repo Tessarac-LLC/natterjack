@@ -79,6 +79,9 @@ type Reconciler struct {
 	// Namespace and AgentSelector find the agent pods.
 	Namespace     string
 	AgentSelector labels.Selector
+	// ControllerSelector finds the controller's own pods, so slots avoid
+	// their nodes. Nil means no preference.
+	ControllerSelector labels.Selector
 	// ServiceAccount the controller runs as, named in credential errors.
 	ServiceAccount string
 	// IdentityHint, when set, is added to cloud errors: why this pod may
@@ -170,6 +173,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 		return reconcile.Result{}, fmt.Errorf("list agent pods: %w", err)
 	}
 
+	controllers, err := r.controllerNodes(ctx)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
+
 	slots, err := r.Provider.Slots(ctx, cloud.Discovery{ClusterName: r.ClusterName})
 	if err != nil {
 		return reconcile.Result{}, r.cloudDown(ctx, pools.Items, r.cloudError("discover slots", err))
@@ -181,6 +189,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 	r.Health.Set(nil)
 
 	nodes, agents := r.observe(ctx, nodeList.Items, pods.Items, now)
+	for i := range nodes {
+		nodes[i].Controller = controllers[nodes[i].Name]
+	}
 	in := Input{Slots: slots, Nodes: nodes, Now: now, Avoid: r.avoided(now), AgentGrace: AgentRestartGrace}
 	for i := range pools.Items {
 		in.Pools = append(in.Pools, Pool{Name: pools.Items[i].Name, Spec: pools.Items[i].Spec})
@@ -272,6 +283,25 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 	}
 	log.V(1).Info("reconciled", "slots", len(slots), "attaches", len(plan.Attaches), "detaches", len(plan.Detaches), "requeueAfter", after)
 	return reconcile.Result{RequeueAfter: after}, nil
+}
+
+// controllerNodes returns the nodes the controller's running pods are on.
+func (r *Reconciler) controllerNodes(ctx context.Context) (map[string]bool, error) {
+	if r.ControllerSelector == nil || r.ControllerSelector.Empty() {
+		return nil, nil
+	}
+	var pods corev1.PodList
+	if err := r.Client.List(ctx, &pods, client.InNamespace(r.Namespace), client.MatchingLabelsSelector{Selector: r.ControllerSelector}); err != nil {
+		return nil, fmt.Errorf("list controller pods: %w", err)
+	}
+	on := map[string]bool{}
+	for i := range pods.Items {
+		p := &pods.Items[i]
+		if p.DeletionTimestamp == nil && p.Status.Phase == corev1.PodRunning && p.Spec.NodeName != "" {
+			on[p.Spec.NodeName] = true
+		}
+	}
+	return on, nil
 }
 
 // observe turns nodes and agent pods into the planner's view. Nodes the

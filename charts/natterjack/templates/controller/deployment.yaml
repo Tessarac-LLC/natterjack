@@ -41,6 +41,7 @@ spec:
           args:
             - --cluster-name={{ .Values.clusterName }}
             - --agent-selector={{ include "natterjack.agentSelector" . }}
+            - --controller-selector={{ include "natterjack.controllerSelector" . }}
             - --metrics-bind-address=:{{ .Values.controller.ports.metrics }}
             - --health-probe-bind-address=:{{ .Values.controller.ports.health }}
             - --resync={{ .Values.controller.resync }}

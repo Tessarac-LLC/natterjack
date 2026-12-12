@@ -95,6 +95,24 @@ func TestFreeSlotGoesToOldestEligibleNodeInZone(t *testing.T) {
 	expect(t, state(t, p, "default", "eni-1"), v1.SlotAttaching, "")
 }
 
+// TestFreeSlotAvoidsAControllerNode checks that a slot goes to a node no
+// controller replica runs on when the zone has one: a gateway and the
+// leader dying together would make route-table failover wait for the lease.
+// With only controller nodes left, a slot still gets a gateway.
+func TestFreeSlotAvoidsAControllerNode(t *testing.T) {
+	old := node("old", "a", 50)
+	old.Controller = true
+	p := run(pool(v1.EgressPoolSpec{}), []cloud.Slot{slot("eni-1", "a")}, node("young", "a", 5), old)
+	if !slices.Equal(p.Attaches, []Attach{{Slot: "eni-1", Node: "young", Instance: "i-young"}}) {
+		t.Fatalf("attaches %+v; want the node without a controller", p.Attaches)
+	}
+
+	p = run(pool(v1.EgressPoolSpec{}), []cloud.Slot{slot("eni-1", "a")}, old)
+	if !slices.Equal(p.Attaches, []Attach{{Slot: "eni-1", Node: "old", Instance: "i-old"}}) {
+		t.Fatalf("attaches %+v; want the controller node when it is the only one", p.Attaches)
+	}
+}
+
 func TestOneGatewayPerNodeAndRouteTargetsFirst(t *testing.T) {
 	plain, target := slot("eni-1", "a"), slot("eni-2", "a")
 	target.RouteTarget = true
