@@ -12,6 +12,13 @@
 # received is reported beside it. Results go to $OUT/bench-100g.json.
 # Re-running against a cluster that already has the release reuses it.
 #
+# This script creates nothing in AWS and destroys nothing: test/eks does.
+# Tear the bench down with `terraform -chdir=test/eks destroy` in the same
+# workspace and TF_VAR_* settings it was applied with, then confirm through
+# the API that no cluster `natterjack-e2e-$TF_VAR_run_id` and no instance
+# tagged natterjack.io/e2e=$TF_VAR_run_id remains: the gateway, source and
+# receiver hosts are large and billed by the hour.
+#
 # Usage: OUT=dir TF_VAR_run_id=... [SECONDS_PER_TEST=60] [CLIENTS=32]
 #        [STREAMS=8] [REPEATS=3] hack/eks-bench.sh
 set -euo pipefail
@@ -60,12 +67,16 @@ registry_host="${registry%%/*}"
 read -r -a zones <<<"$(jq -r '.zones.value | join(" ")' <<<"$outputs")"
 mapfile -t receivers < <(jq -r '.receivers.value[].public_ip' <<<"$outputs")
 ((${#receivers[@]} > 0)) || fail "no receivers: apply test/eks with TF_VAR_bench=true"
+bench_gateways="$(out bench_gateways)"
+# Each receiver serves 32 ports, one client each.
+((clients <= 32 * ${#receivers[@]})) || fail "CLIENTS=$clients exceeds the ${#receivers[@]} receivers' $((32 * ${#receivers[@]})) iperf3 ports"
 export AWS_REGION="$region"
 
 step "cluster $cluster in $region"
 aws eks update-kubeconfig --name "$cluster" --kubeconfig "$KUBECONFIG" >/dev/null
-three_ready() { (($(kubectl get nodes -l natterjack-bench/role --no-headers | grep -cw Ready) >= 3)); }
-eventually 900 "bench nodes ready" three_ready
+ready_role() { kubectl get nodes -l "natterjack-bench/role=$1" --no-headers | grep -cw Ready || true; }
+bench_ready() { (($(ready_role gateway) == bench_gateways && $(ready_role source) == 1)); }
+eventually 900 "$bench_gateways gateway nodes and the source node ready" bench_ready
 kubectl get nodes -L natterjack-bench/role,node.kubernetes.io/instance-type,topology.kubernetes.io/zone
 source_node="$(kubectl get nodes -l natterjack-bench/role=source -o jsonpath='{.items[0].metadata.name}')"
 read -r -a gateways <<<"$(kubectl get nodes -l natterjack-bench/role=gateway -o jsonpath='{.items[*].metadata.name}')"
@@ -171,13 +182,18 @@ warmup=15
 run_test() {
 	local name="$1" parallel="$2" i r port g
 	local runfor=$((warmup + seconds + 20))
+	local pids=()
 	for ((i = 0; i < clients; i++)); do
 		r="${receivers[$((i % ${#receivers[@]}))]}"
 		port=$((5201 + i / ${#receivers[@]}))
 		kubectl -n bench exec "client-$i" -- bash -c \
 			"rm -f /tmp/$name.json; nohup iperf3 -c $r -p $port -P $parallel -t $runfor -J --logfile /tmp/$name.json </dev/null >/dev/null 2>&1 &" >/dev/null &
+		pids+=($!)
 	done
-	wait
+	# A bare wait returns 0 whatever the launches did.
+	for i in "${!pids[@]}"; do
+		wait "${pids[$i]}" || fail "could not start iperf3 on client-$i"
+	done
 	sleep "$warmup"
 	local t0 t1
 	t0="$(date +%s)"
@@ -188,7 +204,11 @@ run_test() {
 	sleep $((runfor - warmup - (t1 - t0) + 10))
 	local total=0 got per=()
 	for ((i = 0; i < clients; i++)); do
-		got="$(kubectl -n bench exec "client-$i" -- cat "/tmp/$name.json" | jq -r '.end.sum_received.bits_per_second // 0')"
+		# A client that failed (an error, a busy port, no result) fails the
+		# test rather than counting as zero.
+		got="$(kubectl -n bench exec "client-$i" -- cat "/tmp/$name.json" |
+			jq -er 'if .error then error(.error) else .end.sum_received.bits_per_second end | select(. > 0)')" ||
+			fail "client-$i's iperf3 run in $name failed or carried nothing"
 		total="$(jq -n --argjson a "$total" --argjson b "$got" '$a + $b')"
 	done
 	for g in "${gateways[@]}"; do

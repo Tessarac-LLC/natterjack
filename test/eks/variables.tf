@@ -69,12 +69,25 @@ variable "bench" {
   description = "Build the throughput bench instead of the suite's nodes: bench_gateways gateway nodes and one source node of bench_instance_type, all in the first zone, and bench_receivers hosts of that type outside the VPC that run iperf3 servers. hack/eks-bench.sh measures through it."
   type        = bool
   default     = false
+
+  validation {
+    # hack/eks-bench.sh and the receivers use IPv4 only.
+    condition     = !(var.bench && var.ip_family == "ipv6")
+    error_message = "The bench runs on IPv4 only: set ip_family to \"ipv4\"."
+  }
 }
 
 variable "bench_instance_type" {
   description = "Instance type of the bench's gateway, source and receiver hosts. Graviton (arm64) types only: the bench's AMIs are arm64. More than 32 vCPUs, so the internet gateway allows half the instance's bandwidth rather than 5 Gbps."
   type        = string
   default     = "c7gn.16xlarge"
+
+  validation {
+    # A Graviton family (a "g" after the generation: c7g, c7gn, m8g...) at
+    # 12xlarge or larger, which has more than 32 vCPUs.
+    condition     = can(regex("^[a-z]+[0-9]+g[a-z]*\\.(12xlarge|16xlarge|24xlarge|32xlarge|48xlarge|metal(-[0-9]+xl)?)$", var.bench_instance_type))
+    error_message = "bench_instance_type must be a Graviton type with more than 32 vCPUs (12xlarge or larger), such as c7gn.16xlarge."
+  }
 }
 
 variable "bench_gateways" {
@@ -89,7 +102,12 @@ variable "bench_gateways" {
 }
 
 variable "bench_receivers" {
-  description = "Hosts outside the VPC that receive the bench's traffic."
+  description = "Hosts outside the VPC that receive the bench's traffic, 32 iperf3 clients each."
   type        = number
   default     = 2
+
+  validation {
+    condition     = var.bench_receivers >= 1
+    error_message = "bench_receivers must be at least 1."
+  }
 }

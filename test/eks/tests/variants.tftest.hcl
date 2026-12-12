@@ -216,3 +216,62 @@ run "bench" {
     error_message = "The bench has two receivers outside the VPC."
   }
 }
+
+# Bench settings that would fail only after a paid apply are refused at plan.
+run "bench_refuses_x86" {
+  command = plan
+  variables {
+    run_id              = "bench"
+    api_allowed_cidrs   = ["198.51.100.1/32"]
+    bench               = true
+    bench_instance_type = "c7i.16xlarge"
+  }
+  expect_failures = [var.bench_instance_type]
+}
+
+run "bench_refuses_32_vcpus_or_fewer" {
+  command = plan
+  variables {
+    run_id              = "bench"
+    api_allowed_cidrs   = ["198.51.100.1/32"]
+    bench               = true
+    bench_instance_type = "c7gn.8xlarge"
+  }
+  expect_failures = [var.bench_instance_type]
+}
+
+run "bench_refuses_ipv6" {
+  command = plan
+  variables {
+    run_id            = "bench"
+    api_allowed_cidrs = ["198.51.100.1/32"]
+    bench             = true
+    ip_family         = "ipv6"
+  }
+  expect_failures = [var.bench]
+}
+
+run "bench_refuses_no_receivers" {
+  command = plan
+  variables {
+    run_id            = "bench"
+    api_allowed_cidrs = ["198.51.100.1/32"]
+    bench             = true
+    bench_receivers   = 0
+  }
+  expect_failures = [var.bench_receivers]
+}
+
+run "bench_accepts_large_graviton_types" {
+  command = plan
+  variables {
+    run_id              = "bench"
+    api_allowed_cidrs   = ["198.51.100.1/32"]
+    bench               = true
+    bench_instance_type = "m8g.24xlarge"
+  }
+  assert {
+    condition     = aws_eks_node_group.this["gateway"].instance_types[0] == "m8g.24xlarge"
+    error_message = "A large Graviton type is accepted."
+  }
+}
