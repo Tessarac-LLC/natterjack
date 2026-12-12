@@ -117,8 +117,11 @@ func FuzzRing(f *testing.F) {
 				gws[a] = uint32(len(gws) + 1) //nolint:gosec // < 33
 			}
 		}
-		ring := Ring(gws, netip.Addr{})
-		if ring != Ring(gws, netip.Addr{}) {
+		// The node computing the ring, from the inputs, so the per-node
+		// ranking of extra buckets is fuzzed too.
+		self := netip.AddrFrom4([4]byte{10, 99, drop, byte(len(addrs))})
+		ring := Ring(gws, self)
+		if ring != Ring(gws, self) {
 			t.Fatal("ring is not deterministic")
 		}
 		marks := map[uint32]netip.Addr{}
@@ -149,7 +152,7 @@ func FuzzRing(f *testing.F) {
 		if lo, hi := shares(ring); hi-lo > 1 {
 			t.Fatalf("%d gateways hold between %d and %d buckets each; want within one", len(gws), lo, hi)
 		}
-		after := Ring(rest, netip.Addr{})
+		after := Ring(rest, self)
 		for b := range ring {
 			if after[b] == gone {
 				t.Fatalf("bucket %d still on removed mark %d", b, gone)

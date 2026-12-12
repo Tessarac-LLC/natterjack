@@ -316,7 +316,7 @@ func TestRingSpreadsExtrasAcrossNodes(t *testing.T) {
 	const nodes = 300
 	for i := range nodes {
 		count := map[uint32]int{}
-		for _, m := range Ring(g, netip.AddrFrom4([4]byte{10, 0, 2, byte(i)})) {
+		for _, m := range Ring(g, netip.AddrFrom4([4]byte{10, 0, byte(2 + i/256), byte(i % 256)})) {
 			count[m]++
 		}
 		for m, c := range count {
@@ -547,6 +547,20 @@ func TestRingKnownAnswer(t *testing.T) {
 	want := [Buckets]uint32{
 		2, 2, 2, 2, 2, 2, 1, 2, 1, 2, 1, 2, 1, 1, 1, 2, 2, 2, 2, 1, 1, 1, 1, 2, 1, 1, 1, 2, 1, 2, 2, 1,
 		2, 2, 2, 1, 1, 2, 1, 1, 1, 1, 2, 2, 1, 2, 1, 1, 1, 2, 2, 2, 1, 1, 2, 2, 2, 1, 1, 2, 1, 1, 1, 2,
+	}
+	if got != want {
+		t.Fatalf("ring %v\nwant %v", got, want)
+	}
+}
+
+// Three gateways and a real node address, so one bucket is an extra and
+// the node's ranking decides who gets it: pins that ranking.
+func TestRingKnownAnswerWithExtras(t *testing.T) {
+	g := map[netip.Addr]uint32{ip("10.0.1.10"): 1, ip("10.0.1.11"): 2, ip("10.0.2.10"): 3}
+	got := Ring(g, ip("10.0.3.7"))
+	want := [Buckets]uint32{
+		2, 2, 2, 2, 3, 1, 3, 3, 1, 3, 1, 1, 3, 2, 3, 1, 1, 2, 1, 2, 1, 3, 2, 1, 3, 2, 3, 1, 1, 1, 1, 1,
+		2, 3, 1, 3, 1, 1, 1, 1, 3, 3, 3, 2, 2, 3, 2, 3, 3, 2, 1, 2, 2, 2, 2, 3, 3, 1, 2, 2, 2, 3, 3, 2,
 	}
 	if got != want {
 		t.Fatalf("ring %v\nwant %v", got, want)

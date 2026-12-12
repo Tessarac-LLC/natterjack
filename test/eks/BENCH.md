@@ -43,9 +43,10 @@ up to 100 Gbps?
   between the source node and a gateway carries the flow, so the tunnel hop
   is held to it too. A NAT gateway's connections are held to the same.
 - **An encrypted pool is held to 5 Gbps per node and gateway pair.**
-  WireGuard sends all of a node's traffic to one gateway as a single UDP
-  flow (fixed ports at both ends), which the same AWS limit caps, whatever
-  the number of connections inside. GENEVE pools are not affected. Not
+  WireGuard carries all of a node's traffic to and from one gateway as a
+  single UDP flow (the gateway's fixed port and one stable port on the
+  node), which the same AWS limit caps in each direction, whatever the
+  number of connections inside. GENEVE pools are not affected. Not
   measured in this run, which used GENEVE.
 - **The two gateways were uneven,** about 81 against 99 Gbps. A likely
   cause, not proven by this run: the agent dealt its 64 hash buckets to
