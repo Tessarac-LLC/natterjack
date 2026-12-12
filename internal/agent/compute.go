@@ -123,9 +123,15 @@ func Compute(s *Snapshot, marks *Marks) (Desired, []string) {
 	d.NAT64, problems = nat64Prefixes(s.Pools, problems)
 
 	keyOf := map[netip.Addr]string{}
+	// Nodes whose agent is live and ready: it publishes its ports before it
+	// is ready, so whatever it publishes, nothing included, is the truth.
+	readyAgent := map[netip.Addr]bool{}
 	for i := range s.Agents {
 		p := &s.Agents[i]
 		ip, ok := ipOf[p.Spec.NodeName]
+		if ok && p.DeletionTimestamp == nil && !Finished(p) && podReady(p) {
+			readyAgent[ip] = true
+		}
 		if ports := v1.TunnelPorts(p); ok && len(ports) > 0 && p.DeletionTimestamp == nil && !Finished(p) {
 			if d.TunnelPorts == nil {
 				d.TunnelPorts = map[netip.Addr][]uint16{}
@@ -142,10 +148,11 @@ func Compute(s *Snapshot, marks *Marks) (Desired, []string) {
 		}
 		keyOf[ip] = key
 	}
-	// A node whose agent is being replaced keeps its last ports meanwhile;
-	// ports a live agent publishes win.
+	// A node whose agent is being replaced keeps its last ports meanwhile,
+	// until a new agent is ready there: then what it publishes, nothing
+	// included (a release before the next port), wins.
 	for name, ports := range s.RememberedPorts {
-		if ip, ok := ipOf[name]; ok && len(ports) > 0 && d.TunnelPorts[ip] == nil {
+		if ip, ok := ipOf[name]; ok && len(ports) > 0 && d.TunnelPorts[ip] == nil && !readyAgent[ip] {
 			if d.TunnelPorts == nil {
 				d.TunnelPorts = map[netip.Addr][]uint16{}
 			}
@@ -402,6 +409,16 @@ func ShuttingDown(n *corev1.Node) bool {
 	for _, c := range n.Status.Conditions {
 		if c.Type == corev1.NodeReady {
 			return c.Status != corev1.ConditionTrue && strings.Contains(c.Message, shutdownMessage)
+		}
+	}
+	return false
+}
+
+// podReady reports p's Ready condition.
+func podReady(p *corev1.Pod) bool {
+	for _, c := range p.Status.Conditions {
+		if c.Type == corev1.PodReady {
+			return c.Status == corev1.ConditionTrue
 		}
 	}
 	return false

@@ -733,13 +733,17 @@ func TestTunnel(t *testing.T) {
 	// The staged tunnel port move, second stage: the source and the gateway
 	// keep the defaults and each sends to the other's next port, because the
 	// other published it. The outsider attacks that port.
-	nextPort := os.Getenv("NATTERJACK_TUNNEL_TYPE") == "GeneveNextPort"
+	// GeneveNextPortSource switches sending to the next port on at the
+	// source alone, as while a values change rolls out: each side then
+	// receives on the port the other chose.
+	sourceOnly := os.Getenv("NATTERJACK_TUNNEL_TYPE") == "GeneveNextPortSource"
+	nextPort := os.Getenv("NATTERJACK_TUNNEL_TYPE") == "GeneveNextPort" || sourceOnly
 	if nextPort && role == "outsider" {
 		cfg.TunnelPort, cfg.NextTunnelPort = cfg.NextTunnelPort, cfg.TunnelPort
 	}
-	// Sending to the next port is switched on only in that variant; in the
+	// Sending to the next port is switched on only in those variants; in the
 	// others it stays off, as in this release, though every peer publishes it.
-	cfg.SendNextTunnelPort = nextPort
+	cfg.SendNextTunnelPort = nextPort && !(sourceOnly && role == "gateway")
 	// published is what the peer's agent publishes: both ports, as every
 	// node that receives on the next one does.
 	published := func(peer netip.Addr) map[netip.Addr][]uint16 {
@@ -761,6 +765,9 @@ func TestTunnel(t *testing.T) {
 	throughNext := func(who string) {
 		next, first := rxPackets(NextTunnelLink), rxPackets(TunnelLink)
 		switch {
+		case sourceOnly && who == "source" && (next != 0 || first == 0):
+			t.Errorf("the source received %d packets on the next tunnel port and %d on the first; want all on the first, which the gateway, sending to the next off, chose", next, first)
+		case sourceOnly && who == "source":
 		case nextPort && (next == 0 || first != 0):
 			t.Errorf("the %s received %d packets on the next tunnel port and %d on the first; want all on the next, which its peer was told to use", who, next, first)
 		case !nextPort && !encrypted && (next != 0 || first == 0):

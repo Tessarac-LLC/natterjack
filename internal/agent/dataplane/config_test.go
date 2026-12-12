@@ -207,3 +207,11 @@ func TestSendsNext(t *testing.T) {
 		})
 	}
 }
+
+// Sending to the next tunnel port is off unless asked for: this release's
+// upgrades must never send to a port node firewalls may still block.
+func TestSendNextTunnelPortIsOffByDefault(t *testing.T) {
+	if DefaultConfig().SendNextTunnelPort {
+		t.Fatal("DefaultConfig sends to the next tunnel port; want it off")
+	}
+}

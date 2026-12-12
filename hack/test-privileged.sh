@@ -55,7 +55,9 @@ docker rm "$net-gateway" >/dev/null
 status=0
 # GeneveNextPort: the second stage of the move off 6081: each node sends to
 # the next tunnel port its peer published, and nothing reaches the first.
-for tunnel in Geneve WireGuard GeneveNextPort; do
+# GeneveNextPortSource: only the source has it on, so each side receives on
+# the port the other chose.
+for tunnel in Geneve WireGuard GeneveNextPort GeneveNextPortSource; do
 	echo "--- tunnel: $tunnel"
 	mkdir "$work/signals-$tunnel"
 	common=(NATTERJACK_TUNNEL_DIR="/t/signals-$tunnel" "NATTERJACK_TUNNEL_TYPE=$tunnel" "NATTERJACK_TUNNEL_GATEWAY=$gateway" "NATTERJACK_TUNNEL_SOURCE=$source")

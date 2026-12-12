@@ -653,3 +653,23 @@ func TestTunnelPortsIgnoreFinishedPods(t *testing.T) {
 		t.Fatalf("a failed agent pod published ports %v", got)
 	}
 }
+
+// A ready agent that publishes no ports, as one of a release before the
+// next tunnel port, is the truth for its node: what its newer predecessor
+// published is no longer remembered, or peers would keep sending to a port
+// the node no longer routes.
+func TestTunnelPortsOfAReadyAgentOverrideRemembered(t *testing.T) {
+	s := cluster()
+	old := pod("", "agent-a1", "", nil)
+	old.Spec.NodeName = "a1"
+	old.Status.Conditions = append(old.Status.Conditions, corev1.PodCondition{Type: corev1.PodReady, Status: corev1.ConditionTrue})
+	s.Agents = []corev1.Pod{old}
+	s.RememberedPorts = map[string][]uint16{"a1": {6081, 6181}}
+	d, problems := Compute(s, mustMarks(t))
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	if got, ok := d.TunnelPorts[ip("10.0.1.10")]; ok {
+		t.Fatalf("a1, whose ready agent publishes no ports, has %v; want none", got)
+	}
+}
