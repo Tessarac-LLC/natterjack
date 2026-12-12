@@ -1,0 +1,83 @@
+{{- /* The sizing and compliance calculator. Data is built in from
+  site/data/calculator; the script is bundled by Hugo and runs entirely in the
+  browser. */ -}}
+{{- $data := dict "aws" hugo.Data.calculator.aws "guidance" hugo.Data.calculator.guidance "measured" hugo.Data.calculator.measured -}}
+{{- $js := resources.Get "js/calculator/calculator.mjs" | js.Build (dict "format" "esm" "minify" true "target" "es2020") | fingerprint "sha384" -}}
+<div id="nj-calc" class="nj-calc">
+  <form class="nj-calc-form" novalidate>
+    <fieldset>
+      <legend>Your environment</legend>
+      <label>Kubernetes
+        <select name="kubernetes" class="form-select">
+          <option value="eks">Amazon EKS</option>
+          <option value="self-managed-aws">Self-managed Kubernetes on EC2</option>
+          <option value="other-cloud">Kubernetes on another cloud</option>
+          <option value="none">No Kubernetes</option>
+        </select>
+      </label>
+      <label>Environment
+        <select name="environment" class="form-select">
+          <option value="production">Production</option>
+          <option value="both">Production and development</option>
+          <option value="development">Development only</option>
+        </select>
+      </label>
+      <div class="nj-calc-label">Compliance frameworks
+        <details class="nj-calc-dropdown">
+          <summary class="form-select" data-frameworks-summary>None</summary>
+          <div class="nj-calc-menu" data-frameworks></div>
+        </details>
+      </div>
+      <label>Region
+        <select name="region" class="form-select"></select>
+      </label>
+      <label>Availability zones in use
+        <input name="zones" type="number" min="1" max="6" value="3" class="form-control">
+      </label>
+      <label>NAT gateways today
+        <input name="natGateways" type="number" min="0" value="3" class="form-control">
+        <small>One per zone is AWS's advice; enter one per subnet if that is how you run them.</small>
+      </label>
+    </fieldset>
+    <fieldset>
+      <legend>Traffic through the NAT gateways</legend>
+      <label>Processed a month (TB)
+        <input name="tbPerMonth" type="number" min="0" step="any" value="10" class="form-control">
+        <small>CloudWatch, AWS/NATGateway: BytesInFromSource plus BytesInFromDestination, summed over 30 days.</small>
+      </label>
+      <label>Peak (Gbps, optional)
+        <input name="peakGbps" type="number" min="0" step="any" class="form-control">
+        <small>The highest 1-minute sum of those two metrics × 8 ÷ 60 ÷ 10⁹, added across NAT gateways. Left empty, 3× the average.</small>
+      </label>
+      <label>Share not from Kubernetes pods (%)
+        <input name="routedShare" type="number" min="0" max="100" value="20" class="form-control">
+        <small>EC2 instances, Lambda functions, RDS and anything else that follows the subnet's route table.</small>
+      </label>
+    </fieldset>
+    <fieldset>
+      <legend>Choices</legend>
+      <label>Gateway placement
+        <select name="placement" class="form-select">
+          <option value="auto">Recommend for me</option>
+          <option value="shared">Existing nodes</option>
+          <option value="dedicated">Dedicated nodes</option>
+        </select>
+      </label>
+      <label data-shared-only>Existing nodes' instance type
+        <select name="sharedNodeType" class="form-select"></select>
+      </label>
+      <label>Route mode
+        <select name="routeMode" class="form-select">
+          <option value="auto">Recommend for me</option>
+          <option value="direct">Direct</option>
+          <option value="gatewayLoadBalancer">Gateway Load Balancer (planned)</option>
+        </select>
+      </label>
+      <label class="nj-calc-check"><input name="byoip" type="checkbox"> Public addresses from my own range (BYOIP)</label>
+    </fieldset>
+  </form>
+  <div class="nj-calc-out" data-out aria-live="polite"></div>
+  <noscript><p>The calculator needs JavaScript. The figures it uses are on the <a href="../sizing/">sizing</a> and <a href="../cost/">cost</a> pages.</p></noscript>
+</div>
+<script type="application/json" id="nj-calc-data">{{ $data }}</script>
+<script type="module" src="{{ $js.RelPermalink }}" integrity="{{ $js.Data.Integrity }}"></script>

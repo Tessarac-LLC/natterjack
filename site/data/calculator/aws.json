@@ -1,0 +1,1715 @@
+{
+ "instances": [
+  {
+   "arch": "amd64",
+   "baseline_gbps": 3.125,
+   "network_interfaces": 3,
+   "peak_gbps": 25.0,
+   "price_per_hour": {
+    "us-east-1": 0.1134,
+    "us-east-2": 0.1134,
+    "us-gov-east-1": 0.1365,
+    "us-gov-west-1": 0.1365,
+    "us-west-2": 0.1134
+   },
+   "type": "c6in.large",
+   "vcpus": 2
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 6.25,
+   "network_interfaces": 4,
+   "peak_gbps": 30.0,
+   "price_per_hour": {
+    "us-east-1": 0.2268,
+    "us-east-2": 0.2268,
+    "us-gov-east-1": 0.273,
+    "us-gov-west-1": 0.273,
+    "us-west-2": 0.2268
+   },
+   "type": "c6in.xlarge",
+   "vcpus": 4
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 12.5,
+   "network_interfaces": 4,
+   "peak_gbps": 40.0,
+   "price_per_hour": {
+    "us-east-1": 0.4536,
+    "us-east-2": 0.4536,
+    "us-gov-east-1": 0.546,
+    "us-gov-west-1": 0.546,
+    "us-west-2": 0.4536
+   },
+   "type": "c6in.2xlarge",
+   "vcpus": 8
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 25.0,
+   "network_interfaces": 8,
+   "peak_gbps": 50.0,
+   "price_per_hour": {
+    "us-east-1": 0.9072,
+    "us-east-2": 0.9072,
+    "us-gov-east-1": 1.092,
+    "us-gov-west-1": 1.092,
+    "us-west-2": 0.9072
+   },
+   "type": "c6in.4xlarge",
+   "vcpus": 16
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 50.0,
+   "network_interfaces": 8,
+   "peak_gbps": 50.0,
+   "price_per_hour": {
+    "us-east-1": 1.8144,
+    "us-east-2": 1.8144,
+    "us-gov-east-1": 2.184,
+    "us-gov-west-1": 2.184,
+    "us-west-2": 1.8144
+   },
+   "type": "c6in.8xlarge",
+   "vcpus": 32
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 75.0,
+   "network_interfaces": 8,
+   "peak_gbps": 75.0,
+   "price_per_hour": {
+    "us-east-1": 2.7216,
+    "us-east-2": 2.7216,
+    "us-gov-east-1": 3.276,
+    "us-gov-west-1": 3.276,
+    "us-west-2": 2.7216
+   },
+   "type": "c6in.12xlarge",
+   "vcpus": 48
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 100.0,
+   "network_interfaces": 15,
+   "peak_gbps": 100.0,
+   "price_per_hour": {
+    "us-east-1": 3.6288,
+    "us-east-2": 3.6288,
+    "us-gov-east-1": 4.368,
+    "us-gov-west-1": 4.368,
+    "us-west-2": 3.6288
+   },
+   "type": "c6in.16xlarge",
+   "vcpus": 64
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 150.0,
+   "network_interfaces": 15,
+   "peak_gbps": 150.0,
+   "price_per_hour": {
+    "us-east-1": 5.4432,
+    "us-east-2": 5.4432,
+    "us-gov-east-1": 6.552,
+    "us-gov-west-1": 6.552,
+    "us-west-2": 5.4432
+   },
+   "type": "c6in.24xlarge",
+   "vcpus": 96
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 200.0,
+   "network_interfaces": 16,
+   "peak_gbps": 200.0,
+   "price_per_hour": {
+    "us-east-1": 7.2576,
+    "us-east-2": 7.2576,
+    "us-gov-east-1": 8.736,
+    "us-gov-west-1": 8.736,
+    "us-west-2": 7.2576
+   },
+   "type": "c6in.32xlarge",
+   "vcpus": 128
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 0.52,
+   "network_interfaces": 2,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 0.0363,
+    "us-east-2": 0.0361,
+    "us-gov-east-1": 0.0434,
+    "us-gov-west-1": 0.0434,
+    "us-west-2": 0.0363
+   },
+   "type": "c7g.medium",
+   "vcpus": 1
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 0.937,
+   "network_interfaces": 3,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 0.0725,
+    "us-east-2": 0.0723,
+    "us-gov-east-1": 0.0867,
+    "us-gov-west-1": 0.0867,
+    "us-west-2": 0.0725
+   },
+   "type": "c7g.large",
+   "vcpus": 2
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 1.876,
+   "network_interfaces": 4,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 0.145,
+    "us-east-2": 0.1445,
+    "us-gov-east-1": 0.1734,
+    "us-gov-west-1": 0.1734,
+    "us-west-2": 0.145
+   },
+   "type": "c7g.xlarge",
+   "vcpus": 4
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 3.75,
+   "network_interfaces": 4,
+   "peak_gbps": 15.0,
+   "price_per_hour": {
+    "us-east-1": 0.29,
+    "us-east-2": 0.289,
+    "us-gov-east-1": 0.3468,
+    "us-gov-west-1": 0.3468,
+    "us-west-2": 0.29
+   },
+   "type": "c7g.2xlarge",
+   "vcpus": 8
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 7.5,
+   "network_interfaces": 8,
+   "peak_gbps": 15.0,
+   "price_per_hour": {
+    "us-east-1": 0.58,
+    "us-east-2": 0.5781,
+    "us-gov-east-1": 0.6936,
+    "us-gov-west-1": 0.6936,
+    "us-west-2": 0.58
+   },
+   "type": "c7g.4xlarge",
+   "vcpus": 16
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 15.0,
+   "network_interfaces": 8,
+   "peak_gbps": 15.0,
+   "price_per_hour": {
+    "us-east-1": 1.16,
+    "us-east-2": 1.1562,
+    "us-gov-east-1": 1.3872,
+    "us-gov-west-1": 1.3872,
+    "us-west-2": 1.16
+   },
+   "type": "c7g.8xlarge",
+   "vcpus": 32
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 22.5,
+   "network_interfaces": 8,
+   "peak_gbps": 22.5,
+   "price_per_hour": {
+    "us-east-1": 1.74,
+    "us-east-2": 1.7342,
+    "us-gov-east-1": 2.0808,
+    "us-gov-west-1": 2.0808,
+    "us-west-2": 1.74
+   },
+   "type": "c7g.12xlarge",
+   "vcpus": 48
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 30.0,
+   "network_interfaces": 15,
+   "peak_gbps": 30.0,
+   "price_per_hour": {
+    "us-east-1": 2.32,
+    "us-east-2": 2.3123,
+    "us-gov-east-1": 2.7744,
+    "us-gov-west-1": 2.7744,
+    "us-west-2": 2.32
+   },
+   "type": "c7g.16xlarge",
+   "vcpus": 64
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 3.125,
+   "network_interfaces": 2,
+   "peak_gbps": 25.0,
+   "price_per_hour": {
+    "us-east-1": 0.0624,
+    "us-east-2": 0.0624,
+    "us-west-2": 0.0624
+   },
+   "type": "c7gn.medium",
+   "vcpus": 1
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 6.25,
+   "network_interfaces": 3,
+   "peak_gbps": 30.0,
+   "price_per_hour": {
+    "us-east-1": 0.1248,
+    "us-east-2": 0.1248,
+    "us-west-2": 0.1248
+   },
+   "type": "c7gn.large",
+   "vcpus": 2
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 12.5,
+   "network_interfaces": 4,
+   "peak_gbps": 40.0,
+   "price_per_hour": {
+    "us-east-1": 0.2496,
+    "us-east-2": 0.2496,
+    "us-west-2": 0.2496
+   },
+   "type": "c7gn.xlarge",
+   "vcpus": 4
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 25.0,
+   "network_interfaces": 4,
+   "peak_gbps": 50.0,
+   "price_per_hour": {
+    "us-east-1": 0.4992,
+    "us-east-2": 0.4992,
+    "us-west-2": 0.4992
+   },
+   "type": "c7gn.2xlarge",
+   "vcpus": 8
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 50.0,
+   "network_interfaces": 8,
+   "peak_gbps": 50.0,
+   "price_per_hour": {
+    "us-east-1": 0.9984,
+    "us-east-2": 0.9984,
+    "us-west-2": 0.9984
+   },
+   "type": "c7gn.4xlarge",
+   "vcpus": 16
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 100.0,
+   "network_interfaces": 8,
+   "peak_gbps": 100.0,
+   "price_per_hour": {
+    "us-east-1": 1.9968,
+    "us-east-2": 1.9968,
+    "us-west-2": 1.9968
+   },
+   "type": "c7gn.8xlarge",
+   "vcpus": 32
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 150.0,
+   "network_interfaces": 8,
+   "peak_gbps": 150.0,
+   "price_per_hour": {
+    "us-east-1": 2.9952,
+    "us-east-2": 2.9952,
+    "us-west-2": 2.9952
+   },
+   "type": "c7gn.12xlarge",
+   "vcpus": 48
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 200.0,
+   "network_interfaces": 15,
+   "peak_gbps": 200.0,
+   "price_per_hour": {
+    "us-east-1": 3.9936,
+    "us-east-2": 3.9936,
+    "us-west-2": 3.9936
+   },
+   "type": "c7gn.16xlarge",
+   "vcpus": 64
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 0.781,
+   "network_interfaces": 3,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 0.08925,
+    "us-east-2": 0.08925,
+    "us-gov-east-1": 0.1071,
+    "us-gov-west-1": 0.1071,
+    "us-west-2": 0.08925
+   },
+   "type": "c7i.large",
+   "vcpus": 2
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 1.562,
+   "network_interfaces": 4,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 0.1785,
+    "us-east-2": 0.1785,
+    "us-gov-east-1": 0.2142,
+    "us-gov-west-1": 0.2142,
+    "us-west-2": 0.1785
+   },
+   "type": "c7i.xlarge",
+   "vcpus": 4
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 3.125,
+   "network_interfaces": 4,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 0.357,
+    "us-east-2": 0.357,
+    "us-gov-east-1": 0.4284,
+    "us-gov-west-1": 0.4284,
+    "us-west-2": 0.357
+   },
+   "type": "c7i.2xlarge",
+   "vcpus": 8
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 6.25,
+   "network_interfaces": 8,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 0.714,
+    "us-east-2": 0.714,
+    "us-gov-east-1": 0.8568,
+    "us-gov-west-1": 0.8568,
+    "us-west-2": 0.714
+   },
+   "type": "c7i.4xlarge",
+   "vcpus": 16
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 12.5,
+   "network_interfaces": 8,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 1.428,
+    "us-east-2": 1.428,
+    "us-gov-east-1": 1.7136,
+    "us-gov-west-1": 1.7136,
+    "us-west-2": 1.428
+   },
+   "type": "c7i.8xlarge",
+   "vcpus": 32
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 18.75,
+   "network_interfaces": 8,
+   "peak_gbps": 18.75,
+   "price_per_hour": {
+    "us-east-1": 2.142,
+    "us-east-2": 2.142,
+    "us-gov-east-1": 2.5704,
+    "us-gov-west-1": 2.5704,
+    "us-west-2": 2.142
+   },
+   "type": "c7i.12xlarge",
+   "vcpus": 48
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 25.0,
+   "network_interfaces": 15,
+   "peak_gbps": 25.0,
+   "price_per_hour": {
+    "us-east-1": 2.856,
+    "us-east-2": 2.856,
+    "us-gov-east-1": 3.4272,
+    "us-gov-west-1": 3.4272,
+    "us-west-2": 2.856
+   },
+   "type": "c7i.16xlarge",
+   "vcpus": 64
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 37.5,
+   "network_interfaces": 15,
+   "peak_gbps": 37.5,
+   "price_per_hour": {
+    "us-east-1": 4.284,
+    "us-east-2": 4.284,
+    "us-gov-east-1": 5.1408,
+    "us-gov-west-1": 5.1408,
+    "us-west-2": 4.284
+   },
+   "type": "c7i.24xlarge",
+   "vcpus": 96
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 50.0,
+   "network_interfaces": 15,
+   "peak_gbps": 50.0,
+   "price_per_hour": {
+    "us-east-1": 8.568,
+    "us-east-2": 8.568,
+    "us-gov-east-1": 10.2816,
+    "us-gov-west-1": 10.2816,
+    "us-west-2": 8.568
+   },
+   "type": "c7i.48xlarge",
+   "vcpus": 192
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 0.39,
+   "network_interfaces": 3,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 0.08479,
+    "us-east-2": 0.08479,
+    "us-gov-west-1": 0.10175,
+    "us-west-2": 0.08479
+   },
+   "type": "c7i-flex.large",
+   "vcpus": 2
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 0.781,
+   "network_interfaces": 4,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 0.16958,
+    "us-east-2": 0.16958,
+    "us-gov-west-1": 0.2035,
+    "us-west-2": 0.16958
+   },
+   "type": "c7i-flex.xlarge",
+   "vcpus": 4
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 1.562,
+   "network_interfaces": 4,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 0.33915,
+    "us-east-2": 0.33915,
+    "us-gov-west-1": 0.407,
+    "us-west-2": 0.33915
+   },
+   "type": "c7i-flex.2xlarge",
+   "vcpus": 8
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 3.125,
+   "network_interfaces": 8,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 0.6783,
+    "us-east-2": 0.6783,
+    "us-gov-west-1": 0.814,
+    "us-west-2": 0.6783
+   },
+   "type": "c7i-flex.4xlarge",
+   "vcpus": 16
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 6.25,
+   "network_interfaces": 8,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 1.3566,
+    "us-east-2": 1.3566,
+    "us-gov-west-1": 1.628,
+    "us-west-2": 1.3566
+   },
+   "type": "c7i-flex.8xlarge",
+   "vcpus": 32
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 9.375,
+   "network_interfaces": 8,
+   "peak_gbps": 18.75,
+   "price_per_hour": {
+    "us-east-1": 2.0349,
+    "us-east-2": 2.0349,
+    "us-gov-west-1": 2.442,
+    "us-west-2": 2.0349
+   },
+   "type": "c7i-flex.12xlarge",
+   "vcpus": 48
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 12.5,
+   "network_interfaces": 15,
+   "peak_gbps": 25.0,
+   "price_per_hour": {
+    "us-east-1": 2.7132,
+    "us-east-2": 2.7132,
+    "us-gov-west-1": 3.256,
+    "us-west-2": 2.7132
+   },
+   "type": "c7i-flex.16xlarge",
+   "vcpus": 64
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 0.52,
+   "network_interfaces": 2,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 0.03988,
+    "us-east-2": 0.03974,
+    "us-gov-east-1": 0.04769,
+    "us-gov-west-1": 0.04769,
+    "us-west-2": 0.03988
+   },
+   "type": "c8g.medium",
+   "vcpus": 1
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 0.937,
+   "network_interfaces": 3,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 0.07976,
+    "us-east-2": 0.07948,
+    "us-gov-east-1": 0.09538,
+    "us-gov-west-1": 0.09538,
+    "us-west-2": 0.07976
+   },
+   "type": "c8g.large",
+   "vcpus": 2
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 1.875,
+   "network_interfaces": 4,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 0.15952,
+    "us-east-2": 0.15896,
+    "us-gov-east-1": 0.19076,
+    "us-gov-west-1": 0.19076,
+    "us-west-2": 0.15952
+   },
+   "type": "c8g.xlarge",
+   "vcpus": 4
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 3.75,
+   "network_interfaces": 4,
+   "peak_gbps": 15.0,
+   "price_per_hour": {
+    "us-east-1": 0.31904,
+    "us-east-2": 0.31792,
+    "us-gov-east-1": 0.38152,
+    "us-gov-west-1": 0.38152,
+    "us-west-2": 0.31904
+   },
+   "type": "c8g.2xlarge",
+   "vcpus": 8
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 7.5,
+   "network_interfaces": 8,
+   "peak_gbps": 15.0,
+   "price_per_hour": {
+    "us-east-1": 0.63808,
+    "us-east-2": 0.63584,
+    "us-gov-east-1": 0.76304,
+    "us-gov-west-1": 0.76304,
+    "us-west-2": 0.63808
+   },
+   "type": "c8g.4xlarge",
+   "vcpus": 16
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 15.0,
+   "network_interfaces": 8,
+   "peak_gbps": 15.0,
+   "price_per_hour": {
+    "us-east-1": 1.27616,
+    "us-east-2": 1.27168,
+    "us-gov-east-1": 1.52608,
+    "us-gov-west-1": 1.52608,
+    "us-west-2": 1.27616
+   },
+   "type": "c8g.8xlarge",
+   "vcpus": 32
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 22.5,
+   "network_interfaces": 8,
+   "peak_gbps": 22.5,
+   "price_per_hour": {
+    "us-east-1": 1.91424,
+    "us-east-2": 1.90752,
+    "us-gov-east-1": 2.28912,
+    "us-gov-west-1": 2.28912,
+    "us-west-2": 1.91424
+   },
+   "type": "c8g.12xlarge",
+   "vcpus": 48
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 30.0,
+   "network_interfaces": 15,
+   "peak_gbps": 30.0,
+   "price_per_hour": {
+    "us-east-1": 2.55232,
+    "us-east-2": 2.54336,
+    "us-gov-east-1": 3.05216,
+    "us-gov-west-1": 3.05216,
+    "us-west-2": 2.55232
+   },
+   "type": "c8g.16xlarge",
+   "vcpus": 64
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 40.0,
+   "network_interfaces": 15,
+   "peak_gbps": 40.0,
+   "price_per_hour": {
+    "us-east-1": 3.82848,
+    "us-east-2": 3.81504,
+    "us-gov-east-1": 4.57824,
+    "us-gov-west-1": 4.57824,
+    "us-west-2": 3.82848
+   },
+   "type": "c8g.24xlarge",
+   "vcpus": 96
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 50.0,
+   "network_interfaces": 15,
+   "peak_gbps": 50.0,
+   "price_per_hour": {
+    "us-east-1": 7.65696,
+    "us-east-2": 7.63008,
+    "us-gov-east-1": 9.15648,
+    "us-gov-west-1": 9.15648,
+    "us-west-2": 7.65696
+   },
+   "type": "c8g.48xlarge",
+   "vcpus": 192
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 0.52,
+   "network_interfaces": 2,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 0.0408,
+    "us-east-2": 0.0408,
+    "us-gov-east-1": 0.0514,
+    "us-gov-west-1": 0.0514,
+    "us-west-2": 0.0408
+   },
+   "type": "m7g.medium",
+   "vcpus": 1
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 0.937,
+   "network_interfaces": 3,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 0.0816,
+    "us-east-2": 0.0816,
+    "us-gov-east-1": 0.1028,
+    "us-gov-west-1": 0.1028,
+    "us-west-2": 0.0816
+   },
+   "type": "m7g.large",
+   "vcpus": 2
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 1.876,
+   "network_interfaces": 4,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 0.1632,
+    "us-east-2": 0.1632,
+    "us-gov-east-1": 0.2056,
+    "us-gov-west-1": 0.2057,
+    "us-west-2": 0.1632
+   },
+   "type": "m7g.xlarge",
+   "vcpus": 4
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 3.75,
+   "network_interfaces": 4,
+   "peak_gbps": 15.0,
+   "price_per_hour": {
+    "us-east-1": 0.3264,
+    "us-east-2": 0.3264,
+    "us-gov-east-1": 0.4112,
+    "us-gov-west-1": 0.4114,
+    "us-west-2": 0.3264
+   },
+   "type": "m7g.2xlarge",
+   "vcpus": 8
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 7.5,
+   "network_interfaces": 8,
+   "peak_gbps": 15.0,
+   "price_per_hour": {
+    "us-east-1": 0.6528,
+    "us-east-2": 0.6528,
+    "us-gov-east-1": 0.8224,
+    "us-gov-west-1": 0.8227,
+    "us-west-2": 0.6528
+   },
+   "type": "m7g.4xlarge",
+   "vcpus": 16
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 15.0,
+   "network_interfaces": 8,
+   "peak_gbps": 15.0,
+   "price_per_hour": {
+    "us-east-1": 1.3056,
+    "us-east-2": 1.3056,
+    "us-gov-east-1": 1.6448,
+    "us-gov-west-1": 1.6454,
+    "us-west-2": 1.3056
+   },
+   "type": "m7g.8xlarge",
+   "vcpus": 32
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 22.5,
+   "network_interfaces": 8,
+   "peak_gbps": 22.5,
+   "price_per_hour": {
+    "us-east-1": 1.9584,
+    "us-east-2": 1.9584,
+    "us-gov-east-1": 2.4672,
+    "us-gov-west-1": 2.4682,
+    "us-west-2": 1.9584
+   },
+   "type": "m7g.12xlarge",
+   "vcpus": 48
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 30.0,
+   "network_interfaces": 15,
+   "peak_gbps": 30.0,
+   "price_per_hour": {
+    "us-east-1": 2.6112,
+    "us-east-2": 2.6112,
+    "us-gov-east-1": 3.2896,
+    "us-gov-west-1": 3.2909,
+    "us-west-2": 2.6112
+   },
+   "type": "m7g.16xlarge",
+   "vcpus": 64
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 0.781,
+   "network_interfaces": 3,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 0.1008,
+    "us-east-2": 0.1008,
+    "us-gov-east-1": 0.12705,
+    "us-gov-west-1": 0.12705,
+    "us-west-2": 0.1008
+   },
+   "type": "m7i.large",
+   "vcpus": 2
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 1.562,
+   "network_interfaces": 4,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 0.2016,
+    "us-east-2": 0.2016,
+    "us-gov-east-1": 0.2541,
+    "us-gov-west-1": 0.2541,
+    "us-west-2": 0.2016
+   },
+   "type": "m7i.xlarge",
+   "vcpus": 4
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 3.125,
+   "network_interfaces": 4,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 0.4032,
+    "us-east-2": 0.4032,
+    "us-gov-east-1": 0.5082,
+    "us-gov-west-1": 0.5082,
+    "us-west-2": 0.4032
+   },
+   "type": "m7i.2xlarge",
+   "vcpus": 8
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 6.25,
+   "network_interfaces": 8,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 0.8064,
+    "us-east-2": 0.8064,
+    "us-gov-east-1": 1.0164,
+    "us-gov-west-1": 1.0164,
+    "us-west-2": 0.8064
+   },
+   "type": "m7i.4xlarge",
+   "vcpus": 16
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 12.5,
+   "network_interfaces": 8,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 1.6128,
+    "us-east-2": 1.6128,
+    "us-gov-east-1": 2.0328,
+    "us-gov-west-1": 2.0328,
+    "us-west-2": 1.6128
+   },
+   "type": "m7i.8xlarge",
+   "vcpus": 32
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 18.75,
+   "network_interfaces": 8,
+   "peak_gbps": 18.75,
+   "price_per_hour": {
+    "us-east-1": 2.4192,
+    "us-east-2": 2.4192,
+    "us-gov-east-1": 3.0492,
+    "us-gov-west-1": 3.0492,
+    "us-west-2": 2.4192
+   },
+   "type": "m7i.12xlarge",
+   "vcpus": 48
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 25.0,
+   "network_interfaces": 15,
+   "peak_gbps": 25.0,
+   "price_per_hour": {
+    "us-east-1": 3.2256,
+    "us-east-2": 3.2256,
+    "us-gov-east-1": 4.0656,
+    "us-gov-west-1": 4.0656,
+    "us-west-2": 3.2256
+   },
+   "type": "m7i.16xlarge",
+   "vcpus": 64
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 37.5,
+   "network_interfaces": 15,
+   "peak_gbps": 37.5,
+   "price_per_hour": {
+    "us-east-1": 4.8384,
+    "us-east-2": 4.8384,
+    "us-gov-east-1": 6.0984,
+    "us-gov-west-1": 6.0984,
+    "us-west-2": 4.8384
+   },
+   "type": "m7i.24xlarge",
+   "vcpus": 96
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 50.0,
+   "network_interfaces": 15,
+   "peak_gbps": 50.0,
+   "price_per_hour": {
+    "us-east-1": 9.6768,
+    "us-east-2": 9.6768,
+    "us-gov-east-1": 12.1968,
+    "us-gov-west-1": 12.1968,
+    "us-west-2": 9.6768
+   },
+   "type": "m7i.48xlarge",
+   "vcpus": 192
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 0.39,
+   "network_interfaces": 3,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 0.09576,
+    "us-east-2": 0.09576,
+    "us-gov-east-1": 0.1207,
+    "us-gov-west-1": 0.1207,
+    "us-west-2": 0.09576
+   },
+   "type": "m7i-flex.large",
+   "vcpus": 2
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 0.781,
+   "network_interfaces": 4,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 0.19152,
+    "us-east-2": 0.19152,
+    "us-gov-east-1": 0.2414,
+    "us-gov-west-1": 0.2414,
+    "us-west-2": 0.19152
+   },
+   "type": "m7i-flex.xlarge",
+   "vcpus": 4
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 1.562,
+   "network_interfaces": 4,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 0.38304,
+    "us-east-2": 0.38304,
+    "us-gov-east-1": 0.4828,
+    "us-gov-west-1": 0.4828,
+    "us-west-2": 0.38304
+   },
+   "type": "m7i-flex.2xlarge",
+   "vcpus": 8
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 3.125,
+   "network_interfaces": 8,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 0.76608,
+    "us-east-2": 0.76608,
+    "us-gov-east-1": 0.9656,
+    "us-gov-west-1": 0.9656,
+    "us-west-2": 0.76608
+   },
+   "type": "m7i-flex.4xlarge",
+   "vcpus": 16
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 6.25,
+   "network_interfaces": 8,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 1.53216,
+    "us-east-2": 1.53216,
+    "us-gov-east-1": 1.9312,
+    "us-gov-west-1": 1.9312,
+    "us-west-2": 1.53216
+   },
+   "type": "m7i-flex.8xlarge",
+   "vcpus": 32
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 9.375,
+   "network_interfaces": 8,
+   "peak_gbps": 18.75,
+   "price_per_hour": {
+    "us-east-1": 2.29824,
+    "us-east-2": 2.29824,
+    "us-gov-east-1": 2.8968,
+    "us-gov-west-1": 2.8968,
+    "us-west-2": 2.29824
+   },
+   "type": "m7i-flex.12xlarge",
+   "vcpus": 48
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 12.5,
+   "network_interfaces": 15,
+   "peak_gbps": 25.0,
+   "price_per_hour": {
+    "us-east-1": 3.06432,
+    "us-east-2": 3.06432,
+    "us-gov-east-1": 3.8624,
+    "us-gov-west-1": 3.8624,
+    "us-west-2": 3.06432
+   },
+   "type": "m7i-flex.16xlarge",
+   "vcpus": 64
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 0.52,
+   "network_interfaces": 2,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 0.04488,
+    "us-east-2": 0.04488,
+    "us-gov-east-1": 0.05654,
+    "us-gov-west-1": 0.05656,
+    "us-west-2": 0.04488
+   },
+   "type": "m8g.medium",
+   "vcpus": 1
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 0.937,
+   "network_interfaces": 3,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 0.08976,
+    "us-east-2": 0.08976,
+    "us-gov-east-1": 0.11308,
+    "us-gov-west-1": 0.11312,
+    "us-west-2": 0.08976
+   },
+   "type": "m8g.large",
+   "vcpus": 2
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 1.875,
+   "network_interfaces": 4,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 0.17952,
+    "us-east-2": 0.17952,
+    "us-gov-east-1": 0.22616,
+    "us-gov-west-1": 0.22624,
+    "us-west-2": 0.17952
+   },
+   "type": "m8g.xlarge",
+   "vcpus": 4
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 3.75,
+   "network_interfaces": 4,
+   "peak_gbps": 15.0,
+   "price_per_hour": {
+    "us-east-1": 0.35904,
+    "us-east-2": 0.35904,
+    "us-gov-east-1": 0.45232,
+    "us-gov-west-1": 0.45248,
+    "us-west-2": 0.35904
+   },
+   "type": "m8g.2xlarge",
+   "vcpus": 8
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 7.5,
+   "network_interfaces": 8,
+   "peak_gbps": 15.0,
+   "price_per_hour": {
+    "us-east-1": 0.71808,
+    "us-east-2": 0.71808,
+    "us-gov-east-1": 0.90464,
+    "us-gov-west-1": 0.90496,
+    "us-west-2": 0.71808
+   },
+   "type": "m8g.4xlarge",
+   "vcpus": 16
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 15.0,
+   "network_interfaces": 8,
+   "peak_gbps": 15.0,
+   "price_per_hour": {
+    "us-east-1": 1.43616,
+    "us-east-2": 1.43616,
+    "us-gov-east-1": 1.80928,
+    "us-gov-west-1": 1.80992,
+    "us-west-2": 1.43616
+   },
+   "type": "m8g.8xlarge",
+   "vcpus": 32
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 22.5,
+   "network_interfaces": 8,
+   "peak_gbps": 22.5,
+   "price_per_hour": {
+    "us-east-1": 2.15424,
+    "us-east-2": 2.15424,
+    "us-gov-east-1": 2.71392,
+    "us-gov-west-1": 2.71488,
+    "us-west-2": 2.15424
+   },
+   "type": "m8g.12xlarge",
+   "vcpus": 48
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 30.0,
+   "network_interfaces": 15,
+   "peak_gbps": 30.0,
+   "price_per_hour": {
+    "us-east-1": 2.87232,
+    "us-east-2": 2.87232,
+    "us-gov-east-1": 3.61856,
+    "us-gov-west-1": 3.61984,
+    "us-west-2": 2.87232
+   },
+   "type": "m8g.16xlarge",
+   "vcpus": 64
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 40.0,
+   "network_interfaces": 15,
+   "peak_gbps": 40.0,
+   "price_per_hour": {
+    "us-east-1": 4.30848,
+    "us-east-2": 4.30848,
+    "us-gov-east-1": 5.42784,
+    "us-gov-west-1": 5.42976,
+    "us-west-2": 4.30848
+   },
+   "type": "m8g.24xlarge",
+   "vcpus": 96
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 50.0,
+   "network_interfaces": 15,
+   "peak_gbps": 50.0,
+   "price_per_hour": {
+    "us-east-1": 8.61696,
+    "us-east-2": 8.61696,
+    "us-gov-east-1": 10.85568,
+    "us-gov-west-1": 10.85952,
+    "us-west-2": 8.61696
+   },
+   "type": "m8g.48xlarge",
+   "vcpus": 192
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 0.52,
+   "network_interfaces": 2,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 0.0536,
+    "us-east-2": 0.0536,
+    "us-gov-east-1": 0.0642,
+    "us-gov-west-1": 0.0642,
+    "us-west-2": 0.0536
+   },
+   "type": "r7g.medium",
+   "vcpus": 1
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 0.937,
+   "network_interfaces": 3,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 0.1071,
+    "us-east-2": 0.1071,
+    "us-gov-east-1": 0.1284,
+    "us-gov-west-1": 0.1284,
+    "us-west-2": 0.1071
+   },
+   "type": "r7g.large",
+   "vcpus": 2
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 1.876,
+   "network_interfaces": 4,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 0.2142,
+    "us-east-2": 0.2142,
+    "us-gov-east-1": 0.2567,
+    "us-gov-west-1": 0.2567,
+    "us-west-2": 0.2142
+   },
+   "type": "r7g.xlarge",
+   "vcpus": 4
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 3.75,
+   "network_interfaces": 4,
+   "peak_gbps": 15.0,
+   "price_per_hour": {
+    "us-east-1": 0.4284,
+    "us-east-2": 0.4284,
+    "us-gov-east-1": 0.5134,
+    "us-gov-west-1": 0.5134,
+    "us-west-2": 0.4284
+   },
+   "type": "r7g.2xlarge",
+   "vcpus": 8
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 7.5,
+   "network_interfaces": 8,
+   "peak_gbps": 15.0,
+   "price_per_hour": {
+    "us-east-1": 0.8568,
+    "us-east-2": 0.8568,
+    "us-gov-east-1": 1.0269,
+    "us-gov-west-1": 1.0269,
+    "us-west-2": 0.8568
+   },
+   "type": "r7g.4xlarge",
+   "vcpus": 16
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 15.0,
+   "network_interfaces": 8,
+   "peak_gbps": 15.0,
+   "price_per_hour": {
+    "us-east-1": 1.7136,
+    "us-east-2": 1.7136,
+    "us-gov-east-1": 2.0538,
+    "us-gov-west-1": 2.0538,
+    "us-west-2": 1.7136
+   },
+   "type": "r7g.8xlarge",
+   "vcpus": 32
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 22.5,
+   "network_interfaces": 8,
+   "peak_gbps": 22.5,
+   "price_per_hour": {
+    "us-east-1": 2.5704,
+    "us-east-2": 2.5704,
+    "us-gov-east-1": 3.0806,
+    "us-gov-west-1": 3.0806,
+    "us-west-2": 2.5704
+   },
+   "type": "r7g.12xlarge",
+   "vcpus": 48
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 30.0,
+   "network_interfaces": 15,
+   "peak_gbps": 30.0,
+   "price_per_hour": {
+    "us-east-1": 3.4272,
+    "us-east-2": 3.4272,
+    "us-gov-east-1": 4.1075,
+    "us-gov-west-1": 4.1075,
+    "us-west-2": 3.4272
+   },
+   "type": "r7g.16xlarge",
+   "vcpus": 64
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 0.781,
+   "network_interfaces": 3,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 0.1323,
+    "us-east-2": 0.1323,
+    "us-gov-east-1": 0.15855,
+    "us-gov-west-1": 0.15855,
+    "us-west-2": 0.1323
+   },
+   "type": "r7i.large",
+   "vcpus": 2
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 1.562,
+   "network_interfaces": 4,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 0.2646,
+    "us-east-2": 0.2646,
+    "us-gov-east-1": 0.3171,
+    "us-gov-west-1": 0.3171,
+    "us-west-2": 0.2646
+   },
+   "type": "r7i.xlarge",
+   "vcpus": 4
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 3.125,
+   "network_interfaces": 4,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 0.5292,
+    "us-east-2": 0.5292,
+    "us-gov-east-1": 0.6342,
+    "us-gov-west-1": 0.6342,
+    "us-west-2": 0.5292
+   },
+   "type": "r7i.2xlarge",
+   "vcpus": 8
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 6.25,
+   "network_interfaces": 8,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 1.0584,
+    "us-east-2": 1.0584,
+    "us-gov-east-1": 1.2684,
+    "us-gov-west-1": 1.2684,
+    "us-west-2": 1.0584
+   },
+   "type": "r7i.4xlarge",
+   "vcpus": 16
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 12.5,
+   "network_interfaces": 8,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 2.1168,
+    "us-east-2": 2.1168,
+    "us-gov-east-1": 2.5368,
+    "us-gov-west-1": 2.5368,
+    "us-west-2": 2.1168
+   },
+   "type": "r7i.8xlarge",
+   "vcpus": 32
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 18.75,
+   "network_interfaces": 8,
+   "peak_gbps": 18.75,
+   "price_per_hour": {
+    "us-east-1": 3.1752,
+    "us-east-2": 3.1752,
+    "us-gov-east-1": 3.8052,
+    "us-gov-west-1": 3.8052,
+    "us-west-2": 3.1752
+   },
+   "type": "r7i.12xlarge",
+   "vcpus": 48
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 25.0,
+   "network_interfaces": 15,
+   "peak_gbps": 25.0,
+   "price_per_hour": {
+    "us-east-1": 4.2336,
+    "us-east-2": 4.2336,
+    "us-gov-east-1": 5.0736,
+    "us-gov-west-1": 5.0736,
+    "us-west-2": 4.2336
+   },
+   "type": "r7i.16xlarge",
+   "vcpus": 64
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 37.5,
+   "network_interfaces": 15,
+   "peak_gbps": 37.5,
+   "price_per_hour": {
+    "us-east-1": 6.3504,
+    "us-east-2": 6.3504,
+    "us-gov-east-1": 7.6104,
+    "us-gov-west-1": 7.6104,
+    "us-west-2": 6.3504
+   },
+   "type": "r7i.24xlarge",
+   "vcpus": 96
+  },
+  {
+   "arch": "amd64",
+   "baseline_gbps": 50.0,
+   "network_interfaces": 15,
+   "peak_gbps": 50.0,
+   "price_per_hour": {
+    "us-east-1": 12.7008,
+    "us-east-2": 12.7008,
+    "us-gov-east-1": 15.2208,
+    "us-gov-west-1": 15.2208,
+    "us-west-2": 12.7008
+   },
+   "type": "r7i.48xlarge",
+   "vcpus": 192
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 0.52,
+   "network_interfaces": 2,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 0.05891,
+    "us-east-2": 0.05891,
+    "us-gov-east-1": 0.0706,
+    "us-gov-west-1": 0.07059,
+    "us-west-2": 0.05891
+   },
+   "type": "r8g.medium",
+   "vcpus": 1
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 0.937,
+   "network_interfaces": 3,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 0.11782,
+    "us-east-2": 0.11782,
+    "us-gov-east-1": 0.1412,
+    "us-gov-west-1": 0.14119,
+    "us-west-2": 0.11782
+   },
+   "type": "r8g.large",
+   "vcpus": 2
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 1.875,
+   "network_interfaces": 4,
+   "peak_gbps": 12.5,
+   "price_per_hour": {
+    "us-east-1": 0.23564,
+    "us-east-2": 0.23564,
+    "us-gov-east-1": 0.2824,
+    "us-gov-west-1": 0.28237,
+    "us-west-2": 0.23564
+   },
+   "type": "r8g.xlarge",
+   "vcpus": 4
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 3.75,
+   "network_interfaces": 4,
+   "peak_gbps": 15.0,
+   "price_per_hour": {
+    "us-east-1": 0.47128,
+    "us-east-2": 0.47128,
+    "us-gov-east-1": 0.5648,
+    "us-gov-west-1": 0.56474,
+    "us-west-2": 0.47128
+   },
+   "type": "r8g.2xlarge",
+   "vcpus": 8
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 7.5,
+   "network_interfaces": 8,
+   "peak_gbps": 15.0,
+   "price_per_hour": {
+    "us-east-1": 0.94256,
+    "us-east-2": 0.94256,
+    "us-gov-east-1": 1.1296,
+    "us-gov-west-1": 1.12948,
+    "us-west-2": 0.94256
+   },
+   "type": "r8g.4xlarge",
+   "vcpus": 16
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 15.0,
+   "network_interfaces": 8,
+   "peak_gbps": 15.0,
+   "price_per_hour": {
+    "us-east-1": 1.88512,
+    "us-east-2": 1.88512,
+    "us-gov-east-1": 2.2592,
+    "us-gov-west-1": 2.25896,
+    "us-west-2": 1.88512
+   },
+   "type": "r8g.8xlarge",
+   "vcpus": 32
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 22.5,
+   "network_interfaces": 8,
+   "peak_gbps": 22.5,
+   "price_per_hour": {
+    "us-east-1": 2.82768,
+    "us-east-2": 2.82768,
+    "us-gov-east-1": 3.3888,
+    "us-gov-west-1": 3.38844,
+    "us-west-2": 2.82768
+   },
+   "type": "r8g.12xlarge",
+   "vcpus": 48
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 30.0,
+   "network_interfaces": 15,
+   "peak_gbps": 30.0,
+   "price_per_hour": {
+    "us-east-1": 3.77024,
+    "us-east-2": 3.77024,
+    "us-gov-east-1": 4.5184,
+    "us-gov-west-1": 4.51792,
+    "us-west-2": 3.77024
+   },
+   "type": "r8g.16xlarge",
+   "vcpus": 64
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 40.0,
+   "network_interfaces": 15,
+   "peak_gbps": 40.0,
+   "price_per_hour": {
+    "us-east-1": 5.65536,
+    "us-east-2": 5.65536,
+    "us-gov-east-1": 6.7776,
+    "us-gov-west-1": 6.77688,
+    "us-west-2": 5.65536
+   },
+   "type": "r8g.24xlarge",
+   "vcpus": 96
+  },
+  {
+   "arch": "arm64",
+   "baseline_gbps": 50.0,
+   "network_interfaces": 15,
+   "peak_gbps": 50.0,
+   "price_per_hour": {
+    "us-east-1": 11.31072,
+    "us-east-2": 11.31072,
+    "us-gov-east-1": 13.5552,
+    "us-gov-west-1": 13.55376,
+    "us-west-2": 11.31072
+   },
+   "type": "r8g.48xlarge",
+   "vcpus": 192
+  }
+ ],
+ "regions": {
+  "us-east-1": {
+   "gwlb_endpoint_per_gb": 0.0035,
+   "gwlb_endpoint_per_hour": 0.01,
+   "gwlb_per_glcu_hour": 0.004,
+   "gwlb_per_hour": 0.0125,
+   "name": "US East (N. Virginia)",
+   "nat_gateway_per_gb": 0.045,
+   "nat_gateway_per_hour": 0.045,
+   "public_ipv4_per_hour": 0.005
+  },
+  "us-east-2": {
+   "gwlb_endpoint_per_gb": 0.0035,
+   "gwlb_endpoint_per_hour": 0.01,
+   "gwlb_per_glcu_hour": 0.004,
+   "gwlb_per_hour": 0.0125,
+   "name": "US East (Ohio)",
+   "nat_gateway_per_gb": 0.045,
+   "nat_gateway_per_hour": 0.045,
+   "public_ipv4_per_hour": 0.005
+  },
+  "us-gov-east-1": {
+   "gwlb_endpoint_per_gb": 0.0044,
+   "gwlb_endpoint_per_hour": 0.0142,
+   "gwlb_per_glcu_hour": 0.005,
+   "gwlb_per_hour": 0.0178,
+   "name": "AWS GovCloud (US-East)",
+   "nat_gateway_per_gb": 0.054,
+   "nat_gateway_per_hour": 0.054,
+   "public_ipv4_per_hour": 0.005
+  },
+  "us-gov-west-1": {
+   "gwlb_endpoint_per_gb": 0.0044,
+   "gwlb_endpoint_per_hour": 0.0142,
+   "gwlb_per_glcu_hour": 0.005,
+   "gwlb_per_hour": 0.0178,
+   "name": "AWS GovCloud (US-West)",
+   "nat_gateway_per_gb": 0.054,
+   "nat_gateway_per_hour": 0.054,
+   "public_ipv4_per_hour": 0.005
+  },
+  "us-west-2": {
+   "gwlb_endpoint_per_gb": 0.0035,
+   "gwlb_endpoint_per_hour": 0.01,
+   "gwlb_per_glcu_hour": 0.004,
+   "gwlb_per_hour": 0.0125,
+   "name": "US West (Oregon)",
+   "nat_gateway_per_gb": 0.045,
+   "nat_gateway_per_hour": 0.045,
+   "public_ipv4_per_hour": 0.005
+  }
+ },
+ "retrieved": "2026-12-12",
+ "source": "AWS EC2 DescribeInstanceTypes (us-east-1) and the AWS Price List API; on-demand, Linux, shared tenancy, USD"
+}

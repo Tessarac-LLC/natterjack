@@ -10,6 +10,9 @@ Prices are AWS on-demand list prices for US East (N. Virginia) and US East
 cost more elsewhere ($0.052 in Frankfurt, $0.062 in Tokyo); check [Amazon VPC pricing](https://aws.amazon.com/vpc/pricing/)
 for yours.
 
+The [calculator](../calculator/) works this out for your own zones,
+traffic and compliance needs.
+
 ## What each charges
 
 | | Managed NAT gateway | Natterjack |

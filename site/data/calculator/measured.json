@@ -1,0 +1,11 @@
+{
+  "note": "Natterjack's measured behaviour. EKS figures are from Natterjack's end-to-end suite; prototype figures are from test/gwlb-proto (EC2 instances running AWS's gwlbtun, not Natterjack).",
+  "rows": [
+    {"failure": "Agent pod restarts on a gateway node", "steered": "0 failed new connections (EKS)", "routed": "Kernel keeps forwarding (by design; not measured for routed traffic)"},
+    {"failure": "Gateway node drained", "steered": "0 failed new connections (EKS)", "routed": "7.4 s today (EKS, interface move)"},
+    {"failure": "Gateway node rebooted", "steered": "0 failed new connections (EKS)", "routed": "14.7 s today (EKS)"},
+    {"failure": "Gateway node terminated", "steered": "0 failed new connections (EKS); its open connections are lost", "routed": "24.3 s today (EKS). Planned: about 1 s by route switch, or 1–2 s (tail to 6 s) behind a Gateway Load Balancer (prototype)"},
+    {"failure": "Availability zone lost", "steered": "Other zones' gateways take over (not measured)", "routed": "That zone's routed traffic is lost, as with a NAT gateway"}
+  ],
+  "nat_gateway": "AWS publishes no NAT gateway failover time; it is not measurable from outside AWS."
+}

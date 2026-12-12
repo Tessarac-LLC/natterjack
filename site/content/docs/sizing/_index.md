@@ -99,3 +99,5 @@ zone's peak, then add one:
 A managed NAT gateway scales to 100 Gbps on its own. For a zone that needs
 more than a few gateways' worth, compare the [cost](../cost/) of the larger
 nodes with the NAT gateway's per-gigabyte charge.
+The [calculator](../calculator/) sizes the gateway nodes for your peak
+and prices them against your NAT gateways.

@@ -1,0 +1,248 @@
+{
+  "reviewed": "2026-12-12",
+  "disclaimer": "This is guidance, not a compliance determination. It is based on the public text of each framework cited below and on Natterjack's measured behaviour. Confirm the recommendation with your security and compliance officer, your assessor or authorizing official, and legal counsel before relying on it. You remain responsible for your own due diligence and for accepting the risks listed.",
+  "dedicated_families": [
+    "c7i",
+    "c7g",
+    "c8g",
+    "m7i",
+    "m7g",
+    "m8g",
+    "c7gn",
+    "c6in"
+  ],
+  "framework_order": [
+    "soc2",
+    "iso27001",
+    "hipaa",
+    "pci",
+    "fedramp_low",
+    "fedramp_moderate",
+    "fedramp_high",
+    "il2",
+    "il4",
+    "il5",
+    "cmmc2"
+  ],
+  "planned": {
+    "gatewayLoadBalancer": "The Gateway Load Balancer route mode is designed and prototyped but not released yet. Measured on AWS (EC2 instances, not Natterjack): a dead gateway node's flows recover in 1.1–2 s with a tail to about 6 s once its address moves. Until it ships, routed traffic uses one gateway node per zone.",
+    "routedFailover": "Routed traffic (EC2, Lambda, RDS and anything else following the route table) fails over by moving a network interface today: measured on EKS at 7.4 s (drain), 14.7 s (reboot) and 24.3 s (instance termination). Faster route switching (measured at 0.8–1.0 s on AWS) is planned, not released."
+  },
+  "gwlb_scope_note": "AWS's FedRAMP and DoD \"Services in Scope\" tables (updated 11 November 2026) have no row for Elastic Load Balancing, which includes the Gateway Load Balancer; the NAT gateway is part of the VPC row, which is in scope. AWS says an unlisted service \"does not mean that you cannot use the service\". Confirm the Gateway Load Balancer's status with AWS and your authorizing official before using that mode; direct mode avoids it.",
+  "always": [
+    {
+      "severity": "condition",
+      "text": "The agent runs on every node with host networking and the Linux capabilities NET_ADMIN, SYS_ADMIN, BPF and PERFMON, plus a short-lived privileged init container. Its namespace needs the Pod Security Standards \"privileged\" level, which Baseline forbids (hostNetwork, hostPath, added capabilities). Document it as an exception; CIS EKS Benchmark checks 4.2.1 and 4.2.4 will flag it."
+    },
+    {
+      "severity": "condition",
+      "text": "Connections open through a gateway node when it dies are lost: no gateway holds another's connection state yet (state sync is planned). New connections fail over: 0 failures measured on EKS for steered traffic."
+    },
+    {
+      "severity": "note",
+      "text": "No automatic scaling for spikes: capacity is the gateway nodes you provision. A NAT gateway scales from 5 to 100 Gbps on its own (AWS docs). Size for your peak plus headroom."
+    },
+    {
+      "severity": "note",
+      "text": "You run and upgrade Natterjack; AWS runs a NAT gateway."
+    }
+  ],
+  "frameworks": {
+    "soc2": {
+      "name": "SOC 2 Type 2",
+      "placement": "shared",
+      "summary": "The Trust Services Criteria name outcomes, not architectures. CC6.1 lists network segmentation as a point of focus, CC6.6 boundary protection, CC7.1 configuration standards and CC8.1 change management. Gateways on shared nodes are acceptable when the agent's privileges are in your configuration standards and its upgrades go through change control.",
+      "sources": [
+        {
+          "label": "AICPA 2017 Trust Services Criteria (TSP section 100), CC6.1, CC6.6, CC7.1, CC8.1",
+          "url": "https://www.aicpa-cima.com/resources/download/2017-trust-services-criteria-with-revised-points-of-focus-2022"
+        }
+      ],
+      "risks": []
+    },
+    "iso27001": {
+      "name": "ISO/IEC 27001:2022",
+      "placement": "shared",
+      "summary": "Annex A covers privileged access rights (8.2), networks security (8.20) and segregation of networks (8.22). ISO does not publish the control text openly, so this guidance uses only the control titles: record the gateway nodes as a network boundary in your risk assessment and the agent's capabilities under privileged access. Shared nodes are acceptable where your risk treatment accepts them.",
+      "sources": [
+        {
+          "label": "ISO/IEC 27001:2022, Annex A 8.2, 8.20, 8.22 (titles)",
+          "url": "https://www.iso.org/standard/27001"
+        }
+      ],
+      "risks": []
+    },
+    "hipaa": {
+      "name": "HIPAA Security Rule",
+      "placement": "shared",
+      "summary": "The Security Rule is technology-neutral: entities \"may use any security measures that allow\" them to meet the standards (45 CFR 164.306(b)). Access control (164.312(a)(1)) and transmission security (164.312(e)(1)) apply; NIST SP 800-66r2 gives network segmentation only as an example. Shared nodes are acceptable when your risk analysis covers the gateway nodes. Egress through a gateway does not encrypt anything: protect ePHI in transit end to end.",
+      "sources": [
+        {
+          "label": "45 CFR 164.306(b), 164.312(a)(1), 164.312(e)(1)",
+          "url": "https://www.ecfr.gov/current/title-45/subtitle-A/subchapter-C/part-164/subpart-C"
+        },
+        {
+          "label": "NIST SP 800-66 Rev. 2 (2024)",
+          "url": "https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-66r2.pdf"
+        }
+      ],
+      "risks": []
+    },
+    "pci": {
+      "name": "PCI DSS v4.0.1",
+      "placement": "dedicated-recommended",
+      "summary": "Gateway nodes that carry traffic from the cardholder data environment are in scope (\"systems that facilitate segmentation\"). Requirement 2.2.3 allows only one primary function per system component, or functions isolated from each other, or all secured to the highest level any of them needs. Dedicated gateway nodes meet the first option simply; shared nodes running CDE workloads pull every workload on them to the CDE's level. Requirement 1.3.2 also restricts outbound CDE traffic to what is necessary: a NAT gateway or Natterjack translates, it does not filter, so pair either with network security controls.",
+      "sources": [
+        {
+          "label": "PCI DSS v4.0.1, Scope of Requirements; Req. 1.3.2, 1.4.1, 2.2.3, 2.2.4",
+          "url": "https://www.pcisecuritystandards.org/document_library/"
+        },
+        {
+          "label": "NIST SP 800-190, section 4.3.4",
+          "url": "https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-190.pdf"
+        }
+      ],
+      "risks": [
+        {
+          "severity": "condition",
+          "text": "PCI DSS 1.3.2: outbound traffic from the CDE must be restricted to what is necessary. Natterjack, like a NAT gateway, does not filter destinations; keep security groups, network ACLs or a firewall doing that."
+        }
+      ]
+    },
+    "fedramp_low": {
+      "name": "FedRAMP Low",
+      "placement": "dedicated-recommended",
+      "gwlb_scope_flag": true,
+      "summary": "The Low baseline includes SC-7 (boundary protection), SC-39 (process isolation) and CM-7 (least functionality), whose guidance says \"Where feasible, organizations limit component functionality to a single function per component.\" A gateway node is a boundary component; dedicated nodes follow CM-7's guidance directly. Document the gateways in your SSP's boundary.",
+      "sources": [
+        {
+          "label": "NIST SP 800-53 Rev. 5: SC-7, SC-39, CM-7",
+          "url": "https://csrc.nist.gov/projects/cprt/catalog#/cprt/framework/version/SP_800_53_5_1_1/home"
+        },
+        {
+          "label": "FedRAMP Rev. 5 baselines",
+          "url": "https://www.fedramp.gov/"
+        }
+      ],
+      "risks": []
+    },
+    "fedramp_moderate": {
+      "name": "FedRAMP Moderate (Class C)",
+      "placement": "dedicated-recommended",
+      "gwlb_scope_flag": true,
+      "summary": "Moderate adds SC-2 (separate user and system management functionality), AC-6 least privilege, and SC-7(4), SC-7(5) and SC-7(8): a traffic-flow policy per managed interface, deny by default, and internal traffic to external networks through authenticated proxy servers. Dedicated gateway nodes are recommended. SC-7(8) is not met by NAT alone, by a NAT gateway or by Natterjack: if your SSP routes egress through an authenticated proxy, the gateways carry the proxy's traffic.",
+      "sources": [
+        {
+          "label": "NIST SP 800-53 Rev. 5: SC-2, AC-6, SC-7(4), SC-7(5), SC-7(8), CM-7",
+          "url": "https://csrc.nist.gov/projects/cprt/catalog#/cprt/framework/version/SP_800_53_5_1_1/home"
+        },
+        {
+          "label": "FedRAMP Rev. 5 baselines",
+          "url": "https://www.fedramp.gov/"
+        }
+      ],
+      "risks": [
+        {
+          "severity": "condition",
+          "text": "FedRAMP Moderate SC-7(8): route internal traffic to external networks through authenticated proxy servers. NAT, from either product, does not satisfy it."
+        }
+      ]
+    },
+    "fedramp_high": {
+      "name": "FedRAMP High (Class D)",
+      "placement": "dedicated-recommended",
+      "gwlb_scope_flag": true,
+      "summary": "High adds SC-3 (isolate security functions from nonsecurity functions) and SC-7(21) (isolate system components with boundary protection mechanisms). A gateway node is a boundary protection function. Neither control names Kubernetes nodes, but dedicated, tainted gateway nodes are the straightforward way to show both; we strongly recommend them, run in AWS GovCloud (US), where EKS and EC2 are in scope for High.",
+      "sources": [
+        {
+          "label": "NIST SP 800-53 Rev. 5: SC-3, SC-7(21)",
+          "url": "https://csrc.nist.gov/projects/cprt/catalog#/cprt/framework/version/SP_800_53_5_1_1/home"
+        },
+        {
+          "label": "AWS Services in Scope: FedRAMP",
+          "url": "https://aws.amazon.com/compliance/services-in-scope/FedRAMP/"
+        }
+      ],
+      "risks": [
+        {
+          "severity": "condition",
+          "text": "FedRAMP High SC-7(8) (authenticated proxy for egress) applies as at Moderate."
+        }
+      ]
+    },
+    "il2": {
+      "name": "DoD IL2",
+      "placement": "dedicated-recommended",
+      "gwlb_scope_flag": true,
+      "summary": "The DoD Cloud Computing SRG accepts a FedRAMP Moderate authorization for IL2 (\"additional DOD requirements are not assessed\"), so FedRAMP Moderate's guidance applies.",
+      "sources": [
+        {
+          "label": "DoD Cloud Computing SRG (CSP SRG V1R2, 2025), 5.2.2.1",
+          "url": "https://public.cyber.mil/dccs/dccs-documents/"
+        },
+        {
+          "label": "AWS Services in Scope: DoD",
+          "url": "https://aws.amazon.com/compliance/services-in-scope/DoD/"
+        }
+      ],
+      "risks": []
+    },
+    "il4": {
+      "name": "DoD IL4",
+      "placement": "dedicated-recommended",
+      "gwlb_scope_flag": true,
+      "summary": "IL4 (CUI) uses the Moderate baseline plus DoD controls and requires \"strong virtual separation controls\". Run in AWS GovCloud (US), where EKS and EC2 are in scope for IL4, with gateways on dedicated, tainted nodes so the boundary function is separate from mission workloads. The SRG's separation rules are about tenants, not Kubernetes nodes; shared nodes need your authorizing official's acceptance.",
+      "sources": [
+        {
+          "label": "DoD Cloud Computing SRG (CSP SRG V1R2, 2025), 3.7.2, 5.2.2.2",
+          "url": "https://public.cyber.mil/dccs/dccs-documents/"
+        },
+        {
+          "label": "AWS Services in Scope: DoD",
+          "url": "https://aws.amazon.com/compliance/services-in-scope/DoD/"
+        }
+      ],
+      "risks": [
+        {
+          "severity": "condition",
+          "text": "IL4 and IL5 run in AWS GovCloud (US); the IL columns of AWS's DoD scope table cover GovCloud for these levels."
+        }
+      ]
+    },
+    "il5": {
+      "name": "DoD IL5",
+      "placement": "dedicated-recommended",
+      "gwlb_scope_flag": true,
+      "summary": "IL5 is FedRAMP High plus the CNSSI 1253 overlays, with \"Virtual/logical separation between tenant/mission systems\" minimally required and physical separation from non-federal tenants (which AWS GovCloud provides). We strongly recommend gateways on dedicated, tainted nodes (the SRG does not address Kubernetes nodes directly); treat the agent's privileges as part of the boundary in your SSP.",
+      "sources": [
+        {
+          "label": "DoD Cloud Computing SRG (CSP SRG V1R2, 2025), 3.7.3, 5.2.2.3",
+          "url": "https://public.cyber.mil/dccs/dccs-documents/"
+        },
+        {
+          "label": "AWS Services in Scope: DoD",
+          "url": "https://aws.amazon.com/compliance/services-in-scope/DoD/"
+        }
+      ],
+      "risks": [
+        {
+          "severity": "condition",
+          "text": "IL5 egress normally passes the mission owner's approved boundary (for example a cloud access point); confirm where internet egress is allowed at all before replacing a NAT gateway."
+        }
+      ]
+    },
+    "cmmc2": {
+      "name": "CMMC Level 2 (NIST SP 800-171 r2)",
+      "placement": "dedicated-recommended",
+      "gwlb_scope_flag": true,
+      "summary": "Level 2 uses NIST SP 800-171 Rev. 2: least privilege (3.1.5), least functionality (3.4.6, \"limit component functionality to a single function per component\" where feasible), boundary protection (3.13.1), separating user from system management functionality (3.13.3) and deny by default (3.13.6). Dedicated gateway nodes are recommended.",
+      "sources": [
+        {
+          "label": "32 CFR 170.14; NIST SP 800-171 Rev. 2: 3.1.5, 3.4.6, 3.13.1, 3.13.3, 3.13.6",
+          "url": "https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-171r2.pdf"
+        }
+      ],
+      "risks": []
+    }
+  }
+}
