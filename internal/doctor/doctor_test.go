@@ -395,3 +395,16 @@ func TestEvictionPolicyRequiredWhateverTheFlagForm(t *testing.T) {
 		t.Fatalf("a missing eviction policy was not failed: %s", got)
 	}
 }
+
+// A selector given in the container's command, not its args, counts too.
+func TestEvictionPolicyRequiredWithTheSelectorInTheCommand(t *testing.T) {
+	objs := healthy()
+	delete(objs, "vap-controller-evictions")
+	d := objs["deployment"].(*appsv1.Deployment)
+	d.Spec.Template.Spec.Containers[0].Command = []string{"/controller", "--controller-selector=app=x"}
+	d.Spec.Template.Spec.Containers[0].Args = []string{"--cluster-name=prod"}
+	r := runDoctor(t, objs, "35")
+	if got := messages(r, Fail); !strings.Contains(got, "*-controller-evictions is missing") {
+		t.Fatalf("a missing eviction policy was not failed: %s", got)
+	}
+}

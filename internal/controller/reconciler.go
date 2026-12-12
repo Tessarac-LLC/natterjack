@@ -199,6 +199,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 	// Where the controller's own pods run only refines placement: failing
 	// to read it must never hold up the rest, failover above all.
 	controllers, err := r.controllerPods(ctx)
+	controllersKnown := err == nil
 	if err != nil {
 		log.Error(err, "cannot read where the controller's pods run; slots ignore it and no replica is moved this pass")
 	}
@@ -302,7 +303,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 	// replica evicted may be this one, and its shutdown then interrupts
 	// nothing; and a fault elsewhere, such as a route move the cloud
 	// refuses, must not keep the leader on a gateway node.
-	r.evictMisplaced(ctx, controllers, nodes, now)
+	// Not knowing where the replicas run is not knowing none is misplaced:
+	// leave the gauge, the reports and the backoff as they are.
+	if controllersKnown {
+		r.evictMisplaced(ctx, controllers, nodes, now)
+	}
 
 	if len(errs) > 0 {
 		return reconcile.Result{}, errors.Join(errs...)
@@ -372,7 +377,7 @@ func (r *Reconciler) evictMisplaced(ctx context.Context, pods []Replica, nodes [
 	r.mu.Lock()
 	if verdict == noneMisplaced {
 		controllersOnGateways.Set(0)
-		if now.Sub(r.lastMisplaced) >= evictMaxWait {
+		if quietLongEnough(now, r.lastMisplaced) {
 			r.evictWait, r.evictNext = 0, time.Time{}
 		}
 		r.stuck = ""
@@ -399,7 +404,7 @@ func (r *Reconciler) evictMisplaced(ctx context.Context, pods []Replica, nodes [
 		r.mu.Unlock()
 		return
 	}
-	r.evictWait = min(max(2*r.evictWait, evictEvery), evictMaxWait)
+	r.evictWait = nextWait(r.evictWait)
 	r.evictNext = now.Add(r.evictWait)
 	wait := r.evictWait
 	r.mu.Unlock()
@@ -411,7 +416,13 @@ func (r *Reconciler) evictMisplaced(ctx context.Context, pods []Replica, nodes [
 	// reconciles that follow.
 	evictCtx, cancel := context.WithTimeout(ctx, evictTimeout)
 	defer cancel()
-	if err := r.Client.SubResource("eviction").Create(evictCtx, pod, ev); err != nil {
+	err := r.Client.SubResource("eviction").Create(evictCtx, pod, ev)
+	if apierrors.IsNotFound(err) {
+		// Gone since the list: nothing on that gateway node any more.
+		log.V(1).Info("the controller replica on a gateway node is already gone")
+		return
+	}
+	if err != nil {
 		result := evictionRefusal(err)
 		controllerEvictions.WithLabelValues(result).Inc()
 		log.Info("could not evict a controller replica from a gateway node", "result", result, "error", err.Error(), "retryIn", wait)
@@ -422,6 +433,18 @@ func (r *Reconciler) evictMisplaced(ctx context.Context, pods []Replica, nodes [
 	controllerEvictions.WithLabelValues("evicted").Inc()
 	log.Info("evicted a controller replica from a gateway node, so the gateway and the leader cannot die together")
 	r.Recorder.Eventf(pod, nil, corev1.EventTypeNormal, "ControllerMoved", "Evict", "evicted from gateway node %s; another replica is ready on a node with no gateway", p.Node)
+}
+
+// nextWait is the wait after an eviction attempt, given the last one: a
+// minute at first, doubling, at most evictMaxWait.
+func nextWait(last time.Duration) time.Duration {
+	return min(max(2*last, evictEvery), evictMaxWait)
+}
+
+// quietLongEnough reports whether no replica has been misplaced since last
+// for evictMaxWait, so the wait starts over.
+func quietLongEnough(now, last time.Time) bool {
+	return now.Sub(last) >= evictMaxWait
 }
 
 // evictionRefusal names why an eviction failed, for the metric: the

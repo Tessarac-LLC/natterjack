@@ -39,6 +39,10 @@ for extra in "${renders[@]}"; do
 		kubeconform -strict -summary -kubernetes-version "$kube_version" -skip CustomResourceDefinition ||
 		fail "rendering with '$extra' is not valid"
 done
+# A namespace of digits alone stays a string in every object.
+helm template lint "$chart" -n 12345 "${required[@]}" |
+	kubeconform -strict -summary -kubernetes-version "$kube_version" -skip CustomResourceDefinition ||
+	fail "rendering into a namespace of digits is not valid"
 
 echo "== bad input is refused"
 refuse() { # message, flags...
@@ -94,7 +98,10 @@ echo "== the admission policies hold on an API server, for short and long releas
 repo="$(cd "$chart/../.." && pwd)"
 rendered_dir="$repo/bin/rendered"
 mkdir -p "$rendered_dir"
-for rel in natterjack e2e a.b 12345 prod-egress-us-east-2-abcdefghijklmn production-egress-gateway-us-east-2-aaaaaa; do
+# Prefixes (<fullname>-controller-) of 22 to 28 characters, 50 (a cut name
+# can be 63 characters, of the hash cut short), and 59 to 62 (the prefix
+# itself is cut), with and without dots.
+for rel in natterjack e2e a.b 12345 egress-gateway-us-east-2-ab prod-egress-us-east-2-abcdefghijklmn production-egress-gateway-us-east-2-aaaaaa production.egress-gateway.us-east-2.aaaaaa; do
 	helm template "$rel" "$chart" -n natterjack "${required[@]}" >"$rendered_dir/$rel.yaml"
 done
 (cd "$repo" && NATTERJACK_RENDERED="$rendered_dir" GOWORK=off go test -count=1 ./test/admission/) ||

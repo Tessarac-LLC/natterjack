@@ -18,6 +18,7 @@ package controller
 
 import (
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 
@@ -128,5 +129,37 @@ func TestHasRoom(t *testing.T) {
 				t.Fatalf("room %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// The wait between eviction attempts: a minute, doubling, at most thirty.
+func TestNextWait(t *testing.T) {
+	for _, tc := range []struct{ last, want time.Duration }{
+		{0, time.Minute}, {time.Minute, 2 * time.Minute}, {16 * time.Minute, 30 * time.Minute}, {30 * time.Minute, 30 * time.Minute},
+	} {
+		if got := nextWait(tc.last); got != tc.want {
+			t.Errorf("after %s: %s; want %s", tc.last, got, tc.want)
+		}
+	}
+}
+
+// The wait starts over only after thirty minutes with no replica misplaced.
+func TestQuietLongEnough(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	if quietLongEnough(t0.Add(30*time.Minute-time.Second), t0) {
+		t.Fatal("quiet after 29m59s; want 30 minutes")
+	}
+	if !quietLongEnough(t0.Add(30*time.Minute), t0) {
+		t.Fatal("not quiet after 30 minutes")
+	}
+}
+
+// A replica that cannot move does not stop the next one that can.
+func TestPlanMoveTriesEveryMisplacedReplica(t *testing.T) {
+	stuck := Replica{Name: "c1", Node: "gw-a", Ready: true, NodeSelector: map[string]string{"pool": "nowhere"}}
+	movable := Replica{Name: "c2", Node: "gw-b", Ready: true}
+	safe := Replica{Name: "c3", Node: "plain", Ready: true}
+	if got, verdict := planMove([]Replica{stuck, movable, safe}, placementNodes()); verdict != moveIt || got.Name != "c2" {
+		t.Fatalf("got %q, %s; want c2 moved: c1 fits no node", got.Name, verdict)
 	}
 }

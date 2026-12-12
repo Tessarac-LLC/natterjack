@@ -35,6 +35,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	utilrand "k8s.io/apimachinery/pkg/util/rand"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -96,9 +97,16 @@ func TestControllerEvictsOnlyItsOwnReplicas(t *testing.T) {
 			// A pod of the controller's Deployment: its ReplicaSet names it
 			// <deployment>-<template hash>-, which the API server cuts to 58
 			// characters before adding 5 random ones.
-			own := pod(t, admin, ns, "", r.deployment+"-7f688dcf7f-")
-			if err := evict(ctx, ctl, own); err != nil {
-				t.Fatalf("the controller may not evict its own replica %s: %v", own.Name, err)
+			// Template hashes of every length, encoded as Kubernetes encodes
+			// them, so the whole alphabet and every cut are exercised.
+			for n := 1; n <= 10; n++ {
+				for _, digits := range []string{"0123456789", "9876543210"} {
+					hash := utilrand.SafeEncodeString(digits[:n])
+					own := pod(t, admin, ns, "", r.deployment+"-"+hash+"-")
+					if err := evict(ctx, ctl, own); err != nil {
+						t.Fatalf("the controller may not evict its own replica %s (hash %q): %v", own.Name, hash, err)
+					}
+				}
 			}
 			others := []*corev1.Pod{
 				pod(t, admin, ns, "", r.fullname+"-agent-"),

@@ -843,6 +843,14 @@ func TestControllerStuckOnGatewayIsReported(t *testing.T) {
 	if !h.exists("stuck-ctl-late") {
 		t.Fatal("evicted with no other replica ready")
 	}
+	// Once no replica is on a gateway node, the gauge says so.
+	if err := k8s.Delete(h.ctx, h.pod("stuck-ctl-late"), client.GracePeriodSeconds(0)); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile()
+	if got := testutil.ToFloat64(controllersOnGateways); got != 0 {
+		t.Fatalf("natterjack_controller_on_gateway is %v with no replica on a gateway; want 0", got)
+	}
 }
 
 // Refusals are told apart: the budget is expected, a denial is a fault.

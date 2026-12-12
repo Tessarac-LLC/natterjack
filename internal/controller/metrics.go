@@ -51,7 +51,7 @@ var (
 	}, []string{"result"})
 	controllersOnGateways = prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "natterjack_controller_on_gateway",
-		Help: "1 while a controller replica runs on a gateway node: if that node dies, route-table failover also waits for a new leader.",
+		Help: "1 while a controller replica runs on a gateway node: if that node dies, route-table failover also waits for a new leader. Only the leader reports it (standbys show 0), so alert on max() across replicas.",
 	})
 	cloudErrors = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "natterjack_cloud_errors_total",

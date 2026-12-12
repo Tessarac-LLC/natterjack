@@ -203,8 +203,17 @@ would also make route-table failover wait for a new leader:
 | `ControllerOnGateway` | Warning | A replica on a gateway node is left there: no other replica is ready on a node without a gateway, or no node it can be scheduled on is free of gateways. Once per replica and reason |
 
 `natterjack_controller_on_gateway` is 1 while a replica runs on a gateway
-node, and `natterjack_controller_evictions_total` counts attempts by result:
+node, as the leader sees it (standbys report 0, so alert on the `max()`
+across replicas), and `natterjack_controller_evictions_total` counts attempts by result:
 `evicted`, `budget`, `denied` (alert on it) or `error`.
+
+A replica is rescheduled with the chart's anti-affinity, which only prefers
+nodes without a gateway. If its replacements keep landing on gateway nodes,
+the leader keeps moving them, after waits that double to 30 minutes and then
+every 30 minutes, and a new leader starts the waits over. To place the
+controller firmly, run gateways on dedicated, tainted nodes
+(`gatewayNodeSelector` and `gatewayTolerations`) or set a required
+`controller.affinity`.
 
 `UnclaimedSlots` usually means a slot has a `natterjack.io/pool` tag that names
 no pool, or the pool requires a tag the slot lacks. Slots tagged for another
