@@ -7,6 +7,11 @@
 {{- if not (or .Values.controller.enabled .Values.agent.enabled) }}
 {{- fail "enable the controller, the agent or both" }}
 {{- end }}
+{{- with .Values.controller.leaderElection }}
+{{- if not (and (gt (int (trimSuffix "s" .leaseDuration)) (int (trimSuffix "s" .renewDeadline))) (gt (int (trimSuffix "s" .renewDeadline)) (int (trimSuffix "s" .retryPeriod)))) }}
+{{- fail "controller.leaderElection needs leaseDuration > renewDeadline > retryPeriod" }}
+{{- end }}
+{{- end }}
 {{- if eq (int .Values.agent.tunnelPort) (int .Values.agent.wireguardPort) }}
 {{- fail "agent.wireguardPort must differ from agent.tunnelPort" }}
 {{- end }}

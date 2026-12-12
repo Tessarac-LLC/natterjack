@@ -44,6 +44,9 @@ spec:
             - --metrics-bind-address=:{{ .Values.controller.ports.metrics }}
             - --health-probe-bind-address=:{{ .Values.controller.ports.health }}
             - --resync={{ .Values.controller.resync }}
+            - --leader-lease-duration={{ .Values.controller.leaderElection.leaseDuration }}
+            - --leader-renew-deadline={{ .Values.controller.leaderElection.renewDeadline }}
+            - --leader-retry-period={{ .Values.controller.leaderElection.retryPeriod }}
             - --zap-log-level={{ .Values.controller.logLevel }}
           env:
             - name: POD_NAMESPACE
@@ -90,9 +93,18 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.controller.affinity }}
       affinity:
-        {{- toYaml . | nindent 8 }}
+      {{- if .Values.controller.affinity }}
+        {{- toYaml .Values.controller.affinity | nindent 8 }}
+      {{- else }}
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    natterjack.io/gateway: "true"
       {{- end }}
       topologySpreadConstraints:
       {{- if .Values.controller.topologySpreadConstraints }}

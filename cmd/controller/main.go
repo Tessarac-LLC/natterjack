@@ -63,6 +63,9 @@ func run() error {
 		metricsAddr    = flag.String("metrics-bind-address", ":8443", "HTTPS address for metrics, which require an authorized Kubernetes identity")
 		probeAddr      = flag.String("health-probe-bind-address", ":8081", "address for liveness and readiness probes")
 		leaderElect    = flag.Bool("leader-elect", true, "elect a leader so only one replica acts")
+		leaseDuration  = flag.Duration("leader-lease-duration", 6*time.Second, "how long a dead leader's lease blocks the standby replica; route-table failover waits for it when the leader dies with a gateway")
+		renewDeadline  = flag.Duration("leader-renew-deadline", 4*time.Second, "how long the leader keeps trying to renew before it gives the lease up")
+		retryPeriod    = flag.Duration("leader-retry-period", time.Second, "how often replicas try to take or renew the lease")
 		resync         = flag.Duration("resync", 30*time.Second, "how often to re-read the cloud when nothing in the cluster changes")
 		showVersion    = flag.Bool("version", false, "print the release and exit")
 	)
@@ -118,6 +121,9 @@ func run() error {
 		},
 		HealthProbeBindAddress:        *probeAddr,
 		LeaderElection:                *leaderElect,
+		LeaseDuration:                 leaseDuration,
+		RenewDeadline:                 renewDeadline,
+		RetryPeriod:                   retryPeriod,
 		LeaderElectionID:              "natterjack-controller",
 		LeaderElectionNamespace:       *namespace,
 		LeaderElectionReleaseOnCancel: true,

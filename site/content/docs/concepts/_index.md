@@ -215,6 +215,10 @@ for the slot:
   moves traffic but never takes a working gateway's slot away.
 - **The route comes home.** A route that crossed to another zone returns
   once a slot in its own zone serves again.
+- **The controller's leader may die with the gateway.** Its standby replica
+  takes over once the dead leader's lease expires: 6 seconds by default
+  (`controller.leaderElection`). The chart keeps controller pods off gateway
+  nodes when it can, which makes that case rare.
 
 Only routes in route tables tagged `natterjack.io/routes=<cluster>` or
 `natterjack.io/routes-nat64=<cluster>` move (the Terraform module's

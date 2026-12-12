@@ -99,12 +99,15 @@ Annotated examples for common installations are in the
 | `agent.updateStrategy.maxUnavailable` | int | `1` | Agents restarted at once during an upgrade. A restart does not move the node's gateway role: the slot, its traffic and the probe responder stay in the kernel while the new agent starts. A restart that takes longer than a minute does move it. |
 | `agent.wireguardPort` | int | `51871` | WireGuard UDP port between nodes, for pools with `tunnel: WireGuard`. Must differ from tunnelPort. Node security groups must allow it between nodes. |
 | `clusterName` | string | `""` | Name of this cluster. The controller only uses egress slots tagged `natterjack.io/cluster=<clusterName>`. Required. |
-| `controller.affinity` | object | `{}` | Affinity for controller pods. |
+| `controller.affinity` | object | `{}` | Affinity for controller pods. Empty keeps the default: prefer nodes that serve no gateway, so one node's death does not take a gateway and the controller leader that would repoint its routes. |
 | `controller.aws.region` | string | `""` | AWS region of the cluster's VPC. Required when the controller is enabled. |
 | `controller.enabled` | bool | `true` | Install the controller. Only one controller runs per cluster. |
 | `controller.image.digest` | string | `""` | Pin by digest; takes precedence over the tag. |
 | `controller.image.repository` | string | `"ghcr.io/tessarac-llc/natterjack-controller"` | Controller image repository. |
 | `controller.image.tag` | string | `""` | Defaults to the chart's appVersion. |
+| `controller.leaderElection.leaseDuration` | string | `"6s"` | How long a dead leader's lease keeps the standby replica waiting. Route-table traffic waits for it when the leader's node dies with a gateway on it, so it is short. |
+| `controller.leaderElection.renewDeadline` | string | `"4s"` | How long the leader keeps trying to renew before giving the lease up. Less than leaseDuration. |
+| `controller.leaderElection.retryPeriod` | string | `"1s"` | How often replicas try to take or renew the lease. Less than renewDeadline. |
 | `controller.logLevel` | string | `"info"` | Log level: debug, info or error. |
 | `controller.nodeSelector` | object | `{"kubernetes.io/os":"linux"}` | Controller pods run on Linux nodes. Add your own constraints here. |
 | `controller.podAnnotations` | object | `{}` | Extra annotations on controller pods. |

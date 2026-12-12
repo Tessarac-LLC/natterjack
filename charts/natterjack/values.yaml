@@ -40,6 +40,17 @@ controller:
   replicas: 2
   # -- How often the controller re-reads the cloud when nothing changes.
   resync: 30s
+  leaderElection:
+    # -- How long a dead leader's lease keeps the standby replica waiting.
+    # Route-table traffic waits for it when the leader's node dies with a
+    # gateway on it, so it is short.
+    leaseDuration: 6s
+    # -- How long the leader keeps trying to renew before giving the lease
+    # up. Less than leaseDuration.
+    renewDeadline: 4s
+    # -- How often replicas try to take or renew the lease. Less than
+    # renewDeadline.
+    retryPeriod: 1s
   aws:
     # -- AWS region of the cluster's VPC. Required when the controller is
     # enabled.
@@ -65,7 +76,9 @@ controller:
     kubernetes.io/os: linux
   # -- Tolerations for controller pods.
   tolerations: []
-  # -- Affinity for controller pods.
+  # -- Affinity for controller pods. Empty keeps the default: prefer nodes
+  # that serve no gateway, so one node's death does not take a gateway and
+  # the controller leader that would repoint its routes.
   affinity: {}
   # -- Defaults spread replicas over zones and nodes.
   topologySpreadConstraints: []
