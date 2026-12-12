@@ -46,14 +46,17 @@ run() {
 }
 
 # fetch HOST PATH LOCAL: Systems Manager truncates output at 24 kB, so a large
-# file comes over in base64 chunks.
+# file is compressed and encoded once on the host, then copied in chunks. The
+# CLI's text output ends each line with a tab (stdout, then stderr), so every
+# chunk is stripped of all whitespace before it joins the stream.
 fetch() {
 	local n i
-	n="$(run "$1" "gzip -c $2 | base64 -w0 | wc -c" | head -1 | tr -d '[:space:]')"
+	n="$(run "$1" "gzip -c $2 | base64 -w0 >$2.b64 && wc -c <$2.b64" | head -1 | tr -d '[:space:]')"
 	: >"$3.b64"
 	for ((i = 0; i < n; i += 20000)); do
-		run "$1" "gzip -c $2 | base64 -w0 | cut -c$((i + 1))-$((i + 20000))" | head -1 | tr -d '\n' >>"$3.b64"
+		run "$1" "cut -c$((i + 1))-$((i + 20000)) $2.b64" | head -1 | tr -d '[:space:]' >>"$3.b64"
 	done
+	run "$1" "rm -f $2.b64" >/dev/null
 	base64 -d <"$3.b64" | gunzip >"$3" && rm -f "$3.b64"
 }
 
@@ -214,7 +217,12 @@ route_swap() {
 throughput() {
 	local leg
 	for leg in gwlb direct; do
-		[[ $leg == direct ]] && aws ec2 replace-route --route-table-id "$RT" --destination-cidr-block 0.0.0.0/0 --network-interface-id "$(eni a)" && sleep 10
+		if [[ $leg == direct ]]; then
+			# a may still translate to the floating address after a floating test.
+			run a "njp delip $FLOAT; njp snat masq" 30 >/dev/null
+			aws ec2 replace-route --route-table-id "$RT" --destination-cidr-block 0.0.0.0/0 --network-interface-id "$(eni a)"
+			sleep 10
+		fi
 		echo "== $leg"
 		run client "for p in 1 8; do echo streams \$p; iperf3 -c $OUTSIDE -t 10 -P \$p | tail -4 | grep sender; done; ping -c 50 -i 0.2 -q $OUTSIDE | tail -1" 120
 	done

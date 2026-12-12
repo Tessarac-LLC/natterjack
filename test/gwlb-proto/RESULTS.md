@@ -32,7 +32,7 @@ run its tests (listed at its top).
 ## 1. Return path (two-arm NAT)
 
 | Replies return | Long-flow packets lost | New flows failed | RTT p50 / p99 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | Directly to the client, bypassing the GWLB | 122 of 64,000, all in the first 80 ms | 5 of 2,000 | 1.3 / 1.8 ms |
 | Back through the GWLB (re-encapsulated with its options) | 0 of 64,000 | 0 of 2,000 | 1.6 / 2.0 ms |
 
@@ -41,7 +41,7 @@ Both work. Returning through the GWLB is clean and costs about 0.3 ms.
 ## 2. Deregistration cutover (`DeregisterTargets`, delay 0, `no_rebalance`)
 
 | Run | Last new flow on the removed target |
-|---|---|
+| --- | --- |
 | 1 | 15.5 s |
 | 2 | 18.6 s |
 | 3 | 18.2 s |
@@ -63,7 +63,7 @@ artifact; unique 5-tuples removed it.
 ## 3. Health-check failover (5 s interval, unhealthy after 2), nothing else done
 
 | Run | Last new-flow failure after the gateway died | Established flows on the dead gateway |
-|---|---|---|
+| --- | --- | --- |
 | 1 | 18.6 s | dark for the whole 60 s |
 | 2 | 22.0 s | dark for the whole 60 s |
 
@@ -73,7 +73,7 @@ the dead target.
 ## 4. `rebalance` on unhealthy
 
 | | Measured |
-|---|---|
+| --- | --- |
 | Last new-flow failure | 19.0 s |
 | Established flows moved to a live target | first 22.5 s, median 46.8 s, last 47.2 s |
 
@@ -87,7 +87,7 @@ took the address (`AssignPrivateIpAddresses --allow-reassignment`).
 then re-associate the public IP.
 
 | Run | Move private address | Local switch | Re-associate public IP | Last new-flow failure |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | 1 | 1.39 s | 0.06 s | 2.17 s | +6.0 s |
 | 2 | 1.02 s | 0.09 s | 2.20 s | +6.5 s |
 | 3 | 1.09 s | 0.10 s | 2.11 s | about +6 s, plus 2 isolated failures at +10 and +23 s |
@@ -100,7 +100,7 @@ kernel's NAT kept the source port.
 **Private address only**: the standby translated to its own public IP.
 
 | Run | API call | Long flows resumed through the standby | New flows |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | 1 | 1.02 s | 1.37 to 2.32 s (median 1.73 s) | last failure +5.8 s |
 | 2 | 1.00 s | 1.25 to 3.14 s (median 2.07 s) | last failure +5.8 s |
 | 3 | 1.00 s | 1.65 to 2.90 s (median 2.30 s) | last failure +6.2 s |
@@ -112,7 +112,7 @@ the load balancer's nodes unevenly.
 ## 7. Direct mode: `ReplaceRoute` to the standby's interface
 
 | Run | API call | Last new-flow failure | Long flows resumed |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | 1 | 0.70 s | +1.02 s | all 32 at +1.03 s |
 | 2 | 0.66 s | +0.80 s | all 32 at +0.81 s |
 | 3 | 0.70 s | +1.00 s | all 32 at +1.01 s |
@@ -122,7 +122,7 @@ Every flow moves at once. There is no tail.
 ## 8. Throughput and latency
 
 | Path | 1 stream | 8 streams | Ping avg |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | Through the one GWLB, to two target instances (a and b, gwlbtun) | 3.03 Gbit/s | 5.57 Gbit/s | 1.31 ms |
 | Direct to one instance (a) | 4.79 Gbit/s | 4.79 Gbit/s | 0.98 ms |
 

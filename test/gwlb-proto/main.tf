@@ -391,6 +391,7 @@ resource "aws_instance" "gateway" {
   user_data_replace_on_change = true
   user_data = templatefile("${path.module}/gateway.sh", {
     commit = var.gwlbtun_commit
+    edge   = local.edge
   })
 
   primary_network_interface {

@@ -52,9 +52,9 @@ apply() {
 	ip route flush table 100 2>/dev/null || true
 	# Forwarded traffic only: the host's own traffic keeps its address.
 	if [[ "$snat" == masq ]]; then
-		iptables -t nat -A POSTROUTING -o "$out" ! -s 10.50.0.0/24 -j MASQUERADE
+		iptables -t nat -A POSTROUTING -o "$out" ! -s ${edge} -j MASQUERADE
 	else
-		iptables -t nat -A POSTROUTING -o "$out" ! -s 10.50.0.0/24 -j SNAT --to-source "$snat"
+		iptables -t nat -A POSTROUTING -o "$out" ! -s ${edge} -j SNAT --to-source "$snat"
 	fi
 	# "gwlb": replies to flows the load balancer delivered go back through it.
 	gwo="$(cat /run/njp/gwo 2>/dev/null || true)"
@@ -76,12 +76,15 @@ addip) ip addr replace "$2/32" dev "$out"; log "addip $2" ;;
 delip) ip addr del "$2/32" dev "$out" 2>/dev/null || true; log "delip $2" ;;
 blackhole)
 	# Detached, so the command that starts it returns before the host goes dark.
+	# The trap lifts it even if the unit is stopped mid-sleep, so a host
+	# never stays dark.
 	systemd-run --unit="njp-blackhole-$(date +%s%N)" --collect bash -ec "
+		trap 'nft delete table inet njblack 2>/dev/null || true; exit' EXIT TERM INT HUP
 		nft add table inet njblack
 		nft add chain inet njblack in '{ type filter hook prerouting priority -500; policy drop; }'
 		nft add chain inet njblack out '{ type filter hook output priority -500; policy drop; }'
 		echo \"\$(date +%s.%N) blackhole on\" >>/var/log/njp.log
-		sleep $2
+		sleep $2 & wait
 		nft delete table inet njblack
 		echo \"\$(date +%s.%N) blackhole off\" >>/var/log/njp.log"
 	;;
@@ -93,6 +96,8 @@ EOF
 chmod 0755 /usr/local/bin/njp
 
 # gwlbtun's hook: remember the endpoint's return interface, then re-apply.
+# One endpoint only: the stack has one zone. A second endpoint would
+# overwrite /run/njp/gwo and its replies would go out the wrong tunnel.
 cat >/usr/local/bin/njp-hook <<'EOF'
 #!/bin/bash
 echo "$(date +%s.%N) hook $*" >>/var/log/njp.log
@@ -114,6 +119,8 @@ Wants=network-online.target
 
 [Service]
 ExecStartPre=/bin/mkdir -p /run/njp
+# -p 80 is the GWLB's health check. It only proves gwlbtun is running: a host
+# that forwards nothing still reports healthy (seen with the rp_filter race).
 ExecStart=/usr/local/bin/gwlbtun -c /usr/local/bin/njp-hook -r /usr/local/bin/njp-hook -p 80
 Restart=always
 

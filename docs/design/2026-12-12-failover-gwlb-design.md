@@ -62,7 +62,7 @@ sizing calculator belongs to the docs overhaul).
 Each quote below was read from the AWS page on 2026-12-12.
 
 | Topic | What the page says |
-|---|---|
+| --- | --- |
 | Deregistration, [target groups](https://docs.aws.amazon.com/elasticloadbalancing/latest/gateway/target-groups.html) | "The Gateway Load Balancer stops routing traffic to a target as soon as it is deregistered." |
 | Deregistration, [register targets](https://docs.aws.amazon.com/elasticloadbalancing/latest/gateway/target-group-register-targets.html) | "It can take a few minutes for the deregistration process to complete and for the Gateway Load Balancer to stop routing requests to the target." |
 | Rebalance, [target group attributes](https://docs.aws.amazon.com/elasticloadbalancing/latest/gateway/edit-target-group-attributes.html) | Existing flows move "after the deregistration delay timeout", and then GWLB "can take several minutes due to additional propagation time and TCP retransmission backoff before it reroutes new flows to healthy targets." |
@@ -156,7 +156,7 @@ shared: the pool, the slots and their public addresses (Elastic IPs or a
 BYOIP pool), the agent, steering and NAT64.
 
 | | `gatewayLoadBalancer` (default) | `direct` |
-|---|---|---|
+| --- | --- | --- |
 | Routed traffic goes to | the zone's GWLB endpoint | one gateway's slot interface |
 | Routed capacity | every gateway in the zone | one gateway |
 | Controller also | registers and deregisters targets | replaces routes |
@@ -174,6 +174,11 @@ prototype shows replies must return through GWLB, the same program
 re-encapsulates them with the recorded options and the outer addresses
 swapped. The existing eBPF fast path and NAT64 translator already live
 here, so this adds no new component.
+
+The GWLB's health check must prove forwarding, not a listening port. In the
+prototype, gwlbtun's health port answered `healthy` on a host that forwarded
+nothing (section 6). So the gateway answers the GWLB's check only while its
+datapath self-test passes, the same test that gates its slot today.
 
 ### 5.3 The internal tunnel port
 
@@ -215,7 +220,7 @@ existing permissions boundary. As run, it had:
 - an outside host to receive the traffic.
 
 | # | Measure | How | Decides |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | 1 | Return path | Two-arm NAT, replies direct vs through GWLB; capture on both sides | Whether 5.2 re-encapsulates |
 | 2 | Deregistration cutover | Constant new-flow load; `DeregisterTargets`; time until no new flow reaches the target. 10 repeats | Whether fast deregistration is useful |
 | 3 | Health-check failover | Kill a gateway at 5 s × 2; time until new flows succeed | The fallback when the controller is down |
@@ -258,7 +263,7 @@ Sources:
 egress at $0.09/GB excluded):
 
 | | Fixed | Per GB processed | 10 TB/month |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | NAT gateway | $32.85 | $0.045 | $493.65 |
 | Natterjack, `direct` | $0 | $0 | $0 |
 | Natterjack, `gatewayLoadBalancer` | $16.43 | $0.0075 (bytes-dominated GLCU) | $93.23 |
@@ -284,7 +289,7 @@ $521.22 a month).
 **Failover by failure type:**
 
 | Failure | NAT gateway | Steered (both modes) | Routed, `direct` | Routed, `gatewayLoadBalancer` |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | Gateway node dies | AWS-managed; no published time | EKS: 0 failed new connections | Today, EKS: 24.3 s (terminate). Prototype: `ReplaceRoute` 0.8–1.0 s + detection. All routed flows affected | Prototype: 1.1–2 s, tail to 6.2 s, + detection. Only that node's share affected |
 | Agent pod restarts | n/a | EKS: 0 failed new connections | Kernel keeps forwarding (design) | Same, with eBPF termination (design) |
 | Zone down | That zone loses internet (AWS docs) | Other zones' gateways take over (not measured) | Zone's routed traffic lost | Same |

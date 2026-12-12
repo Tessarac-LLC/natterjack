@@ -29,7 +29,18 @@ def main():
     host = lambda v: v.split(":")[0] if v else None  # noqa: E731
 
     print(f"run {ms(d['end_ns'] - d['start_ns']) / 1000:.0f} s, tick {ms(d['interval_ns'])} ms, "
-          f"event at +{rel(ev) * -1 / 1000 if a.event else 0:.1f} s from start")
+          f"event at +{(ev - d['start_ns']) / 1e9:.1f} s from start")
+
+    def buckets(xs, pick):
+        """'pick(x)/total' per 5 s bucket from the event, for the run's length."""
+        row, k = [], -1
+        while ev + k * 5_000_000_000 < d["end_ns"]:
+            lo, hi = ev + k * 5_000_000_000, ev + (k + 1) * 5_000_000_000
+            ys = [x for x in xs if lo <= x[0] < hi]
+            if ys:
+                row.append(f"{k * 5:+d}s {sum(1 for x in ys if pick(x))}/{len(ys)}")
+            k += 1
+        return ", ".join(row)
 
     # Long flows.
     longs = d["long"]
@@ -67,14 +78,7 @@ def main():
         if failed:
             print(f"  failures from {rel(failed[0][0])} to {rel(failed[-1][0])} ms, in {len(windows)} runs; "
                   f"longest run {max(n for _, _, n in windows)} attempts")
-            row, k = [], -1
-            while ev + k * 5_000_000_000 < d["end_ns"]:
-                lo, hi = ev + k * 5_000_000_000, ev + (k + 1) * 5_000_000_000
-                xs = [x for x in new if lo <= x[0] < hi]
-                if xs:
-                    row.append(f"{k * 5:+d}s {sum(1 for x in xs if x[1] is None)}/{len(xs)}")
-                k += 1
-            print("  failed per 5 s: " + ", ".join(row))
+            print("  failed per 5 s: " + buckets(new, lambda x: x[1] is None))
         before = Counter(host(x[2]) for x in new if x[0] < ev and x[2])
         after = Counter(host(x[2]) for x in new if x[0] >= ev and x[2])
         print("  landed before event: " + ", ".join(f"{k} {v}" for k, v in before.items()))
@@ -83,15 +87,9 @@ def main():
             last = [x[0] for x in new if x[0] >= ev and host(x[2]) == w]
             print(f"  last new flow on {w} after event: "
                   + (f"{rel(max(last))} ms ({len(last)} flows)" if last else "none"))
-            # Share of new flows landing on it, in 5 s buckets from the event.
-            row, k = [], -1
-            while ev + k * 5_000_000_000 < d["end_ns"]:
-                lo, hi = ev + k * 5_000_000_000, ev + (k + 1) * 5_000_000_000
-                xs = [x for x in new if lo <= x[0] < hi and x[2]]
-                if xs:
-                    row.append(f"{k * 5:+d}s {sum(1 for x in xs if host(x[2]) == w)}/{len(xs)}")
-                k += 1
-            print(f"  on {w} per 5 s: " + ", ".join(row))
+            # Share of answered new flows landing on it, per 5 s from the event.
+            answered = [x for x in new if x[2]]
+            print(f"  on {w} per 5 s: " + buckets(answered, lambda x, w=w: host(x[2]) == w))
         rtt = sorted(x[1] - x[0] for x in new if x[1])
         if rtt:
             print(f"  new-flow RTT ms: p50 {ms(rtt[len(rtt) // 2])}, p99 {ms(rtt[int(len(rtt) * .99)])}, "
