@@ -41,6 +41,10 @@ var (
 		Name: "natterjack_slot_detaches_total",
 		Help: "Slots detached from a node, by pool.",
 	}, []string{"pool"})
+	routeMoves = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "natterjack_route_moves_total",
+		Help: "Route-table entries moved off a slot whose gateway was not serving, by pool.",
+	}, []string{"pool"})
 	cloudErrors = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "natterjack_cloud_errors_total",
 		Help: "Failed cloud API operations, by operation.",
@@ -48,7 +52,7 @@ var (
 )
 
 func init() {
-	metrics.Registry.MustRegister(slotsGauge, gatewaysReady, strayGauge, slotMoves, cloudErrors)
+	metrics.Registry.MustRegister(slotsGauge, gatewaysReady, strayGauge, slotMoves, routeMoves, cloudErrors)
 }
 
 // record publishes the plan's slot table as gauges.

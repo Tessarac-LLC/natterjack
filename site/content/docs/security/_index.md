@@ -74,10 +74,16 @@ The [Terraform module](../install/) gives the controller one IAM policy:
   interfaces tagged `natterjack.io/egress=true` and
   `natterjack.io/cluster=<this cluster>`, and only on instances tagged as
   members of this cluster (`aws:eks:cluster-name`, or
-  `kubernetes.io/cluster/<name>` set to `owned` or `shared`).
+  `kubernetes.io/cluster/<name>` set to `owned` or `shared`);
+- `ReplaceRoute` only in route tables tagged `natterjack.io/routes=<this
+  cluster>` (for their default route) or `natterjack.io/routes-nat64=<this
+  cluster>` (for their NAT64 route), which the Terraform module tags when
+  `repoint_routes` is on.
+  The controller uses it to point a route that targets one of its slots at
+  another of the pool's slots, when the first one's gateway stops serving.
 
-It cannot create, delete or retag anything, and cannot touch Elastic IPs,
-routes or security groups. Its role trusts only the controller's
+It cannot create, delete or retag anything, cannot create or delete routes,
+and cannot touch Elastic IPs or security groups. Its role trusts only the controller's
 ServiceAccount, through Pod Identity or through the cluster's OIDC provider
 with `sub` and `aud` conditions, with sessions of at most an hour.
 

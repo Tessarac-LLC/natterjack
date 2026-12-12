@@ -256,6 +256,9 @@ func TestGatewayLifecycle(t *testing.T) {
 	if got := v1.TunnelPorts(p); !slices.Equal(got, []uint16{6081, 6181}) {
 		t.Fatalf("published tunnel ports %v; want 6081,6181", got)
 	}
+	if down, _, ok := v1.GatewaysDown(p); !ok || len(down) != 0 {
+		t.Fatalf("published gateways down %v (published %v); want none, published", down, ok)
+	}
 	d := dp.last()
 	if d.Gateway == nil || d.Gateway.SlotID != "eni-1" || d.Gateway.Public != netip.MustParseAddr("203.0.113.9") {
 		t.Fatalf("gateway role %+v", d.Gateway)
@@ -529,5 +532,26 @@ func TestReportPathsLogsTransitions(t *testing.T) {
 	}
 	if !slices.Equal(lines, want) {
 		t.Fatalf("logged:\n%s\nwant:\n%s", strings.Join(lines, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+func TestGatewaysPublishedDownAtOnceAndUpAfterAHold(t *testing.T) {
+	a := &Agent{}
+	gw := netip.MustParseAddr("10.0.0.1")
+	t0 := time.Unix(1000, 0)
+	if got, next := a.publishedDown(map[netip.Addr]bool{gw: true}, t0); !slices.Equal(got, []netip.Addr{gw}) || next != 0 {
+		t.Fatalf("down: published %v, next %v; want it at once", got, next)
+	}
+	// Back up: still published until the hold ends, with a wake-up for then.
+	if got, next := a.publishedDown(nil, t0.Add(3*time.Second)); !slices.Equal(got, []netip.Addr{gw}) || next != 7*time.Second {
+		t.Fatalf("up 3s: published %v, next %v; want it held 7s more", got, next)
+	}
+	// A flap restarts the hold.
+	a.publishedDown(map[netip.Addr]bool{gw: true}, t0.Add(5*time.Second))
+	if got, _ := a.publishedDown(nil, t0.Add(14*time.Second)); !slices.Equal(got, []netip.Addr{gw}) {
+		t.Fatalf("published %v 9s after the flap; want it held", got)
+	}
+	if got, next := a.publishedDown(nil, t0.Add(15*time.Second)); len(got) != 0 || next != 0 {
+		t.Fatalf("after the hold: published %v, next %v; want none", got, next)
 	}
 }

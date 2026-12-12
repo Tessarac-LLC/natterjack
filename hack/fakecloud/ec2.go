@@ -110,6 +110,9 @@ type Instance struct {
 type Links interface {
 	Attach(s *Slot, in *Instance) error
 	Detach(s *Slot) error
+	// RepointNAT64 sends subnet's NAT64 route to slot s, as ReplaceRoute
+	// does in EC2.
+	RepointNAT64(subnet string, s *Slot) error
 }
 
 // attachment is a slot's current attachment.
@@ -137,9 +140,12 @@ type EC2 struct {
 
 	mu       sync.Mutex
 	attached map[string]*attachment // slot ID -> attachment
-	faults   map[string]*fault      // action -> fault
-	calls    map[string]int         // action -> count
-	seq      int
+	// nat64 is the slot each subnet's NAT64 route targets now; a subnet
+	// missing here targets the slot the configuration names.
+	nat64  map[string]string
+	faults map[string]*fault // action -> fault
+	calls  map[string]int    // action -> count
+	seq    int
 }
 
 // NewEC2 returns the fake for cfg.
@@ -149,7 +155,7 @@ func NewEC2(cfg Config, links Links) (*EC2, error) {
 	}
 	return &EC2{
 		cfg: cfg, links: links, DetachDelay: time.Second,
-		attached: map[string]*attachment{}, faults: map[string]*fault{}, calls: map[string]int{},
+		attached: map[string]*attachment{}, faults: map[string]*fault{}, calls: map[string]int{}, nat64: map[string]string{},
 	}, nil
 }
 
@@ -295,6 +301,8 @@ func (f *EC2) handle(action string, form map[string][]string) (any, error) {
 		return f.attach(q)
 	case "DetachNetworkInterface":
 		return f.detach(q)
+	case "ReplaceRoute":
+		return f.replaceRoute(q)
 	}
 	return nil, &apiError{http.StatusBadRequest, "InvalidAction", fmt.Sprintf("The action %s is not valid for this web service", action)}
 }
@@ -375,6 +383,46 @@ type eniXML struct {
 		PublicIP string `xml:"publicIp"`
 	} `xml:"association"`
 	Attachment *attachmentXML `xml:"attachment"`
+}
+
+// nat64Target is the slot subnet's NAT64 route targets now.
+func (f *EC2) nat64Target(subnet string) string {
+	if id, ok := f.nat64[subnet]; ok {
+		return id
+	}
+	for _, s := range f.cfg.Slots {
+		if s.NAT64Route && s.Subnet == subnet {
+			return s.ID
+		}
+	}
+	return ""
+}
+
+// replaceRoute repoints a subnet table's NAT64 route, the only route this
+// fake lets the controller change.
+func (f *EC2) replaceRoute(q query) (any, error) {
+	table, dest := q.get("RouteTableId"), q.get("DestinationIpv6CidrBlock")
+	subnet, ok := strings.CutPrefix(table, "rtb-")
+	if !ok || f.nat64Target(subnet) == "" {
+		return nil, notFound("InvalidRouteTableID.NotFound", table)
+	}
+	if dest != NAT64Prefix || q.get("DestinationCidrBlock") != "" {
+		return nil, notFound("InvalidRoute.NotFound", fmt.Sprintf("no route to %s%s in %s", dest, q.get("DestinationCidrBlock"), table))
+	}
+	s := f.slot(q.get("NetworkInterfaceId"))
+	if s == nil {
+		return nil, notFound("InvalidNetworkInterfaceID.NotFound", q.get("NetworkInterfaceId"))
+	}
+	if err := f.links.RepointNAT64(subnet, s); err != nil {
+		return nil, &apiError{http.StatusInternalServerError, "InternalError", fmt.Sprintf("repoint %s's NAT64 route at %s: %v", subnet, s.ID, err)}
+	}
+	f.nat64[subnet] = s.ID
+	return struct {
+		XMLName   xml.Name `xml:"ReplaceRouteResponse"`
+		Xmlns     string   `xml:"xmlns,attr"`
+		RequestID string   `xml:"requestId"`
+		Return    bool     `xml:"return"`
+	}{Xmlns: xmlns, RequestID: f.requestID(), Return: true}, nil
 }
 
 func (f *EC2) subnet(id string) *Subnet {
@@ -545,6 +593,7 @@ func (f *EC2) describeRouteTables(q query) (any, error) {
 		VPC    string     `xml:"vpcId"`
 		Assocs []assocXML `xml:"associationSet>item"`
 		Routes []routeXML `xml:"routeSet>item"`
+		Tags   []tagXML   `xml:"tagSet>item"`
 	}
 	for name, values := range q.filters() {
 		if name != "vpc-id" {
@@ -579,12 +628,15 @@ func (f *EC2) describeRouteTables(q query) (any, error) {
 	// A subnet whose route table sends NAT64 to a slot has a table of its
 	// own: a table holds one route per destination, and each zone's
 	// subnets send NAT64 to that zone's slot.
+	// These tables carry natterjack.io/routes=<cluster>: the controller may
+	// repoint them.
 	for _, s := range f.cfg.Slots {
 		if !s.NAT64Route {
 			continue
 		}
+		target := f.nat64Target(s.Subnet)
 		state := "blackhole"
-		if f.attached[s.ID] != nil {
+		if f.attached[target] != nil {
 			state = "active"
 		}
 		tables = append(tables, rtXML{
@@ -592,8 +644,9 @@ func (f *EC2) describeRouteTables(q query) (any, error) {
 			Assocs: []assocXML{{ID: "rtbassoc-" + s.Subnet, Subnet: s.Subnet}},
 			Routes: []routeXML{
 				{Dest: "0.0.0.0/0", Gateway: "igw-fake", State: "active"},
-				{Dest6: NAT64Prefix, ENI: s.ID, State: state},
+				{Dest6: NAT64Prefix, ENI: target, State: state},
 			},
+			Tags: []tagXML{{Key: "natterjack.io/routes-nat64", Value: f.cfg.Cluster}},
 		})
 	}
 	for _, sn := range f.cfg.Subnets {

@@ -83,6 +83,15 @@
           "type": "string",
           "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|\u00b5s|ms|s|m|h))+$"
         },
+        "leaderElection": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "leaseDuration": {"type": "string", "pattern": "^[0-9]+s$"},
+            "renewDeadline": {"type": "string", "pattern": "^[0-9]+s$"},
+            "retryPeriod": {"type": "string", "pattern": "^[0-9]+s$"}
+          }
+        },
         "aws": {
           "type": "object",
           "additionalProperties": false,

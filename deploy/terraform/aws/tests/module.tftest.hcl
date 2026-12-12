@@ -168,6 +168,46 @@ run "no_next_tunnel_rule_when_off" {
   }
 }
 
+run "route_tables_tagged_for_the_controller" {
+  command = plan
+
+  variables {
+    bootstrap_route_table_ids = { "us-east-1a" = "rtb-0000000000000000a" }
+    nat64_route_table_ids     = { "us-east-1a" = "rtb-0000000000000000b" }
+  }
+
+  assert {
+    condition = (
+      length(aws_ec2_tag.routes) == 1 && length(aws_ec2_tag.routes_nat64) == 1
+      && aws_ec2_tag.routes["us-east-1a"].resource_id == "rtb-0000000000000000a"
+      && aws_ec2_tag.routes["us-east-1a"].key == "natterjack.io/routes"
+      && aws_ec2_tag.routes["us-east-1a"].value == var.cluster_name
+      && aws_ec2_tag.routes_nat64["us-east-1a"].resource_id == "rtb-0000000000000000b"
+      && aws_ec2_tag.routes_nat64["us-east-1a"].key == "natterjack.io/routes-nat64"
+    )
+    error_message = "Each route table the module routes through a slot is tagged for the controller, under the route's own key, with the cluster's name."
+  }
+
+  assert {
+    condition     = length(terraform_data.first_slot) == 1
+    error_message = "A replaced first slot must recreate the zone's routes."
+  }
+}
+
+run "route_tables_untagged_when_repointing_is_off" {
+  command = plan
+
+  variables {
+    bootstrap_route_table_ids = { "us-east-1a" = "rtb-0000000000000000a" }
+    repoint_routes            = false
+  }
+
+  assert {
+    condition     = length(aws_ec2_tag.routes) == 0 && length(aws_ec2_tag.routes_nat64) == 0
+    error_message = "repoint_routes = false tags no route table."
+  }
+}
+
 run "tunnel_rules_between_every_node_group" {
   command = plan
 

@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -100,6 +101,10 @@ type Reconciler struct {
 type agentSeen struct {
 	served string
 	gone   time.Time
+	// addr is the node's last known probe address: on a node whose
+	// InternalIP is IPv6 it comes from its agent pod, which may be gone
+	// when its gateway dies.
+	addr netip.Addr
 }
 
 type avoided struct {
@@ -188,6 +193,18 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 
 	changed := false
 	var errs []error
+	// Route moves first: they repair route-table traffic in about a second,
+	// where moving the slot itself takes tens of seconds.
+	for _, m := range plan.Routes {
+		if err := r.Provider.ReplaceRoute(ctx, m.Table, m.Destination, m.To); err != nil {
+			errs = append(errs, r.cloudError("repoint route "+m.Destination+" in "+m.Table, err))
+			r.event(poolsByName, plan, m.From, corev1.EventTypeWarning, "RouteMoveFailed", "ReplaceRoute", "moving route %s in %s from slot %s to %s: %v", m.Destination, m.Table, m.From, m.To, err)
+			continue
+		}
+		changed = true
+		routeMoves.WithLabelValues(poolOf(plan, m.From)).Inc()
+		r.event(poolsByName, plan, m.From, corev1.EventTypeNormal, "RouteMoved", "ReplaceRoute", "moved route %s in %s from slot %s to %s: %s", m.Destination, m.Table, m.From, m.To, m.Reason)
+	}
 	for _, d := range plan.Detaches {
 		if a := agentOn(nodes, d.Node); a != "" {
 			if err := r.setAgent(ctx, agents[a], nil); err != nil {
@@ -292,6 +309,12 @@ func (r *Reconciler) observe(ctx context.Context, nodeList []corev1.Node, pods [
 			Labels: n.Labels, Taints: n.Spec.Taints, Ready: nodeReady(n), Disruption: disruption(n),
 		}
 		was := r.agents[n.Name]
+		node.Addr = probeAddr(n, byNode[n.Name])
+		if node.Addr.IsValid() {
+			was.addr = node.Addr
+		} else {
+			node.Addr = was.addr
+		}
 		if p := byNode[n.Name]; p != nil {
 			node.Agent = agentOf(p)
 			switch a := node.Agent; {
@@ -332,12 +355,33 @@ func agentOf(p *corev1.Pod) *Agent {
 			a.GatewayReady = v1.GatewayReady(p, g.SlotID)
 		}
 	}
+	a.Down, a.Probed, a.Reported = v1.GatewaysDown(p)
 	if raw := p.Annotations[v1.AnnotationDrainStarted]; raw != "" {
 		if t, err := time.Parse(time.RFC3339, raw); err == nil {
 			a.DrainStarted = t
 		}
 	}
 	return a
+}
+
+// probeAddr is the address agents probe the node's gateway at, as they
+// address it: its IPv4 InternalIP, or for a node whose InternalIP is IPv6,
+// the IPv4 address its own agent publishes.
+func probeAddr(n *corev1.Node, agentPod *corev1.Pod) netip.Addr {
+	for _, a := range n.Status.Addresses {
+		if a.Type != corev1.NodeInternalIP {
+			continue
+		}
+		if ip, err := netip.ParseAddr(a.Address); err == nil && ip.Is4() {
+			return ip
+		}
+	}
+	if agentPod != nil {
+		if ip, err := netip.ParseAddr(v1.NodeIPv4(agentPod)); err == nil && ip.Is4() {
+			return ip
+		}
+	}
+	return netip.Addr{}
 }
 
 func nodeReady(n *corev1.Node) bool {

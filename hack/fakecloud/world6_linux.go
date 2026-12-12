@@ -188,3 +188,22 @@ func translate(ctx context.Context, c net.Conn) {
 	_ = c.(*net.TCPConn).CloseWrite() //nolint:forcetypeassert // a TCP listener's
 	<-done
 }
+
+// RepointNAT64 implements Links: subnet's route table sends NAT64Prefix to
+// slot s from now on, by its MAC, as EC2's ReplaceRoute does.
+func (w *World) RepointNAT64(subnet string, s *Slot) error {
+	i, j := w.subnetIndex(subnet), w.slotIndex(s)
+	if i < 0 || j < 0 {
+		return fmt.Errorf("repoint NAT64: unknown subnet %s or slot %s", subnet, s.ID)
+	}
+	hop, br := fmt.Sprintf("fe80::4e4a:%x", j+1), bridgeName(w.subnetIndex(s.Subnet))
+	for _, c := range [][]string{
+		{"ip", "-6", "neigh", "replace", hop, "lladdr", s.MAC, "dev", br, "nud", "permanent"},
+		{"ip", "-6", "route", "replace", NAT64Prefix, "via", hop, "dev", br, "table", fmt.Sprint(nat64Table(i))},
+	} {
+		if out, err := exec.Command(c[0], c[1:]...).CombinedOutput(); err != nil { //nolint:gosec,noctx // the fake's own commands
+			return fmt.Errorf("repoint NAT64: %s: %w: %s", strings.Join(c, " "), err, out)
+		}
+	}
+	return nil
+}

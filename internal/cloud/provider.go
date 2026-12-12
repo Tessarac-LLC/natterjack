@@ -57,11 +57,29 @@ type Slot struct {
 	// RouteTarget is true when a route table sends traffic to this slot, so
 	// node traffic depends on it before agents steer anything.
 	RouteTarget bool
+	// Routes are the routes that target this slot, in route tables this
+	// cluster may repoint (tagged natterjack.io/routes=<cluster>). The
+	// controller moves them to another slot when this one's gateway is
+	// down.
+	Routes []Route
 	// Tags on the slot, used to match it to a pool.
 	Tags map[string]string
 	// Problems are failed safety checks, in plain language. A slot with any
 	// problem is quarantined and never attached.
 	Problems []string
+}
+
+// Route is one route-table entry whose target is a slot.
+type Route struct {
+	// Table is the route table's ID.
+	Table string
+	// Destination is the route's IPv4 or IPv6 CIDR.
+	Destination string
+	// Zone is the zone of every subnet the table serves, its home: the
+	// controller keeps the route on a slot there whenever one serves.
+	// Empty when the table serves subnets in several zones, or none
+	// explicitly.
+	Zone string
 }
 
 // Usable reports whether the slot passed every safety check.
@@ -105,6 +123,8 @@ type Provider interface {
 	// Strays lists slots tagged for egress that belong to no cluster or to a
 	// cluster other than clusterName.
 	Strays(ctx context.Context, clusterName string) ([]Stray, error)
+	// ReplaceRoute points the route to destination in table at slotID.
+	ReplaceRoute(ctx context.Context, table, destination, slotID string) error
 }
 
 var (

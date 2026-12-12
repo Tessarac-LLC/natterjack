@@ -21,10 +21,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -85,6 +87,8 @@ type fakeCloud struct {
 	failNext error
 	// full are instances that refuse every attach for lack of an interface slot.
 	full map[string]bool
+	// routes records each ReplaceRoute as "table destination slot".
+	routes []string
 }
 
 var providerID = regexp.MustCompile(`^aws:///([a-z0-9-]+)/(i-[a-z0-9-]+)$`)
@@ -104,6 +108,19 @@ func (f *fakeCloud) Slots(context.Context, cloud.Discovery) ([]cloud.Slot, error
 }
 
 func (f *fakeCloud) Strays(context.Context, string) ([]cloud.Stray, error) { return nil, nil }
+
+// ReplaceRoute moves the route from whichever slot carries it to slot.
+func (f *fakeCloud) ReplaceRoute(_ context.Context, table, dest, slot string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.routes = append(f.routes, table+" "+dest+" "+slot)
+	r := cloud.Route{Table: table, Destination: dest}
+	for _, s := range f.slots {
+		s.Routes = slices.DeleteFunc(s.Routes, func(x cloud.Route) bool { return x == r })
+	}
+	f.slots[slot].Routes = append(f.slots[slot].Routes, r)
+	return nil
+}
 
 func (f *fakeCloud) InstanceForProviderID(id string) (cloud.Instance, error) {
 	m := providerID.FindStringSubmatch(id)
@@ -322,6 +339,71 @@ func TestAttachReadyCordonDrainMove(t *testing.T) {
 	h.reconcile()
 	if h.cloud.instanceOf("eni-1") != "i-lc-2" || h.pod("agent-lc-2").Labels[v1.LabelGateway] != "true" {
 		t.Fatalf("slot not moved to lc-2: %q", h.cloud.instanceOf("eni-1"))
+	}
+}
+
+// Agents on nodes in two zones see a gateway down: its route-table traffic
+// moves to the zone's other slot at once, and its slot stays where it is.
+func TestRouteMovesOffAGatewayAgentsSeeDown(t *testing.T) {
+	h := newHarness(t, "routes")
+	h.create(&v1.EgressPool{ObjectMeta: metav1.ObjectMeta{Name: "routes"}})
+	addr := map[string]string{"rt-1": "10.0.0.1", "rt-2": "10.0.0.2", "rt-3": "10.0.0.3", "rt-4": "10.0.0.4"}
+	for name, zone := range map[string]string{"rt-1": "us-east-2a", "rt-2": "us-east-2a", "rt-3": "us-east-2b", "rt-4": "us-east-2b"} {
+		h.node(name, zone)
+		n := &corev1.Node{}
+		if err := k8s.Get(h.ctx, client.ObjectKey{Name: name}, n); err != nil {
+			t.Fatal(err)
+		}
+		n.Status.Addresses = []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: addr[name]}}
+		if err := k8s.Status().Update(h.ctx, n); err != nil {
+			t.Fatal(err)
+		}
+		h.agent("routes", name)
+	}
+	route := cloud.Route{Table: "rtb-1", Destination: "0.0.0.0/0"}
+	h.cloud.slots["eni-1"] = &cloud.Slot{ID: "eni-1", Zone: "us-east-2a", PublicIP: "203.0.113.1", MAC: "02:00:00:00:00:01", PrivateIP: "10.0.0.5", SubnetCIDR: "10.0.0.0/24", RouteTarget: true, Routes: []cloud.Route{route}, Tags: map[string]string{}}
+	h.cloud.slots["eni-2"] = &cloud.Slot{ID: "eni-2", Zone: "us-east-2a", PublicIP: "203.0.113.2", MAC: "02:00:00:00:00:02", PrivateIP: "10.0.0.6", SubnetCIDR: "10.0.0.0/24", Tags: map[string]string{}}
+	h.reconcile()
+	nodeOf := map[string]string{}
+	for _, slot := range []string{"eni-1", "eni-2"} {
+		inst := h.cloud.instanceOf(slot)
+		if inst == "" {
+			t.Fatalf("%s not attached", slot)
+		}
+		nodeOf[slot] = strings.TrimPrefix(inst, "i-")
+		p := h.pod("agent-" + nodeOf[slot])
+		p.Status.Conditions = append(p.Status.Conditions, corev1.PodCondition{Type: v1.ConditionGatewayReady, Status: corev1.ConditionTrue, Message: v1.GatewayReadyMessage(slot)})
+		if err := k8s.Status().Update(h.ctx, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.reconcile()
+	if len(h.cloud.routes) != 0 {
+		t.Fatalf("routes moved while every gateway serves: %v", h.cloud.routes)
+	}
+	report := func(node string, down string) {
+		t.Helper()
+		p := h.pod("agent-" + node)
+		reason, msg := v1.FormatGatewaysDown([]netip.Addr{netip.MustParseAddr(down)}, 2)
+		p.Status.Conditions = append(p.Status.Conditions, corev1.PodCondition{Type: v1.ConditionGatewaysDown, Status: corev1.ConditionTrue, Reason: reason, Message: msg})
+		if err := k8s.Status().Update(h.ctx, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The other gateway (zone a) and a plain node in zone b see eni-1's
+	// gateway down.
+	report(nodeOf["eni-2"], addr[nodeOf["eni-1"]])
+	report("rt-3", addr[nodeOf["eni-1"]])
+	h.reconcile()
+	if !slices.Equal(h.cloud.routes, []string{"rtb-1 0.0.0.0/0 eni-2"}) {
+		t.Fatalf("route moves %v; want rtb-1's default route on eni-2", h.cloud.routes)
+	}
+	if h.cloud.instanceOf("eni-1") == "" {
+		t.Fatal("probes alone detached the slot")
+	}
+	h.reconcile()
+	if len(h.cloud.routes) != 1 {
+		t.Fatalf("the route moved again: %v", h.cloud.routes)
 	}
 }
 

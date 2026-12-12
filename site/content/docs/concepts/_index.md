@@ -196,6 +196,38 @@ Kubernetes' default node-monitor grace period. Traffic returns to the zone,
 and to the same public address, as soon as the new gateway passes its
 self-tests.
 
+Route-table traffic (EC2 instances, Lambda functions, RDS and anything else
+that follows the subnet's route table) has no agent to steer it. Its route
+targets one slot, so it recovers by moving the route rather than by waiting
+for the slot:
+
+- **Agents report what their probes see.** Each agent publishes the
+  gateways its probes see as down in its pod's
+  `natterjack.io/gateways-down` condition.
+- **The controller waits for agreement.** It acts once agents on at least two
+  other nodes agree, from at least two zones when the cluster spans several.
+  An agent that sees every gateway down is cut off itself, and does not
+  count.
+- **The route moves, the slot does not.** The controller points the route at
+  another serving slot of the same pool, in the route's zone when one serves
+  there. That takes about a second, well before Kubernetes marks the node
+  not ready. The slot itself still waits for Kubernetes, so a wrong verdict
+  moves traffic but never takes a working gateway's slot away.
+- **The route comes home.** A route that crossed to another zone returns
+  once a slot in its own zone serves again.
+- **The controller's leader may die with the gateway.** Its standby replica
+  takes over once the dead leader's lease expires: 6 seconds by default
+  (`controller.leaderElection`). The chart keeps controller pods off gateway
+  nodes when it can, which makes that case rare.
+
+Only routes in route tables tagged `natterjack.io/routes=<cluster>` or
+`natterjack.io/routes-nat64=<cluster>` move (the Terraform module's
+`repoint_routes`, on by default). Agents publish a gateway as down at once,
+and as recovered only after it has stayed up for 10 seconds, so a gateway
+that flaps costs few API writes. Each move is an
+event on the pool (`RouteMoved`) and counts in
+`natterjack_route_moves_total`.
+
 A planned disruption is gentler. When a gateway node is cordoned, or tainted
 for removal by Karpenter, the cluster autoscaler, the AWS Node Termination
 Handler or as out of service, the controller tells its agent to stop taking

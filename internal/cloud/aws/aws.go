@@ -49,6 +49,7 @@ type EC2 interface {
 	DescribeNetworkInterfaces(context.Context, *ec2.DescribeNetworkInterfacesInput, ...func(*ec2.Options)) (*ec2.DescribeNetworkInterfacesOutput, error)
 	DescribeSecurityGroups(context.Context, *ec2.DescribeSecurityGroupsInput, ...func(*ec2.Options)) (*ec2.DescribeSecurityGroupsOutput, error)
 	DescribeRouteTables(context.Context, *ec2.DescribeRouteTablesInput, ...func(*ec2.Options)) (*ec2.DescribeRouteTablesOutput, error)
+	ReplaceRoute(context.Context, *ec2.ReplaceRouteInput, ...func(*ec2.Options)) (*ec2.ReplaceRouteOutput, error)
 	DescribeInstances(context.Context, *ec2.DescribeInstancesInput, ...func(*ec2.Options)) (*ec2.DescribeInstancesOutput, error)
 	DescribeSubnets(context.Context, *ec2.DescribeSubnetsInput, ...func(*ec2.Options)) (*ec2.DescribeSubnetsOutput, error)
 	DescribeVpcs(context.Context, *ec2.DescribeVpcsInput, ...func(*ec2.Options)) (*ec2.DescribeVpcsOutput, error)
@@ -109,7 +110,7 @@ func (p *Provider) Slots(ctx context.Context, d cloud.Discovery) ([]cloud.Slot, 
 	if err != nil {
 		return nil, err
 	}
-	igw, routeTargets, err := p.routes(ctx, enis)
+	igw, routeTargets, managed, err := p.routes(ctx, enis, d.ClusterName)
 	if err != nil {
 		return nil, err
 	}
@@ -133,6 +134,7 @@ func (p *Provider) Slots(ctx context.Context, d cloud.Discovery) ([]cloud.Slot, 
 			SubnetID:       aws.ToString(e.SubnetId),
 			SubnetCIDR:     cidrs[aws.ToString(e.SubnetId)],
 			RouteTarget:    routeTargets[aws.ToString(e.NetworkInterfaceId)],
+			Routes:         managed[aws.ToString(e.NetworkInterfaceId)],
 			RoutedSources:  ins.routedSources(e, false),
 			RoutedSources6: ins.routedSources(e, true),
 			Router6:        Router6,
@@ -367,9 +369,10 @@ func withinVPC(perms []types.IpPermission, blocks []netip.Prefix) bool {
 	return true
 }
 
-// routes reports which subnets route 0.0.0.0/0 to an internet gateway, and
-// which ENIs are the target of any route.
-func (p *Provider) routes(ctx context.Context, enis []types.NetworkInterface) (igw, targets map[string]bool, err error) {
+// routes reports which subnets route 0.0.0.0/0 to an internet gateway,
+// which ENIs are the target of any route, and the routes to each ENI in the
+// tables cluster may repoint.
+func (p *Provider) routes(ctx context.Context, enis []types.NetworkInterface, cluster string) (igw, targets map[string]bool, managed map[string][]cloud.Route, err error) {
 	var vpcs []string
 	for i := range enis {
 		vpcs = append(vpcs, aws.ToString(enis[i].VpcId))
@@ -382,7 +385,7 @@ func (p *Provider) routes(ctx context.Context, enis []types.NetworkInterface) (i
 	for pager.HasMorePages() {
 		page, err := pager.NextPage(ctx)
 		if err != nil {
-			return nil, nil, fmt.Errorf("describe route tables: %w", err)
+			return nil, nil, nil, fmt.Errorf("describe route tables: %w", err)
 		}
 		tables = append(tables, page.RouteTables...)
 	}
@@ -390,8 +393,14 @@ func (p *Provider) routes(ctx context.Context, enis []types.NetworkInterface) (i
 	explicit := map[string]*types.RouteTable{}  // subnet -> table
 	mainTable := map[string]*types.RouteTable{} // vpc -> main table
 	targets = map[string]bool{}
+	managed = map[string][]cloud.Route{}
+	served := map[string][]string{} // managed table -> subnets it serves
 	for i := range tables {
 		t := &tables[i]
+		ours := slices.ContainsFunc(t.Tags, func(tag types.Tag) bool {
+			k := aws.ToString(tag.Key)
+			return (k == v1.TagRoutes || k == v1.TagRoutesNAT64) && aws.ToString(tag.Value) == cluster
+		})
 		for _, a := range t.Associations {
 			if aws.ToBool(a.Main) {
 				mainTable[aws.ToString(t.VpcId)] = t
@@ -402,8 +411,22 @@ func (p *Provider) routes(ctx context.Context, enis []types.NetworkInterface) (i
 		// A route to a detached slot is a blackhole, and counts all the
 		// same: the nodes behind it are waiting for that slot.
 		for _, r := range t.Routes {
-			if r.NetworkInterfaceId != nil {
-				targets[aws.ToString(r.NetworkInterfaceId)] = true
+			if r.NetworkInterfaceId == nil {
+				continue
+			}
+			eni := aws.ToString(r.NetworkInterfaceId)
+			targets[eni] = true
+			dest := aws.ToString(r.DestinationCidrBlock)
+			if dest == "" {
+				dest = aws.ToString(r.DestinationIpv6CidrBlock)
+			}
+			if ours && dest != "" {
+				managed[eni] = append(managed[eni], cloud.Route{Table: aws.ToString(t.RouteTableId), Destination: dest})
+				for _, a := range t.Associations {
+					if a.SubnetId != nil {
+						served[aws.ToString(t.RouteTableId)] = append(served[aws.ToString(t.RouteTableId)], aws.ToString(a.SubnetId))
+					}
+				}
 			}
 		}
 	}
@@ -417,7 +440,66 @@ func (p *Provider) routes(ctx context.Context, enis []types.NetworkInterface) (i
 		}
 		igw[subnet] = t != nil && defaultRouteToIGW(t)
 	}
-	return igw, targets, nil
+	if err := p.homeZones(ctx, managed, served); err != nil {
+		return nil, nil, nil, err
+	}
+	return igw, targets, managed, nil
+}
+
+// homeZones sets each managed route's zone: the one zone of every subnet its
+// table serves.
+func (p *Provider) homeZones(ctx context.Context, managed map[string][]cloud.Route, served map[string][]string) error {
+	var ids []string
+	for _, subnets := range served {
+		ids = append(ids, subnets...)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	zoneOf := map[string]string{}
+	pager := ec2.NewDescribeSubnetsPaginator(p.ec2, &ec2.DescribeSubnetsInput{SubnetIds: unique(ids)})
+	for pager.HasMorePages() {
+		page, err := pager.NextPage(ctx)
+		if err != nil {
+			return fmt.Errorf("describe subnets of route tables: %w", err)
+		}
+		for _, sn := range page.Subnets {
+			zoneOf[aws.ToString(sn.SubnetId)] = aws.ToString(sn.AvailabilityZone)
+		}
+	}
+	tableZone := map[string]string{}
+	for table, subnets := range served {
+		zones := map[string]bool{}
+		for _, sn := range subnets {
+			zones[zoneOf[sn]] = true
+		}
+		if len(zones) == 1 && !zones[""] {
+			for z := range zones {
+				tableZone[table] = z
+			}
+		}
+	}
+	for eni, routes := range managed {
+		for i := range routes {
+			routes[i].Zone = tableZone[routes[i].Table]
+		}
+		managed[eni] = routes
+	}
+	return nil
+}
+
+// ReplaceRoute implements cloud.Provider.
+func (p *Provider) ReplaceRoute(ctx context.Context, table, destination, slotID string) error {
+	in := &ec2.ReplaceRouteInput{RouteTableId: aws.String(table), NetworkInterfaceId: aws.String(slotID)}
+	if strings.Contains(destination, ":") {
+		in.DestinationIpv6CidrBlock = aws.String(destination)
+	} else {
+		in.DestinationCidrBlock = aws.String(destination)
+	}
+	if _, err := p.ec2.ReplaceRoute(ctx, in); err != nil {
+		return fmt.Errorf("replace route %s in %s: %w", destination, table, err)
+	}
+	return nil
 }
 
 func defaultRouteToIGW(t *types.RouteTable) bool {

@@ -74,6 +74,12 @@ variable "bootstrap_source_cidrs" {
   }
 }
 
+variable "repoint_routes" {
+  description = "Let the controller repoint the bootstrap and NAT64 routes at another of the pool's slots, in about a second, when the gateway they target stops serving: the module tags those route tables natterjack.io/routes=<cluster_name>, the only tables the controller's policy may change. False leaves each route on its slot, which then recovers only when the slot moves to another node (tens of seconds)."
+  type        = bool
+  default     = true
+}
+
 variable "nat64_route_table_ids" {
   description = "Route tables, keyed by zone name as in slot_subnets, whose nat64_prefix route should point at that zone's first slot, for IPv6 pods and nodes (an EKS cluster with ip_family ipv6, DNS64 on its subnets) reaching IPv4-only destinations through Natterjack instead of a NAT gateway. Pools must enable NAT64 with the same prefix. Leave empty to keep another NAT64 route."
   type        = map(string)
