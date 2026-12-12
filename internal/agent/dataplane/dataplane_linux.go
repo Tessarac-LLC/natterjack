@@ -139,8 +139,10 @@ func (d *Dataplane) Apply(want *agent.Desired) (Status, error) {
 	if err != nil {
 		return Status{}, err
 	}
+	// Best effort: the next port only receives in this stage, so a node that
+	// cannot open it keeps working on TunnelPort and does not publish it.
 	if err := d.ensureNextTunnel(tunnelMTU); err != nil {
-		return Status{}, err
+		d.log.Error(err, "receive the tunnel on its next port; staying on the tunnel port only", "port", d.cfg.NextTunnelPort)
 	}
 
 	var st Status
@@ -302,6 +304,27 @@ func (d *Dataplane) ensureNextTunnel(mtu int) error {
 	}
 	_, err := d.ensureTunnel(NextTunnelLink, d.cfg.NextTunnelPort, mtu)
 	return err
+}
+
+// ListenPorts are the GENEVE ports the node receives on now: each GENEVE
+// device that exists, is up and listens where the configuration says. The
+// agent publishes them; a peer sends to a port only once it is published.
+func (d *Dataplane) ListenPorts() []uint16 {
+	var ports []uint16
+	for name, port := range map[string]uint16{TunnelLink: d.cfg.TunnelPort, NextTunnelLink: d.cfg.NextTunnelPort} {
+		if port == 0 {
+			continue
+		}
+		l, err := netlink.LinkByName(name)
+		if err != nil {
+			continue
+		}
+		if g, ok := l.(*netlink.Geneve); ok && g.Dport == port && l.Attrs().Flags&net.FlagUp != 0 {
+			ports = append(ports, port)
+		}
+	}
+	slices.Sort(ports)
+	return ports
 }
 
 func (d *Dataplane) ensureTunnel(name string, port uint16, mtu int) (netlink.Link, error) {

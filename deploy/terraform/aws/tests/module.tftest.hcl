@@ -218,6 +218,16 @@ run "next_tunnel_port_must_differ" {
   expect_failures = [var.next_tunnel_port]
 }
 
+run "next_tunnel_port_must_differ_from_wireguard" {
+  command = plan
+
+  variables {
+    next_tunnel_port = 51871
+  }
+
+  expect_failures = [var.next_tunnel_port]
+}
+
 run "bootstrap_routes_only_for_slot_zones" {
   command = plan
 

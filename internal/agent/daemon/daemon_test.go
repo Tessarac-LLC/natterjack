@@ -105,6 +105,8 @@ func (f *fakeDataplane) Apply(want *agent.Desired) (dataplane.Status, error) {
 
 func (*fakeDataplane) WireGuardKey() string { return "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=" }
 
+func (*fakeDataplane) ListenPorts() []uint16 { return []uint16{6081, 6181} }
+
 func (*fakeDataplane) NodeIPv4(internal netip.Addr) (netip.Addr, error) {
 	if internal.Is4() {
 		return internal, nil
@@ -226,8 +228,7 @@ func TestGatewayLifecycle(t *testing.T) {
 		Node: "gw-1", Namespace: ns, Pod: self.Name,
 		Excluded: agent.DefaultExcluded, SelfTestURL: "https://checkip.example", SelfTestInterval: 20 * time.Millisecond,
 		SelfTest: tests.run, Resync: time.Minute, Log: logr.Discard(),
-		TunnelPorts: []uint16{6081, 6181},
-		wake:        make(chan event.GenericEvent, 1),
+		wake: make(chan event.GenericEvent, 1),
 	}
 	defer a.Close()
 	reconcileOnce := func() {

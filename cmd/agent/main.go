@@ -267,7 +267,6 @@ func run() error {
 		Namespace:        *namespace,
 		Pod:              *podName,
 		Excluded:         exclude,
-		TunnelPorts:      cfg.ListenPorts(),
 		SelfTestURL:      *selfTestURL,
 		SelfTestInterval: *selfTestEvery,
 		SelfTest:         agent.SelfTest,

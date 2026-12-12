@@ -788,6 +788,9 @@ func TestTunnel(t *testing.T) {
 				t.Fatalf("%s is %+v; want an up, flow-based GENEVE device on port %d", name, l, port)
 			}
 		}
+		if got := dp.ListenPorts(); !slices.Equal(got, []uint16{6081, 6181}) {
+			t.Fatalf("the gateway publishes ports %v; want 6081 and 6181", got)
+		}
 		if encrypted {
 			got, err := wireGuardPeerAddrs(WireGuardLink)
 			must(t, err)

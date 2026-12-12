@@ -143,8 +143,8 @@ variable "next_tunnel_port" {
   default     = 6181
 
   validation {
-    condition     = var.next_tunnel_port >= 0 && var.next_tunnel_port <= 65535 && floor(var.next_tunnel_port) == var.next_tunnel_port && var.next_tunnel_port != var.tunnel_port
-    error_message = "next_tunnel_port must be 0 or a port number different from tunnel_port."
+    condition     = var.next_tunnel_port >= 0 && var.next_tunnel_port <= 65535 && floor(var.next_tunnel_port) == var.next_tunnel_port && var.next_tunnel_port != var.tunnel_port && var.next_tunnel_port != var.wireguard_port
+    error_message = "next_tunnel_port must be 0 or a port number different from tunnel_port and wireguard_port."
   }
 }
 

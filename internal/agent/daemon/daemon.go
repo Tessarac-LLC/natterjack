@@ -60,6 +60,8 @@ type Dataplane interface {
 	DialGateway(ctx context.Context, network, addr string) (net.Conn, error)
 	// WireGuardKey is the node's WireGuard public key.
 	WireGuardKey() string
+	// ListenPorts are the GENEVE ports the node receives on now.
+	ListenPorts() []uint16
 	// NodeIPv4 finds the node's IPv4 address on the host, given its
 	// InternalIP.
 	NodeIPv4(internal netip.Addr) (netip.Addr, error)
@@ -111,9 +113,6 @@ type Agent struct {
 	// Resync re-asserts the kernel state when nothing changes.
 	Resync time.Duration
 	Log    logr.Logger
-	// TunnelPorts are the GENEVE ports this node receives on, published for
-	// the other agents.
-	TunnelPorts []uint16
 	// StateDir keeps the gateway assignment being served across restarts;
 	// empty keeps nothing.
 	StateDir string
@@ -205,8 +204,10 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 	// Publish the key first: gateways of an encrypted pool accept this
 	// node's traffic only once they know it.
 	a.setCondition(ctx, s.Self, v1.ConditionWireGuardKey, true, corev1.ConditionTrue, "Published", a.Dataplane.WireGuardKey())
-	if len(a.TunnelPorts) > 0 {
-		a.setCondition(ctx, s.Self, v1.ConditionTunnelPorts, true, corev1.ConditionTrue, "Published", v1.FormatTunnelPorts(a.TunnelPorts))
+	// The ports the node really receives on, so a peer never sends to one
+	// whose device could not be opened.
+	if ports := a.Dataplane.ListenPorts(); len(ports) > 0 {
+		a.setCondition(ctx, s.Self, v1.ConditionTunnelPorts, true, corev1.ConditionTrue, "Published", v1.FormatTunnelPorts(ports))
 	}
 	// Other agents know a node whose InternalIP is IPv6 by the IPv4 address
 	// its own agent publishes.
