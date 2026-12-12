@@ -231,24 +231,55 @@ func TestNewMarksRejectsBadMasks(t *testing.T) {
 	}
 }
 
-func TestRingIsEvenAndMovesLittle(t *testing.T) {
-	g := map[netip.Addr]uint32{ip("10.0.0.1"): 1, ip("10.0.0.2"): 2, ip("10.0.0.3"): 3, ip("10.0.0.4"): 4}
-	r1 := Ring(g)
+// shares returns the fewest and most buckets any gateway in the ring holds.
+func shares(r [Buckets]uint32) (lo, hi int) {
 	count := map[uint32]int{}
-	for _, m := range r1 {
+	for _, m := range r {
 		count[m]++
 	}
-	for m, c := range count {
-		if c < 6 || c > 26 {
-			t.Errorf("gateway %d holds %d of %d buckets", m, c, Buckets)
+	lo = Buckets
+	for _, c := range count {
+		lo, hi = min(lo, c), max(hi, c)
+	}
+	return lo, hi
+}
+
+// The busiest gateway caps a pool: each must hold its share of the buckets,
+// within one. The two gateways of the 100 Gbps bench held 28 and 36 under
+// plain rendezvous hashing, which held the pair near 178 Gbps.
+func TestRingIsEven(t *testing.T) {
+	bench := Ring(map[netip.Addr]uint32{ip("10.40.21.120"): 1, ip("10.40.25.127"): 2})
+	if lo, hi := shares(bench); lo != 32 || hi != 32 {
+		t.Fatalf("the bench's two gateways hold %d and %d buckets; want 32 each", lo, hi)
+	}
+	for n := 1; n <= 32; n++ {
+		g := map[netip.Addr]uint32{}
+		for i := range n {
+			g[netip.AddrFrom4([4]byte{10, 0, byte(i), byte(3 * i)})] = uint32(i + 1) //nolint:gosec // < 33
+		}
+		if lo, hi := shares(Ring(g)); hi-lo > 1 || hi > (Buckets+n-1)/n {
+			t.Errorf("%d gateways hold between %d and %d buckets each; want within one, at most %d", n, lo, hi, (Buckets+n-1)/n)
 		}
 	}
+}
+
+// Removing a gateway moves its buckets and few of the others'.
+func TestRingMovesLittle(t *testing.T) {
+	g := map[netip.Addr]uint32{ip("10.0.0.1"): 1, ip("10.0.0.2"): 2, ip("10.0.0.3"): 3, ip("10.0.0.4"): 4}
+	r1 := Ring(g)
 	delete(g, ip("10.0.0.4"))
 	r2 := Ring(g)
+	moved := 0
 	for b := range r1 {
-		if r1[b] != 4 && r1[b] != r2[b] {
-			t.Fatalf("bucket %d moved from %d to %d though its gateway stayed", b, r1[b], r2[b])
+		if r2[b] == 4 {
+			t.Fatalf("bucket %d stayed on the removed gateway", b)
 		}
+		if r1[b] != 4 && r1[b] != r2[b] {
+			moved++
+		}
+	}
+	if moved > Buckets/4 {
+		t.Fatalf("%d of the remaining gateways' buckets moved; want at most %d", moved, Buckets/4)
 	}
 }
 

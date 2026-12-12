@@ -22,8 +22,8 @@ tunnelled to a healthy gateway in the same zone and translated to that slot's
 public address.
 
 - **Active-active.** All gateways in a zone carry traffic at once. New flows
-  are spread across them by a hash of the connection; existing flows stay
-  where they are.
+  are spread evenly across them by a hash of the connection; existing flows
+  stay where they are.
 - **Zone-local first.** Traffic only crosses zones when its own zone has no
   healthy gateway, so you do not trade the NAT charge for cross-zone charges.
 - **Fast failover, slow repair.** Losing a gateway moves its flows to the

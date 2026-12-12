@@ -17,28 +17,65 @@ limitations under the License.
 package agent
 
 import (
+	"cmp"
 	"encoding/binary"
 	"hash/fnv"
+	"maps"
 	"net/netip"
+	"slices"
 )
 
-// Ring spreads the buckets over gateways by rendezvous hashing: each bucket
-// goes to the gateway with the highest score for it. Adding or removing a
-// gateway moves only the buckets that gateway wins or held, so the share of
-// new flows on the other gateways is undisturbed.
+// Ring spreads the buckets over gateways evenly, by rendezvous hashing with
+// a quota: each gateway takes Buckets/n of them (the first Buckets%n
+// gateways by address one more), and buckets go out in order of the
+// highest score any gateway has for them, each to its best-scoring gateway
+// with room left. Plain rendezvous hashing left shares far apart (two
+// gateways at 28 and 36 buckets), and the busiest gateway caps the pool.
+// Every node computes the same ring from the same gateways. Removing a
+// gateway moves its buckets and a few of the others'; only new flows follow
+// a moved bucket, as established ones keep their gateway by their mark.
 func Ring(gateways map[netip.Addr]uint32) [Buckets]uint32 {
 	var ring [Buckets]uint32
-	for b := range Buckets {
-		var best uint64
-		var bestIP netip.Addr
-		for ip, mark := range gateways {
-			s := score(b, ip)
-			// Ties, astronomically rare, go to the lower address so every
-			// node computes the same ring.
-			if ring[b] == 0 || s > best || (s == best && ip.Less(bestIP)) {
-				ring[b], best, bestIP = mark, s, ip
-			}
+	if len(gateways) == 0 {
+		return ring
+	}
+	ips := slices.SortedFunc(maps.Keys(gateways), netip.Addr.Compare)
+	room := make(map[netip.Addr]int, len(ips))
+	for i, ip := range ips {
+		room[ip] = Buckets / len(ips)
+		if i < Buckets%len(ips) {
+			room[ip]++
 		}
+	}
+	type bid struct {
+		score  uint64
+		bucket int
+		ip     netip.Addr
+	}
+	bids := make([]bid, 0, Buckets*len(ips))
+	for b := range Buckets {
+		for _, ip := range ips {
+			bids = append(bids, bid{score(b, ip), b, ip})
+		}
+	}
+	// Highest score first; ties, astronomically rare, by address and then
+	// bucket, so every node orders them alike.
+	slices.SortFunc(bids, func(x, y bid) int {
+		if c := cmp.Compare(y.score, x.score); c != 0 {
+			return c
+		}
+		if c := x.ip.Compare(y.ip); c != 0 {
+			return c
+		}
+		return cmp.Compare(x.bucket, y.bucket)
+	})
+	var taken [Buckets]bool
+	for _, b := range bids {
+		if taken[b.bucket] || room[b.ip] == 0 {
+			continue
+		}
+		ring[b.bucket], taken[b.bucket] = gateways[b.ip], true
+		room[b.ip]--
 	}
 	return ring
 }

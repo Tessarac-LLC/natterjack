@@ -29,16 +29,29 @@ up to 100 Gbps?
 
 - **One gateway node reached 99.3 Gbps.** AWS limits an instance's traffic
   through an internet gateway to half its bandwidth when it has more than 32
-  vCPUs: 100 Gbps for a c7gn.16xlarge. The gateway ran at that ceiling, so
-  the instance limited it, not Natterjack.
+  vCPUs: 100 Gbps for a c7gn.16xlarge. The gateway ran at that ceiling, which
+  is consistent with the instance being the limit. The run did not record
+  the ENA driver's allowance counters (`ethtool -S`, `bw_out_allowance_exceeded`),
+  which would show it directly, nor TCP retransmissions, which the
+  interface counter includes. The window is timed in whole seconds around
+  two `kubectl exec` reads, so each figure is within about 2% either way.
 - **Two gateway nodes carried about 180 Gbps together,** steady to within
   0.5% across three runs.
-- **One TCP flow tops out at 4.93 Gbps.** AWS caps a single flow through an
-  internet gateway at 5 Gbps whatever the instance. A NAT gateway's
-  connections leave through an internet gateway too.
-- **The two gateways were uneven,** about 81 against 99 Gbps. New flows are
-  spread across gateways by hash, and 256 flows do not split evenly. A pool
-  sized for a target rate needs headroom for this, or one more gateway.
+- **One TCP flow tops out at 4.93 Gbps.** AWS limits single-flow traffic to
+  5 Gbps between instances outside one cluster placement group, so every hop
+  of the flow is held to it, the tunnel from the source node included. A NAT
+  gateway's connections are held to the same.
+- **The two gateways were uneven,** about 81 against 99 Gbps. This was not
+  chance: the agent dealt its 64 hash buckets to gateways by plain rendezvous
+  hashing, which gave this pair 28 and 36 buckets for any set of flows. Once
+  the busier gateway reached its 100 Gbps ceiling, the pair could not exceed
+  about 100 / (36/64) ≈ 178 Gbps, which matches the measurement. Since this
+  run, the agent deals the buckets evenly (32 each for two gateways), so a
+  pair is expected to reach about twice one gateway's figure. That has not
+  been measured yet.
+- **The two throughput columns cover different windows.** iperf3's figure
+  averages each client's whole run, slow start included; the gateways'
+  figure is a 62-second window inside it.
 
 ## Not measured here
 

@@ -82,9 +82,12 @@ the baseline in the table above. The test writes these figures to
 
 ## How many gateways a zone needs
 
-A zone's selected traffic is spread across its gateways by flow, so a zone
-with `n` gateways carries up to `n` times one gateway's figure. Size for the
-zone's peak, then add one:
+A zone's selected traffic is spread across its gateways by flow: each
+gateway takes an equal share of new flows (within one of the 64 hash buckets
+they are dealt by), so a zone with `n` gateways carries up to `n` times one
+gateway's figure. Bytes follow flows, so a few very large flows can still
+load one gateway more than the others. Size for the zone's peak, then add
+one:
 
 - **Spread.** Each slot is one gateway. `slots_per_subnet` in the Terraform
   module, and `maxGatewaysPerZone` in the pool, set how many a zone runs.

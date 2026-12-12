@@ -99,16 +99,22 @@ func FuzzGatewayRole(f *testing.F) {
 	})
 }
 
-// FuzzRing checks the rendezvous properties the data plane relies on: every
-// node computes the same ring, every bucket goes to a live gateway, and
-// removing a gateway moves only the buckets it held.
+// FuzzRing checks the properties the data plane relies on: every node
+// computes the same ring, every bucket goes to a live gateway, the gateways'
+// shares differ by at most one bucket, and removing a gateway moves few of
+// the other gateways' buckets (only new flows follow a bucket: established
+// ones keep their gateway).
 func FuzzRing(f *testing.F) {
 	f.Add([]byte{10, 0, 1, 10, 10, 0, 2, 10, 10, 0, 3, 10}, uint8(1))
 	f.Add([]byte{192, 168, 0, 1}, uint8(0))
 	f.Fuzz(func(t *testing.T, addrs []byte, drop uint8) {
 		gws := map[netip.Addr]uint32{}
 		for i := 0; i+4 <= len(addrs) && len(gws) < 32; i += 4 {
-			gws[netip.AddrFrom4([4]byte(addrs[i:i+4]))] = uint32(len(gws) + 1) //nolint:gosec // < 33
+			// A repeated address keeps its mark: every gateway has its own,
+			// as Marks.Assign gives them.
+			if a := netip.AddrFrom4([4]byte(addrs[i : i+4])); gws[a] == 0 {
+				gws[a] = uint32(len(gws) + 1) //nolint:gosec // < 33
+			}
 		}
 		ring := Ring(gws)
 		if ring != Ring(gws) {
@@ -139,14 +145,21 @@ func FuzzRing(f *testing.F) {
 				rest[ip] = m
 			}
 		}
+		if lo, hi := shares(ring); hi-lo > 1 {
+			t.Fatalf("%d gateways hold between %d and %d buckets each; want within one", len(gws), lo, hi)
+		}
 		after := Ring(rest)
+		moved := 0
 		for b := range ring {
 			if ring[b] != gone && after[b] != ring[b] {
-				t.Fatalf("removing mark %d moved bucket %d from %d to %d", gone, b, ring[b], after[b])
+				moved++
 			}
 			if after[b] == gone {
 				t.Fatalf("bucket %d still on removed mark %d", b, gone)
 			}
+		}
+		if moved > Buckets/4 {
+			t.Fatalf("removing mark %d moved %d of the other gateways' buckets; want at most %d", gone, moved, Buckets/4)
 		}
 	})
 }
