@@ -30,6 +30,9 @@ export function averageGbps(gbPerMonth) {
 
 const SEVERITY = { blocker: 0, condition: 1, note: 2 };
 
+// A finite number, else null.
+const figure0 = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+
 function frameworkRules(guidance, ids) {
   return ids.map((id) => {
     const f = guidance.frameworks[id];
@@ -113,16 +116,18 @@ export function calculate(input, data) {
   const region = aws.regions[input.region];
   if (!region) throw new Error(`unknown region ${input.region}`);
   const zones = Math.max(1, Math.floor(input.zones || 1));
-  const natGateways = Math.max(0, Math.floor(input.natGateways ?? zones));
-  const routedShare = Math.min(1, Math.max(0, input.routedShare ?? 0.5));
+  const natGateways = Math.max(0, Math.floor(figure0(input.natGateways) ?? zones));
+  const routedShare = Math.min(1, Math.max(0, figure0(input.routedShare) ?? 0.5));
   const environment = input.environment || "production";
   const production = environment !== "development";
   const rules = frameworkRules(guidance, input.frameworks || []);
 
   // Traffic.
   const ratio = input.peakToAverage > 0 ? input.peakToAverage : 3;
-  let gbPerMonth = input.gbPerMonth;
-  let peakGbps = input.peakGbps;
+  // A missing, non-numeric or negative figure counts as not entered.
+  const figure = (v) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);
+  let gbPerMonth = figure(input.gbPerMonth);
+  let peakGbps = figure(input.peakGbps);
   if (gbPerMonth == null && peakGbps == null) {
     return {
       verdict: "need-input",
@@ -178,7 +183,6 @@ export function calculate(input, data) {
     nodes = { instance: inst, perNodeGbps: per, countPerZone: Math.max(1, Math.ceil(peakPerZone / per)) + spare, monthlyPerZone: 0 };
     notes.push(`Shared nodes: no new instances, but each gateway node gives up to ${per} Gbps of its own network allowance to forwarded traffic at peak.`);
   }
-  if (production && nodes.countPerZone < 2) nodes.countPerZone = 2;
 
   // Route mode for routed (non-Kubernetes) traffic.
   const gwlbFlagged = rules.some((r) => r.gwlb_scope_flag);
@@ -202,8 +206,11 @@ export function calculate(input, data) {
   if (routedShare > 0) risks.push({ severity: "note", text: guidance.planned.routedFailover });
 
   // Limits shared with the NAT gateway.
+  if (routeMode === "gatewayLoadBalancer" && routedPeakPerZone > 100) {
+    risks.push({ severity: "blocker", text: `Routed traffic peaks at ${routedPeakPerZone.toFixed(0)} Gbps per zone, more than a Gateway Load Balancer endpoint's 100 Gbps per zone (AWS docs). Split it across more route tables and endpoints.` });
+  }
   if (peakPerZone > 100) {
-    risks.push({ severity: "blocker", text: `Peak ${peakPerZone.toFixed(0)} Gbps per zone exceeds a NAT gateway's 100 Gbps and a GWLB endpoint's 100 Gbps per zone (AWS docs). Spread traffic across more zones or NAT gateways first.` });
+    notes.push(`${peakPerZone.toFixed(0)} Gbps per zone is more than one NAT gateway's 100 Gbps (AWS docs), so you already run several per zone. Steered traffic from pods is not bound by that: it needs only more gateway nodes.`);
   }
   if (routeMode === "gatewayLoadBalancer" && nodes.countPerZone > 300) {
     risks.push({ severity: "blocker", text: "More than 300 gateway nodes per zone: a GWLB target group allows 300 targets per zone (AWS docs)." });
@@ -230,6 +237,10 @@ export function calculate(input, data) {
   for (const item of guidance.always) risks.push(item);
   if (!production) notes.push("Development only: one gateway node per zone; a node failure moves that zone's egress to another zone until the slot is repaired.");
 
+  const seen = new Set();
+  const unique = risks.filter((r) => !seen.has(r.text) && seen.add(r.text));
+  risks.length = 0;
+  risks.push(...unique);
   risks.sort((a, b) => SEVERITY[a.severity] - SEVERITY[b.severity]);
   const blocked = risks.some((r) => r.severity === "blocker");
   let verdict;
@@ -241,7 +252,7 @@ export function calculate(input, data) {
   const headline = {
     "recommended": "Natterjack fits",
     "recommended-with-conditions": "Natterjack fits, with conditions",
-    "not-recommended": saving <= 0 ? "Keep the NAT gateway: Natterjack would cost more" : "Not as configured: resolve the blockers first",
+    "not-recommended": blocked ? "Not as configured: resolve the blockers first" : "Keep the NAT gateway: Natterjack would cost more",
   }[verdict];
 
   return {

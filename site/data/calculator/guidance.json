@@ -150,9 +150,9 @@
     },
     "fedramp_high": {
       "name": "FedRAMP High (Class D)",
-      "placement": "dedicated",
+      "placement": "dedicated-recommended",
       "gwlb_scope_flag": true,
-      "summary": "High adds SC-3 (isolate security functions from nonsecurity functions) and SC-7(21) (isolate system components with boundary protection mechanisms). A gateway node is a boundary protection function: run gateways on dedicated, tainted nodes in AWS GovCloud (US), where EKS and EC2 are in scope for High.",
+      "summary": "High adds SC-3 (isolate security functions from nonsecurity functions) and SC-7(21) (isolate system components with boundary protection mechanisms). A gateway node is a boundary protection function. Neither control names Kubernetes nodes, but dedicated, tainted gateway nodes are the straightforward way to show both; we strongly recommend them, run in AWS GovCloud (US), where EKS and EC2 are in scope for High.",
       "sources": [
         {
           "label": "NIST SP 800-53 Rev. 5: SC-3, SC-7(21)",
@@ -189,9 +189,9 @@
     },
     "il4": {
       "name": "DoD IL4",
-      "placement": "dedicated",
+      "placement": "dedicated-recommended",
       "gwlb_scope_flag": true,
-      "summary": "IL4 (CUI) uses the Moderate baseline plus DoD controls and requires \"strong virtual separation controls\". Run in AWS GovCloud (US), where EKS and EC2 are in scope for IL4, with gateways on dedicated, tainted nodes so the boundary function is separate from mission workloads.",
+      "summary": "IL4 (CUI) uses the Moderate baseline plus DoD controls and requires \"strong virtual separation controls\". Run in AWS GovCloud (US), where EKS and EC2 are in scope for IL4, with gateways on dedicated, tainted nodes so the boundary function is separate from mission workloads. The SRG's separation rules are about tenants, not Kubernetes nodes; shared nodes need your authorizing official's acceptance.",
       "sources": [
         {
           "label": "DoD Cloud Computing SRG (CSP SRG V1R2, 2025), 3.7.2, 5.2.2.2",
@@ -211,9 +211,9 @@
     },
     "il5": {
       "name": "DoD IL5",
-      "placement": "dedicated",
+      "placement": "dedicated-recommended",
       "gwlb_scope_flag": true,
-      "summary": "IL5 is FedRAMP High plus the CNSSI 1253 overlays, with \"Virtual/logical separation between tenant/mission systems\" minimally required and physical separation from non-federal tenants (which AWS GovCloud provides). Gateways belong on dedicated, tainted nodes; treat the agent's privileges as part of the boundary in your SSP.",
+      "summary": "IL5 is FedRAMP High plus the CNSSI 1253 overlays, with \"Virtual/logical separation between tenant/mission systems\" minimally required and physical separation from non-federal tenants (which AWS GovCloud provides). We strongly recommend gateways on dedicated, tainted nodes (the SRG does not address Kubernetes nodes directly); treat the agent's privileges as part of the boundary in your SSP.",
       "sources": [
         {
           "label": "DoD Cloud Computing SRG (CSP SRG V1R2, 2025), 3.7.3, 5.2.2.3",

@@ -53,7 +53,7 @@ jobs:
         run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Calculator tests
         working-directory: site
-        run: node --test assets/js/calculator/
+        run: node --test assets/js/calculator/*.test.mjs
       - name: Build
         working-directory: site
         env:

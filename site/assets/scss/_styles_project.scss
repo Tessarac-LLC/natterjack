@@ -27,6 +27,7 @@
 :root,
 [data-bs-theme='light'] {
   --nj-bg: #ffffff;
+  --nj-danger: #b3261e; // 6.5:1 on white
   --nj-surface: #f5f8f6;
   --nj-surface-2: #eef3f0;
   --nj-border: #dde5e0;
@@ -58,6 +59,7 @@
 
 [data-bs-theme='dark'] {
   --nj-bg: #0b1210;
+  --nj-danger: #ff8a80; // 8.3:1 on --nj-bg
   --nj-surface: #111b17;
   --nj-surface-2: #16231e;
   --nj-border: #24352d;
@@ -1761,7 +1763,7 @@ nav[aria-label='breadcrumb'] {
 }
 
 .nj-calc-blocker strong {
-  color: #b3261e;
+  color: var(--nj-danger);
 }
 
 .nj-calc-fw {

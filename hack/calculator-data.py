@@ -16,6 +16,7 @@ import argparse
 import datetime
 import json
 import os
+import re
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -109,13 +110,19 @@ def main():
     instances = []
     for t in types:
         cards = t["NetworkInfo"].get("NetworkCards", [])
+        # The instance's own limit is NetworkPerformance ("200 Gigabit", or
+        # "Up to 12.5 Gigabit" for burstable sizes). Cards' figures are per
+        # card, so on multi-card types their sum overstates the instance
+        # (c6in.32xlarge: two 200 Gbps cards, 200 Gbps instance).
+        perf = re.search(r"([\d.]+)\s*Gigabit", t["NetworkInfo"]["NetworkPerformance"])
+        cap = float(perf.group(1)) if perf else float("inf")
         instances.append({
             "type": t["InstanceType"],
             "vcpus": t["VCpuInfo"]["DefaultVCpus"],
             "arch": "arm64" if "arm64" in t["ProcessorInfo"]["SupportedArchitectures"] else "amd64",
             "network_interfaces": t["NetworkInfo"]["MaximumNetworkInterfaces"],
-            "baseline_gbps": round(sum(c.get("BaselineBandwidthInGbps", 0) for c in cards), 3),
-            "peak_gbps": round(sum(c.get("PeakBandwidthInGbps", 0) for c in cards), 3),
+            "baseline_gbps": round(min(cap, sum(c.get("BaselineBandwidthInGbps", 0) for c in cards)), 3),
+            "peak_gbps": round(min(cap, sum(c.get("PeakBandwidthInGbps", 0) for c in cards)), 3),
             "price_per_hour": {},
         })
 

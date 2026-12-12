@@ -62,11 +62,15 @@ test("production never runs fewer than two gateway nodes per zone", () => {
   assert.equal(run({ placement: "dedicated", gbPerMonth: 10 }).nodes.perZone, 2);
 });
 
-test("FedRAMP High on shared nodes is a blocker", () => {
-  const r = run({ frameworks: ["fedramp_high"] });
-  assert.equal(r.verdict, "not-recommended");
-  assert.ok(r.risks[0].severity === "blocker");
-  assert.equal(run({ frameworks: ["fedramp_high"], placement: "auto" }).placement, "dedicated");
+test("federal frameworks on shared nodes are a condition to validate, not a blocker", () => {
+  // No cited control names Kubernetes nodes: dedicated nodes are a strong
+  // recommendation, shared nodes need the assessor's acceptance.
+  for (const fw of ["fedramp_high", "il4", "il5"]) {
+    const r = run({ frameworks: [fw] });
+    assert.equal(r.verdict, "recommended-with-conditions", fw);
+    assert.ok(r.risks.some((x) => x.severity === "condition" && x.text.includes("recommends dedicated")), fw);
+    assert.equal(run({ frameworks: [fw], placement: "auto" }).placement, "dedicated", fw);
+  }
 });
 
 test("PCI on shared nodes is a condition, not a blocker", () => {
@@ -77,7 +81,7 @@ test("PCI on shared nodes is a condition, not a blocker", () => {
 
 test("the strictest selected framework sets placement", () => {
   const r = run({ frameworks: ["soc2", "il5"], placement: "auto" });
-  assert.equal(r.placementRequired, "dedicated");
+  assert.equal(r.placementRequired, "dedicated-recommended");
 });
 
 test("federal frameworks prefer direct mode while the GWLB is unlisted in AWS's scope tables", () => {
@@ -101,9 +105,38 @@ test("reaches a NAT gateway's 100 Gbps per zone with dedicated nodes behind the 
   assert.ok(!r.risks.some((x) => x.severity === "blocker"));
 });
 
-test("beyond 100 Gbps per zone is a blocker for both products", () => {
-  const r = run({ placement: "dedicated", peakGbps: 303, gbPerMonth: 2_000_000 });
-  assert.ok(r.risks.some((x) => x.severity === "blocker" && x.text.includes("100 Gbps")));
+test("only routed traffic through the endpoint is bound by 100 Gbps per zone", () => {
+  // 303 Gbps over 3 zones, all from pods: steered traffic scales with nodes.
+  const steered = run({ placement: "dedicated", peakGbps: 303, gbPerMonth: 2_000_000, routedShare: 0 });
+  assert.ok(!steered.risks.some((x) => x.severity === "blocker"));
+  assert.ok(steered.notes.some((n) => n.includes("several per zone")));
+  const routed = run({ placement: "dedicated", peakGbps: 303, gbPerMonth: 2_000_000, routedShare: 1 });
+  assert.ok(routed.risks.some((x) => x.severity === "blocker" && x.text.includes("endpoint's 100 Gbps")));
+});
+
+test("negative or non-numeric figures count as not entered", () => {
+  assert.equal(run({ gbPerMonth: -10, peakGbps: null }).verdict, "need-input");
+  assert.equal(run({ gbPerMonth: Number.NaN, peakGbps: -1 }).verdict, "need-input");
+  const r = run({ natGateways: -3, routedShare: Number.NaN });
+  assert.ok(r.cost.nat >= 0);
+});
+
+test("the headline names blockers before cost", () => {
+  const r = run({ routeMode: "direct", routedShare: 1, peakGbps: 30, gbPerMonth: 10, placement: "dedicated" });
+  assert.ok(r.cost.saving < 0);
+  assert.match(r.headline, /blockers/);
+});
+
+test("overlapping frameworks do not repeat a risk", () => {
+  const r = run({ frameworks: ["fedramp_moderate", "fedramp_high", "pci"] });
+  const texts = r.risks.map((x) => x.text);
+  assert.equal(new Set(texts).size, texts.length);
+});
+
+test("multi-card instances are capped at the instance's own bandwidth", () => {
+  // c6in.32xlarge: two 200 Gbps cards, a 200 Gbps instance (EC2 NetworkPerformance).
+  assert.equal(inst("c6in.32xlarge").baseline_gbps, 200);
+  assert.equal(internetGbps(inst("c6in.32xlarge")), 100);
 });
 
 test("keeps the NAT gateway when Natterjack would cost more", () => {

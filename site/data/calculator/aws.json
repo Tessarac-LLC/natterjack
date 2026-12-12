@@ -122,9 +122,9 @@
   },
   {
    "arch": "amd64",
-   "baseline_gbps": 400.0,
+   "baseline_gbps": 200.0,
    "network_interfaces": 16,
-   "peak_gbps": 400.0,
+   "peak_gbps": 200.0,
    "price_per_hour": {
     "us-east-1": 7.2576,
     "us-east-2": 7.2576,
