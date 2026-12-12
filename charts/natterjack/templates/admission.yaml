@@ -102,9 +102,14 @@ spec:
   validationActions: [Deny]
 ---
 # The controller may evict only its own replicas: it moves one off a gateway
-# node, so a gateway and the leader cannot die together. An eviction names
-# the pod, not its labels; the controller cannot create pods, so no other
-# pod in this namespace can take its replicas' name prefix.
+# node, so a gateway and the leader cannot die together. Kubernetes runs no
+# pod DELETE policy for an eviction, so this policy is the only limit on it.
+# An eviction names the pod, not its labels, so the check is on the name its
+# Deployment gives it: <deployment>-<template hash>-<5 random>, where the API
+# server cuts the part before the random characters to 58, making a long
+# release's names exactly 63 characters. Anyone who may create pods in this
+# namespace could name one to match; the controller itself cannot.
+{{- $replicaPrefix := printf "%s-controller-" $fullname }}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -126,7 +131,8 @@ spec:
   validations:
     - expression: >-
         request.namespace == "{{ .Release.Namespace }}" &&
-        request.name.startsWith("{{ $fullname }}-controller-")
+        (request.name.matches("^{{ $replicaPrefix }}[a-z0-9]{1,10}-[a-z0-9]{5}$") ||
+         (size(request.name) == 63 && request.name.startsWith("{{ trunc 58 $replicaPrefix }}")))
       message: the controller may only evict its own replicas
       reason: Forbidden
 ---

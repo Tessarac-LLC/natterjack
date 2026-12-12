@@ -43,10 +43,11 @@ type Replica struct {
 // misplacedController picks a controller replica to evict because it runs
 // on a gateway node: if that node dies, the route-table failover it would
 // lead waits for the lease as well as the probes. It evicts only while
-// another replica is ready on a node with no gateway, so the lease moves
-// to a replica that is safe, and the evicted pod is rescheduled, where its
-// anti-affinity keeps it off gateway nodes. One at a time, by name.
-func misplacedController(pods []Replica, gateways map[string]bool) (Replica, bool) {
+// another replica is ready on a node with no gateway, so the lease moves to
+// a replica that is safe, and only when there is room, a free node the
+// evicted pod can be rescheduled to (see hasRoom); otherwise it could only
+// land on a gateway again. One at a time, by name.
+func misplacedController(pods []Replica, gateways map[string]bool, room bool) (Replica, bool) {
 	safe := false
 	var misplaced []Replica
 	for _, p := range pods {
@@ -57,9 +58,34 @@ func misplacedController(pods []Replica, gateways map[string]bool) (Replica, boo
 			safe = true
 		}
 	}
-	if !safe || len(misplaced) == 0 {
+	if !safe || !room || len(misplaced) == 0 {
 		return Replica{}, false
 	}
 	sort.Slice(misplaced, func(i, j int) bool { return misplaced[i].Name < misplaced[j].Name })
 	return misplaced[0], true
+}
+
+// gatewayNodes are the nodes whose agent has a gateway assignment, or serves
+// a slot it saved before the controller wrote one again.
+func gatewayNodes(nodes []Node) map[string]bool {
+	gateways := map[string]bool{}
+	for i := range nodes {
+		if a := nodes[i].Agent; a != nil && (a.Gateway != nil || a.Serves != "") {
+			gateways[nodes[i].Name] = true
+		}
+	}
+	return gateways
+}
+
+// hasRoom reports whether a node can take an evicted controller replica away
+// from the gateways: Ready, not leaving, running an agent (so a Linux node
+// Natterjack runs on), with no gateway and no controller replica.
+func hasRoom(nodes []Node, gateways map[string]bool) bool {
+	for i := range nodes {
+		n := &nodes[i]
+		if n.Ready && n.Disruption == "" && n.Agent != nil && !gateways[n.Name] && !n.Controller {
+			return true
+		}
+	}
+	return false
 }

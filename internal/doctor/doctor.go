@@ -97,6 +97,9 @@ type run struct {
 	partOf    labels.Selector
 	release   labels.Set
 	installed map[string]bool
+	// evicts is set when the controller is given its own pods' selector, so
+	// it may evict them: only then must the eviction policy confine it.
+	evicts bool
 }
 
 // Run performs every check and returns the report. It fails only when it
@@ -231,6 +234,13 @@ func (r *run) controller(ctx context.Context) {
 		return
 	}
 	r.installed["controller"] = true
+	for _, c := range deps.Items[0].Spec.Template.Spec.Containers {
+		for _, a := range c.Args {
+			if v, ok := strings.CutPrefix(a, "--controller-selector="); ok && v != "" {
+				r.evicts = true
+			}
+		}
+	}
 	pods, err := r.pods(ctx, "controller")
 	if err != nil {
 		r.add("controller", Fail, "cannot list controller pods: %v", err)
@@ -397,8 +407,11 @@ func (r *run) agents(ctx context.Context) {
 // admission policies, each of which must be installed and enforced.
 var admissionPolicies = map[string][]string{
 	"agent":      {"-agent-own-pod"},
-	"controller": {"-controller-agent-pods", "-controller-evictions"},
+	"controller": {"-controller-agent-pods", evictionPolicy},
 }
+
+// evictionPolicy confines the controller's evictions to its own replicas.
+const evictionPolicy = "-controller-evictions"
 
 func (r *run) admission(ctx context.Context) {
 	var policies admissionv1.ValidatingAdmissionPolicyList
@@ -422,6 +435,10 @@ func (r *run) admission(ctx context.Context) {
 			continue
 		}
 		for _, suffix := range admissionPolicies[component] {
+			if suffix == evictionPolicy && !r.evicts {
+				// A controller from an older chart never evicts.
+				continue
+			}
 			i := slices.IndexFunc(policies.Items, func(p admissionv1.ValidatingAdmissionPolicy) bool {
 				return p.Labels["app.kubernetes.io/component"] == component && strings.HasSuffix(p.Name, suffix)
 			})
