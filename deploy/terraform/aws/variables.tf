@@ -51,7 +51,7 @@ variable "slot_eip_allocation_ids" {
 }
 
 variable "eip_public_ipv4_pool" {
-  description = "An EC2 public IPv4 pool of addresses you brought to AWS (BYOIP, ipv4pool-ec2-...) to allocate the slots' new Elastic IPs from. AWS does not charge its hourly public IPv4 fee for BYOIP addresses. Setting or changing it on an existing install replaces those Elastic IPs, so the slots' public addresses change: use slot_eip_allocation_ids to keep addresses others allow-list. Terraform releases each current address before allocating its replacement, so check the pool has room first (the plan warns if not). Null allocates Amazon's addresses for new slots; setting it back to null changes no existing address."
+  description = "An EC2 public IPv4 pool of addresses you brought to AWS (BYOIP, ipv4pool-ec2-...) to allocate the slots' new Elastic IPs from. AWS does not charge its hourly public IPv4 fee for BYOIP addresses. Setting or changing it on an existing install replaces those Elastic IPs, so the slots' public addresses change: use slot_eip_allocation_ids to keep addresses others allow-list. Terraform releases each current address before allocating its replacement, so first confirm the pool has a free address for every slot: if it runs out, slots are left with no address. A pool ID naming no pool in the region fails the plan. Null allocates Amazon's addresses for new slots; setting it back to null changes no existing address."
   type        = string
   default     = null
 
@@ -62,7 +62,7 @@ variable "eip_public_ipv4_pool" {
 }
 
 variable "eip_ipam_pool_id" {
-  description = "An Amazon VPC IPAM pool with public IPv4 space (BYOIP or Amazon-provided) to allocate the slots' new Elastic IPs from, instead of eip_public_ipv4_pool. Setting or changing it on an existing install replaces those Elastic IPs, as for eip_public_ipv4_pool. Amazon-provided IPAM space is billed for every address from provisioning, at more than the usual public IPv4 rate; BYOIP space is not billed. Null allocates Amazon's addresses for new slots; setting it back to null changes no existing address."
+  description = "An Amazon VPC IPAM pool with public IPv4 space (BYOIP or Amazon-provided) to allocate the slots' new Elastic IPs from, instead of eip_public_ipv4_pool. Setting or changing it on an existing install replaces those Elastic IPs, as for eip_public_ipv4_pool. Amazon-provided IPAM space is billed for every address from provisioning, at more than the usual public IPv4 rate; AWS's pricing page does not say how it bills a BYOIP address allocated through IPAM, so confirm with AWS. Null allocates Amazon's addresses for new slots; setting it back to null changes no existing address."
   type        = string
   default     = null
 
