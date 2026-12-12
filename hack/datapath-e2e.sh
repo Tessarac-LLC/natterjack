@@ -122,6 +122,13 @@ fail() {
 		printf -- '--- %s\n' "$p" >&2
 		kubectl -n "$ns" logs "$p" --tail=60 >&2 || true
 	done
+	# Every node's WireGuard devices, in the host and the gateway namespace:
+	# a device that sends but never receives has no working session.
+	for n in $(kind get nodes --name "$cluster" 2>/dev/null); do
+		printf -- '--- WireGuard on %s\n' "$n" >&2
+		docker exec "$n" sh -c 'ip -s -d link show type wireguard; ip -4 rule; ip -4 route show table all | grep -E "njw|table [0-9]"
+			[ -e /run/natterjack/netns/gateway ] && nsenter --net=/run/natterjack/netns/gateway ip -s -d link show type wireguard' >&2 || true
+	done
 	# Every node's gateway namespace, if it has one: what its addresses,
 	# neighbours, rules and routes were when the check failed.
 	for n in $(kind get nodes --name "$cluster" 2>/dev/null); do
