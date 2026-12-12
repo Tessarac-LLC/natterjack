@@ -207,8 +207,11 @@ evict() { # token, pod; prints the response, fails unless 2xx
 	cat "$work/evict.out"
 	[[ "$code" == 2* ]]
 }
-evict "$controller_token" "${controllers[0]}" >/dev/null ||
+# Admission allowing it is what counts here: with no cloud the replicas are
+# not ready, so the PodDisruptionBudget, checked after admission, may refuse.
+if ! evict "$controller_token" "${controllers[0]}" >/dev/null && ! grep -q '"reason": *"DisruptionBudget"' "$work/evict.out"; then
 	fail "the controller may not evict its own replica: $(cat "$work/evict.out")"
+fi
 if out="$(evict "$controller_token" "${agents[0]}")"; then
 	fail "the controller evicted an agent pod"
 fi

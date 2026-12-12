@@ -16,7 +16,22 @@ limitations under the License.
 
 package controller
 
-import "sort"
+import (
+	"sort"
+
+	corev1 "k8s.io/api/core/v1"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+// CacheOptions is what the controller's manager caches: pods in its own
+// namespace only, all of them. The reconciler reads the agent pods and the
+// controller's own pods, so a label limit for either would hide the other.
+func CacheOptions(namespace string) cache.Options {
+	return cache.Options{ByObject: map[client.Object]cache.ByObject{
+		&corev1.Pod{}: {Namespaces: map[string]cache.Config{namespace: {}}},
+	}}
+}
 
 // Replica is one of the controller's own pods, as placement sees it.
 type Replica struct {

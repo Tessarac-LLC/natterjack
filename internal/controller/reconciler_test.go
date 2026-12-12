@@ -39,7 +39,9 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/events"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -49,6 +51,13 @@ import (
 )
 
 var k8s client.Client
+
+// restConfig and testScheme reach the test API server, for a client that
+// reads through the manager's cache as the controller does.
+var (
+	restConfig *rest.Config
+	testScheme *runtime.Scheme
+)
 
 func TestMain(m *testing.M) {
 	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
@@ -60,6 +69,7 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		panic(err)
 	}
+	restConfig = cfg
 	scheme := runtime.NewScheme()
 	if err := clientgoscheme.AddToScheme(scheme); err != nil {
 		panic(err)
@@ -67,6 +77,7 @@ func TestMain(m *testing.M) {
 	if err := v1.AddToScheme(scheme); err != nil {
 		panic(err)
 	}
+	testScheme = scheme
 	if k8s, err = client.New(cfg, client.Options{Scheme: scheme}); err != nil {
 		panic(err)
 	}
@@ -513,6 +524,53 @@ func TestControllerOnAGatewayIsEvicted(t *testing.T) {
 	}
 	if !h.exists("ctl-safe") {
 		t.Fatal("evicted the replica on the node without a gateway")
+	}
+}
+
+// TestManagerCacheSeesTheControllersPods checks the reconciler through the
+// cache the controller's manager is given, not a direct client: a cache
+// limited to agent pods once hid the controller's own pods, so slots never
+// avoided them and no replica was ever evicted, while tests on a direct
+// client passed.
+func TestManagerCacheSeesTheControllersPods(t *testing.T) {
+	h := newHarness(t, "cache")
+	ctx, cancel := context.WithCancel(h.ctx)
+	defer cancel()
+	c, err := cache.New(restConfig, cache.Options{Scheme: testScheme, ByObject: CacheOptions(ns).ByObject})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = c.Start(ctx) }()
+	if !c.WaitForCacheSync(ctx) {
+		t.Fatal("cache did not sync")
+	}
+	cached, err := client.New(restConfig, client.Options{Scheme: testScheme, Cache: &client.CacheOptions{Reader: c}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.r.Client = cached
+	h.r.ControllerSelector = labels.SelectorFromSet(labels.Set{"app": "controller-cache"})
+	h.node("cache-a", "us-east-2a")
+	h.agent("cache", "cache-a")
+	h.controllerPod("cache", "ctl-cache", "cache-a", true)
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		pods, err := h.r.controllerPods(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(pods) == 1 && pods[0].Node == "cache-a" && pods[0].Ready {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("through the manager's cache the controller sees its pods as %+v; want ctl-cache on cache-a, ready", pods)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	var agents corev1.PodList
+	if err := cached.List(ctx, &agents, client.InNamespace(ns), client.MatchingLabelsSelector{Selector: h.r.AgentSelector}); err != nil || len(agents.Items) != 1 {
+		t.Fatalf("agents through the cache: %d, %v; want the one agent", len(agents.Items), err)
 	}
 }
 
