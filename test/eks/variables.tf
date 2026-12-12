@@ -64,3 +64,32 @@ variable "permissions_boundary" {
   type        = string
   default     = null
 }
+
+variable "bench" {
+  description = "Build the throughput bench instead of the suite's nodes: bench_gateways gateway nodes and one source node of bench_instance_type, all in the first zone, and bench_receivers hosts of that type outside the VPC that run iperf3 servers. hack/eks-bench.sh measures through it."
+  type        = bool
+  default     = false
+}
+
+variable "bench_instance_type" {
+  description = "Instance type of the bench's gateway, source and receiver hosts. Graviton (arm64) types only: the bench's AMIs are arm64. More than 32 vCPUs, so the internet gateway allows half the instance's bandwidth rather than 5 Gbps."
+  type        = string
+  default     = "c7gn.16xlarge"
+}
+
+variable "bench_gateways" {
+  description = "Gateway nodes in the bench, all in the first zone."
+  type        = number
+  default     = 2
+
+  validation {
+    condition     = var.bench_gateways >= 1 && var.bench_gateways <= 2
+    error_message = "bench_gateways is 1 or 2: the first zone has two slots."
+  }
+}
+
+variable "bench_receivers" {
+  description = "Hosts outside the VPC that receive the bench's traffic."
+  type        = number
+  default     = 2
+}
