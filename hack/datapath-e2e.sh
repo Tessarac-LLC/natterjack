@@ -922,7 +922,7 @@ eventually 60 "eni-b1 active" slot_is eni-b1 Active
 eventually 60 "eni-a9 quarantined" slot_is eni-a9 Quarantined
 grep -q "source/destination check" <<<"$(slot eni-a9 reason)" || fail "eni-a9's reason does not name the failed check: $(slot eni-a9 reason)"
 attached="$(fake_state)"
-grep -q '"eni-a9"' <<<"$attached" && fail "the quarantined slot was attached: $attached"
+jq -e '.attached | has("eni-a9")' <<<"$attached" >/dev/null && fail "the quarantined slot was attached: $attached"
 gw_a="$(slot eni-a1 node)"
 gw_b="$(slot eni-b1 node)"
 echo "gateways: zone-a $gw_a, zone-b $gw_b"
@@ -950,7 +950,7 @@ if v6; then
 	eventually 60 "eni-b9 quarantined" slot_is eni-b9 Quarantined
 	grep -q "allows inbound traffic from outside the VPC" <<<"$(slot eni-b9 reason)" ||
 		fail "eni-b9's reason does not name its open IPv6 rule: $(slot eni-b9 reason)"
-	grep -q '"eni-b9"' <<<"$(fake_state)" && fail "the quarantined eni-b9 was attached: $(fake_state)"
+	fake_state | jq -e '.attached | has("eni-b9")' >/dev/null && fail "the quarantined eni-b9 was attached: $(fake_state)"
 	# A gateway of a translating pool is ready only once its NAT64 self-test
 	# passed, and that test's packets went through the translator: before
 	# any pod sends NAT64, each gateway's translator has carried both ways.
