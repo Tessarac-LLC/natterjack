@@ -472,6 +472,20 @@ from() { http "$1" "" "${2:-5}"; }
 # leaves_from POD IP: POD's next request leaves from IP. A function, so that
 # eventually asks again on every try.
 leaves_from() { [[ "$(from "$1")" == "$2" ]]; }
+# route_eni ZONE DEST: the slot ENI the zone's private route table sends DEST
+# to now. The module points it at the zone's first slot; the controller then
+# repoints it at another serving slot of the zone whenever the slot it names
+# stops serving, and never moves it back while that one serves.
+route_eni() {
+	aws ec2 describe-route-tables --filters "Name=tag:Name,Values=$cluster-private-$1" \
+		--query "RouteTables[0].Routes[?DestinationCidrBlock=='$2' || DestinationIpv6CidrBlock=='$2'].NetworkInterfaceId | [0]" --output text
+}
+# eni_ip ENI, eni_ipv6 ENI: a slot's Elastic IP and IPv6 address.
+eni_ip() { jq -r --arg e "$1" '.slots.value[] | select(.network_interface_id == $e) | .public_ip' <<<"$outputs"; }
+eni_ipv6() { jq -r --arg e "$1" '.slots.value[] | select(.network_interface_id == $e) | .ipv6_address' <<<"$outputs"; }
+# leaves_via_route POD ZONE DEST: POD leaves from the slot the zone's DEST
+# route names now.
+leaves_via_route() { leaves_from "$1" "$(eni_ip "$(route_eni "$2" "$3")")"; }
 eventually 120 "node traffic in ${zones[0]} leaves from its bootstrap slot" leaves_via_route node-a "${zones[0]}" 0.0.0.0/0
 eventually 60 "node traffic in ${zones[1]} leaves from its bootstrap slot" leaves_via_route node-b "${zones[1]}" 0.0.0.0/0
 kubectl apply -f - >/dev/null <<EOF
@@ -544,20 +558,6 @@ node_ipv4() {
 	aws ec2 describe-instances --instance-ids "$(node_instance "$1")" \
 		--query 'Reservations[0].Instances[0].PrivateIpAddress' --output text
 }
-# route_eni ZONE DEST: the slot ENI the zone's private route table sends DEST
-# to now. The module points it at the zone's first slot; the controller then
-# repoints it at another serving slot of the zone whenever the slot it names
-# stops serving, and never moves it back while that one serves.
-route_eni() {
-	aws ec2 describe-route-tables --filters "Name=tag:Name,Values=$cluster-private-$1" \
-		--query "RouteTables[0].Routes[?DestinationCidrBlock=='$2' || DestinationIpv6CidrBlock=='$2'].NetworkInterfaceId | [0]" --output text
-}
-# eni_ip ENI, eni_ipv6 ENI: a slot's Elastic IP and IPv6 address.
-eni_ip() { jq -r --arg e "$1" '.slots.value[] | select(.network_interface_id == $e) | .public_ip' <<<"$outputs"; }
-eni_ipv6() { jq -r --arg e "$1" '.slots.value[] | select(.network_interface_id == $e) | .ipv6_address' <<<"$outputs"; }
-# leaves_via_route POD ZONE DEST: POD leaves from the slot the zone's DEST
-# route names now.
-leaves_via_route() { leaves_from "$1" "$(eni_ip "$(route_eni "$2" "$3")")"; }
 # tries N POD: whether POD gets an answer from outside in N tries; prints it.
 tries() {
 	local i ip
