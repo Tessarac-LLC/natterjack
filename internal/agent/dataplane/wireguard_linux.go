@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
@@ -69,6 +70,10 @@ func loadKey(dir string) (wgtypes.Key, error) {
 func (d *Dataplane) WireGuardKey() string { return d.key.PublicKey().String() }
 
 // wireGuardName is the source node's device for the gateway with mark m.
+// nextPortKeepalive keeps a flow to a gateway's next WireGuard port alive in
+// the gateway's conntrack, well inside its UDP stream timeout (120 s).
+const nextPortKeepalive = 25 * time.Second
+
 func (d *Dataplane) wireGuardName(m uint32) string {
 	return WireGuardPrefix + strconv.FormatUint(uint64(m>>d.shift), 10)
 }
@@ -128,10 +133,18 @@ func (d *Dataplane) applyWireGuard(want *agent.Desired, underlayMTU int) (map[ui
 		if nat64(want) {
 			allowed = append(allowed, *defaultDst6())
 		}
+		// To a gateway's next port, a keepalive holds the gateway's
+		// redirected flow open: were it to expire, the gateway would answer
+		// from its own port and this end would follow it there.
+		var keepalive time.Duration
+		if d.cfg.sendsNextWireGuard(want.TunnelPorts[ip]) {
+			keepalive = nextPortKeepalive
+		}
 		peer := wgtypes.PeerConfig{
 			PublicKey: pub, ReplaceAllowedIPs: true,
-			Endpoint:   &net.UDPAddr{IP: net.IP(ip.AsSlice()), Port: int(d.cfg.WireGuardPort)},
-			AllowedIPs: allowed,
+			Endpoint:                    &net.UDPAddr{IP: net.IP(ip.AsSlice()), Port: int(d.cfg.wireGuardPortFor(want.TunnelPorts[ip]))},
+			AllowedIPs:                  allowed,
+			PersistentKeepaliveInterval: &keepalive,
 		}
 		if err := configurePeers(c, name, wgtypes.Config{PrivateKey: &d.key}, []wgtypes.PeerConfig{peer}); err != nil {
 			return nil, nil, err
@@ -254,4 +267,29 @@ func (d *Dataplane) removeWireGuard(keep map[string]bool) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// wireGuardListenPorts are the ports the gateway's WireGuard device takes
+// traffic on now: its own, while it is up and listens there, and the next
+// port once this process has applied the redirect to it. A restarted agent
+// publishes the next port only after its first apply.
+func (d *Dataplane) wireGuardListenPorts() []uint16 {
+	l, err := netlink.LinkByName(WireGuardLink)
+	if err != nil || l.Attrs().Flags&net.FlagUp == 0 {
+		return nil
+	}
+	c, err := wgctrl.New()
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = c.Close() }()
+	dev, err := c.Device(WireGuardLink)
+	if err != nil || dev.ListenPort != int(d.cfg.WireGuardPort) {
+		return nil
+	}
+	ports := []uint16{d.cfg.WireGuardPort}
+	if p := d.cfg.NextWireGuardPort; p != 0 && d.wgRedirected.Load() == uint32(p) {
+		ports = append(ports, p)
+	}
+	return ports
 }

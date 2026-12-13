@@ -736,6 +736,20 @@ else
 	((next_rx == 0)) || fail "sending to the next tunnel port is off, but $gw_a received $next_rx packets on nj1"
 	echo "the tunnel kept to its first port: nothing on $gw_a's nj1"
 fi
+if wg; then
+	# WireGuard to the gateway's next port, redirected to its device, exactly
+	# when sending to next ports is on: the gateway's flows from the nodes
+	# show it. Handshakes made before the gateway published the port may
+	# still be on the first, so only the next port is counted.
+	wg_next="$(docker exec "$gw_a" conntrack -L -p udp --orig-port-dst 51881 2>/dev/null | grep -c 'dport=51881')" || wg_next=0
+	if [[ "$send_next" == true ]]; then
+		((wg_next > 0)) || fail "sending to next ports is on, but no node sent WireGuard to $gw_a's port 51881"
+		echo "WireGuard used the next port: $wg_next flows to $gw_a's 51881"
+	else
+		((wg_next == 0)) || fail "sending to next ports is off, but $wg_next flows reached $gw_a's WireGuard port 51881"
+		echo "WireGuard kept to its first port: no flow to $gw_a's 51881"
+	fi
+fi
 if v6; then
 	[[ "$(whoami6_from "$pod_a" 203.0.113.9)" == 198.51.100.200 ]] || fail "a node's NAT64 traffic was steered without nodeTraffic"
 	# 203.0.113.13 is excluded by its IPv6 NAT64 range alone.

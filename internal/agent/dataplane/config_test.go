@@ -37,6 +37,11 @@ func TestConfigValidateNetworkSettings(t *testing.T) {
 		{"next tunnel port is the tunnel port", func(c *Config) { c.NextTunnelPort = c.TunnelPort }, "next tunnel port"},
 		{"next tunnel port is the WireGuard port", func(c *Config) { c.NextTunnelPort = c.WireGuardPort }, "next tunnel port"},
 		{"next tunnel port is the probe port", func(c *Config) { c.NextTunnelPort = c.ProbePort }, "next tunnel port"},
+		{"next WireGuard port off", func(c *Config) { c.NextWireGuardPort = 0 }, ""},
+		{"next WireGuard port is the WireGuard port", func(c *Config) { c.NextWireGuardPort = c.WireGuardPort }, "next WireGuard port"},
+		{"next WireGuard port is the tunnel port", func(c *Config) { c.NextWireGuardPort = c.TunnelPort }, "next WireGuard port"},
+		{"next WireGuard port is the next tunnel port", func(c *Config) { c.NextWireGuardPort = c.NextTunnelPort }, "next WireGuard port"},
+		{"next WireGuard port is the probe port", func(c *Config) { c.NextWireGuardPort = c.ProbePort }, "next WireGuard port"},
 		{"tunnel MTU derived", func(c *Config) { c.TunnelMTU = 0 }, ""},
 		{"tunnel MTU jumbo", func(c *Config) { c.TunnelMTU = 8965 }, ""},
 		{"tunnel MTU below IPv6 minimum", func(c *Config) { c.TunnelMTU = 1279 }, "tunnel MTU"},
@@ -203,6 +208,34 @@ func TestSendsNext(t *testing.T) {
 			c.SendNextTunnelPort, c.NextTunnelPort = tc.send, tc.next
 			if got := c.sendsNext(tc.peer); got != tc.want {
 				t.Fatalf("sendsNext(%v) with next port %d = %v, want %v", tc.peer, tc.next, got, tc.want)
+			}
+		})
+	}
+}
+
+// A node sends WireGuard to a gateway's next port only with sending to next
+// ports on and the gateway publishing that port; otherwise to WireGuardPort,
+// which every release takes WireGuard on.
+func TestWireGuardPortFor(t *testing.T) {
+	c := DefaultConfig()
+	for _, tc := range []struct {
+		name string
+		send bool
+		next uint16
+		peer []uint16
+		want uint16
+	}{
+		{"gateway takes WireGuard on both", true, 51881, []uint16{6081, 6181, 51871, 51881}, 51881},
+		{"sending there is off, as by default", false, 51881, []uint16{6081, 6181, 51871, 51881}, 51871},
+		{"gateway published nothing: an older release", true, 51881, nil, 51871},
+		{"gateway publishes only GENEVE ports", true, 51881, []uint16{6081, 6181}, 51871},
+		{"gateway's next port is another one", true, 51881, []uint16{51871, 51999}, 51871},
+		{"no next WireGuard port here", true, 0, []uint16{51871, 51881}, 51871},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c.SendNextTunnelPort, c.NextWireGuardPort = tc.send, tc.next
+			if got := c.wireGuardPortFor(tc.peer); got != tc.want {
+				t.Fatalf("wireGuardPortFor(%v) with next port %d = %d, want %d", tc.peer, tc.next, got, tc.want)
 			}
 		})
 	}

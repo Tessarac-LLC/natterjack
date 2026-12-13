@@ -257,14 +257,24 @@ steered.
 
 ### natterjack.io/tunnel-ports
 
-`True`, reason `Published`: the message lists the GENEVE ports the node
-receives on now, for example `6081,6181`. The tunnel is moving off UDP 6081
-in stages. In this release nodes only receive on the next port: they send to
-it only with `agent.sendNextTunnelPort` on, and then only to a peer that
-lists it. Allow UDP `agent.nextTunnelPort` between nodes (the Terraform
-module and CloudFormation stacks do, from this release) before turning it
-on; a node whose network still blocks it would lose its tunnel. A later
-release turns it on by default.
+`True`, reason `Published`: the message lists the tunnel ports the node
+receives on now, for example `6081,6181`, and on a gateway of an encrypted
+pool its WireGuard ports too, `6081,6181,51871,51881`. The tunnel is moving
+off UDP 6081, and WireGuard off UDP 51871 (which Cilium's WireGuard also
+uses), in stages. In this release nodes only receive on the next ports: they
+send to them only with `agent.sendNextTunnelPort` on, and then only to a peer
+that lists them. Allow UDP `agent.nextTunnelPort` and
+`agent.nextWireguardPort` between nodes (the Terraform module and
+CloudFormation stacks do, from this release) before turning it on; a node
+whose network still blocks them would lose its tunnel. A later release turns
+it on by default. A gateway takes WireGuard on its next port through a
+redirect to its one WireGuard device, so a node's session is the same on
+either port.
+
+With Cilium's WireGuard on, which takes UDP 51871 on every node, set
+`agent.wireguardPort` to a free port (and the matching Terraform
+`wireguard_port` or CloudFormation `WireGuardPort`) until a later release
+moves WireGuard off 51871 for good.
 If a node lists only `6081` while `agent.nextTunnelPort` is set, the agent
 could not open that port (another process on the node may hold it): the
 agent's log says why, and the node keeps working on 6081.

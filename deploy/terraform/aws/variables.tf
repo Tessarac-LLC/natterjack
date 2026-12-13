@@ -192,6 +192,17 @@ variable "wireguard_port" {
   }
 }
 
+variable "next_wireguard_port" {
+  description = "Second UDP port gateways of encrypted pools also take WireGuard on, during the staged move off 51871 (which Cilium's WireGuard also uses). Must match the chart's agent.nextWireguardPort; 0 opens no second port."
+  type        = number
+  default     = 51881
+
+  validation {
+    condition     = var.next_wireguard_port == 0 || (var.next_wireguard_port >= 1 && var.next_wireguard_port <= 65535 && floor(var.next_wireguard_port) == var.next_wireguard_port && !contains([var.tunnel_port, var.next_tunnel_port, var.wireguard_port], var.next_wireguard_port))
+    error_message = "next_wireguard_port must be 0 or a port number different from tunnel_port, next_tunnel_port and wireguard_port."
+  }
+}
+
 variable "identity" {
   description = "How the controller gets AWS credentials: \"pod-identity\" (EKS Pod Identity; the eks-pod-identity-agent add-on must be installed) or \"irsa\" (IAM roles for service accounts)."
   type        = string

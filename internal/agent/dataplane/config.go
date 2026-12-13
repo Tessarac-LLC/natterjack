@@ -100,12 +100,18 @@ type Config struct {
 	// peer publishes it (SendNextTunnelPort, off until node firewalls are
 	// known to allow the port); last, they stop listening on the old.
 	NextTunnelPort uint16
-	// SendNextTunnelPort sends to a peer's NextTunnelPort once the peer
-	// publishes it. Off by default in this release: a network that allows
-	// only TunnelPort between nodes would otherwise lose the tunnel.
+	// SendNextTunnelPort sends to a peer's NextTunnelPort, and to a
+	// gateway's NextWireGuardPort, once the peer publishes it. Off by default
+	// in this release: a network that allows only TunnelPort and
+	// WireGuardPort between nodes would otherwise lose the tunnel.
 	SendNextTunnelPort bool
 	// WireGuardPort is the UDP port a gateway's WireGuard device listens on.
 	WireGuardPort uint16
+	// NextWireGuardPort, when not zero, is a second port a gateway of an
+	// encrypted pool takes WireGuard on, redirected to WireGuardPort, and
+	// publishes. WireGuard is moving off 51871, which Cilium's WireGuard
+	// also uses, in the stages the GENEVE port takes (see NextTunnelPort).
+	NextWireGuardPort uint16
 	// Link is the /30 between the host and gateway namespaces.
 	Link netip.Prefix
 	// ProbePort is where the gateway answers liveness probes.
@@ -160,7 +166,7 @@ type ConntrackTimeouts struct {
 // defaults.
 func DefaultConfig() Config {
 	return Config{
-		MarkMask: 0x00ff0000, TableBase: 7700, RulePriority: 1000, TunnelPort: 6081, NextTunnelPort: 6181, WireGuardPort: 51871,
+		MarkMask: 0x00ff0000, TableBase: 7700, RulePriority: 1000, TunnelPort: 6081, NextTunnelPort: 6181, WireGuardPort: 51871, NextWireGuardPort: 51881,
 		Link: netip.MustParsePrefix("169.254.73.0/30"), ProbePort: 6086,
 		StateDir: "/run/natterjack", MSS: 1460, Mode: ModeAuto, BPFDir: "/sys/fs/bpf/natterjack",
 		Xlat6: netip.MustParseAddr("fd6e:6a36:3400::2"), Xlat4: netip.MustParseAddr("192.0.0.2"),
@@ -197,6 +203,9 @@ func (c Config) Validate() error {
 	}
 	if p := c.NextTunnelPort; p != 0 && (p == c.TunnelPort || p == c.WireGuardPort || p == c.ProbePort) {
 		return fmt.Errorf("the next tunnel port %d must differ from the tunnel, WireGuard and probe ports", p)
+	}
+	if p := c.NextWireGuardPort; p != 0 && (p == c.TunnelPort || p == c.NextTunnelPort || p == c.WireGuardPort || p == c.ProbePort) {
+		return fmt.Errorf("the next WireGuard port %d must differ from the tunnel, next tunnel, WireGuard and probe ports", p)
 	}
 	switch c.Mode {
 	case ModeAuto, ModeNFTables, ModeEBPF:
@@ -388,6 +397,21 @@ func (c Config) GeneveLinks() []string {
 // whose agent has not published yet, is always reached.
 func (c Config) sendsNext(peer []uint16) bool {
 	return c.SendNextTunnelPort && c.NextTunnelPort != 0 && slices.Contains(peer, c.NextTunnelPort)
+}
+
+// sendsNextWireGuard reports whether this node sends WireGuard to a gateway
+// on NextWireGuardPort: SendNextTunnelPort is on and the gateway published
+// that it takes WireGuard there. Otherwise it sends to WireGuardPort.
+func (c Config) sendsNextWireGuard(peer []uint16) bool {
+	return c.SendNextTunnelPort && c.NextWireGuardPort != 0 && slices.Contains(peer, c.NextWireGuardPort)
+}
+
+// wireGuardPortFor is the port this node sends WireGuard to a gateway on.
+func (c Config) wireGuardPortFor(peer []uint16) uint16 {
+	if c.sendsNextWireGuard(peer) {
+		return c.NextWireGuardPort
+	}
+	return c.WireGuardPort
 }
 
 // ListenPorts are the GENEVE ports the node receives on, in the order the

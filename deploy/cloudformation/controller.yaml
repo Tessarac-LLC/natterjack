@@ -39,6 +39,13 @@ Parameters:
     Type: Number
     Default: 51871
     Description: UDP port of the WireGuard tunnel; the chart's agent.wireguardPort.
+  NextWireGuardPort:
+    Type: Number
+    Default: 51881
+    Description: >-
+      Second UDP port gateways of encrypted pools also take WireGuard on,
+      during the staged move off 51871; the chart's agent.nextWireguardPort.
+      0 opens no second port.
   PermissionsBoundary:
     Type: String
     Default: ""
@@ -49,7 +56,27 @@ Conditions:
   HasNextTunnelPort: !And
     - !Condition HasNodeGroup
     - !Not [!Equals [!Ref NextTunnelPort, "0"]]
+  HasNextWireGuardPort: !And
+    - !Condition HasNodeGroup
+    - !Not [!Equals [!Ref NextWireGuardPort, "0"]]
   HasBoundary: !Not [!Equals [!Ref PermissionsBoundary, ""]]
+
+Rules:
+  NextWireGuardPortDiffers:
+    RuleCondition: !Not [!Equals [!Ref NextWireGuardPort, "0"]]
+    Assertions:
+      - Assert: !And
+          - !Not [!Equals [!Ref NextWireGuardPort, !Ref WireGuardPort]]
+          - !Not [!Equals [!Ref NextWireGuardPort, !Ref TunnelPort]]
+          - !Not [!Equals [!Ref NextWireGuardPort, !Ref NextTunnelPort]]
+        AssertDescription: NextWireGuardPort must differ from WireGuardPort, TunnelPort and NextTunnelPort.
+  NextTunnelPortDiffers:
+    RuleCondition: !Not [!Equals [!Ref NextTunnelPort, "0"]]
+    Assertions:
+      - Assert: !And
+          - !Not [!Equals [!Ref NextTunnelPort, !Ref TunnelPort]]
+          - !Not [!Equals [!Ref NextTunnelPort, !Ref WireGuardPort]]
+        AssertDescription: NextTunnelPort must differ from TunnelPort and WireGuardPort.
 
 Resources:
   ControllerRole:
@@ -204,6 +231,17 @@ Resources:
       IpProtocol: udp
       FromPort: !Ref WireGuardPort
       ToPort: !Ref WireGuardPort
+
+  NextWireGuardRule:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: HasNextWireGuardPort
+    Properties:
+      GroupId: !Ref NodeSecurityGroupId
+      SourceSecurityGroupId: !Ref NodeSecurityGroupId
+      Description: Natterjack WireGuard tunnel between nodes, next port (staged move off 51871).
+      IpProtocol: udp
+      FromPort: !Ref NextWireGuardPort
+      ToPort: !Ref NextWireGuardPort
 
 Outputs:
   ControllerRoleArn:

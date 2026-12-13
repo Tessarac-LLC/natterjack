@@ -726,7 +726,10 @@ func TestTunnel(t *testing.T) {
 	dir := os.Getenv("NATTERJACK_TUNNEL_DIR")
 	gateway := netip.MustParseAddr(os.Getenv("NATTERJACK_TUNNEL_GATEWAY"))
 	source := netip.MustParseAddr(os.Getenv("NATTERJACK_TUNNEL_SOURCE"))
-	encrypted := os.Getenv("NATTERJACK_TUNNEL_TYPE") == "WireGuard"
+	// WireGuardNextPort: the encrypted pool's stage of the move off 51871:
+	// the source sends WireGuard to the next port its gateway published.
+	wgNext := os.Getenv("NATTERJACK_TUNNEL_TYPE") == "WireGuardNextPort"
+	encrypted := os.Getenv("NATTERJACK_TUNNEL_TYPE") == "WireGuard" || wgNext
 	must(t, writeSysctl("net/ipv4/ip_forward", "1"))
 	must(t, writeSysctl("net/ipv4/conf/all/rp_filter", "2"))
 	cfg := DefaultConfig()
@@ -741,13 +744,22 @@ func TestTunnel(t *testing.T) {
 	if nextPort && role == "outsider" {
 		cfg.TunnelPort, cfg.NextTunnelPort = cfg.NextTunnelPort, cfg.TunnelPort
 	}
+	if wgNext && role == "outsider" {
+		cfg.WireGuardPort, cfg.NextWireGuardPort = cfg.NextWireGuardPort, cfg.WireGuardPort
+	}
 	// Sending to the next port is switched on only in those variants; in the
 	// others it stays off, as in this release, though every peer publishes it.
-	cfg.SendNextTunnelPort = nextPort && (!sourceOnly || role != "gateway")
-	// published is what the peer's agent publishes: both ports, as every
-	// node that receives on the next one does.
+	cfg.SendNextTunnelPort = wgNext || nextPort && (!sourceOnly || role != "gateway")
+	// published is what the peer's agent publishes: both tunnel ports, as
+	// every node that receives on the next one does, and both WireGuard
+	// ports, as a gateway of an encrypted pool does.
 	published := func(peer netip.Addr) map[netip.Addr][]uint16 {
-		return map[netip.Addr][]uint16{peer: {cfg.TunnelPort, cfg.NextTunnelPort}}
+		return map[netip.Addr][]uint16{peer: {cfg.TunnelPort, cfg.NextTunnelPort, cfg.WireGuardPort, cfg.NextWireGuardPort}}
+	}
+	// wantWireGuardPort is where the source sends WireGuard to its gateway.
+	wantWireGuardPort := cfg.WireGuardPort
+	if wgNext {
+		wantWireGuardPort = cfg.NextWireGuardPort
 	}
 	// sendLink is the GENEVE device the source sends to the gateway through.
 	sendLink := TunnelLink
@@ -832,8 +844,46 @@ func TestTunnel(t *testing.T) {
 			want.Gateway.WireGuard = true
 			want.Gateway.Peers = map[netip.Addr]string{source: keyOf("source")}
 		}
+		if wgNext {
+			// A flow to the next port from before its redirect: netfilter
+			// would never translate it, so the first apply removes it.
+			early, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IP(node.AsSlice()), Port: int(cfg.NextWireGuardPort)})
+			must(t, err)
+			_, _ = early.Write([]byte("early"))
+			_ = early.Close()
+			// A flow to the same port on another host is not the redirect's
+			// and must survive.
+			passing, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IP(source.AsSlice()), Port: int(cfg.NextWireGuardPort)})
+			must(t, err)
+			_, _ = passing.Write([]byte("passing"))
+			_ = passing.Close()
+		}
 		st, err := dp.Apply(want)
 		must(t, err)
+		if wgNext {
+			flows, err := netlink.ConntrackTableList(netlink.ConntrackTable, netlink.FAMILY_V4)
+			must(t, err)
+			local := unredirected{port: cfg.NextWireGuardPort, local: map[netip.Addr]bool{node: true}}
+			kept := false
+			for _, f := range flows {
+				if local.MatchConntrackFlow(f) {
+					t.Fatalf("a flow to the next WireGuard port from before its redirect survived the apply: %s", f)
+				}
+				if f.Forward.DstIP.Equal(net.IP(source.AsSlice())) && f.Forward.DstPort == cfg.NextWireGuardPort {
+					kept = true
+				}
+			}
+			if !kept {
+				t.Fatal("flushing flows to the next WireGuard port also removed one to another host")
+			}
+			// A restarted agent finds the WireGuard device up, but publishes
+			// the next port only once it has applied the redirect itself.
+			again, err := New(cfg, testr.New(t))
+			must(t, err)
+			if got := again.ListenPorts(); slices.Contains(got, cfg.NextWireGuardPort) {
+				t.Fatalf("an agent that has not applied yet publishes ports %v, with the next WireGuard port", got)
+			}
+		}
 		if !st.Serving {
 			t.Fatalf("not serving: %s", st.Reason)
 		}
@@ -845,8 +895,13 @@ func TestTunnel(t *testing.T) {
 				t.Fatalf("%s is %+v; want an up, flow-based GENEVE device on port %d", name, l, port)
 			}
 		}
-		if got := dp.ListenPorts(); !slices.Equal(got, []uint16{6081, 6181}) {
-			t.Fatalf("the gateway publishes ports %v; want 6081 and 6181", got)
+		wantPorts := []uint16{6081, 6181}
+		if encrypted {
+			// It takes WireGuard on both its ports.
+			wantPorts = []uint16{6081, 6181, 51871, 51881}
+		}
+		if got := dp.ListenPorts(); !slices.Equal(got, wantPorts) {
+			t.Fatalf("the gateway publishes ports %v; want %v", got, wantPorts)
 		}
 		if encrypted {
 			got, err := wireGuardPeerAddrs(WireGuardLink)
@@ -869,6 +924,25 @@ func TestTunnel(t *testing.T) {
 		}
 		await("source-done")
 		throughNext("gateway")
+		if encrypted {
+			// The source's WireGuard came to the port it was told to use,
+			// redirected to the device, and to no other.
+			flows, err := netlink.ConntrackTableList(netlink.ConntrackTable, netlink.FAMILY_V4)
+			must(t, err)
+			ports := map[uint16]int{}
+			for _, f := range flows {
+				if f.Forward.Protocol == unix.IPPROTO_UDP && f.Forward.SrcIP.Equal(net.IP(source.AsSlice())) &&
+					(f.Forward.DstPort == cfg.WireGuardPort || f.Forward.DstPort == cfg.NextWireGuardPort) {
+					ports[f.Forward.DstPort]++
+					if f.Reverse.SrcPort != cfg.WireGuardPort {
+						t.Errorf("WireGuard to port %d was answered from port %d; want the device's %d", f.Forward.DstPort, f.Reverse.SrcPort, cfg.WireGuardPort)
+					}
+				}
+			}
+			if len(ports) != 1 || ports[wantWireGuardPort] == 0 {
+				t.Errorf("the source's WireGuard flows went to ports %v; want only %d", ports, wantWireGuardPort)
+			}
+		}
 		if got, ok := heard(fromTunnel); ok {
 			t.Fatalf("tunneled IPv6 reached a pod on the gateway's node: %s", got)
 		}
@@ -1028,6 +1102,18 @@ func TestTunnel(t *testing.T) {
 			if err != nil || hs.IsZero() {
 				t.Errorf("no WireGuard handshake with the gateway (%v)", err)
 			}
+			// ...to the gateway's port this node was told to use, kept alive
+			// there so the gateway never answers from its own port.
+			if got, err := wireGuardEndpointPort(dp.wireGuardName(firstMark)); err != nil || got != int(wantWireGuardPort) {
+				t.Errorf("WireGuard sends to the gateway on port %d (%v); want %d", got, err, wantWireGuardPort)
+			}
+			wantKeepalive := time.Duration(0)
+			if wgNext {
+				wantKeepalive = nextPortKeepalive
+			}
+			if got, err := wireGuardKeepalive(dp.wireGuardName(firstMark)); err != nil || got != wantKeepalive {
+				t.Errorf("WireGuard keepalive to the gateway is %s (%v); want %s", got, err, wantKeepalive)
+			}
 			// Every reconcile applies the data path again; that must not
 			// end the session, or flows wait on a new handshake.
 			_, err = dp.Apply(want)
@@ -1177,6 +1263,40 @@ func wireGuardPeerAddrs(name string) ([]netip.Prefix, error) {
 
 // wireGuardHandshake is when a device's only peer last completed a
 // handshake.
+// wireGuardEndpointPort is the port the one peer of device name is sent to.
+func wireGuardEndpointPort(name string) (int, error) {
+	c, err := wgctrl.New()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = c.Close() }()
+	dev, err := c.Device(name)
+	if err != nil {
+		return 0, err
+	}
+	if len(dev.Peers) != 1 || dev.Peers[0].Endpoint == nil {
+		return 0, fmt.Errorf("%s has %d peers, or no endpoint", name, len(dev.Peers))
+	}
+	return dev.Peers[0].Endpoint.Port, nil
+}
+
+// wireGuardKeepalive is the persistent keepalive of device name's one peer.
+func wireGuardKeepalive(name string) (time.Duration, error) {
+	c, err := wgctrl.New()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = c.Close() }()
+	dev, err := c.Device(name)
+	if err != nil {
+		return 0, err
+	}
+	if len(dev.Peers) != 1 {
+		return 0, fmt.Errorf("%s has %d peers", name, len(dev.Peers))
+	}
+	return dev.Peers[0].PersistentKeepaliveInterval, nil
+}
+
 func wireGuardHandshake(name string) (time.Time, error) {
 	c, err := wgctrl.New()
 	if err != nil {

@@ -291,6 +291,18 @@ resource "aws_vpc_security_group_ingress_rule" "wireguard" {
   tags                         = var.tags
 }
 
+resource "aws_vpc_security_group_ingress_rule" "next_wireguard" {
+  for_each = var.next_wireguard_port == 0 ? {} : local.node_security_group_pairs
+
+  security_group_id            = each.value.to
+  referenced_security_group_id = each.value.from
+  description                  = "Natterjack agent WireGuard tunnel between nodes, next port (staged move off 51871)."
+  ip_protocol                  = "udp"
+  from_port                    = var.next_wireguard_port
+  to_port                      = var.next_wireguard_port
+  tags                         = var.tags
+}
+
 # --- Controller identity -----------------------------------------------------
 
 locals {

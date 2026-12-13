@@ -82,6 +82,7 @@ func run() error {
 		nextTunnelPort     = flag.Uint("next-tunnel-port", uint(def.NextTunnelPort), "second GENEVE UDP port every node also receives on, for the staged move off 6081; 0 for none")
 		sendNextTunnelPort = flag.Bool("send-next-tunnel-port", def.SendNextTunnelPort, "send the tunnel to a peer on --next-tunnel-port once the peer publishes it receives there; open that port between nodes first")
 		wgPort             = flag.Uint("wireguard-port", uint(def.WireGuardPort), "UDP port gateways of encrypted pools take WireGuard on")
+		nextWGPort         = flag.Uint("next-wireguard-port", uint(def.NextWireGuardPort), "second UDP port gateways of encrypted pools also take WireGuard on, for the staged move off 51871; 0 for none")
 		probePort          = flag.Uint("probe-port", uint(def.ProbePort), "UDP port gateways answer probes on, inside their namespace")
 		link               = flag.String("gateway-link", def.Link.String(), "link-local /30 between the host and gateway namespaces")
 		stateDir           = flag.String("state-dir", def.StateDir, "directory that survives agent restarts and is emptied by a reboot (a tmpfs under /run)")
@@ -133,12 +134,12 @@ func run() error {
 	if cfg.Link, err = netip.ParsePrefix(*link); err != nil {
 		return fmt.Errorf("--gateway-link: %w", err)
 	}
-	if *tunnelPort > 65535 || *nextTunnelPort > 65535 || *wgPort > 65535 || *probePort > 65535 || *mss > 65535 {
-		return errors.New("--tunnel-port, --wireguard-port, --probe-port and --mss must fit in 16 bits")
+	if *tunnelPort > 65535 || *nextTunnelPort > 65535 || *wgPort > 65535 || *nextWGPort > 65535 || *probePort > 65535 || *mss > 65535 {
+		return errors.New("--tunnel-port, --next-tunnel-port, --wireguard-port, --next-wireguard-port, --probe-port and --mss must fit in 16 bits")
 	}
 	cfg.MarkMask, cfg.TableBase, cfg.RulePriority, cfg.StateDir = uint32(mask), *tableBase, *rulePriority, *stateDir
 	cfg.TunnelPort, cfg.WireGuardPort, cfg.ProbePort, cfg.MSS = uint16(*tunnelPort), uint16(*wgPort), uint16(*probePort), uint16(*mss)
-	cfg.NextTunnelPort = uint16(*nextTunnelPort)
+	cfg.NextTunnelPort, cfg.NextWireGuardPort = uint16(*nextTunnelPort), uint16(*nextWGPort)
 	cfg.SendNextTunnelPort = *sendNextTunnelPort
 	cfg.Mode, cfg.BPFDir, cfg.TunnelMTU = dataplane.Mode(*mode), *bpfDir, *tunnelMTU
 	cfg.SysctlDir, cfg.HostMounts = *sysctlDir, *hostMounts

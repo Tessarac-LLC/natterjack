@@ -60,7 +60,8 @@ type Dataplane interface {
 	DialGateway(ctx context.Context, network, addr string) (net.Conn, error)
 	// WireGuardKey is the node's WireGuard public key.
 	WireGuardKey() string
-	// ListenPorts are the GENEVE ports the node receives on now.
+	// ListenPorts are the tunnel ports the node receives on now: GENEVE,
+	// and WireGuard on a gateway of an encrypted pool.
 	ListenPorts() []uint16
 	// NodeIPv4 finds the node's IPv4 address on the host, given its
 	// InternalIP.
