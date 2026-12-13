@@ -434,6 +434,9 @@ func (a *Agent) syncState(ctx context.Context, self *corev1.Pod, d *agent.Desire
 		return
 	}
 	stateSyncRunning.Set(1)
+	// A sync that just started has nothing cached: this marks what the
+	// gateway holds as committed, so only later takeovers commit.
+	a.recordTakeovers(ctx, self, a.StateSync.Takeover(d))
 	a.StateSync.Update(d)
 }
 

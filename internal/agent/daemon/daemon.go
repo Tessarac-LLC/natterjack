@@ -254,7 +254,13 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 	gatewaysDown.Set(float64(len(s.Down)))
 	a.reportPaths(s.Down, d.CrossZone)
 
+	// A takeover commits the dead peer's flows before the data path takes
+	// its egress address, so the first packet of each finds its
+	// translation.
 	a.syncCredentials(s.Self, &d)
+	if a.StateSync != nil {
+		a.recordTakeovers(ctx, s.Self, a.StateSync.Takeover(&d))
+	}
 	st, err := a.Dataplane.Apply(&d)
 	if err != nil {
 		applyFailures.Inc()

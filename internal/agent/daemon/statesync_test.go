@@ -161,10 +161,17 @@ func (f *fakeCommitter) Commit(egress netip.Addr, _ statesync.Policy) (statesync
 	return statesync.CommitResult{Created: len(f.cache.Flows(egress, time.Now()))}, nil
 }
 
+func (f *fakeCommitter) committed() []netip.Addr {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.calls)
+}
+
 // Two gateways of a pool sync over mutual TLS: each takes the other's
 // flows for the addresses the controller says it holds, and nothing for
-// another address.
-func TestSyncersExchangeFlows(t *testing.T) {
+// another address; and a takeover commits the cached flows of the address
+// that moved, before the grants change, once.
+func TestSyncersExchangeFlowsAndTakeOver(t *testing.T) {
 	ca, err := statesync.NewTestCA()
 	if err != nil {
 		t.Fatal(err)
@@ -226,6 +233,8 @@ func TestSyncersExchangeFlows(t *testing.T) {
 		if err := syncers[n].Ensure(t.Context(), d); err != nil {
 			t.Fatal(err)
 		}
+		// A sync that starts commits its own address, from an empty cache.
+		syncers[n].Takeover(d)
 		syncers[n].Update(d)
 	}
 	cache := commits["gw-b"].cache
@@ -241,6 +250,30 @@ func TestSyncersExchangeFlows(t *testing.T) {
 	}
 	if got := sources["gw-b"].egress; !slices.Equal(got, []netip.Addr{egressB}) {
 		t.Fatalf("gw-b syncs flows of %v", got)
+	}
+
+	// gw-a dies; the controller moves its address to gw-b, and tells it in
+	// one write that gw-a holds nothing now.
+	before := len(commits["gw-b"].committed())
+	dB = desired("eni-b", []netip.Addr{egressA, egressB}, "gw-a", nil)
+	res := syncers["gw-b"].Takeover(dB)
+	if len(res) != 1 || res[0].Egress != egressA || res[0].Err != nil || res[0].Result.Created != 2 {
+		t.Fatalf("takeover %+v; want gw-a's two flows created", res)
+	}
+	syncers["gw-b"].Update(dB)
+	if again := syncers["gw-b"].Takeover(dB); len(again) != 0 {
+		t.Fatalf("a second pass committed again: %+v", again)
+	}
+	if got := commits["gw-b"].committed()[before:]; !slices.Equal(got, []netip.Addr{egressA}) {
+		t.Fatalf("committed %v", got)
+	}
+	if got := sources["gw-b"].egress; !slices.Equal(got, []netip.Addr{egressA, egressB}) {
+		t.Fatalf("after the takeover gw-b syncs flows of %v; want both addresses", got)
+	}
+	// The address leaves and comes back: committed again.
+	syncers["gw-b"].Update(desired("eni-b", []netip.Addr{egressB}, "gw-a", []netip.Addr{egressA}))
+	if again := syncers["gw-b"].Takeover(dB); len(again) != 1 || again[0].Egress != egressA {
+		t.Fatalf("an address that came back was not committed again: %+v", again)
 	}
 }
 
