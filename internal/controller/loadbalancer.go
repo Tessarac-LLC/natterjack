@@ -180,6 +180,13 @@ func planLoadBalancers(in Input, p *Plan, byInstance map[string]*Node, e egressP
 		}
 		var register, deregister, untargeted []string
 		final := map[string]string{} // target address -> slot that will hold it
+		// incoming is each target address waiting for the taker of its
+		// slot's egress address, by that taker: its gateway takes the
+		// address from its assignment before the address moves, so the
+		// load balancer's traffic is taken from the moment EC2 delivers it
+		// there, not only once the assignment written after the move is
+		// applied.
+		incoming := map[string]string{}
 		for _, s := range slots {
 			ip := s.TargetIP
 			if ip == "" {
@@ -225,6 +232,9 @@ func planLoadBalancers(in Input, p *Plan, byInstance map[string]*Node, e egressP
 				default:
 					// Registered meanwhile: it moves within a second.
 					pending = true
+					if taker := e.to[s.ID]; taker != "" && taker != from {
+						incoming[ip] = taker
+					}
 					if p.FollowWaiting == nil {
 						p.FollowWaiting = map[string]bool{}
 					}
@@ -301,7 +311,7 @@ func planLoadBalancers(in Input, p *Plan, byInstance map[string]*Node, e egressP
 			}
 			var ips []string
 			for ip, slot := range final {
-				if slot == s.ID {
+				if slot == s.ID || incoming[ip] == s.ID {
 					ips = append(ips, ip)
 				}
 			}

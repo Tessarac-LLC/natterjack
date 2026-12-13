@@ -387,6 +387,12 @@ func TestTargetFollowsEgress(t *testing.T) {
 			t.Fatalf("a target waiting for its egress address's taker is deregistered: %+v", c)
 		}
 	}
+	// The taker takes the target address already, so it takes the load
+	// balancer's traffic the moment EC2 moves the address, without
+	// waiting for the assignment written after the move.
+	if lb := p.Agents["agent-gw2"].Gateway.LoadBalancer; lb == nil || !slices.Equal(lb.TargetIPs, []string{"10.0.1.101", "10.0.1.102"}) {
+		t.Fatalf("the taker of eni-1's egress address takes %+v before the target address moves", lb)
+	}
 	slots[0].SecondaryIPs, slots[1].SecondaryIPs = []string{"10.0.1.101"}, []string{"10.0.1.102", "10.0.1.201", "10.0.1.202"}
 	holds(byName(nodes, "gw2"), "10.0.1.201", "10.0.1.202")
 	p = Compute(Input{Pools: pool(spec), Slots: slots, Nodes: nodes, Now: t0, LoadBalancers: map[string]cloud.LoadBalancerState{tg: st}})
