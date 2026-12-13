@@ -200,6 +200,12 @@ func (f *EC2) assignPrivateIPs(q query) (any, error) {
 		}
 	}
 	for _, ip := range ips {
+		if from, ok := f.secondary[ip]; ok && from != to.ID && f.cfg.hasUntracked() && !f.cfg.untracked(to) {
+			// A connection's address arriving on a tracked interface:
+			// EC2 drops the replies of TCP connections it did not see
+			// start (State.TrackedArrivals).
+			f.trackedArrivals = append(f.trackedArrivals, ip+" "+from+"->"+to.ID)
+		}
 		if err := f.links.MoveAddress(ip, to); err != nil {
 			return nil, &apiError{http.StatusInternalServerError, "InternalError", err.Error()}
 		}

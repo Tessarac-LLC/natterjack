@@ -191,8 +191,9 @@ type EC2 struct {
 	// DetachDelay is how long a detach stays in the detaching state.
 	DetachDelay time.Duration
 
-	// untrackedMoves are State.UntrackedMoves.
-	untrackedMoves []string
+	// untrackedMoves are State.UntrackedMoves, trackedArrivals
+	// State.TrackedArrivals.
+	untrackedMoves, trackedArrivals []string
 
 	mu       sync.Mutex
 	attached map[string]*attachment // slot ID -> attachment
@@ -1180,10 +1181,15 @@ type State struct {
 	// untracked group then, as "<slot> attached|detached": a slot must
 	// never leave or reach a node with it.
 	UntrackedMoves []string `json:"untrackedMoves,omitempty"`
+	// TrackedArrivals lists each secondary address moved from one slot to
+	// another that did not carry the untracked group then, where the
+	// cluster has one, as "<ip> <from>-><to>": the replies of the TCP
+	// connections that address carried would be dropped there.
+	TrackedArrivals []string `json:"trackedArrivals,omitempty"`
 }
 
 func (f *EC2) state() State {
-	st := State{Attached: f.attached, Calls: f.calls, Targets: f.targetStates(), Secondary: f.secondary, LoadBalancerDrops: f.lbDrops, Associations: f.associated, Defaults: map[string]string{}, NAT64: map[string]string{}, Groups: map[string][]string{}, UntrackedMoves: f.untrackedMoves}
+	st := State{Attached: f.attached, Calls: f.calls, Targets: f.targetStates(), Secondary: f.secondary, LoadBalancerDrops: f.lbDrops, Associations: f.associated, Defaults: map[string]string{}, NAT64: map[string]string{}, Groups: map[string][]string{}, UntrackedMoves: f.untrackedMoves, TrackedArrivals: f.trackedArrivals}
 	for _, s := range f.cfg.Slots {
 		st.Groups[s.ID] = slices.Clone(s.Groups)
 	}
@@ -1261,6 +1267,11 @@ func (f *EC2) noteUntracked(s *Slot, what string) {
 	if s != nil && f.cfg.untracked(s) {
 		f.untrackedMoves = append(f.untrackedMoves, s.ID+" "+what)
 	}
+}
+
+// hasUntracked reports whether the cluster has an untracked group.
+func (c *Config) hasUntracked() bool {
+	return slices.ContainsFunc(c.SecurityGroups, func(g SecurityGroup) bool { return g.Untracked })
 }
 
 // untracked reports whether one of slot s's groups is untracked.
