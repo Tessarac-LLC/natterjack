@@ -23,6 +23,8 @@ import (
 
 	"github.com/go-logr/logr/testr"
 	"github.com/vishvananda/netlink"
+
+	"github.com/Tessarac-LLC/natterjack/internal/agent"
 )
 
 // A slot with an egress address translates every new flow to it while the
@@ -91,6 +93,10 @@ func TestGatewayTranslatesToItsEgressAddress(t *testing.T) {
 	if fromPod != own {
 		t.Fatalf("pod traffic reached the internet from %q, want the egress address %s\n%s", fromPod, own, nftDump())
 	}
+	// The self-test, dialed from the gateway namespace (from the slot's
+	// primary address), leaves from the egress address too: the Elastic IP
+	// is there, not on the primary.
+	must(t, agent.SelfTest(t.Context(), dp.DialGateway, "http://"+internet+"/", netip.MustParseAddr(own)))
 
 	// Its own address moved away: back to the slot's address, and the
 	// addresses it no longer holds leave the interface.
@@ -104,4 +110,5 @@ func TestGatewayTranslatesToItsEgressAddress(t *testing.T) {
 	if fromPod != slotIP {
 		t.Fatalf("pod traffic reached the internet from %q, want the slot's %s while its egress address is away\n%s", fromPod, slotIP, nftDump())
 	}
+	must(t, agent.SelfTest(t.Context(), dp.DialGateway, "http://"+internet+"/", netip.MustParseAddr(slotIP)))
 }
