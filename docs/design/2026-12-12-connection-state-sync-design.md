@@ -548,6 +548,51 @@ Security review of the untracked group (2026-12-13), and what changed:
   what amazon-ec2-net-utils does with an attached slot on AL2023 is not
   measured there.
 
+Seventh review (2026-12-13), and what changed:
+
+- **Several untracked groups in a VPC.** Each CloudFormation slots stack
+  makes its own group, so one VPC can have several; only the lowest ID
+  counted as the cluster's, and a slot carrying another was quarantined
+  as admitting the internet, and never had it taken off. Now every group
+  of the exact shape tagged for the cluster is the cluster's: a slot
+  carrying any is not quarantined for it, "off" takes every one off, and
+  "on" adds one only when the slot carries none. The groups stay one per
+  zone stack (each zone's stack stands and is deleted alone; the
+  controller stack has no VPC), tagged `natterjack.io/subnet`, and a slot
+  is given its own subnet's, so deleting one zone's stack never finds its
+  group on another zone's slot (`TestSeveralUntrackedGroups`).
+- **No slot is attached carrying the group.** Removal runs before the
+  pass's detaches and attaches; a dead node's slot is still detached when
+  the removal fails (failover first), but an attach of a slot that still
+  carries it is skipped, with a Warning, until the removal succeeds
+  (`TestReconcilerAttachesNoSlotCarryingTheUntrackedGroup`).
+- **A claim from before a reboot.** The agent withdraws
+  `natterjack.io/slot-held` when it starts, before it applies anything
+  (`TestStartWithdrawsTheSlotHeldClaim`), and the controller ignores a
+  claim whose transition is older than the agent container's start, both
+  on the node's clock. The windows left, with no controller leader, with
+  the leader on the rebooting node, or with too few probe reporters, are
+  on the state sync page.
+- **IAM.** `ec2:Attribute` would limit the permission to the security
+  groups, but its value for `ModifyNetworkInterfaceAttribute` is not
+  documented (the Service Authorization Reference lists the key; the EC2
+  guide shows it only for `ModifyImageAttribute`'s `Attribute` parameter),
+  and a wrong value denies every change: left out until a denied dry run,
+  decoded with `sts decode-authorization-message`, shows the value EC2
+  sends. The network interface is the action's only required resource;
+  whether an attached instance or the subnet are authorized too is left to
+  the EKS runs. A slot group not tagged for the cluster makes the change
+  fail the policy: named in `EgressAddressMissing`, and warned of by the
+  module's `slot_security_groups` check.
+- **Terraform's `ignore_changes`** cannot depend on `state_sync`; gating
+  it would split the slot resources in two, and the move between them
+  would replace slots (with their Elastic IP associations) whenever a
+  zone joins `state_sync_zones`. It stays for every install, and a check
+  warns in every plan of any group on a slot the module did not give it.
+- **Upgrades** from the build that attached the group itself: the module
+  keeps the group's description (no replacement) and tags it in place;
+  the controller does not accept an untagged group by name.
+
 Known gaps:
 
 - An instance terminated so fast that EC2 detaches its slot before the
