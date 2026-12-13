@@ -39,6 +39,10 @@ for extra in "${renders[@]}"; do
 		kubeconform -strict -summary -kubernetes-version "$kube_version" -skip CustomResourceDefinition ||
 		fail "rendering with '$extra' is not valid"
 done
+# A namespace of digits alone stays a string in every object.
+helm template lint "$chart" -n 12345 "${required[@]}" |
+	kubeconform -strict -summary -kubernetes-version "$kube_version" -skip CustomResourceDefinition ||
+	fail "rendering into a namespace of digits is not valid"
 
 echo "== bad input is refused"
 refuse() { # message, flags...
@@ -78,11 +82,30 @@ echo "== the agent selector the binaries use matches the agent pods"
 rendered="$(helm template lint "$chart" -n natterjack "${required[@]}")"
 selector="$(grep -m1 -oE -- '--agent-selector=[^"]+' <<<"$rendered" | cut -d= -f2-)"
 for pair in ${selector//,/ }; do
-	grep -qE "^\s+${pair%%=*}: ${pair#*=}$" <<<"$rendered" || fail "selector term $pair matches no label"
+	# A label value may be quoted, as the release name is so that one of
+	# digits alone stays a string.
+	grep -qE "^\s+${pair%%=*}: \"?${pair#*=}\"?$" <<<"$rendered" || fail "selector term $pair matches no label"
 done
 # The controller, the agent and the agent's init container all carry it.
 [[ "$(grep -oE -- '--agent-selector=[^"]+' <<<"$rendered" | sort -u | wc -l | tr -d ' ')" == 1 ]] || fail "controller and agent use different selectors"
 [[ "$(grep -c -- "--agent-selector=$selector" <<<"$rendered")" -ge 2 ]] || fail "the controller or the agent has no agent selector"
+
+echo "== the admission policies hold on an API server, for short and long release names"
+# The longest names cut the controller's pod names: Kubernetes keeps 58
+# characters of a generated name's prefix. Renderings go to the ignored bin
+# directory, overwritten each run. KUBEBUILDER_ASSETS comes from make
+# chart-lint.
+repo="$(cd "$chart/../.." && pwd)"
+rendered_dir="$repo/bin/rendered"
+mkdir -p "$rendered_dir"
+# Prefixes (<fullname>-controller-) of 22 to 28 characters, 50 (a cut name
+# can be 63 characters, of the hash cut short), and 59 to 62 (the prefix
+# itself is cut), with and without dots.
+for rel in natterjack e2e a.b 12345 egress-gateway-us-east-2-ab prod-egress-us-east-2-abcdefghijklmn production-egress-gateway-us-east-2-aaaaaa production.egress-gateway.us-east-2.aaaaaa; do
+	helm template "$rel" "$chart" -n natterjack "${required[@]}" >"$rendered_dir/$rel.yaml"
+done
+(cd "$repo" && NATTERJACK_RENDERED="$rendered_dir" GOWORK=off go test -count=1 ./test/admission/) ||
+	fail "an admission policy does not hold"
 
 echo "== the values reference is current"
 (cd "$chart/../.." && helm-docs --chart-search-root charts --template-files README.md.gotmpl >/dev/null)

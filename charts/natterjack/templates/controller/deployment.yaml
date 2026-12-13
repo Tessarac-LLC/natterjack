@@ -4,7 +4,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ include "natterjack.fullname" . }}-controller
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- include "natterjack.componentLabels" (dict "root" . "component" "controller") | nindent 4 }}
 spec:
