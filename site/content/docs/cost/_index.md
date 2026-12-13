@@ -115,6 +115,11 @@ In `direct` mode none of this applies, and the first table holds.
   removing its NAT gateway needs none of them.
 - **Operating it.** Natterjack is software you run and upgrade. A managed
   NAT gateway is not.
+- **State sync, when a pool turns it on.** Nothing per hour: the egress
+  address is a free private address and the Elastic IP is the slot's own.
+  The gateways' sync traffic stays in their zone, over private addresses,
+  about 57 KB/s per peer for 100,000 open connections. See
+  [State sync](../state-sync/#cost).
 
 ## Data between zones
 

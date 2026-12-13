@@ -76,6 +76,7 @@ spec:
 | `probe.failureThreshold` | `3` | Missed probes before a gateway is treated as down (1 to 100); 2 at most for a gateway in another zone whose probes were slowed to once a second. |
 | `drainSeconds` | `60` | How long established flows keep a gateway that is being removed on purpose (0 to 3600). |
 | `safetyChecks` | `Enforce` | `Enforce` quarantines a slot that fails a safety check. `Warn` uses it and reports the failure. A slot attached outside the cluster is never used. |
+| `stateSync` | `Disabled` | `Enabled` keeps a dead gateway's established connections alive through another gateway of its zone, with the same public address and port. Needs slots with egress addresses: see [State sync](../state-sync/). |
 
 ### Slot states
 
@@ -109,6 +110,7 @@ language.
 | `UntargetedSlots` | Gateway Load Balancer pools only: slots that cannot take the load balancer's traffic, having no target address tag, or a target address on no slot of the pool. The message names them. |
 | `TargetGroupShared` | Gateway Load Balancer pools only: an older pool names the same target group, so this one is refused and takes no load balancer traffic. |
 | `TargetGroupMissing` | Gateway Load Balancer pools only: the target group does not exist, or does not have IP targets over GENEVE, so the pool takes no load balancer traffic. Left as it was while the group cannot be read. |
+| `EgressAddressMissing` | Pools with `stateSync: Enabled` only: slots without a usable egress address (no `natterjack.io/egress-ip` and `natterjack.io/egress-eip` tags, or an address on no slot of the pool), whose connections end with their gateway. The message names them. |
 
 ```sh
 kubectl get egresspools
@@ -182,7 +184,10 @@ the agent removes the gateway from its hash and flushes the flows that used
 it. Those flows' next packets go to another live gateway in the zone, or to
 another zone when the zone has none left. Connections that were open through
 the lost gateway are reset by the remote end, because their public source
-address has changed. New connections and retries succeed at once.
+address has changed. New connections and retries succeed at once. With
+[state sync](../state-sync/), route-table and load-balanced connections
+survive instead: another gateway of the zone takes over the dead gateway's
+public address and its connections.
 
 A gateway instance that is terminated can stop forwarding through its slot
 well before it stops answering probes, which keep arriving over its primary

@@ -187,6 +187,73 @@ too; that flow does not survive. A NAT44 leg with no NAT66 leg is refused. The p
 NAT (the translator is not in that lab); the whole path through the
 translator is for the kind and EKS suites (see Delivery).
 
+### As built (2026-12-13)
+
+Decisions the wiring made where the plan above left a choice, and what
+they rest on:
+
+- **Which address is the egress address.** Each slot names it in
+  `natterjack.io/egress-ip`, and its Elastic IP's allocation in
+  `natterjack.io/egress-eip`; the controller reads the Elastic IP with
+  `DescribeAddresses` (by `allocation-id` filter, so one that is gone is
+  left out rather than failing every slot's read). Terraform and
+  CloudFormation hold no association: the controller associates the
+  Elastic IP with the address wherever it is, so a later `terraform apply`
+  never moves it back mid-takeover. Behind a load balancer, of a slot's two
+  secondary addresses the lower (as text) is the target and the higher the
+  egress address, in both tools.
+- **A gateway translates to its slot's egress address whenever the slot
+  has one**, with or without `stateSync`: a slot whose Elastic IP is on
+  its egress address has no public address on its primary, so translating
+  to the primary would leave it without internet. `stateSync` decides only
+  whether addresses move and flows are synced.
+- **One taker per dead holder.** Every address on a dead gateway's slot
+  goes to one live slot of the same subnet (a private address cannot leave
+  it), the one holding the fewest. In Direct mode the dead slot's routes
+  homed in its zone go to that slot too, not to the least-loaded one, so a
+  route table's flows meet their cache; the controller remembers them on
+  the pool (`natterjack.io/moved-routes`) and moves them home with the
+  address. Behind a load balancer, a slot's target address goes wherever
+  its egress address goes.
+- **Coming home without a deadlock.** A slot re-attached to a new node has
+  no public address of its own while its egress address is on the
+  stand-in, so its gateway cannot pass a self-test. Its agent reports
+  `EgressAway` once its data path is up, and the controller brings the
+  address home on that, not on the gateway serving; the new gateway
+  commits the stand-in's flows of it (the stand-in synced them, as a peer),
+  then serves. A move that fails leaves the address, and its Elastic IP,
+  with its holder.
+- **Order.** Per reconcile: route moves, target and egress address moves,
+  the agents' assignments, then the Elastic IP associations: the
+  prototype's order (RESULTS.md sections 5 and 6), with the agent's
+  commit-then-take between the move and the association.
+- **The caller contract for `Allow`.** The agent commits a taken-over
+  address between computing its data path and applying it, and updates
+  its peers' grants only after applying: the dead peer's grant, which the
+  same assignment removes, still holds while its flows are committed.
+- **Certificates.** The agent publishes a request for its in-memory key in
+  its pod's `natterjack.io/statesync-csr` condition (only the agent on a
+  node can write its pod's status, as for its WireGuard key); the
+  controller signs a 24-hour certificate naming the pod's node, from
+  `spec.nodeName`, whatever the request names, and writes it and the CA
+  bundle as pod annotations. The CA is a P-256 key in a Secret, rotated 30
+  days before its year ends.
+
+Assumptions only AWS can settle, for the EKS suite:
+
+1. `ec2:AssociateAddress` is authorized against the Elastic IP's tags
+   (`aws:ResourceTag/natterjack.io/cluster` on `elastic-ip/*`) as well as
+   the ENI's; the policy grants both.
+2. After `AssignPrivateIpAddresses` moves an egress address, the Elastic IP
+   stays associated with the old interface (as the prototype measured) and
+   `DescribeAddresses` reports that; the controller re-associates whenever
+   the reported association differs from where the address is, whatever it
+   reports.
+3. A Gateway Load Balancer flow whose target address moved, arriving at the
+   taker with a committed conntrack entry, is re-encapsulated back to the
+   load balancer like any other (the kind suite's fake load balancer shows
+   it; AWS's has not been tried).
+
 ### Open questions, answered by tests before the build depends on them
 
 | # | Question | How |
