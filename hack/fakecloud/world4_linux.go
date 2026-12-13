@@ -32,7 +32,7 @@ import (
 // from there to the instance.
 
 // defaultTable is the routing table of private subnet i's route table.
-func defaultTable(i int) int { return 400 + i }
+func defaultTable(i int) int { return 500 + i }
 
 // defaultHop names slot j's MAC as an IPv4 next hop the world can route
 // to: not an address the slot holds.

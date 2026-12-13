@@ -256,7 +256,7 @@ fail() {
 		# Where the private subnet's routed flows stop: the fake VPC's route
 		# for them, and on each gateway what its rules admit and its flows.
 		printf -- '--- private subnet routing in the fake VPC\n' >&2
-		docker exec "$cloud" sh -c 'ip rule; ip route show table all | grep -E "table 40[0-9]"; ip neigh show nud permanent; ip netns exec vpc-subnet-a-private ip -br addr; ip netns exec vpc-subnet-a-private ip route
+		docker exec "$cloud" sh -c 'ip rule; ip route show table all | grep -E "table 50[0-9]"; ip neigh show nud permanent; ip netns exec vpc-subnet-a-private ip -br addr; ip netns exec vpc-subnet-a-private ip route
 			ip netns exec vpc-subnet-a-private curl -sS --max-time 3 http://203.0.113.1/ 2>&1; nstat -asz 2>/dev/null | grep -E "IPReversePathFilter|InNoRoutes|InDiscards|ForwDatagrams"' >&2 || true
 		for n in $(kind get nodes --name "$cluster" 2>/dev/null); do
 			docker exec "$n" test -e /run/natterjack/netns/gateway 2>/dev/null || continue
@@ -637,14 +637,15 @@ start_streams() {
 		for _ in $(seq 20); do
 			rm -f "$work/out/stream-$p.first"
 			docker exec -d "$cloud" sh -c "ip netns exec $1 /fakecloud/fakecloud stream -proto $p -target '$2' -duration ${3}s -first /fakecloud/out/stream-$p.first >/fakecloud/out/stream-$p.part 2>&1; mv /fakecloud/out/stream-$p.part /fakecloud/out/stream-$p.json"
-			for _ in $(seq 50); do
+			for _ in $(seq 75); do
 				[[ -s "$work/out/stream-$p.first" ]] && break
 				sleep 0.2
 			done
 			first="$(cat "$work/out/stream-$p.first" 2>/dev/null || true)"
 			[[ "$first" == "$4:"* ]] && break
+			echo "$p flow from $1 left from \"$first\", not $4; again" >&2
 			docker exec "$cloud" pkill -f "stream -proto $p " >/dev/null 2>&1 || true
-			sleep 0.5
+			sleep 1
 			first=""
 		done
 		[[ -n "$first" ]] || fail "no $p flow from $1 left from $4 in 20 tries"
