@@ -195,9 +195,15 @@ resource "aws_vpc_security_group_ingress_rule" "endpoints6" {
 
 # What a node needs before any internet access: to join (eks, sts), pull
 # images (ecr, s3), run the VPC CNI (ec2), get pod credentials (eks-auth) and
-# be reached for debugging (ssm).
+# be reached for debugging (ssm). Behind a Gateway Load Balancer the
+# controller also reads the target group (elasticloadbalancing) before any
+# gateway serves: through the load balancer's own route, that read would
+# wait for a gateway that waits for it.
 locals {
-  endpoint_services = toset(["ec2", "ecr.api", "ecr.dkr", "sts", "eks", "eks-auth", "ssm", "ssmmessages", "ec2messages"])
+  endpoint_services = toset(concat(
+    ["ec2", "ecr.api", "ecr.dkr", "sts", "eks", "eks-auth", "ssm", "ssmmessages", "ec2messages"],
+    var.route_mode == "gatewayLoadBalancer" ? ["elasticloadbalancing"] : [],
+  ))
 }
 
 # In the IPv6 variant an endpoint with only IPv4 addresses would have only A
