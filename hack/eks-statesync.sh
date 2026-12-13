@@ -12,8 +12,10 @@
 #      on it, and the sync port is open between nodes and to nothing else;
 #   2. both flows keep exactly one public source, address AND port, at the
 #      receiver for their whole life, are answered to their end, and the TCP
-#      connection is never reset; the longest gap between answers is
-#      measured and bounded (MAX_GAP_MS);
+#      connection is never reset, every TCP message is answered; the
+#      longest gap between answers is measured and bounded: the UDP one,
+#      the path's, by MAX_GAP_MS, the TCP one by what TCP's retransmission
+#      backoff makes of the UDP one (survived);
 #   3. the dead slot's egress address moves to the zone's other slot, its
 #      Elastic IP is re-associated there, and its route (Direct) or target
 #      address (load balancer) follows: each timed from the failure;
@@ -48,7 +50,7 @@
 #
 # Usage: OUT=dir TF_VAR_run_id=... TF_VAR_api_allowed_cidrs=... \
 #   [STATESYNC_CASES=terminate,stop,control] [STREAM_SECONDS=600] [CONTROL_SECONDS=180] \
-#   [MAX_GAP_MS=15000] [RUN_BUDGET=9000] [KEEP_ON_FAIL=1] hack/eks-statesync.sh
+#   [MAX_GAP_MS=5000 Direct, 20000 load balancer] [RUN_BUDGET=9000] [KEEP_ON_FAIL=1] hack/eks-statesync.sh
 set -euo pipefail
 ((BASH_VERSINFO[0] >= 4)) || {
 	echo "hack/eks-statesync.sh needs bash 4 or later (associative arrays); macOS: brew install bash" >&2
@@ -62,7 +64,7 @@ tf="$root/test/eks"
 cases="${STATESYNC_CASES:-terminate,stop,control}"
 stream_secs="${STREAM_SECONDS:-600}"
 control_secs="${CONTROL_SECONDS:-180}"
-max_gap_ms="${MAX_GAP_MS:-15000}"
+max_gap_ms="${MAX_GAP_MS:-}"
 budget="${RUN_BUDGET:-9000}"
 keep="${KEEP_ON_FAIL:-0}"
 whole() {
@@ -73,7 +75,7 @@ whole() {
 }
 whole STREAM_SECONDS "$stream_secs"
 whole CONTROL_SECONDS "$control_secs"
-whole MAX_GAP_MS "$max_gap_ms"
+[[ -z "$max_gap_ms" ]] || whole MAX_GAP_MS "$max_gap_ms"
 whole RUN_BUDGET "$budget"
 # The flows must outlast a failure, a move and a coming home.
 ((stream_secs >= 240)) || {
@@ -181,6 +183,18 @@ v6=false
 export AWS_REGION="$region"
 lb=false
 [[ "$mode" == GatewayLoadBalancer ]] && lb=true
+# The path's longest gap (the UDP flow's, one message every 100 ms), from
+# the runs on b03ca3b: Direct 1.1 and 1.3 s (terminate, stop), the ENI's
+# route and egress address moving with the stand-in; behind the load
+# balancer 13.9 s (terminate), the load balancer reaching the moved target
+# address later (docs/design, connection state sync, As built). The
+# bounds leave room over those (Direct about 4x; the load balancer, one
+# sample so far, about 1.4x) without hiding a takeover that waited for the
+# 30-second takeover timeout.
+if [[ -z "$max_gap_ms" ]]; then
+	max_gap_ms=5000
+	$lb && max_gap_ms=20000
+fi
 # Where the flows go: outside's stream port, over NAT64 on the IPv6 variant,
 # and which route a Direct zone sends them by.
 target="$outside_ip:7000"
@@ -227,6 +241,16 @@ path_on() { if $lb; then holder "$(sfield "$1" target_ip)"; else route_eni; fi; 
 path_is() { [[ "$(path_on "$1")" == "$2" ]]; }
 tg=""
 $lb && tg="$(out target_group_arn)"
+# target_health SLOT: the load balancer's view of SLOT's target address:
+# state/reason, or "-" in Direct mode.
+target_health() {
+	$lb || {
+		echo -
+		return
+	}
+	aws elbv2 describe-target-health --target-group-arn "$tg" \
+		--query "TargetHealthDescriptions[?Target.Id=='$(sfield "$1" target_ip)'].[TargetHealth.State,TargetHealth.Reason] | [0]" --output text | tr '\t' /
+}
 target_healthy() {
 	[[ "$(aws elbv2 describe-target-health --target-group-arn "$tg" \
 		--query "TargetHealthDescriptions[?Target.Id=='$1'].TargetHealth.State" --output text)" == healthy ]]
@@ -244,14 +268,18 @@ all_egress_home() {
 	local s
 	for s in $(slot_ids); do egress_home "$s" || return 1; done
 }
-# untracked ENI: one of the ENI's security groups admits all traffic, of
-# every protocol, from 0.0.0.0/0 (and ::/0 or not) and nothing else, and
-# lets all of it out to 0.0.0.0/0: EC2 then tracks none of its
-# connections, and a stand-in gets the replies of a TCP connection it did
-# not see start.
+# untracked ENI: the ENI carries this cluster's untracked group (tagged
+# natterjack.io/untracked=true), which admits all traffic, of every
+# protocol, from 0.0.0.0/0 (and ::/0 or not) and nothing else, and lets all
+# of it out to 0.0.0.0/0: EC2 then tracks none of its connections, and a
+# stand-in gets the replies of a TCP connection it did not see start. The
+# controller adds it only while the slot's gateway holds it. tracked ENI:
+# the ENI carries no such group.
 untracked() {
 	local g
 	for g in $(aws ec2 describe-network-interfaces --network-interface-ids "$1" --query 'NetworkInterfaces[0].Groups[].GroupId' --output text); do
+		[[ "$(aws ec2 describe-security-groups --group-ids "$g" \
+			--query "SecurityGroups[0].Tags[?Key=='natterjack.io/untracked'].Value | [0]" --output text)" == true ]] || continue
 		aws ec2 describe-security-group-rules --filters "Name=group-id,Values=$g" --output json |
 			jq -e '[.SecurityGroupRules[] | select(.IsEgress | not)] as $in | [.SecurityGroupRules[] | select(.IsEgress)] as $out |
 				($in | length) > 0 and
@@ -260,6 +288,15 @@ untracked() {
 				($out | any(.IpProtocol == "-1" and .CidrIpv4 == "0.0.0.0/0"))' >/dev/null && return 0
 	done
 	return 1
+}
+tracked() { ! untracked "$1"; }
+all_untracked() {
+	local s
+	for s in $(slot_ids); do untracked "$s" || return 1; done
+}
+none_untracked() {
+	local s
+	for s in $(slot_ids); do tracked "$s" || return 1; done
 }
 
 # --- Kubernetes ---------------------------------------------------------------
@@ -505,10 +542,8 @@ record "install: $(slot_ids | grep -c .) slots active in $mode mode; pool route 
 
 step "egress addresses and Elastic IPs, as EC2 reports them"
 eventually 300 "every slot holds its egress address with its Elastic IP associated on it (EC2)" all_egress_home
-for s in $(slot_ids); do
-	untracked "$s" || fail "slot $s carries no untracked security group (EC2): EC2 tracks its connections, so TCP flows end with a gateway's death"
-done
-record "every slot carries a security group that keeps EC2 from tracking its connections (EC2)"
+eventually 120 "every slot, held by its gateway, carries the untracked group that keeps EC2 from tracking its connections (EC2)" all_untracked
+record "every held slot carries the untracked security group (EC2)"
 for s in $(slot_ids); do
 	record "ec2: $s ($(sfield "$s" availability_zone)) holds egress $(sfield "$s" egress_ip); $(sfield "$s" public_ip) associated with $(eip_on "$(sfield "$s" public_ip)")"
 done
@@ -653,16 +688,25 @@ progress() {
 		echo "   $p ($pod): $(kubectl -n e2e logs "$pod" 2>/dev/null | tail -n 1)"
 	done
 }
-# survived CASE PUBLIC SECONDS: both flows kept one source, on PUBLIC, were
-# answered to their end with no gap of MAX_GAP_MS or more, and the TCP one
-# saw no error (a reset, or the server closing it).
+# survived CASE PUBLIC SECONDS: both flows kept one source, on PUBLIC, and
+# were answered to their end; the TCP one saw no error (a reset, or the
+# server closing it) and had every message answered. The UDP flow's
+# longest gap, the path's, is under MAX_GAP_MS. TCP's is longer: lost
+# segments are retransmitted after RTO, 2·RTO, 4·RTO, ... (Linux: RTO at
+# least 200 ms), so it resumes at the first retransmission after the path
+# is back, before twice the path's gap plus one RTO; 1000 ms covers the
+# RTO and the 100 ms message spacing. On b03ca3b: Direct TCP 1.78 and
+# 1.74 s against UDP 1.3 and 1.1 s; load balancer TCP 27.7 s against
+# UDP 13.9 s (bound 28.8 s).
 survived() {
-	local p r
-	for p in tcp udp; do
+	local p r udp_gap
+	udp_gap="$(jq -r '.maxGapMs' "$work/$1-udp.json")"
+	for p in udp tcp; do
 		r="$(cat "$work/$1-$p.json")"
-		jq -e --arg pub "$2:" --argjson end $((($3 - 3) * 1000)) --argjson gap "$max_gap_ms" \
-			'(.sources | length) == 1 and (.sources[0] | startswith($pub)) and .lastMs >= $end and .maxGapMs < $gap and (.proto == "udp" or .err == null)' <<<"$r" >/dev/null ||
-			fail "$1: the $p flow did not survive its gateway's death: $r"
+		jq -e --arg pub "$2:" --argjson end $((($3 - 3) * 1000)) --argjson gap "$max_gap_ms" --argjson udpgap "$udp_gap" \
+			'(.sources | length) == 1 and (.sources[0] | startswith($pub)) and .lastMs >= $end and
+				(if .proto == "udp" then .maxGapMs < $gap else .err == null and .received == .sent and .maxGapMs < 2 * $udpgap + 1000 end)' <<<"$r" >/dev/null ||
+			fail "$1: the $p flow did not survive its gateway's death (UDP gap bound $max_gap_ms ms; TCP gap bound twice the UDP gap, $udp_gap ms, plus 1000): $r"
 		record "$1: $p kept one source, $(jq -r '.sources[0]' <<<"$r"); $(jq -r '.received' <<<"$r") of $(jq -r '.sent' <<<"$r") answered; longest gap $(jq -r '.maxGapMs' <<<"$r") ms; last answer at $(jq -r '.lastMs' <<<"$r") ms of ${3}s; error: $(jq -r '.err // "none"' <<<"$r")"
 	done
 }
@@ -695,8 +739,8 @@ timeline() {
 	local s="$1" f="$2" eg pub
 	eg="$(sfield "$s" egress_ip)" pub="$(sfield "$s" public_ip)"
 	while :; do
-		printf '%s egress-on=%s eip-on=%s path-on=%s slot=%s\n' "$(date -u +%H:%M:%S)" \
-			"$(holder "$eg" 2>/dev/null)" "$(eip_on "$pub" 2>/dev/null | tr ' ' /)" "$(path_on "$s" 2>/dev/null)" \
+		printf '%s egress-on=%s eip-on=%s path-on=%s target-health=%s untracked=%s slot=%s\n' "$(date -u +%H:%M:%S)" \
+			"$(holder "$eg" 2>/dev/null)" "$(eip_on "$pub" 2>/dev/null | tr ' ' /)" "$(path_on "$s" 2>/dev/null)" "$(target_health "$s" 2>/dev/null)" "$(untracked "$s" && echo yes || echo no)" \
 			"$(kubectl get egresspool default -o jsonpath="{.status.slots[?(@.id==\"$s\")].state}@{.status.slots[?(@.id==\"$s\")].node}" 2>/dev/null)" >>"$f"
 		sleep 1
 	done
@@ -717,6 +761,8 @@ run_case() {
 	else
 		kubectl patch egresspool default --type merge -p '{"spec":{"stateSync":"Disabled"}}' >/dev/null || fail "could not turn stateSync off"
 		for n in $(gateways); do eventually 120 "$n stops syncing" sync_stopped "$n"; done
+		eventually 120 "no slot carries the untracked group once the pool stops syncing (EC2)" none_untracked
+		record "$c: no slot carries the untracked group with stateSync Disabled (EC2)"
 		record "$c: the pool's stateSync is Disabled; no gateway syncs"
 	fi
 
@@ -774,6 +820,9 @@ run_case() {
 	mv=$!
 	bg+=("$mv")
 	if $synced; then
+		eventually 60 "$victim's untracked group comes off while its node is dead (EC2)" tracked "$victim"
+		record "$c: $victim's untracked group off after $(t)"
+		untracked "$taker" || fail "$c: the stand-in $taker does not carry the untracked group (EC2)"
 		eventually 180 "$victim's egress address $eg moves to $taker (EC2)" holder_is "$eg" "$taker"
 		record "$c: egress address $eg on $taker after $(t)"
 		# The design's assumption 2: the Elastic IP does not follow its
@@ -797,12 +846,23 @@ run_case() {
 	fi
 	elsewhere() { [[ -n "$(slot "$victim" node)" && "$(slot "$victim" node)" != "$victim_node" ]]; }
 	eventually 900 "$victim moves to another node" elsewhere
-	record "$c: $victim assigned to $(slot "$victim" node) after $(t)"
+	record "$c: $victim assigned to $(slot "$victim" node) after $(t); untracked group on it now: $(untracked "$victim" && echo yes || echo no)"
 	if $synced; then
 		home() { egress_home "$victim" && [[ "$(slot "$victim" state)" == Active ]] && path_is "$victim" "$victim"; }
 		eventually 900 "$victim serves again with its egress address, Elastic IP and $($lb && echo "target address" || echo route) home" home
 		home_node="$(slot "$victim" node)"
 		diag_nodes+=("$home_node")
+		eventually 120 "$victim carries the untracked group again, held on $home_node (EC2)" untracked "$victim"
+		# Never on while the slot was on no gateway or its dead one: every
+		# timeline sample since the death showing it on no node, or on
+		# $victim_node (unless that node is its home again), shows the
+		# group off.
+		local since unheld bad
+		since="$(date -u -d "@$start" +%H:%M:%S 2>/dev/null || date -u -r "$start" +%H:%M:%S)"
+		unheld="untracked=yes slot=[^@]*@\$"
+		[[ "$home_node" == "$victim_node" ]] || unheld="untracked=yes slot=[^@]*@($victim_node)?\$"
+		bad="$(awk -v d="$since" '$1 >= d' "$tl" | grep -E "$unheld" || true)"
+		[[ -z "$bad" ]] || fail "$c: $victim carried the untracked group while on no gateway or its dead node: $bad (see $tl)"
 		record "$c: $victim home on $home_node, with $eg, $victim_pub and its $($lb && echo "target address" || echo route), after $(t)"
 		gw_conntrack "$home_node" >"$OUT/statesync-conntrack-$c-home.txt" 2>&1 || true
 		record "$c: the home gateway's connection tracking in statesync-conntrack-$c-home.txt; flows so far:"
@@ -851,6 +911,7 @@ run_case() {
 		kubectl patch egresspool default --type merge -p '{"spec":{"stateSync":"Enabled"}}' >/dev/null || fail "could not turn stateSync on again"
 	fi
 	eventually 900 "every slot active again" all_active
+	eventually 120 "every held slot carries the untracked group again (EC2)" all_untracked
 }
 
 for c in "${case_list[@]}"; do run_case "$c"; done
