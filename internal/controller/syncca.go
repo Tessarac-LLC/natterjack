@@ -99,19 +99,29 @@ func (r *Reconciler) stateSyncCA(ctx context.Context, now time.Time) (*syncCA, e
 	}
 	ca, err := parseCA(s.Data[caCertKey], s.Data[caKeyKey])
 	if err != nil {
-		return nil, fmt.Errorf("state sync CA secret %s: %w", key, err)
+		// A CA that cannot be used is replaced, as one near expiry is:
+		// every gateway's certificate is signed again this pass, and peers
+		// trust the new CA as soon as their bundle has it.
+		r.Recorder.Eventf(&s, nil, corev1.EventTypeWarning, "StateSyncCAReplaced", "ReplaceCA", "the state sync CA in %s cannot be used (%v); replacing it", key, err)
+		ca = &syncCA{cert: &x509.Certificate{}}
 	}
 	if now.Add(caRenewBefore).After(ca.cert.NotAfter) {
 		cert, k, err := newCA(now)
 		if err != nil {
 			return nil, err
 		}
-		s.Data = map[string][]byte{caCertKey: cert, caKeyKey: k, caPreviousKey: s.Data[caCertKey]}
+		data := map[string][]byte{caCertKey: cert, caKeyKey: k}
+		if ca.cert.Raw != nil {
+			data[caPreviousKey] = s.Data[caCertKey]
+		}
+		s.Data = data
 		// Optimistic: a conflict means another replica rotated it first.
 		if err := r.Client.Update(ctx, &s); err != nil {
 			return nil, fmt.Errorf("rotate the state sync CA in %s: %w", key, err)
 		}
-		r.Recorder.Eventf(&s, nil, corev1.EventTypeNormal, "StateSyncCARotated", "RotateCA", "rotated the state sync CA; the previous one is trusted until it expires at %s", ca.cert.NotAfter.UTC().Format(time.RFC3339))
+		if ca.cert.Raw != nil {
+			r.Recorder.Eventf(&s, nil, corev1.EventTypeNormal, "StateSyncCARotated", "RotateCA", "rotated the state sync CA; the previous one is trusted until it expires at %s", ca.cert.NotAfter.UTC().Format(time.RFC3339))
+		}
 		if ca, err = parseCA(cert, k); err != nil {
 			return nil, err
 		}

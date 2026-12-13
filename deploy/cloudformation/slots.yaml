@@ -337,7 +337,7 @@ Resources:
                   # controller may have moved addresses, so keep the tags.
                   if kind == "Create" or (kind == "Update" and old != eni):
                       ips = sorted(ip for ip in props.get("TargetIps", "").split(",") if ip)
-                      target = props.get("Target") == "true"
+                      target = props.get("Target", "true") == "true"
                       eip = props.get("EgressAllocationId", "")
                       want = int(target) + int(bool(eip))
                       if len(ips) != want:
@@ -387,13 +387,16 @@ Resources:
           Domain: vpc
           PublicIpv4Pool: !If [HasPublicIpv4Pool, !Ref PublicIpv4Pool, !Ref AWS::NoValue]
           IpamPoolId: !If [HasIpamPool, !Ref IpamPoolId, !Ref AWS::NoValue]
-          # The controller's role may associate only this cluster's
-          # Elastic IPs (StateSync).
+          # With StateSync, the controller's role may associate only this
+          # cluster's Elastic IPs. Without, the tags are as before.
           Tags:
             - Key: Name
               Value: !Sub natterjack-${ClusterName}-${Index}
-            - Key: natterjack.io/cluster
-              Value: !Ref ClusterName
+            - !If
+              - HasStateSync
+              - Key: natterjack.io/cluster
+                Value: !Ref ClusterName
+              - !Ref AWS::NoValue
       # With StateSync the controller associates the Elastic IP with the
       # egress address, wherever that address is.
       Association${Index}:
@@ -410,11 +413,13 @@ Resources:
           ServiceToken: !GetAtt TargetIpTagger.Arn
           NetworkInterfaceId: !Ref
             Fn::Sub: Slot${Index}
-          Target: !If [IsGatewayLoadBalancer, "true", "false"]
+          # Unset Target means a target address, as before StateSync, so
+          # an existing load balancer stack's resources do not change.
+          Target: !If [IsGatewayLoadBalancer, !Ref AWS::NoValue, "false"]
           EgressAllocationId: !If
             - HasStateSync
             - !GetAtt [!Sub "Address${Index}", AllocationId]
-            - ""
+            - !Ref AWS::NoValue
           # Joined, not selected: an ENI holding no secondary address (its
           # own moved away) must not fail the stack; the tagger reads it only
           # for a new ENI.

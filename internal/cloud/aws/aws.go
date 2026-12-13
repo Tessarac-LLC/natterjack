@@ -248,7 +248,7 @@ func (p *Provider) egressEIPs(ctx context.Context, enis []types.NetworkInterface
 		Filters: []types.Filter{{Name: aws.String("allocation-id"), Values: ids}},
 	})
 	if err != nil {
-		return nil, fmt.Errorf("describe addresses: %w", err)
+		return nil, fmt.Errorf("describe addresses (slots with natterjack.io/egress-eip need the controller's state sync policy: Terraform state_sync, CloudFormation StateSync): %w", err)
 	}
 	for _, a := range res.Addresses {
 		out[aws.ToString(a.AllocationId)] = egressEIP{

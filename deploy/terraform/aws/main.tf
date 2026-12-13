@@ -125,9 +125,9 @@ resource "aws_eip" "slot" {
   # The customer's own addresses (BYOIP), when given; Amazon's otherwise.
   public_ipv4_pool = var.eip_public_ipv4_pool
   ipam_pool_id     = var.eip_ipam_pool_id
-  # natterjack.io/cluster: the controller may associate only this cluster's
-  # Elastic IPs (state_sync).
-  tags = merge(var.tags, { Name = "natterjack-${var.cluster_name}-${each.key}" }, { "natterjack.io/cluster" = var.cluster_name })
+  # With state_sync, natterjack.io/cluster: the controller may associate
+  # only this cluster's Elastic IPs. Without, the tags are as before.
+  tags = merge(var.tags, { Name = "natterjack-${var.cluster_name}-${each.key}" }, var.state_sync ? { "natterjack.io/cluster" = var.cluster_name } : {})
 }
 
 # The BYOIP pool is looked up first: an ID that names no pool in this

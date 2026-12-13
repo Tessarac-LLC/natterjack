@@ -184,6 +184,27 @@ func TestStateSyncCertificates(t *testing.T) {
 		t.Fatalf("the certificate was not signed again by the new CA: %v", err)
 	}
 
+	// The Secret is corrupted: a new CA replaces it, and the gateway gets a
+	// certificate from it at once.
+	if err := k8s.Get(h.ctx, client.ObjectKey{Namespace: ns, Name: "certs-ca"}, &s); err != nil {
+		t.Fatal(err)
+	}
+	s.Data[caKeyKey] = []byte("not a key")
+	if err := k8s.Update(h.ctx, &s); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile()
+	if err := k8s.Get(h.ctx, client.ObjectKey{Namespace: ns, Name: "certs-ca"}, &s); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := parseCA(s.Data[caCertKey], s.Data[caKeyKey])
+	if err != nil {
+		t.Fatalf("the corrupted CA was not replaced: %v", err)
+	}
+	if err := parseLeaf(t, h.pod("agent-ct-1").Annotations[v1.AnnotationStateSyncCert]).CheckSignatureFrom(fresh.cert); err != nil {
+		t.Fatalf("the certificate was not signed again by the replacement CA: %v", err)
+	}
+
 	// The CA cannot be read: everything stays.
 	have := h.pod("agent-ct-1").Annotations
 	h.r.CAReader = failingReader{}

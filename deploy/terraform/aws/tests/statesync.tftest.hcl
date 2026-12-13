@@ -159,7 +159,8 @@ run "without_state_sync_nothing_floats" {
   assert {
     condition = (length(aws_ec2_tag.slot_egress_ip) == 0 && length(aws_iam_role_policy.controller_statesync) == 0
       && length(aws_vpc_security_group_ingress_rule.state_sync) == 0 && length(aws_eip_association.slot) == 2
-    && alltrue([for e in aws_network_interface.slot : e.private_ips_count == 0]))
-    error_message = "Without state_sync the slots are as before: their Elastic IP associated by Terraform on the primary address."
+    && alltrue([for e in aws_network_interface.slot : e.private_ips_count == 0])
+    && alltrue([for e in aws_eip.slot : !contains(keys(e.tags), "natterjack.io/cluster")]))
+    error_message = "Without state_sync the slots and Elastic IPs are as before: the Elastic IP associated by Terraform on the primary address, and no new tag."
   }
 }
