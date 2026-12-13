@@ -2,8 +2,9 @@
 
 Status: plan, 2026-12-12. The owner decided on 2026-12-12 that connection-state
 sync ships in the release after v1.1.0, and that both releases are built,
-validated and cut in this push. Validation is CI, the kind data path suites
-and the privileged tests; measuring on EKS is not a release gate. Amends the failover design
+validated and cut in this push. Validation is CI, the kind data path suites,
+the privileged tests, and the EKS suite: no release is cut before it passes
+on EKS. Amends the failover design
 ([2026-12-12](2026-12-12-failover-gwlb-design.md)), whose goal 3 it delivers.
 
 ## 1. v1.1.0: what ships, and the steps to ship it
@@ -28,12 +29,15 @@ Steps, each finished before the next:
 1. **Gateway Load Balancer mode merged.** The agent's eBPF termination, the
    controller, the fake load balancer and the kind e2e, and the Terraform
    and CloudFormation, in one PR: CI green, a fresh adversarial review clean.
-2. **Docs overhaul.** Install, concepts, failover, cost and sizing describe
-   both route modes, with the measured numbers from the prototype and the
-   kind suites; the release notes list what an existing install changes
-   (none for the chart's defaults; the Terraform module now builds a load
-   balancer).
-3. **Release.** Tag `v1.1.0` on main: the release workflow verifies, then
+2. **Validated on EKS.** The EKS suite (`hack/eks-e2e.sh`) in both route
+   modes, IPv4 and NAT64, with a gateway killed without warning (new flows:
+   time to recover, and the tail), and the 100 Gbps bench again. Torn down
+   and verified empty through the AWS API after each sitting.
+3. **Docs overhaul.** Install, concepts, failover, cost and sizing describe
+   both route modes, with the numbers from step 2; the release notes list
+   what an existing install changes (none for the chart's defaults; the
+   Terraform module now builds a load balancer).
+4. **Release.** Tag `v1.1.0` on main: the release workflow verifies, then
    publishes signed images and the chart to GHCR and the GitHub release.
    Verify the images' signatures and SBOMs, pull and install the chart from
    GHCR on kind, and check natterjack.io shows v1.1.0. Point the install
@@ -106,7 +110,7 @@ every other detail exact (UDP and ICMP, timeouts, TCP window tracking).
 | --- | --- | --- |
 | 1 | Does conntrack accept entries created over netlink with a source NAT binding, and do they translate the next packets like the original's? | **Answered, yes** (2026-12-12, Linux 7.0, conntrack-tools 1.4.8, a client, gateway and server namespace): an entry created with the *untranslated* reply tuple and the NAT result (`--src-nat 192.0.2.1:41234`) translated the client's next packet to 192.0.2.1:41234, a remapped port, and the server's reply to that port reached the client. Created with the already-translated reply tuple, the entry translated nothing: the kernel saw no translation left to do. So a sync record carries the original tuple and the NAT result, and the receiver rebuilds the reply side. |
 | 2 | What does replication cost per flow in CPU and bytes, and how many flows a second can one gateway sync? | A benchmark in the privileged suite |
-| 3 | How long from a gateway's death until its flows resume, end to end, in each mode? | The kind data path suite, a long TCP transfer and a UDP stream through a gateway stopped without warning |
+| 3 | How long from a gateway's death until its flows resume, end to end, in each mode? | The kind data path suite, then EKS: a long TCP transfer and a UDP stream through a gateway stopped without warning |
 | 4 | In what order must the private address move and the Elastic IP re-association happen? | The prototype's measurements (RESULTS.md §5, 6); the fake cloud models both calls |
 
 ### Delivery
@@ -114,7 +118,8 @@ every other detail exact (UDP and ICMP, timeouts, TCP window tracking).
 Each its own PR, in order: the egress address (agent, controller,
 Terraform, CloudFormation); the cache and replication with mTLS; takeover;
 the kind e2e (a long TCP transfer and a UDP stream survive a gateway's
-death, in both modes); docs; release v1.2.0.
+death, in both modes); the EKS suite with the same checks, in both modes;
+docs; release v1.2.0.
 
 ### Not in scope
 
