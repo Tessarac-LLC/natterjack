@@ -262,8 +262,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 		}
 	}
 	r.recentEgress = recent
-	in := Input{Slots: slots, Nodes: nodes, Now: now, Avoid: avoid, AgentGrace: AgentRestartGrace,
-		RecentEgress: maps.Clone(recent), FollowSince: maps.Clone(r.followSince), TakeoverTimeout: r.TakeoverTimeout}
+	in := Input{
+		Slots: slots, Nodes: nodes, Now: now, Avoid: avoid, AgentGrace: AgentRestartGrace,
+		RecentEgress: maps.Clone(recent), FollowSince: maps.Clone(r.followSince), TakeoverTimeout: r.TakeoverTimeout,
+	}
 	r.mu.Unlock()
 	var errs []error
 	// A pool on its way out, or out of the GatewayLoadBalancer mode, has its

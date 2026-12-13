@@ -467,3 +467,30 @@ func (sc *egressScene) killAndTakeOver() {
 	sc.holdOwn()
 	sc.h.reconcile()
 }
+
+// C3, behind a load balancer: a dead slot's target address waits for the
+// taker of its egress address, recorded as waiting, and moves without it
+// once the takeover timeout has passed.
+func TestReviewTargetStopsWaitingForASilentTaker(t *testing.T) {
+	slots, nodes := egressCluster()
+	for i, ip := range []string{"10.0.1.101", "10.0.1.102", "10.0.2.103", "10.0.9.104"} {
+		slots[i].TargetIP = ip
+		slots[i].SecondaryIPs = append(slots[i].SecondaryIPs, ip)
+		slots[i].Routes, slots[i].RouteTarget = nil, false
+	}
+	spec := lbSpec
+	spec.StateSync = v1.StateSyncEnabled
+	st := cloud.LoadBalancerState{Registered: map[string]string{"10.0.1.101": "healthy", "10.0.1.102": "healthy", "10.0.2.103": "healthy", "10.0.9.104": "healthy"}, Sources: map[string][]string{"a": {"10.0.1.5"}, "b": {"10.0.2.5"}}}
+	sees(nodes, byName(nodes, "gw1").Addr, "w5", "w6")
+	slots[0].SecondaryIPs, slots[1].SecondaryIPs = []string{"10.0.1.101"}, []string{"10.0.1.102", "10.0.1.201", "10.0.1.202"}
+	in := Input{Pools: pool(spec), Slots: slots, Nodes: nodes, Now: t0, LoadBalancers: map[string]cloud.LoadBalancerState{tg: st}}
+	p := Compute(in)
+	if got := movesOfTargets(p); len(got) != 0 || !p.FollowWaiting["eni-1"] {
+		t.Fatalf("target moves %v, waiting %v; want the target to wait for the taker", got, p.FollowWaiting)
+	}
+	in.FollowSince = map[string]time.Time{"eni-1": t0.Add(-DefaultTakeoverTimeout)}
+	p = Compute(in)
+	if len(p.TargetMoves) != 1 || p.TargetMoves[0].From != "eni-1" || !p.TargetMoves[0].GaveUp || !strings.Contains(p.TargetMoves[0].Reason, "no longer waiting") {
+		t.Fatalf("target moves %+v; want 10.0.1.101 off the dead eni-1, given up", p.TargetMoves)
+	}
+}
