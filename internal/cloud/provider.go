@@ -15,13 +15,16 @@ limitations under the License.
 */
 
 // Package cloud is the boundary between the controller and a cloud API. The
-// controller only discovers slots and moves their attachment; it never
-// creates, edits or deletes cloud resources or tags.
+// controller discovers slots and moves what already exists: their
+// attachment, the routes that target them and, behind a Gateway Load
+// Balancer, their target addresses and target registration. It never
+// creates or deletes cloud resources, or edits tags.
 package cloud
 
 import (
 	"context"
 	"errors"
+	"time"
 )
 
 // Slot is one egress slot as the cloud reports it.
@@ -62,6 +65,14 @@ type Slot struct {
 	// controller moves them to another slot when this one's gateway is
 	// down.
 	Routes []Route
+	// TargetIP is the slot's own Gateway Load Balancer target address: a
+	// secondary private IP created with the slot and named in its
+	// natterjack.io/target-ip tag. Empty when the slot has none.
+	TargetIP string
+	// SecondaryIPs are the secondary private IPv4 addresses on the slot
+	// interface now: its own target address, and any moved here from a slot
+	// whose gateway died.
+	SecondaryIPs []string
 	// UntaggedRoutes are the routes that target this slot in route tables
 	// not tagged for this cluster. They never move: their traffic waits for
 	// the slot itself to move. Zone is not set.
@@ -131,6 +142,56 @@ type Provider interface {
 	ReplaceRoute(ctx context.Context, table, destination, slotID string) error
 }
 
+// LoadBalancer is implemented by providers that support the
+// GatewayLoadBalancer route mode.
+type LoadBalancer interface {
+	// LoadBalancerState reads a target group: its registered targets and
+	// the load balancer's private addresses per zone.
+	LoadBalancerState(ctx context.Context, targetGroupARN string) (LoadBalancerState, error)
+	// RegisterTargets and DeregisterTargets change the target group's IP
+	// targets.
+	RegisterTargets(ctx context.Context, targetGroupARN string, ips []string) error
+	DeregisterTargets(ctx context.Context, targetGroupARN string, ips []string) error
+	// MoveTargetIP moves a secondary private IP to slotID's interface,
+	// from whichever interface of the subnet holds it.
+	MoveTargetIP(ctx context.Context, ip, slotID string) error
+}
+
+// LoadBalancerState is a target group as the cloud reports it.
+type LoadBalancerState struct {
+	// Registered are the IP targets registered in the group now, with their
+	// health state (initial, healthy, unhealthy, unhealthy.draining, unused,
+	// draining, unavailable). A target ELBv2 reports as not registered
+	// (unused, reason Target.NotRegistered) is left out. A draining one is
+	// listed but on its way out: see TargetInService.
+	Registered map[string]string
+	// Sources are the private IPv4 addresses of the load balancer's own
+	// network interfaces, by zone, each as a /32: the only outer sources of
+	// its encapsulated traffic. A zone whose interface is not found has
+	// none, and its gateways then take GENEVE from nobody.
+	Sources map[string][]string
+	// DeregistrationDelay is how long the load balancer keeps sending a
+	// deregistered target the flows it already had.
+	DeregistrationDelay time.Duration
+}
+
+// TargetInService reports whether a registered target in health state is
+// not on its way out. ELBv2 lists a deregistered target as draining
+// (unhealthy.draining for one that also failed its checks) until the
+// deregistration delay ends; such a target needs RegisterTargets again
+// before the load balancer gives it new flows. Every other state is a
+// registered target, unused included: ELBv2 reports unused, with reason
+// Target.NotInUse, for a registered target of a group no load balancer
+// uses or in a zone it has not enabled, and such a target must still be
+// deregistered when it goes.
+func TargetInService(state string) bool {
+	switch state {
+	case "draining", "unhealthy.draining":
+		return false
+	}
+	return true
+}
+
 var (
 	// ErrAttachedElsewhere is returned by Attach when the slot is attached to
 	// another instance. The caller must detach it first.
@@ -140,4 +201,7 @@ var (
 	// ErrNoFreeDeviceIndex is returned when the instance has no room for
 	// another network interface.
 	ErrNoFreeDeviceIndex = errors.New("instance has no free network interface slot")
+	// ErrUnusableTargetGroup is returned by LoadBalancerState for a target
+	// group that cannot carry a gateway pool (not IP targets over GENEVE).
+	ErrUnusableTargetGroup = errors.New("target group cannot carry a gateway pool")
 )

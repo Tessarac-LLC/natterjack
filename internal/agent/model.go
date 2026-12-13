@@ -121,4 +121,24 @@ type GatewayRole struct {
 	// Peers are the WireGuard public keys of the cluster's nodes, by node IP.
 	// A node's key is accepted only for traffic from that node's address.
 	Peers map[netip.Addr]string
+	// LoadBalancer is set when the pool's route tables send to a Gateway
+	// Load Balancer, which encapsulates the routed flows to this gateway.
+	LoadBalancer *LoadBalancer
+}
+
+// DefaultHealthCheckPort is where a gateway answers the load balancer's
+// health check when the assignment names no port.
+const DefaultHealthCheckPort = 6088
+
+// LoadBalancer is what a gateway needs to take a Gateway Load Balancer's
+// traffic.
+type LoadBalancer struct {
+	// Targets are the addresses on the slot interface the load balancer
+	// sends GENEVE to, sorted.
+	Targets []netip.Addr
+	// Sources are the only outer sources GENEVE is taken from: the load
+	// balancer's subnets in the slot's zone.
+	Sources []netip.Prefix
+	// HealthPort is the TCP port of the health check, on every target.
+	HealthPort uint16
 }

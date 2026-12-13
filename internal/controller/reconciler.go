@@ -223,17 +223,33 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 		nodes[i].Controller = onNode[nodes[i].Name]
 	}
 	in := Input{Slots: slots, Nodes: nodes, Now: now, Avoid: r.avoided(now), AgentGrace: AgentRestartGrace}
+	var errs []error
+	// A pool on its way out, or out of the GatewayLoadBalancer mode, has its
+	// targets deregistered first: the load balancer must not keep sending
+	// flows to addresses no gateway serves.
+	live := pools.Items[:0:0]
 	for i := range pools.Items {
-		in.Pools = append(in.Pools, Pool{Name: pools.Items[i].Name, Spec: pools.Items[i].Spec})
+		gone, err := r.settleTargets(ctx, &pools.Items[i], pools.Items, slots)
+		if err != nil {
+			errs = append(errs, err)
+		}
+		if !gone {
+			live = append(live, pools.Items[i])
+		}
 	}
-	plan := Compute(in)
+	pools.Items = live
+	for i := range pools.Items {
+		in.Pools = append(in.Pools, Pool{Name: pools.Items[i].Name, Spec: pools.Items[i].Spec, Created: pools.Items[i].CreationTimestamp.Time})
+	}
 	poolsByName := map[string]*v1.EgressPool{}
 	for i := range pools.Items {
 		poolsByName[pools.Items[i].Name] = &pools.Items[i]
 	}
+	lbs, gone, lbErrs := r.loadBalancers(ctx, in.Pools, poolsByName)
+	in.LoadBalancers, in.TargetGroupsGone, errs = lbs, gone, append(errs, lbErrs...)
+	plan := Compute(in)
 
 	changed := false
-	var errs []error
 	// Route moves first: they repair route-table traffic in about a second,
 	// where moving the slot itself takes tens of seconds.
 	for _, m := range plan.Routes {
@@ -245,6 +261,42 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 		changed = true
 		routeMoves.WithLabelValues(poolOf(plan, m.From)).Inc()
 		r.event(poolsByName, plan, m.From, corev1.EventTypeNormal, "RouteMoved", "ReplaceRoute", "moved route %s in %s from slot %s to %s: %s", m.Destination, m.Table, m.From, m.To, m.Reason)
+	}
+	// Target address moves with them, for the same reason; then target
+	// registration.
+	if lb, ok := r.Provider.(cloud.LoadBalancer); ok {
+		for _, m := range plan.TargetMoves {
+			if err := lb.MoveTargetIP(ctx, m.IP, m.To); err != nil {
+				errs = append(errs, r.cloudError("move target address "+m.IP+" to "+m.To, err))
+				r.event(poolsByName, plan, m.From, corev1.EventTypeWarning, "TargetMoveFailed", "MoveTarget", "moving target address %s from slot %s to %s: %v", m.IP, m.From, m.To, err)
+				continue
+			}
+			changed = true
+			targetMoves.WithLabelValues(m.Pool).Inc()
+			r.event(poolsByName, plan, m.From, corev1.EventTypeNormal, "TargetMoved", "MoveTarget", "moved target address %s from slot %s to %s: %s", m.IP, m.From, m.To, m.Reason)
+		}
+		for _, c := range plan.TargetChanges {
+			var err error
+			action, reason := "RegisterTargets", "TargetsRegistered"
+			if c.Register {
+				err = lb.RegisterTargets(ctx, c.TargetGroupARN, c.IPs)
+			} else {
+				action, reason = "DeregisterTargets", "TargetsDeregistered"
+				err = lb.DeregisterTargets(ctx, c.TargetGroupARN, c.IPs)
+			}
+			p := poolsByName[c.Pool]
+			if err != nil {
+				errs = append(errs, r.cloudError(action+" "+joinIPs(c.IPs), err))
+				if p != nil {
+					r.Recorder.Eventf(p, nil, corev1.EventTypeWarning, action+"Failed", action, "%s %s: %v", action, joinIPs(c.IPs), err)
+				}
+				continue
+			}
+			changed = true
+			if p != nil {
+				r.Recorder.Eventf(p, nil, corev1.EventTypeNormal, reason, action, "%s %s: %s", action, joinIPs(c.IPs), c.Reason)
+			}
+		}
 	}
 	for _, d := range plan.Detaches {
 		if a := agentOn(nodes, d.Node); a != "" {
@@ -293,7 +345,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 
 	zones := nodeZones(nodes)
 	for _, pool := range poolsByName {
-		if err := r.updateStatus(ctx, pool, plan.Pools[pool.Name], plan.UntaggedRoutes[pool.Name], zones); err != nil {
+		if err := r.updateStatus(ctx, pool, plan.Pools[pool.Name], plan.UntaggedRoutes[pool.Name], zones, plan); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -677,10 +729,12 @@ func diff(have, want map[string]string, keys ...string) map[string]any {
 	return out
 }
 
-func (r *Reconciler) updateStatus(ctx context.Context, pool *v1.EgressPool, slots []v1.SlotStatus, untagged []UntaggedRoute, zones []string) error {
+func (r *Reconciler) updateStatus(ctx context.Context, pool *v1.EgressPool, slots []v1.SlotStatus, untagged []UntaggedRoute, zones []string, plan Plan) error {
 	st := Status(pool.Generation, slots, zones, untagged, pool.Status.Conditions)
+	loadBalancerConditions(&st, pool, plan)
 	r.transitions(pool, slots)
 	r.untaggedTransition(pool, st)
+	r.conditionWarnings(pool, st, v1.ConditionUntargetedSlots, v1.ConditionTargetGroupShared, v1.ConditionTargetGroupMissing)
 	if equality.Semantic.DeepEqual(ignoreTimes(pool.Status), ignoreTimes(st)) {
 		return nil
 	}
@@ -747,6 +801,22 @@ func (r *Reconciler) transitions(pool *v1.EgressPool, slots []v1.SlotStatus) {
 			note += ": " + s.Reason
 		}
 		r.Recorder.Eventf(pool, nil, kind, "Slot"+string(s.State), "Reconcile", "%s", note)
+	}
+}
+
+// conditionWarnings records a Warning event for each of types that is true
+// in st and was not, or said something else, in the pool's current status:
+// once per change, not once per pass.
+func (r *Reconciler) conditionWarnings(pool *v1.EgressPool, st v1.EgressPoolStatus, types ...string) {
+	for _, t := range types {
+		c := meta.FindStatusCondition(st.Conditions, t)
+		if c == nil || c.Status != metav1.ConditionTrue {
+			continue
+		}
+		if old := meta.FindStatusCondition(pool.Status.Conditions, t); old != nil && old.Status == c.Status && old.Message == c.Message {
+			continue
+		}
+		r.Recorder.Eventf(pool, nil, corev1.EventTypeWarning, c.Reason, "Reconcile", "%s", c.Message)
 	}
 }
 

@@ -82,8 +82,27 @@ The [Terraform module](../install/) gives the controller one IAM policy:
   The controller uses it to point a route that targets one of its slots at
   another of the pool's slots, when the first one's gateway stops serving.
 
-It cannot create, delete or retag anything, cannot create or delete routes,
-and cannot touch Elastic IPs or security groups. Its role trusts only the controller's
+In the module's default route mode, `gatewayLoadBalancer`, the role gets a
+second policy:
+
+- `DescribeLoadBalancers`, `DescribeTargetGroups`, `DescribeTargetHealth` and
+  `DescribeTargetGroupAttributes`, on every resource, because AWS lets none of
+  them be limited to one;
+- `RegisterTargets` and `DeregisterTargets` only on the module's target
+  group;
+- `AssignPrivateIpAddresses` only on network interfaces tagged
+  `natterjack.io/egress=true` and `natterjack.io/cluster=<this cluster>`. The
+  controller uses it to move a dead gateway's target address to a live
+  gateway's slot.
+
+IAM checks only the interface an address moves to, not the one it leaves.
+So the role could pull any address already assigned in a slot subnet onto
+a slot, or give a slot new addresses there. Keep other workloads out of the
+slot subnets. In this mode the module tags no route table, so the
+`ReplaceRoute` statements above match nothing.
+
+Apart from that, it cannot create, delete or retag anything, cannot create or
+delete routes, and cannot touch Elastic IPs or security groups. Its role trusts only the controller's
 ServiceAccount, through Pod Identity or through the cluster's OIDC provider
 with `sub` and `aud` conditions, with sessions of at most an hour.
 
@@ -128,6 +147,23 @@ token allowed to read them, checked with `TokenReview` and
   (and, for NAT64, a `64:ff9b::/96` route) needs; the controller quarantines
   a slot whose group admits any other source (another CIDR, a prefix list or
   a security group), or whose source/destination check is turned back on.
+- **Behind a Gateway Load Balancer, slots take only the load balancer.** In
+  `gatewayLoadBalancer` mode a slot's security group admits GENEVE (UDP 6081)
+  and the health check (TCP 6088 by default) from the slot subnets, where the
+  load balancer is, and nothing else. That rule is the second layer: the
+  agent takes GENEVE only from the load balancer's own network interfaces,
+  one address per zone, which the controller lists from EC2 (interface type
+  `gateway_load_balancer` in the load balancer's subnets) and pins as /32s.
+  Another host in those subnets cannot forge the load balancer's GENEVE to
+  take over someone else's flow. Until the controller has found the
+  interface in a zone, that zone's gateways take GENEVE from nobody. EC2
+  documents no field that ties such an interface to one load balancer, so
+  every Gateway Load Balancer in the slot subnets counts: keep other Gateway
+  Load Balancers, like other workloads, out of them.
+  Only this account may create endpoints to the
+  load balancer: anyone in it who can create a VPC endpoint can route
+  traffic through the gateways, as anyone who can edit a route table can in
+  `direct` mode.
 - **The slot lives in its own network namespace.** The node's processes, CNI
   and firewall never see it. In that namespace, nftables drops everything
   except replies to flows that left, Natterjack's own probes from cluster

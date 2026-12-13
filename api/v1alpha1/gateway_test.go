@@ -17,8 +17,11 @@ limitations under the License.
 package v1alpha1
 
 import (
+	"encoding/json"
 	"net/netip"
+	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -87,5 +90,30 @@ func TestGatewaysDown(t *testing.T) {
 				t.Fatalf("GatewaysDown = %v, %d, %v; want %v, %d, %v", down, probed, ok, c.down, c.probed, c.ok)
 			}
 		})
+	}
+}
+
+// A gateway outside a Gateway Load Balancer pool is written as before, so
+// an agent from before the route mode reads it unchanged; with one, the
+// settings round-trip.
+func TestGatewayLoadBalancerJSON(t *testing.T) {
+	raw, err := json.Marshal(Gateway{Pool: "p", SlotID: "eni-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "loadBalancer") {
+		t.Fatalf("a direct-mode gateway carries load balancer settings: %s", raw)
+	}
+	in := Gateway{Pool: "p", SlotID: "eni-1", LoadBalancer: &GatewayLoadBalancer{TargetIPs: []string{"10.0.1.20"}, Sources: []string{"10.0.1.5"}, HealthCheckPort: 6088}}
+	raw, err = json.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out Gateway
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(in, out) {
+		t.Fatalf("round trip: %+v, want %+v", out, in)
 	}
 }

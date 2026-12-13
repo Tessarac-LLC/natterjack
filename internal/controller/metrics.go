@@ -45,6 +45,10 @@ var (
 		Name: "natterjack_route_moves_total",
 		Help: "Route-table entries moved off a slot whose gateway was not serving, by pool.",
 	}, []string{"pool"})
+	targetMoves = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "natterjack_target_moves_total",
+		Help: "Gateway Load Balancer target addresses moved to another slot, by pool: off a gateway that stopped serving, or back to their own.",
+	}, []string{"pool"})
 	controllerEvictions = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "natterjack_controller_evictions_total",
 		Help: "Attempts to evict a controller replica off a gateway node, by result: evicted; budget (the PodDisruptionBudget refused it, expected while a replica is not ready); denied (an admission policy or RBAC refused it: a configuration fault); error (another failure, such as a timeout).",
@@ -60,7 +64,7 @@ var (
 )
 
 func init() {
-	metrics.Registry.MustRegister(slotsGauge, gatewaysReady, strayGauge, slotMoves, routeMoves, cloudErrors, controllerEvictions, controllersOnGateways)
+	metrics.Registry.MustRegister(slotsGauge, gatewaysReady, strayGauge, slotMoves, routeMoves, targetMoves, cloudErrors, controllerEvictions, controllersOnGateways)
 }
 
 // record publishes the plan's slot table as gauges.

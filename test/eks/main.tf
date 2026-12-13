@@ -409,8 +409,10 @@ resource "aws_eks_addon" "this" {
 module "natterjack" {
   source = "../../deploy/terraform/aws"
 
-  cluster_name              = aws_eks_cluster.this.name
-  slot_subnets              = { for z, s in aws_subnet.public : z => s.id }
+  cluster_name = aws_eks_cluster.this.name
+  slot_subnets = { for z, s in aws_subnet.public : z => s.id }
+  # hack/eks-e2e.sh runs Direct mode; hack/eks-gwlb.sh the load balancer.
+  route_mode                = var.route_mode
   bootstrap_route_table_ids = { for z, r in aws_route_table.private : z => r.id }
   # The IPv6 variant routes 64:ff9b::/96 to the same slot as 0.0.0.0/0.
   nat64_route_table_ids   = local.ipv6 ? { for z, r in aws_route_table.private : z => r.id } : {}

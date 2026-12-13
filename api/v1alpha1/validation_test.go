@@ -111,8 +111,18 @@ func TestEgressPoolValidation(t *testing.T) {
 		{name: "nat64 link-local", obj: pool(v1.EgressPoolSpec{NAT64: v1.NAT64{Enabled: true, Prefix: "fe80::/96"}}), wantErr: "prefix must be a global unicast IPv6 /96 network"},
 		{name: "nat64 multicast", obj: pool(v1.EgressPoolSpec{NAT64: v1.NAT64{Enabled: true, Prefix: "ff0e::/96"}}), wantErr: "prefix must be a global unicast IPv6 /96 network"},
 		{name: "nat64 garbage", obj: pool(v1.EgressPoolSpec{NAT64: v1.NAT64{Prefix: "nope"}}), wantErr: "prefix must be a global unicast IPv6 /96 network"},
+		{name: "direct route mode", obj: pool(v1.EgressPoolSpec{RouteMode: v1.RouteModeDirect})},
+		{name: "gateway load balancer", obj: pool(v1.EgressPoolSpec{RouteMode: v1.RouteModeGatewayLoadBalancer, GatewayLoadBalancer: &v1.GatewayLoadBalancerSpec{TargetGroupARN: tgARN}})},
+		{name: "gateway load balancer in GovCloud", obj: pool(v1.EgressPoolSpec{RouteMode: v1.RouteModeGatewayLoadBalancer, GatewayLoadBalancer: &v1.GatewayLoadBalancerSpec{TargetGroupARN: "arn:aws-us-gov:elasticloadbalancing:us-gov-west-1:111122223333:targetgroup/nj/0123456789abcdef"}})},
+		{name: "gateway load balancer mode without its settings", obj: pool(v1.EgressPoolSpec{RouteMode: v1.RouteModeGatewayLoadBalancer}), wantErr: "gatewayLoadBalancer is required with routeMode GatewayLoadBalancer"},
+		{name: "load balancer settings in direct mode", obj: pool(v1.EgressPoolSpec{GatewayLoadBalancer: &v1.GatewayLoadBalancerSpec{TargetGroupARN: tgARN}}), wantErr: "gatewayLoadBalancer is required with routeMode GatewayLoadBalancer, and allowed only with it"},
+		{name: "unknown route mode", obj: pool(v1.EgressPoolSpec{RouteMode: "Anycast"}), wantErr: "spec.routeMode"},
+		{name: "not a target group", obj: pool(v1.EgressPoolSpec{RouteMode: v1.RouteModeGatewayLoadBalancer, GatewayLoadBalancer: &v1.GatewayLoadBalancerSpec{TargetGroupARN: "arn:aws:elasticloadbalancing:us-east-1:111122223333:loadbalancer/gwy/nj/0123456789abcdef"}}), wantErr: "spec.gatewayLoadBalancer.targetGroupARN"},
+		{name: "health check port out of range", obj: pool(v1.EgressPoolSpec{RouteMode: v1.RouteModeGatewayLoadBalancer, GatewayLoadBalancer: &v1.GatewayLoadBalancerSpec{TargetGroupARN: tgARN, HealthCheckPort: 70000}}), wantErr: "spec.gatewayLoadBalancer.healthCheckPort"},
 	})
 }
+
+const tgARN = "arn:aws:elasticloadbalancing:us-east-1:111122223333:targetgroup/natterjack/0123456789abcdef"
 
 func TestEgressPoolDefaults(t *testing.T) {
 	p := pool(v1.EgressPoolSpec{})
@@ -122,8 +132,16 @@ func TestEgressPoolDefaults(t *testing.T) {
 	}
 	if p.Spec.Tunnel != v1.TunnelGeneve || p.Spec.DrainSeconds != 60 ||
 		p.Spec.Probe.IntervalMilliseconds != 100 || p.Spec.Probe.FailureThreshold != 3 ||
-		p.Spec.SafetyChecks != v1.SafetyChecksEnforce {
+		p.Spec.SafetyChecks != v1.SafetyChecksEnforce || p.Spec.RouteMode != v1.RouteModeDirect {
 		t.Fatalf("defaults not applied: %+v", p.Spec)
+	}
+	lb := pool(v1.EgressPoolSpec{RouteMode: v1.RouteModeGatewayLoadBalancer, GatewayLoadBalancer: &v1.GatewayLoadBalancerSpec{TargetGroupARN: tgARN}})
+	lb.Name = "lb-defaults"
+	if err := k8s.Create(context.Background(), lb, client.DryRunAll); err != nil {
+		t.Fatal(err)
+	}
+	if lb.Spec.GatewayLoadBalancer.HealthCheckPort != 6088 {
+		t.Fatalf("health check port not defaulted: %+v", lb.Spec.GatewayLoadBalancer)
 	}
 }
 

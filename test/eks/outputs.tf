@@ -94,3 +94,13 @@ output "bench_gateways" {
   description = "The bench's gateway node count, which hack/eks-bench.sh waits for."
   value       = var.bench_gateways
 }
+
+output "route_mode" {
+  description = "The module's route mode."
+  value       = module.natterjack.route_mode
+}
+
+output "target_group_arn" {
+  description = "The Gateway Load Balancer's target group, in gatewayLoadBalancer mode."
+  value       = module.natterjack.target_group_arn
+}

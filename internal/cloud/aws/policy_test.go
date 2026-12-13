@@ -48,15 +48,17 @@ func policy(t *testing.T) []statement {
 	return p.Statement
 }
 
-// Every EC2 call the provider can make is granted, and nothing else is.
-func TestPolicyGrantsExactlyTheEC2Interface(t *testing.T) {
+// Every call the provider can make is granted by the policy and, for a
+// GatewayLoadBalancer pool, the load balancer policy; nothing else is.
+func TestPolicyGrantsExactlyTheProviderInterfaces(t *testing.T) {
 	var want []string
-	it := reflect.TypeFor[EC2]()
-	for i := range it.NumMethod() {
-		want = append(want, "ec2:"+it.Method(i).Name)
+	for prefix, it := range map[string]reflect.Type{"ec2:": reflect.TypeFor[EC2](), "elasticloadbalancing:": reflect.TypeFor[ELBv2]()} {
+		for i := range it.NumMethod() {
+			want = append(want, prefix+it.Method(i).Name)
+		}
 	}
 	var got []string
-	for _, s := range policy(t) {
+	for _, s := range append(policy(t), loadBalancerPolicy(t)...) {
 		if s.Effect != "Allow" {
 			t.Fatalf("%s: unexpected effect %s", s.Sid, s.Effect)
 		}
@@ -70,6 +72,45 @@ func TestPolicyGrantsExactlyTheEC2Interface(t *testing.T) {
 	slices.Sort(got)
 	if !slices.Equal(got, want) {
 		t.Fatalf("policy grants %v, provider uses %v", got, want)
+	}
+}
+
+const testTG = "arn:aws:elasticloadbalancing:us-east-1:111122223333:targetgroup/natterjack/0123456789abcdef"
+
+func loadBalancerPolicy(t *testing.T) []statement {
+	t.Helper()
+	doc, err := LoadBalancerPolicy("prod", testTG)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p struct{ Statement []statement }
+	if err := json.Unmarshal([]byte(doc), &p); err != nil {
+		t.Fatal(err)
+	}
+	return p.Statement
+}
+
+// The load balancer policy writes only to its one target group and moves
+// addresses only onto this cluster's egress ENIs.
+func TestLoadBalancerPolicyScopesWrites(t *testing.T) {
+	ps := loadBalancerPolicy(t)
+	for _, s := range ps {
+		write := slices.ContainsFunc(s.Action, func(a string) bool { return !strings.Contains(a, ":Describe") })
+		if write && s.Resource == "*" {
+			t.Fatalf("%s grants a write on *", s.Sid)
+		}
+	}
+	if ps[1].Resource != testTG || !slices.Equal(ps[1].Action, []string{"elasticloadbalancing:DeregisterTargets", "elasticloadbalancing:RegisterTargets"}) {
+		t.Fatalf("registration must be limited to the target group: %+v", ps[1])
+	}
+	eni := ps[2].Condition["StringEquals"]
+	if !slices.Equal(ps[2].Action, []string{"ec2:AssignPrivateIpAddresses"}) || eni["aws:ResourceTag/"+v1.TagEgress] != "true" || eni["aws:ResourceTag/"+v1.TagCluster] != "prod" {
+		t.Fatalf("address moves must be limited to this cluster's egress ENIs: %+v", ps[2])
+	}
+	for _, bad := range []string{"", "arn:aws:elasticloadbalancing:us-east-1:111122223333:loadbalancer/gwy/nj/0123456789abcdef", `arn:aws:elasticloadbalancing:us-east-1:111122223333:targetgroup/a"b/0123456789abcdef`} {
+		if _, err := LoadBalancerPolicy("prod", bad); err == nil {
+			t.Errorf("target group %q accepted", bad)
+		}
 	}
 }
 
@@ -117,5 +158,71 @@ func TestTerraformModuleGrantsThisPolicy(t *testing.T) {
 	}
 	if got := strings.ReplaceAll(string(module), "${cluster_name}", "CLUSTER_NAME"); got != policyTemplate {
 		t.Fatalf("deploy/terraform/aws/controller-policy.json.tftpl differs from policy.json:\n%s", got)
+	}
+}
+
+// The Terraform module grants the load balancer policy this package
+// documents, exactly.
+func TestTerraformModuleGrantsTheLoadBalancerPolicy(t *testing.T) {
+	module, err := os.ReadFile("../../../deploy/terraform/aws/controller-policy-gwlb.json.tftpl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.NewReplacer("${cluster_name}", "CLUSTER_NAME", "${target_group_arn}", "TARGET_GROUP_ARN").Replace(string(module))
+	if got != loadBalancerPolicyTemplate {
+		t.Fatalf("deploy/terraform/aws/controller-policy-gwlb.json.tftpl differs from policy_gwlb.json:\n%s", got)
+	}
+}
+
+// cloudFormationPolicies are the JSON policy documents of the CloudFormation
+// controller template's role, in order: each block under "PolicyDocument:
+// !Sub |".
+func cloudFormationPolicies(t *testing.T) []string {
+	t.Helper()
+	b, err := os.ReadFile("../../../deploy/cloudformation/controller.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(string(b), "\n")
+	var docs []string
+	for i := 0; i < len(lines); i++ {
+		if !strings.HasSuffix(lines[i], "PolicyDocument: !Sub |") {
+			continue
+		}
+		key := len(lines[i]) - len(strings.TrimLeft(lines[i], " "))
+		var doc []string
+		for i++; i < len(lines); i++ {
+			l := lines[i]
+			if strings.TrimSpace(l) != "" && len(l)-len(strings.TrimLeft(l, " ")) <= key {
+				break
+			}
+			doc = append(doc, l)
+		}
+		i--
+		docs = append(docs, strings.Join(doc, "\n"))
+	}
+	return docs
+}
+
+// The CloudFormation template grants the same policies, statement for
+// statement, once its substitutions are made: the partition is any, and
+// the cluster name and target group are the placeholders' values.
+func TestCloudFormationGrantsThesePolicies(t *testing.T) {
+	docs := cloudFormationPolicies(t)
+	if len(docs) != 2 {
+		t.Fatalf("found %d Sub'd policy documents in controller.yaml; want the controller's and the load balancer's", len(docs))
+	}
+	sub := strings.NewReplacer("${AWS::Partition}", "*", "${ClusterName}", "CLUSTER_NAME", "${TargetGroupArn}", "TARGET_GROUP_ARN")
+	for i, want := range []struct{ name, doc string }{{"policy.json", policyTemplate}, {"policy_gwlb.json", loadBalancerPolicyTemplate}} {
+		var got, exp any
+		if err := json.Unmarshal([]byte(sub.Replace(docs[i])), &got); err != nil {
+			t.Fatalf("CloudFormation policy %d: %v", i, err)
+		}
+		if err := json.Unmarshal([]byte(want.doc), &exp); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got, exp) {
+			t.Errorf("deploy/cloudformation/controller.yaml's policy %d differs from %s:\n%s", i, want.name, docs[i])
+		}
 	}
 }

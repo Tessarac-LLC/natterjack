@@ -1,0 +1,138 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Natterjack's Gateway Load Balancer for one cluster, for route mode
+  gatewayLoadBalancer: the load balancer in the slot subnets, its GENEVE
+  target group and listener, and the endpoint service the slots stacks
+  create each zone's endpoint from. Deploy it once per cluster, before the
+  controller and slots stacks. Every setting is the Terraform module's
+  (deploy/terraform/aws/gwlb.tf, which says why each has its value).
+
+Parameters:
+  ClusterName:
+    Type: String
+    Description: The EKS cluster's name, as the chart's clusterName.
+    AllowedPattern: "^[0-9A-Za-z][A-Za-z0-9_-]{0,99}$"
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: The cluster's VPC.
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: >-
+      The slot subnets, one per zone: the public subnets the slots stacks
+      use. The load balancer gets an interface in each.
+  HealthCheckPort:
+    Type: Number
+    Default: 6088
+    MinValue: 1
+    MaxValue: 65535
+    Description: >-
+      TCP port the gateways answer the health check on. Must equal the pools'
+      spec.gatewayLoadBalancer.healthCheckPort and the slots stacks'
+      HealthCheckPort.
+  Nat64:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      "true" if any slots stack sets Nat64RouteTableId: IPv6 clients reach
+      the load balancer only when it and its endpoints are dualstack, which
+      needs an IPv6 block on every subnet in SubnetIds.
+
+Conditions:
+  IsNat64: !Equals [!Ref Nat64, "true"]
+
+Resources:
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Type: gateway
+      # One per zone, the slot subnets: AWS allows a load balancer and its
+      # targets in the same subnet.
+      Subnets: !Ref SubnetIds
+      IpAddressType: !If [IsNat64, dualstack, ipv4]
+      LoadBalancerAttributes:
+        # Off: each zone's endpoint sends only to that zone's gateways, as
+        # slots and target addresses never leave their zone.
+        - Key: load_balancing.cross_zone.enabled
+          Value: "false"
+      Tags:
+        - Key: Name
+          Value: !Sub natterjack-${ClusterName}
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref VpcId
+      # The only protocol and port a GWLB target group supports.
+      Protocol: GENEVE
+      Port: 6081
+      # Each slot's secondary (target) address, which can move between gateways.
+      TargetType: ip
+      HealthCheckEnabled: true
+      HealthCheckProtocol: HTTP
+      HealthCheckPort: !Ref HealthCheckPort
+      HealthCheckPath: /healthz
+      # "This value must be 200-399" for a GWLB; the gateway's 503 is outside.
+      Matcher:
+        HttpCode: "200-399"
+      # AWS's fastest: every 5 s, 2 s timeout, 2 results either way.
+      HealthCheckIntervalSeconds: 5
+      HealthCheckTimeoutSeconds: 2
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      TargetGroupAttributes:
+        # The controller holds a planned removal at least this long; a
+        # deregistered target was measured getting new flows for up to 18.6 s.
+        - Key: deregistration_delay.timeout_seconds
+          Value: "20"
+        # Flows stay on their target address; the controller moves the
+        # address to a live gateway. Both must match.
+        - Key: target_failover.on_deregistration
+          Value: no_rebalance
+        - Key: target_failover.on_unhealthy
+          Value: no_rebalance
+        # 5-tuple stickiness, AWS's default.
+        - Key: stickiness.enabled
+          Value: "false"
+      Tags:
+        - Key: Name
+          Value: !Sub natterjack-${ClusterName}
+
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      # No port or protocol: a GWLB listener takes every packet.
+      LoadBalancerArn: !Ref LoadBalancer
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+  EndpointService:
+    Type: AWS::EC2::VPCEndpointService
+    Properties:
+      GatewayLoadBalancerArns:
+        - !Ref LoadBalancer
+      # Only the slots stacks, in this account, create endpoints.
+      AcceptanceRequired: false
+      SupportedIpAddressTypes: !If [IsNat64, [ipv4, ipv6], [ipv4]]
+
+  # Only this account may create endpoints to the service.
+  EndpointServicePermissions:
+    Type: AWS::EC2::VPCEndpointServicePermissions
+    Properties:
+      ServiceId: !Ref EndpointService
+      AllowedPrincipals:
+        - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:root
+
+Outputs:
+  TargetGroupArn:
+    Description: >-
+      The pools' spec.gatewayLoadBalancer.targetGroupARN, and the controller
+      stack's TargetGroupArn.
+    Value: !Ref TargetGroup
+  EndpointServiceName:
+    Description: The slots stacks' EndpointServiceName.
+    Value: !Sub com.amazonaws.vpce.${AWS::Region}.${EndpointService}
+  LoadBalancerArn:
+    Description: The Gateway Load Balancer.
+    Value: !Ref LoadBalancer

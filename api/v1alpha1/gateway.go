@@ -66,6 +66,29 @@ type Gateway struct {
 	// to IPv6 sources a route table sent through the slot (NAT64). On AWS it
 	// is the link-local fe80:ec2::1 every VPC router answers on.
 	Router6 string `json:"router6,omitempty"`
+	// LoadBalancer is set when the pool's route mode is GatewayLoadBalancer:
+	// the gateway also takes routed flows the load balancer encapsulates. A
+	// field of its own, ignored by agents that predate the mode.
+	LoadBalancer *GatewayLoadBalancer `json:"loadBalancer,omitempty"`
+}
+
+// GatewayLoadBalancer is what a gateway needs to serve a Gateway Load
+// Balancer.
+type GatewayLoadBalancer struct {
+	// TargetIPs are the private IPs on the slot interface the load balancer
+	// sends GENEVE to: the slot's own target address, and any the controller
+	// moved here from a gateway of the zone that died. It may be empty: the
+	// gateway still serves, with nothing to answer, until one is moved here.
+	TargetIPs []string `json:"targetIPs"`
+	// Sources are the addresses of the load balancer's own network
+	// interfaces in the slot's zone, IPv4 prefixes (a bare address is one
+	// host; the controller writes /32s): the only outer sources GENEVE is
+	// taken from. Empty when none is known: the gateway then takes GENEVE
+	// from nobody.
+	Sources []string `json:"sources"`
+	// HealthCheckPort is the TCP port the gateway answers the load
+	// balancer's health check on, at each target address.
+	HealthCheckPort int32 `json:"healthCheckPort"`
 }
 
 // GatewayReadyMessage is the message of a true ConditionGatewayReady. It

@@ -1,0 +1,39 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadTheGatewayLoadBalancer",
+      "Effect": "Allow",
+      "Action": [
+        "elasticloadbalancing:DescribeLoadBalancers",
+        "elasticloadbalancing:DescribeTargetGroupAttributes",
+        "elasticloadbalancing:DescribeTargetGroups",
+        "elasticloadbalancing:DescribeTargetHealth"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "RegisterOnlyInThisTargetGroup",
+      "Effect": "Allow",
+      "Action": [
+        "elasticloadbalancing:DeregisterTargets",
+        "elasticloadbalancing:RegisterTargets"
+      ],
+      "Resource": "${target_group_arn}"
+    },
+    {
+      "Sid": "MoveTargetAddressesOnlyOntoThisClustersEgressENIs",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:AssignPrivateIpAddresses"
+      ],
+      "Resource": "arn:*:ec2:*:*:network-interface/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/natterjack.io/egress": "true",
+          "aws:ResourceTag/natterjack.io/cluster": "${cluster_name}"
+        }
+      }
+    }
+  ]
+}

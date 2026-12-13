@@ -94,6 +94,21 @@ type fakeDataplane struct {
 	status  dataplane.Status
 	fail    error
 	dialed  []string
+	// healthy is what the load balancer's health check would answer;
+	// healthSet whether the agent ever set it.
+	healthy, healthSet bool
+}
+
+func (f *fakeDataplane) SetHealthy(h bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.healthy, f.healthSet = h, true
+}
+
+func (f *fakeDataplane) health() (healthy, set bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.healthy, f.healthSet
 }
 
 func (f *fakeDataplane) Apply(want *agent.Desired) (dataplane.Status, error) {
@@ -242,6 +257,11 @@ func TestGatewayLifecycle(t *testing.T) {
 		c := condition(t, self.Name)
 		if c == nil || c.Status != status || c.Reason != reason || (msg != "" && c.Message != msg) {
 			t.Fatalf("gateway readiness %+v; want %s %s %q", c, status, reason, msg)
+		}
+		// A load balancer's health check answers healthy exactly when the
+		// gateway reports itself ready.
+		if healthy, set := dp.health(); !set || healthy != (status == corev1.ConditionTrue) {
+			t.Fatalf("health check healthy=%v (set %v) with readiness %s %s", healthy, set, status, reason)
 		}
 	}
 
