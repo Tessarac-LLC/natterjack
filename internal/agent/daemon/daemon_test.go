@@ -580,3 +580,34 @@ func TestReportRingsLogsChanges(t *testing.T) {
 		t.Fatalf("logged:\n%s\nwant:\n%s", strings.Join(lines, "\n"), strings.Join(want, "\n"))
 	}
 }
+
+// TestConditionClearsItsMessage checks that publishing an empty message
+// clears the one before it. A condition's message is omitted from its JSON
+// when empty, and a strategic merge patch keeps what it omits: the gateways
+// an agent saw down stayed published after they came back, and the
+// controller kept route-table traffic off a serving gateway.
+func TestConditionClearsItsMessage(t *testing.T) {
+	p := agentPod(t, "clears", nil)
+	a := &Agent{Client: k8s, Log: logr.Discard()}
+	self := func() *corev1.Pod {
+		t.Helper()
+		got := &corev1.Pod{}
+		if err := k8s.Get(t.Context(), client.ObjectKeyFromObject(p), got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	a.setCondition(t.Context(), self(), v1.ConditionGatewaysDown, true, corev1.ConditionTrue, "Probing2", "172.18.0.4")
+	if c := podCondition(t, p.Name, v1.ConditionGatewaysDown); c == nil || c.Message != "172.18.0.4" {
+		t.Fatalf("condition %+v; want the gateway published down", c)
+	}
+	a.setCondition(t.Context(), self(), v1.ConditionGatewaysDown, true, corev1.ConditionTrue, "Probing2", "")
+	if c := podCondition(t, p.Name, v1.ConditionGatewaysDown); c == nil || c.Message != "" || c.Reason != "Probing2" {
+		t.Fatalf("condition %+v; want the gateway no longer published down", c)
+	}
+	// An empty reason clears too.
+	a.setCondition(t.Context(), self(), v1.ConditionGatewaysDown, true, corev1.ConditionTrue, "", "")
+	if c := podCondition(t, p.Name, v1.ConditionGatewaysDown); c == nil || c.Reason != "" {
+		t.Fatalf("condition %+v; want its reason cleared", c)
+	}
+}

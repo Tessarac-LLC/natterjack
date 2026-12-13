@@ -576,7 +576,14 @@ func (a *Agent) setCondition(ctx context.Context, self *corev1.Pod, typ corev1.P
 	if cur != nil && cur.Status == status {
 		want.LastTransitionTime = cur.LastTransitionTime
 	}
-	raw, err := json.Marshal(map[string]any{"status": map[string]any{"conditions": []corev1.PodCondition{want}}})
+	// Every field, empty or not: PodCondition omits an empty reason or
+	// message from its JSON, and the merge keeps what a patch omits, so an
+	// emptied message (no gateway down any more) would never reach the pod.
+	cond := map[string]any{
+		"type": want.Type, "status": want.Status, "reason": want.Reason, "message": want.Message,
+		"lastTransitionTime": want.LastTransitionTime,
+	}
+	raw, err := json.Marshal(map[string]any{"status": map[string]any{"conditions": []map[string]any{cond}}})
 	if err != nil {
 		a.Log.Error(err, "encode condition", "condition", typ)
 		return

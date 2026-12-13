@@ -126,9 +126,6 @@ fail() {
 	# a device that sends but never receives has no working session.
 	for n in $(kind get nodes --name "$cluster" 2>/dev/null); do
 		printf -- '--- WireGuard on %s\n' "$n" >&2
-		# Each device's peers and the endpoints it sends them to.
-		docker exec "$n" sh -c 'command -v wg >/dev/null || { apt-get -qq update && apt-get -qq install -y wireguard-tools; } >/dev/null 2>&1
-			wg show all dump; [ -e /run/natterjack/netns/gateway ] && nsenter --net=/run/natterjack/netns/gateway wg show all dump' >&2 || true
 		docker exec "$n" sh -c 'ip -s -d link show type wireguard; ip -4 rule; ip -4 route show table all | grep -E "njw|table [0-9]"
 			[ -e /run/natterjack/netns/gateway ] && nsenter --net=/run/natterjack/netns/gateway ip -s -d link show type wireguard
 			echo "probe sockets:"; ss -uanpe "( dport = :6086 )"
