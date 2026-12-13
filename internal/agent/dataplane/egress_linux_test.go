@@ -46,6 +46,18 @@ func TestGatewayTranslatesToItsEgressAddress(t *testing.T) {
 	dp, err := New(cfg, testr.New(t))
 	must(t, err)
 	t.Cleanup(func() { _ = dp.Teardown() })
+	// First, as the cloud would: the slot is detached, so the teardown
+	// releases the gateway namespace and the state directory can go.
+	t.Cleanup(func() {
+		if gw := dp.Gateway(); gw != nil {
+			_ = gw.Do(func() error {
+				if l, err := netlink.LinkByName(EgressLink); err == nil {
+					return netlink.LinkDel(l)
+				}
+				return nil
+			})
+		}
+	})
 	st, err := dp.Apply(want)
 	must(t, err)
 	if !st.Serving {
