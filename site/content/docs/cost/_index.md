@@ -129,7 +129,14 @@ can:
   many gateways a zone needs so that it rarely happens.
 - **Routed traffic** stays in its zone. A route table's route moves to a
   slot in another zone only while its own zone has no serving slot, and
-  comes back when one serves.
+  comes back when one serves. In `gatewayLoadBalancer` mode each zone's
+  route tables point at that zone's own endpoint, the module turns the load
+  balancer's cross-zone load balancing off, and a stopped gateway's target
+  address moves only to another gateway of the same zone, so routed flows
+  never leave their zone. The cost of that: a zone with no serving gateway
+  left has no routed egress until one serves (see
+  [Concepts](../concepts/)), where Direct mode would move its routes to
+  another zone.
 - **Probes.** Every node probes every gateway, so that a source can leave a
   failed gateway within a second. A probe is 40 bytes, 76 on the wire in a
   GENEVE tunnel over IPv4 (more over WireGuard or IPv6). While a node's
