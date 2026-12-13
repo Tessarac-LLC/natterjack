@@ -299,8 +299,11 @@ internet:
 
 1. **VPC endpoints** in the private subnets: the S3 gateway endpoint, and
    interface endpoints for `ec2`, `ecr.api`, `ecr.dkr`, `sts`, `eks`, and
-   `eks-auth` (Pod Identity). Add `ssm`, `ssmmessages` and `ec2messages` to
-   reach nodes with Session Manager.
+   `eks-auth` (Pod Identity). In `gatewayLoadBalancer` mode add
+   `elasticloadbalancing` too: the controller reads the target group before
+   any gateway serves, and through the load balancer's own route that read
+   would wait for a gateway that is waiting for it. Add `ssm`,
+   `ssmmessages` and `ec2messages` to reach nodes with Session Manager.
 2. **Images in the VPC's reach.** Copy the chart and images to ECR in the
    cluster's account and region, after [verifying](../security/verify/) them
    on GHCR. A copy keeps each image's digest, which the chart pins:

@@ -112,7 +112,11 @@ In `direct` mode none of this applies, and the first table holds.
   endpoint costs $0.01 per zone per hour and $0.01 per GB; the six the
   install guide lists cost $131.40 a month across three zones. The S3
   gateway endpoint is free. A cluster that installs Natterjack before
-  removing its NAT gateway needs none of them.
+  removing its NAT gateway needs none of them in `direct` mode. In
+  `gatewayLoadBalancer` mode keep an `elasticloadbalancing` endpoint
+  ($21.90 a month across three zones) once the NAT gateway is gone: after
+  a restart the controller reads the target group before any gateway
+  serves.
 - **Operating it.** Natterjack is software you run and upgrade. A managed
   NAT gateway is not.
 
