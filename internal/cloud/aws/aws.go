@@ -131,7 +131,7 @@ func (p *Provider) Slots(ctx context.Context, d cloud.Discovery) ([]cloud.Slot, 
 	}
 	ins.untracked = map[string]bool{}
 	for _, g := range untracked {
-		ins.untracked[g] = true
+		ins.untracked[g.id] = true
 	}
 	igw, routeTargets, managed, untagged, err := p.routes(ctx, enis, d.ClusterName)
 	if err != nil {
@@ -186,13 +186,18 @@ func (p *Provider) Slots(ctx context.Context, d cloud.Discovery) ([]cloud.Slot, 
 		}
 		egress := egressProblems(&s, eips, eipErr)
 		s.Problems = append(problems(e, ins, igw, cidrs, s.EgressIP != ""), egress...)
-		s.UntrackedGroup = untracked[aws.ToString(e.VpcId)]
+		s.UntrackedGroup = pickUntracked(untracked, aws.ToString(e.VpcId), aws.ToString(e.SubnetId))
 		for _, g := range e.Groups {
-			s.Groups = append(s.Groups, aws.ToString(g.GroupId))
-			if ins.untracked[aws.ToString(g.GroupId)] {
-				s.Untracked = true
+			id := aws.ToString(g.GroupId)
+			s.Groups = append(s.Groups, id)
+			if ins.untracked[id] {
+				s.UntrackedOn = append(s.UntrackedOn, id)
+			}
+			if ins.cluster[id] != d.ClusterName {
+				s.ForeignGroups = append(s.ForeignGroups, id)
 			}
 		}
+		s.Untracked = len(s.UntrackedOn) > 0
 		slots = append(slots, s)
 	}
 	sort.Slice(slots, func(i, j int) bool { return slots[i].ID < slots[j].ID })
@@ -351,6 +356,8 @@ type groupRules struct {
 	untracked map[string]bool
 	// blocks are the IPv4 blocks of the ruled groups' VPCs.
 	blocks map[string][]netip.Prefix
+	// cluster is each group's natterjack.io/cluster tag.
+	cluster map[string]string
 }
 
 // routedSources are the sources of one family a route table may send
@@ -384,7 +391,7 @@ func (p *Provider) inboundRules(ctx context.Context, enis []types.NetworkInterfa
 	}
 	ids = unique(ids)
 	out := map[string]bool{}
-	in := groupRules{wide: out, ruled: map[string]bool{}}
+	in := groupRules{wide: out, ruled: map[string]bool{}, cluster: map[string]string{}}
 	if len(ids) == 0 {
 		return in, nil
 	}
@@ -397,6 +404,11 @@ func (p *Provider) inboundRules(ctx context.Context, enis []types.NetworkInterfa
 		}
 		for _, g := range page.SecurityGroups {
 			out[aws.ToString(g.GroupId)] = false
+			for _, t := range g.Tags {
+				if aws.ToString(t.Key) == v1.TagCluster {
+					in.cluster[aws.ToString(g.GroupId)] = aws.ToString(t.Value)
+				}
+			}
 			if len(g.IpPermissions) > 0 {
 				withRules = append(withRules, g)
 				in.ruled[aws.ToString(g.GroupId)] = true
@@ -480,16 +492,17 @@ func prefixStrings(ps []netip.Prefix) []string {
 	return slices.Compact(out)
 }
 
-// withinVPC reports whether every inbound source is an IPv4 or IPv6 CIDR
-// inside one of the VPC's blocks of its family. Prefix lists and group
-// references never are.
-// untrackedGroups finds this cluster's untracked security group in each
-// VPC: tagged natterjack.io/cluster and natterjack.io/untracked=true, and
-// of exactly the untracked shape. With several in one VPC (one per
-// CloudFormation slots stack), the lowest ID; any will do, as they are
-// alike. A tagged group of another shape is not one.
-func (p *Provider) untrackedGroups(ctx context.Context, cluster string) (map[string]string, error) {
-	out := map[string]string{}
+// untrackedGroup is one of the cluster's untracked groups: its ID, VPC and
+// natterjack.io/subnet tag.
+type untrackedGroup struct{ id, vpc, subnet string }
+
+// untrackedGroups finds this cluster's untracked security groups: tagged
+// natterjack.io/cluster and natterjack.io/untracked=true, and of exactly
+// the untracked shape, sorted by ID. Every one is the cluster's, however
+// many a VPC has (one per CloudFormation slots stack). A tagged group of
+// another shape is not one.
+func (p *Provider) untrackedGroups(ctx context.Context, cluster string) ([]untrackedGroup, error) {
+	var out []untrackedGroup
 	pager := ec2.NewDescribeSecurityGroupsPaginator(p.ec2, &ec2.DescribeSecurityGroupsInput{Filters: []types.Filter{
 		{Name: aws.String("tag:" + v1.TagCluster), Values: []string{cluster}},
 		{Name: aws.String("tag:" + v1.TagUntracked), Values: []string{"true"}},
@@ -500,21 +513,46 @@ func (p *Provider) untrackedGroups(ctx context.Context, cluster string) (map[str
 			return nil, fmt.Errorf("describe the untracked security groups: %w", err)
 		}
 		for _, g := range page.SecurityGroups {
-			id, vpc := aws.ToString(g.GroupId), aws.ToString(g.VpcId)
 			if !untrackedShape(g) {
 				continue
 			}
-			if cur, ok := out[vpc]; !ok || id < cur {
-				out[vpc] = id
+			u := untrackedGroup{id: aws.ToString(g.GroupId), vpc: aws.ToString(g.VpcId)}
+			for _, t := range g.Tags {
+				if aws.ToString(t.Key) == v1.TagSubnet {
+					u.subnet = aws.ToString(t.Value)
+				}
 			}
+			out = append(out, u)
 		}
 	}
+	slices.SortFunc(out, func(a, b untrackedGroup) int { return strings.Compare(a.id, b.id) })
 	return out, nil
 }
 
-// SetUntracked implements cloud.Untracker: it adds group to, or takes it
-// off, the slot's security groups, leaving the others as they are.
-func (p *Provider) SetUntracked(ctx context.Context, slotID, group string, on bool) error {
+// pickUntracked is the untracked group a slot of subnet in vpc gets: the
+// one tagged for its subnet, or else the lowest ID in its VPC.
+func pickUntracked(gs []untrackedGroup, vpc, subnet string) string {
+	pick := ""
+	for _, g := range gs {
+		if g.vpc != vpc {
+			continue
+		}
+		if g.subnet != "" && g.subnet == subnet {
+			return g.id
+		}
+		if pick == "" {
+			pick = g.id
+		}
+	}
+	return pick
+}
+
+// SetUntracked implements cloud.Untracker: it adds groups to the slot's
+// security groups, or takes every one of them off, leaving the others as
+// they are. It reads the groups and writes them whole (EC2 has no call
+// that adds or removes one), so a change another writer makes in between
+// is undone; only the controller's leader writes a slot's groups.
+func (p *Provider) SetUntracked(ctx context.Context, slotID string, change []string, on bool) error {
 	res, err := p.ec2.DescribeNetworkInterfaces(ctx, &ec2.DescribeNetworkInterfacesInput{NetworkInterfaceIds: []string{slotID}})
 	if err != nil {
 		return fmt.Errorf("describe %s: %w", slotID, err)
@@ -523,25 +561,27 @@ func (p *Provider) SetUntracked(ctx context.Context, slotID, group string, on bo
 		return fmt.Errorf("describe %s: %d interfaces", slotID, len(res.NetworkInterfaces))
 	}
 	var groups []string
-	has := false
+	changed := false
 	for _, g := range res.NetworkInterfaces[0].Groups {
 		id := aws.ToString(g.GroupId)
-		if id == group {
-			has = true
-			if !on {
-				continue
-			}
+		if !on && slices.Contains(change, id) {
+			changed = true
+			continue
 		}
 		groups = append(groups, id)
 	}
-	if has == on {
+	if on {
+		for _, g := range change {
+			if !slices.Contains(groups, g) {
+				groups, changed = append(groups, g), true
+			}
+		}
+	}
+	if !changed {
 		return nil
 	}
-	if on {
-		groups = append(groups, group)
-	}
 	if len(groups) == 0 {
-		return fmt.Errorf("taking %s off %s would leave it no security group", group, slotID)
+		return fmt.Errorf("taking %s off %s would leave it no security group", strings.Join(change, ", "), slotID)
 	}
 	if _, err := p.ec2.ModifyNetworkInterfaceAttribute(ctx, &ec2.ModifyNetworkInterfaceAttributeInput{NetworkInterfaceId: aws.String(slotID), Groups: groups}); err != nil {
 		return fmt.Errorf("set the security groups of %s: %w", slotID, err)

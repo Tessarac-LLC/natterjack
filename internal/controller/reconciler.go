@@ -418,8 +418,17 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 	// A slot that is not held loses its untracked security group: after
 	// the route and address moves, the fastest repairs, which it must not
 	// delay, and before any slot is detached, so a slot never leaves its
-	// gateway namespace with it. A failure is retried next pass.
-	errs = append(errs, r.setUntracked(ctx, plan, false, poolsByName)...)
+	// gateway namespace with it. A failure is retried next pass; it does
+	// not hold up a detach (a dead node's slot must move), but the slot is
+	// attached nowhere until the group is off (below).
+	offErrs, stillOn := r.setUntracked(ctx, plan, false, poolsByName)
+	errs = append(errs, offErrs...)
+	for _, s := range slots {
+		if s.Untracked && !slices.ContainsFunc(plan.UntrackedChanges, func(c UntrackedChange) bool { return c.Slot == s.ID && !c.On }) {
+			// Carrying it with no removal planned: not attached either.
+			stillOn[s.ID] = true
+		}
+	}
 	for _, d := range plan.Detaches {
 		if a := agentOn(nodes, d.Node); a != "" {
 			if err := r.setAgent(ctx, agents[a], nil); err != nil {
@@ -437,6 +446,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 		r.event(poolsByName, plan, d.Slot, corev1.EventTypeNormal, "SlotDetached", "Detach", "detached slot %s from node %s: %s", d.Slot, d.Node, d.Reason)
 	}
 	for _, a := range plan.Attaches {
+		if stillOn[a.Slot] {
+			// A slot carrying the untracked group would come up on its new
+			// node with nothing in AWS keeping the internet out, until its
+			// gateway holds it: it waits for the removal, retried.
+			delete(plan.Agents, agentOn(nodes, a.Node))
+			errs = append(errs, fmt.Errorf("slot %s still carries the untracked security group: not attached until it is off", a.Slot))
+			r.event(poolsByName, plan, a.Slot, corev1.EventTypeWarning, "AttachWaitsForUntrackedGroup", "Attach", "not attaching slot %s to node %s: it still carries the untracked security group, which must come off first", a.Slot, a.Node)
+			continue
+		}
 		err := r.Provider.Attach(ctx, a.Slot, a.Instance)
 		if err != nil {
 			delete(plan.Agents, agentOn(nodes, a.Node))
@@ -479,7 +497,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 	}
 
 	// Last, a held slot gets its untracked security group.
-	errs = append(errs, r.setUntracked(ctx, plan, true, poolsByName)...)
+	onErrs, _ := r.setUntracked(ctx, plan, true, poolsByName)
+	errs = append(errs, onErrs...)
 	associated, failedAssoc := r.associateEgress(ctx, plan, poolsByName, unmoved)
 	if associated {
 		changed = true

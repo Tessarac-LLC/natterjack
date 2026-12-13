@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 
@@ -27,12 +28,13 @@ import (
 	"github.com/Tessarac-LLC/natterjack/internal/cloud"
 )
 
-// UntrackedChange adds a slot's untracked security group (On), or takes it
-// off.
+// UntrackedChange adds a slot's untracked security group (On), or takes
+// the cluster's untracked groups it carries off: Groups are those.
 type UntrackedChange struct {
-	Pool, Slot, Group string
-	On                bool
-	Reason            string
+	Pool, Slot string
+	Groups     []string
+	On         bool
+	Reason     string
 }
 
 // planUntracked gives a state sync slot its untracked security group
@@ -60,7 +62,7 @@ func planUntracked(in Input, p *Plan, byInstance map[string]*Node) {
 		leaving[d.Slot] = true
 	}
 	for _, s := range in.Slots {
-		if s.UntrackedGroup == "" {
+		if s.UntrackedGroup == "" && !s.Untracked {
 			continue
 		}
 		pool := l.poolOf[s.ID]
@@ -74,7 +76,7 @@ func planUntracked(in Input, p *Plan, byInstance map[string]*Node) {
 				if p.EgressMissing == nil {
 					p.EgressMissing = map[string][]string{}
 				}
-				p.EgressMissing[pool] = append(p.EgressMissing[pool], s.ID+": it carries the untracked security group "+s.UntrackedGroup+", which only a slot of a pool with stateSync Enabled may, while its gateway holds it; taking it off")
+				p.EgressMissing[pool] = append(p.EgressMissing[pool], s.ID+": it carries the untracked security group "+strings.Join(s.UntrackedOn, ", ")+", which only a slot of a pool with stateSync Enabled may, while its gateway holds it; taking it off")
 				slices.Sort(p.EgressMissing[pool])
 			}
 		case leaving[s.ID]:
@@ -82,13 +84,24 @@ func planUntracked(in Input, p *Plan, byInstance map[string]*Node) {
 		default:
 			want, why = slotHeld(s, l, byInstance)
 		}
-		if want == s.Untracked {
+		if sync[pool] && len(s.ForeignGroups) > 0 {
+			// The controller's policy lets it write a slot's groups only
+			// when every one is the cluster's: the change below fails
+			// until these come off, so say why.
+			if p.EgressMissing == nil {
+				p.EgressMissing = map[string][]string{}
+			}
+			p.EgressMissing[pool] = append(p.EgressMissing[pool], s.ID+": it carries security groups not tagged "+v1.TagCluster+" for this cluster ("+strings.Join(s.ForeignGroups, ", ")+"), so the controller cannot add or remove its untracked group; take them off the slot")
+			slices.Sort(p.EgressMissing[pool])
+		}
+		if want == s.Untracked || want && s.UntrackedGroup == "" {
 			continue
 		}
+		groups := s.UntrackedOn
 		if want {
-			why = "its gateway holds it in its gateway namespace"
+			why, groups = "its gateway holds it in its gateway namespace", []string{s.UntrackedGroup}
 		}
-		p.UntrackedChanges = append(p.UntrackedChanges, UntrackedChange{Pool: pool, Slot: s.ID, Group: s.UntrackedGroup, On: want, Reason: why})
+		p.UntrackedChanges = append(p.UntrackedChanges, UntrackedChange{Pool: pool, Slot: s.ID, Groups: slices.Clone(groups), On: want, Reason: why})
 	}
 }
 
@@ -113,8 +126,9 @@ func slotHeld(s cloud.Slot, l liveness, byInstance map[string]*Node) (bool, stri
 // setUntracked applies the plan's untracked security group changes, on or
 // off. A failure is reported (an event and the returned errors, which
 // retry the pass) and never stops what follows: failover must not wait on
-// it.
-func (r *Reconciler) setUntracked(ctx context.Context, plan Plan, on bool, poolsByName map[string]*v1.EgressPool) []error {
+// it. failed are the slots whose change failed.
+func (r *Reconciler) setUntracked(ctx context.Context, plan Plan, on bool, poolsByName map[string]*v1.EgressPool) (errs []error, failed map[string]bool) {
+	failed = map[string]bool{}
 	var changes []UntrackedChange
 	for _, c := range plan.UntrackedChanges {
 		if c.On == on {
@@ -122,28 +136,31 @@ func (r *Reconciler) setUntracked(ctx context.Context, plan Plan, on bool, pools
 		}
 	}
 	if len(changes) == 0 {
-		return nil
+		return nil, failed
 	}
 	u, ok := r.Provider.(cloud.Untracker)
 	if !ok {
-		return []error{errors.New("this cloud provider cannot set a slot's security groups")}
+		for _, c := range changes {
+			failed[c.Slot] = true
+		}
+		return []error{errors.New("this cloud provider cannot set a slot's security groups")}, failed
 	}
-	var errs []error
 	for _, c := range changes {
 		verb := "took the untracked security group off"
 		if c.On {
 			verb = "added the untracked security group to"
 		}
-		if err := u.SetUntracked(ctx, c.Slot, c.Group, c.On); err != nil {
+		if err := u.SetUntracked(ctx, c.Slot, c.Groups, c.On); err != nil {
 			errs = append(errs, r.cloudError("set the security groups of "+c.Slot, err))
-			r.event(poolsByName, plan, c.Slot, corev1.EventTypeWarning, "UntrackedGroupFailed", "SetSecurityGroups", "could not set the untracked security group %s on slot %s (on: %v): %v", c.Group, c.Slot, c.On, err)
+			r.event(poolsByName, plan, c.Slot, corev1.EventTypeWarning, "UntrackedGroupFailed", "SetSecurityGroups", "could not set the untracked security group %s on slot %s (on: %v): %v", strings.Join(c.Groups, ", "), c.Slot, c.On, err)
 			untrackedChanges.WithLabelValues(c.Pool, "failed").Inc()
+			failed[c.Slot] = true
 			continue
 		}
 		untrackedChanges.WithLabelValues(c.Pool, onOff(c.On)).Inc()
 		r.event(poolsByName, plan, c.Slot, corev1.EventTypeNormal, "UntrackedGroupSet", "SetSecurityGroups", "%s slot %s: %s", verb, c.Slot, c.Reason)
 	}
-	return errs
+	return errs, failed
 }
 
 func onOff(on bool) string {

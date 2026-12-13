@@ -67,6 +67,8 @@ type fakeEC2 struct {
 	addressErr error
 	// modified records the ModifyNetworkInterfaceAttribute calls.
 	modified []ec2.ModifyNetworkInterfaceAttributeInput
+	// failModify fails every ModifyNetworkInterfaceAttribute.
+	failModify error
 }
 
 func (f *fakeEC2) DescribeAddresses(_ context.Context, in *ec2.DescribeAddressesInput, _ ...func(*ec2.Options)) (*ec2.DescribeAddressesOutput, error) {
@@ -219,6 +221,9 @@ func (f *fakeEC2) ModifyNetworkInterfaceAttribute(_ context.Context, in *ec2.Mod
 	e, ok := f.enis[aws.ToString(in.NetworkInterfaceId)]
 	if !ok {
 		return nil, notFound("InvalidNetworkInterfaceID.NotFound")
+	}
+	if f.failModify != nil {
+		return nil, f.failModify
 	}
 	f.modified = append(f.modified, *in)
 	e.Groups = nil
