@@ -562,10 +562,13 @@ Seventh review (2026-12-13), and what changed:
   is given its own subnet's, so deleting one zone's stack never finds its
   group on another zone's slot (`TestSeveralUntrackedGroups`).
 - **No slot is attached carrying the group.** Removal runs before the
-  pass's detaches and attaches; a dead node's slot is still detached when
-  the removal fails (failover first), but an attach of a slot that still
-  carries it is skipped, with a Warning, until the removal succeeds
-  (`TestReconcilerAttachesNoSlotCarryingTheUntrackedGroup`).
+  pass's detaches; a dead node's slot is still detached when the removal
+  fails (failover first), but the planner leaves a free slot that carries
+  it `Pending` and gives the node to the next free slot of its zone, so a
+  slot whose group cannot come off never starves a clean one (eighth
+  review; `TestReconcilerAttachesNoSlotCarryingTheUntrackedGroup`). A
+  held slot carrying another zone's group has it swapped for its own in
+  one change.
 - **A claim from before a reboot.** The agent withdraws
   `natterjack.io/slot-held` when it starts, before it applies anything
   (`TestStartWithdrawsTheSlotHeldClaim`), and the controller ignores a
