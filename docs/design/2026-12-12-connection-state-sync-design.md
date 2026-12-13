@@ -567,8 +567,25 @@ Assumptions only AWS can settle, for the EKS suite:
    reports.
 3. A Gateway Load Balancer flow whose target address moved, arriving at the
    taker with a committed conntrack entry, is re-encapsulated back to the
-   load balancer like any other (the kind suite's fake load balancer shows
-   it; AWS's has not been tried).
+   load balancer like any other: the kind suite's fake load balancer shows
+   it, and on EKS (b03ca3b, the terminate case) a TCP flow of 5999 messages
+   was answered to the end from one source with no reset. Its path was back
+   later than in `Direct` mode: UDP's longest gap 13.9 s (`Direct`: 1.1 to
+   1.3 s), TCP's 27.7 s, its retransmission backoff after the path came
+   back. The target address was on the stand-in after 4 s (the timeline)
+   to 8 s (the case's own poll), so 6 to 10 s of the gap came after it.
+   Two parts of that are known. Ours: the taker's assignment named the
+   target address only in the pass that moved it, after the move, so GENEVE
+   for it reached a data path without the address until the agent applied
+   that assignment (about a second in kind). The taker now holds it in its
+   assignment from the pass that makes it the taker
+   (`TestTargetFollowsEgress`). AWS's: the module's target failover is
+   `no_rebalance`, under which, per AWS, the load balancer "continues to
+   send existing flows to failed or drained targets", so health checks do
+   not gate the flow; how long the load balancer takes to deliver to an
+   address that moved between interfaces is not documented. The EKS
+   timeline now samples the target's health (describe-target-health) next
+   to where the address is, to tell the two apart in the next run.
 
 ### Open questions, answered by tests before the build depends on them
 

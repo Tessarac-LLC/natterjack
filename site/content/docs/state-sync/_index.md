@@ -116,7 +116,20 @@ translations, so each connection's next packet finds its public address
 and port; once it says it holds the address
 (`natterjack.io/egress-held` on its agent's pod), the dead slot's routes
 (`Direct`) or its target addresses (behind a Gateway Load Balancer) go to it
-too, about a second later. The order is the one
+too, about a second later. A stand-in takes the dead slot's target address
+in its own data path as soon as it is the taker, before the address moves,
+so it takes the load balancer's traffic the moment EC2 delivers it there.
+Behind a Gateway Load Balancer the path is back later than in `Direct`
+mode: on EKS, 13.9 seconds without UDP replies against 1.1 to 1.3 in
+`Direct` mode, with the target address on the stand-in within 4 to 8
+seconds. How soon AWS's load balancer delivers to a target address that
+moved to another interface is AWS's, and not documented; its target
+failover (`no_rebalance`, the module's) keeps sending existing flows to a
+target that failed its health checks, so they do not wait for it to be
+healthy again. A TCP connection's longest gap is longer than the path's:
+it retransmits on an exponential backoff, so it resumes at its next
+retransmission after the path is back (27.7 seconds for that 13.9).
+The order is the one
 measured on AWS: move the private address, take it on the stand-in, then
 re-associate the Elastic IP (which does not follow its private address on
 its own; about 2 seconds).
