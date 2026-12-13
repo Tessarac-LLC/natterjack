@@ -116,19 +116,20 @@ func TestReviewRunningGaugeDropsWhenSyncStops(t *testing.T) {
 	}
 }
 
-// Third review, 2: a gateway coming home does not wait for the resync of
-// a holder the controller lists as dead.
-func TestReviewReadyForDoesNotWaitOnADeadHolder(t *testing.T) {
+// Fifth review, F4: a Wait of 0 is the default, not waiting for ever: a
+// holder that never resyncs does not keep the slot from coming home.
+func TestReviewZeroWaitIsTheDefault(t *testing.T) {
 	egress := netip.MustParseAddr("10.0.9.71")
-	s, d := lonelySyncer(t, egress)
-	if s.ReadyFor(egress) {
-		t.Fatal("ready before a live holder resynced")
-	}
-	p := d.Gateway.StateSync.Peers["gw-a"]
-	p.Down = true
-	d.Gateway.StateSync.Peers["gw-a"] = p
-	s.Update(d)
+	s, _ := lonelySyncer(t, egress)
+	s.Wait = 0
+	s.mu.Lock()
+	r := s.run
+	s.mu.Unlock()
+	r.mu.Lock()
+	r.started = r.started.Add(-DefaultStateSyncWait - time.Second)
+	r.holderSince[egress] = r.started
+	r.mu.Unlock()
 	if !s.ReadyFor(egress) {
-		t.Fatal("waits for the resync of a holder listed dead")
+		t.Fatalf("with Wait 0 the gateway still waits after %s for a holder that never resyncs", DefaultStateSyncWait)
 	}
 }

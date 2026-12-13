@@ -25,7 +25,9 @@ creates, for one cluster:
 
 - `slots_per_subnet` slots (default 2) in each public subnet you give: an ENI
   with an Elastic IP, the source/destination check off, the Natterjack tags,
-  and a security group that admits nothing from the internet;
+  and a security group that admits nothing from the internet (with
+  `state_sync`, a second one that admits all traffic, so EC2 does not
+  track the slots' connections: see [State sync](../state-sync/#untracked-security-group));
 - the controller's IAM role, which may attach and detach only this cluster's
   slots, and only on this cluster's instances;
 - in the default route mode, a Gateway Load Balancer and an endpoint in each
@@ -302,8 +304,11 @@ internet:
    `eks-auth` (Pod Identity). In `gatewayLoadBalancer` mode add
    `elasticloadbalancing` too: the controller reads the target group before
    any gateway serves, and through the load balancer's own route that read
-   would wait for a gateway that is waiting for it. Add `ssm`,
-   `ssmmessages` and `ec2messages` to reach nodes with Session Manager.
+   would wait for a gateway that is waiting for it. A pool with
+   [state sync](../state-sync/) needs no more: its address moves and
+   Elastic IP associations go through the `ec2` endpoint, and gateways
+   sync over the nodes' private addresses. Add `ssm`, `ssmmessages` and
+   `ec2messages` to reach nodes with Session Manager.
 2. **Images in the VPC's reach.** Copy the chart and images to ECR in the
    cluster's account and region, after [verifying](../security/verify/) them
    on GHCR. A copy keeps each image's digest, which the chart pins:

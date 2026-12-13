@@ -27,7 +27,7 @@ resource "aws_network_interface" "slot_gwlb" {
   for_each = local.gwlb ? local.slots : {}
 
   subnet_id          = each.value.subnet_id
-  security_groups    = [aws_security_group.slot.id]
+  security_groups    = concat([aws_security_group.slot.id], contains(local.sync_zones, each.value.zone) ? aws_security_group.slot_untracked[*].id : [])
   source_dest_check  = false
   ipv6_address_count = local.slot_ipv6 ? 1 : null
   # One secondary address: the slot's target address; with state_sync, a

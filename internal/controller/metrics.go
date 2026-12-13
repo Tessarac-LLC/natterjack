@@ -57,6 +57,10 @@ var (
 		Name: "natterjack_takeover_waits_expired_total",
 		Help: "Routes and target addresses of a dead slot that stopped waiting for the taker of its egress address (it stopped serving, or did not hold it within the takeover timeout) and moved without its flows, by pool.",
 	}, []string{"pool"})
+	caRotationPending = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "natterjack_statesync_ca_rotation_pending_seconds",
+		Help: "How long the next state sync CA has waited to sign: 0 when none is pending, no pool syncs, or the CA Secret could not be read this pass (its read error is on the controller's log and in the reconcile error). It signs 10 minutes after a pass gives every gateway its bundle, and in any case 7 days before the signing CA expires; an hour or more means passes keep failing to reach every gateway.",
+	})
 	egressAssociations = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "natterjack_egress_associations_total",
 		Help: "Elastic IPs associated with their slot's egress address where it is, by pool.",
@@ -76,7 +80,7 @@ var (
 )
 
 func init() {
-	metrics.Registry.MustRegister(slotsGauge, gatewaysReady, strayGauge, slotMoves, routeMoves, targetMoves, egressMoves, egressAssociations, takeoverWaitsExpired, cloudErrors, controllerEvictions, controllersOnGateways)
+	metrics.Registry.MustRegister(slotsGauge, gatewaysReady, strayGauge, slotMoves, routeMoves, targetMoves, egressMoves, egressAssociations, takeoverWaitsExpired, caRotationPending, cloudErrors, controllerEvictions, controllersOnGateways)
 }
 
 // record publishes the plan's slot table as gauges.

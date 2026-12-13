@@ -34,6 +34,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
 
@@ -269,7 +270,37 @@ func (w *World) MoveAddress(ip string, s *Slot) error {
 	if out, err := exec.Command("ip", "neigh", "replace", ip, "lladdr", s.MAC, "dev", bridgeName(i), "nud", "permanent").CombinedOutput(); err != nil { //nolint:gosec,noctx // the fake's own command
 		return fmt.Errorf("deliver %s to %s: %w: %s", ip, s.ID, err, out)
 	}
+	if !w.egressAddress(ip) {
+		return nil
+	}
+	// Its security groups are now those of s; what was tracked for the
+	// address on the interface it left is gone (EC2 tracks per interface).
+	op := "delete"
+	if w.cfg.untracked(s) {
+		op = "add"
+	}
+	if out, err := exec.Command("nft", op, "element", "ip", "fakecloud", "untracked", "{", ip, "}").CombinedOutput(); err != nil && (op == "add" || !strings.Contains(string(out), "No such file")) { //nolint:gosec,noctx // the fake's own command
+		return fmt.Errorf("security groups of %s on %s: %w: %s", ip, s.ID, err, out)
+	}
+	a := net.ParseIP(ip)
+	f := &netlink.ConntrackFilter{}
+	if err := f.AddIP(netlink.ConntrackOrigSrcIP, a); err != nil {
+		return fmt.Errorf("conntrack filter for %s: %w", ip, err)
+	}
+	if _, err := netlink.ConntrackDeleteFilters(netlink.ConntrackTable, unix.AF_INET, f); err != nil {
+		return fmt.Errorf("forget the connections tracked for %s: %w", ip, err)
+	}
 	return nil
+}
+
+// egressAddress reports whether ip is a slot's egress address.
+func (w *World) egressAddress(ip string) bool {
+	for _, s := range w.cfg.Slots {
+		if s.EgressIP == ip {
+			return true
+		}
+	}
+	return false
 }
 
 func openTun(name string) (*os.File, error) {

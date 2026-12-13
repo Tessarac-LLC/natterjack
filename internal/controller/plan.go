@@ -246,9 +246,6 @@ type Plan struct {
 	// holders describes the node of every slot attached to one, for
 	// syncPeers to keep a dead holder of addresses a peer.
 	holders map[string]restartingGateway
-	// deadSlots are the slots whose gateway died without warning
-	// (planEgress), listed down to their peers.
-	deadSlots map[string]bool
 	// egressAt is the slot each egress address ends up on, after this
 	// pass's moves.
 	egressAt map[string]string
@@ -288,6 +285,7 @@ func Compute(in Input) Plan {
 	p := Plan{Agents: map[string]AgentWant{}, Pools: map[string][]v1.SlotStatus{}, UntaggedRoutes: map[string][]UntaggedRoute{}}
 	owners, unmatched := matchPools(in.Pools, in.Slots)
 	p.Unmatched = unmatched
+	in.Slots = untrackedOnlyWithStateSync(in.Pools, in.Slots, owners)
 
 	byInstance := map[string]*Node{}
 	for i := range in.Nodes {
@@ -370,6 +368,35 @@ func Compute(in Input) Plan {
 	return p
 }
 
+// untrackedOnlyWithStateSync refuses an untracked security group (all
+// inbound traffic from everywhere: cloud.Slot.Untracked) on a slot that a
+// pool without stateSync claims. Only a state sync slot needs it, and the
+// gateway namespace's default-drop input and forward chains are what keep
+// such a slot closed; any other slot's group must admit only the VPC.
+func untrackedOnlyWithStateSync(pools []Pool, slots []cloud.Slot, owners map[string][]string) []cloud.Slot {
+	sync := map[string]bool{}
+	for _, p := range pools {
+		sync[p.Name] = p.Spec.StateSyncEnabled()
+	}
+	out := slices.Clone(slots)
+	for i, s := range out {
+		if !s.Untracked {
+			continue
+		}
+		var without []string
+		for _, o := range owners[s.ID] {
+			if !sync[o] {
+				without = append(without, o)
+			}
+		}
+		if len(without) == 0 {
+			continue
+		}
+		out[i].Problems = append(slices.Clone(s.Problems), fmt.Sprintf("a security group admits all inbound traffic from everywhere (untracked), which only a slot of a pool with stateSync Enabled may have; pool %s does not sync", strings.Join(without, ", ")))
+	}
+	return out
+}
+
 // untaggedRoutes lists the routes to slots in route tables not tagged for
 // this cluster, sorted by table, destination and slot.
 func untaggedRoutes(slots []cloud.Slot) []UntaggedRoute {
@@ -439,7 +466,7 @@ func (pp *planner) run(slots []cloud.Slot, owners map[string][]string) []v1.Slot
 
 	status := map[string]v1.SlotStatus{}
 	set := func(s cloud.Slot, state v1.SlotState, node, reason string) {
-		status[s.ID] = v1.SlotStatus{ID: s.ID, Zone: s.Zone, PublicIP: s.PublicIP, State: state, Node: node, Reason: reason}
+		status[s.ID] = v1.SlotStatus{ID: s.ID, Zone: s.Zone, PublicIP: s.PublicIP, MAC: s.MAC, State: state, Node: node, Reason: reason}
 	}
 
 	// serving holds slots that stay on a healthy node, per zone, in priority

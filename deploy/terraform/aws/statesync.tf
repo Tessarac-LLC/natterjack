@@ -89,3 +89,67 @@ resource "aws_vpc_security_group_ingress_rule" "state_sync" {
   to_port                      = var.state_sync_port
   tags                         = var.tags
 }
+
+# State sync slots' connections must not be tracked by EC2. Security group
+# connection tracking is per interface: a stand-in's interface never saw a
+# taken-over TCP connection start, so a tracked one drops the server's
+# replies (UDP survives: any outbound datagram starts tracking). A group
+# that admits all traffic from everywhere, and lets it all out, makes EC2
+# track nothing on the interface ("Untracked connections" in the EC2 user
+# guide). The slot stays closed all the same: its interface lives in the
+# gateway namespace, whose input and forward chains drop everything that
+# does not answer a flow the gateway let out, and nothing listens there.
+# Only slots of zones in state_sync_zones carry it; the controller refuses
+# it on a slot of a pool without stateSync.
+resource "aws_security_group" "slot_untracked" {
+  count = length(local.sync_slots) > 0 ? 1 : 0
+
+  name_prefix = "natterjack-${var.cluster_name}-untracked-"
+  description = "Natterjack state sync slots: all traffic, so EC2 tracks no connection and a stand-in carries a dead gateway TCP flows. The gateway namespace drops what is not a reply."
+  vpc_id      = one(local.vpc_ids)
+  tags        = merge(var.tags, { Name = "natterjack-${var.cluster_name}-untracked" })
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+resource "aws_vpc_security_group_ingress_rule" "untracked_ipv4" {
+  count = length(aws_security_group.slot_untracked)
+
+  security_group_id = aws_security_group.slot_untracked[0].id
+  description       = "All traffic, so connections are untracked; the gateway namespace filters."
+  ip_protocol       = "-1"
+  cidr_ipv4         = "0.0.0.0/0"
+  tags              = var.tags
+}
+
+resource "aws_vpc_security_group_egress_rule" "untracked_ipv4" {
+  count = length(aws_security_group.slot_untracked)
+
+  security_group_id = aws_security_group.slot_untracked[0].id
+  description       = "All traffic, so connections are untracked."
+  ip_protocol       = "-1"
+  cidr_ipv4         = "0.0.0.0/0"
+  tags              = var.tags
+}
+
+resource "aws_vpc_security_group_ingress_rule" "untracked_ipv6" {
+  count = local.slot_ipv6 ? length(aws_security_group.slot_untracked) : 0
+
+  security_group_id = aws_security_group.slot_untracked[0].id
+  description       = "All traffic, so connections are untracked; the gateway namespace filters."
+  ip_protocol       = "-1"
+  cidr_ipv6         = "::/0"
+  tags              = var.tags
+}
+
+resource "aws_vpc_security_group_egress_rule" "untracked_ipv6" {
+  count = local.slot_ipv6 ? length(aws_security_group.slot_untracked) : 0
+
+  security_group_id = aws_security_group.slot_untracked[0].id
+  description       = "All traffic, so connections are untracked."
+  ip_protocol       = "-1"
+  cidr_ipv6         = "::/0"
+  tags              = var.tags
+}

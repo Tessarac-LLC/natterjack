@@ -101,6 +101,13 @@ type Slot struct {
 	UntaggedRoutes []Route
 	// Tags on the slot, used to match it to a pool.
 	Tags map[string]string
+	// Untracked is set when one of the slot's security groups is of the
+	// untracked shape: all traffic in from everywhere, and out (see the EC2
+	// user guide, "Untracked connections"). EC2 then does not track the
+	// slot's connections, which a state sync takeover needs: a tracked
+	// interface drops the replies of a TCP connection it did not see
+	// start. Only a slot of a pool with stateSync may have it.
+	Untracked bool
 	// Problems are failed safety checks, in plain language. A slot with any
 	// problem is quarantined and never attached.
 	Problems []string

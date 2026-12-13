@@ -79,6 +79,7 @@ What the module and templates do with `state_sync`:
 | One more secondary address per slot, tagged `natterjack.io/egress-ip` | The address the gateway translates flows to. Behind a Gateway Load Balancer, of a slot's two secondary addresses the lower is the target address and the higher the egress address. |
 | The Elastic IP's allocation ID in `natterjack.io/egress-eip`, the Elastic IP tagged `natterjack.io/cluster` | The controller associates the Elastic IP with the egress address wherever it is, and its role may associate only this cluster's Elastic IPs. Terraform holds no association that would fight it. |
 | `ec2:DescribeAddresses`, `ec2:AssignPrivateIpAddresses` and `ec2:AssociateAddress` for the controller | Only on ENIs tagged `natterjack.io/egress=true` and `natterjack.io/cluster=<cluster>`, and Elastic IPs tagged with the cluster. |
+| A second security group on each state sync slot (`natterjack-<cluster>-untracked`), admitting all traffic from and to everywhere (`0.0.0.0/0`, and `::/0` with NAT64) | So that EC2 tracks none of the slot's connections: see [Untracked security group](#untracked-security-group). |
 | TCP `state_sync_port` (6087) between the gateway nodes' security groups (`state_sync_security_group_ids`, by default every group in `node_security_group_ids`) | The gateways' sync connections. The slots' security group does not admit it: it listens on the node's own address. Pods that share a node security group (the VPC CNI's default) can reach it too; see Trust. |
 
 The agent's port is the chart's `agent.stateSyncPort` (6087; 0 turns state
@@ -125,10 +126,14 @@ synced it every connection of that address (`StateSyncPending`), then
 reports, with its data path up, that it waits for the address
 (`EgressAway`); it commits those connections and takes the address, and
 keeps it, with the routes or target address that came with it, while it
-passes its self-tests. Only the agent serving that slot speaks for it.
-The wait is bounded: after `agent.stateSyncWait` (3 minutes) without the
-stand-in's resync, the gateway takes the address back anyway, and the
-connections the stand-in carried for it end
+passes its self-tests. Its target address comes with it; in `Direct`
+mode the routes the controller moved off the slot (remembered on the
+pool, in `natterjack.io/moved-routes`) come home with it in the same pass.
+Only the agent serving that slot speaks for it.
+The wait is bounded: after `agent.stateSyncWait` (3 minutes; it cannot
+be 0, so a gateway never waits for ever) without the stand-in's resync,
+the gateway takes the address back anyway, and the connections the
+stand-in carried for it end
 (`natterjack_agent_statesync_waits_expired_total`).
 
 **Bounded takeover.** A dead slot's routes or target address wait for the
@@ -138,10 +143,11 @@ stops serving or fails its safety checks (an agent restarting within its
 60-second grace is waited for): then they move as they would without
 state sync, retried every pass until they have, and the dead gateway's
 connections end (`natterjack_takeover_waits_expired_total`, a Warning
-`RouteMoved` or `TargetMoved` event). A gateway coming home does not wait
-for the resync of a stand-in that has itself died: the controller lists
-it to its peers as down, and what it synced before it died is all there
-is.
+`RouteMoved` or `TargetMoved` event). A gateway coming home waits for the
+resync of a stand-in whose node is not ready, or that agents see down, as
+for any other (at most `agent.stateSyncWait`): it may still be up and
+send it. A stand-in whose node is gone is no longer a peer, so there is
+nothing to wait for.
 
 **Addresses that cannot be placed.** An egress address that is on no slot
 (the interface holding it was deleted) is assigned back to its own slot,
@@ -154,9 +160,48 @@ slots name the same one. A failed read of the Elastic IPs leaves them
 where they are for that pass; one refused for lack of permission (the
 controller's role is missing its state sync policy) also makes the
 controller not ready, with the identity it uses, as a refused discovery
-does. `EgressAddressMissing` names each case. Its target address comes with it; in `Direct` mode
-the routes the controller moved off the slot (remembered on the pool, in
-`natterjack.io/moved-routes`) come home with it in the same pass.
+does: on any pool whose slots carry egress tags, with or without
+`stateSync`. Failover goes on meanwhile; only the Elastic IPs' state is
+unknown. `EgressAddressMissing` names each case.
+
+## Untracked security group
+
+A state sync slot must carry a security group that admits all traffic, of
+every protocol, from everywhere, and lets it all out, and nothing else:
+the module and the templates add one (`natterjack-<cluster>-untracked`).
+
+**Why.** EC2's security groups track connections per network interface,
+and let in a reply only to a connection that interface saw start. A
+stand-in's interface never saw a taken-over TCP connection start, so with
+a tracked group EC2 drops the server's replies before they reach the
+stand-in, and the connection ends with its gateway, state sync or not (a
+UDP flow survives: any datagram out starts tracking). A group that admits
+all traffic in both directions makes EC2 not track the interface's
+connections at all ([Untracked
+connections](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/security-group-connection-tracking.html#untracked-connections)),
+and the replies reach the stand-in. A slot of a state sync pool without it
+is named in `EgressAddressMissing`; the controller refuses it on a slot of
+a pool without state sync (`Quarantined`), and refuses any other group
+that admits traffic from outside the VPC, as before.
+
+**Why it is safe.** The filtering moves from EC2 to the gateway, where it
+always was: a slot's interface lives in the gateway namespace, which no
+other process, host-network pod or kubelet can see or bind to. Its input
+and forward chains drop everything that is not a reply to a flow the
+gateway let out, and no destination translation is ever configured, so
+nothing from the internet reaches a listener or a pod. Before its gateway
+moves it there, a slot attached to a node sits in the node's own
+namespace, where the agent drops everything addressed to any slot's MAC
+(the `natterjack-slots` table), from before any slot is attached.
+
+**A side benefit.** Untracked flows do not use the instance's connection
+tracking allowance, which a busy gateway can exhaust
+(`conntrack_allowance_exceeded` in the ENA driver's statistics).
+
+**Do not** add any listener on a slot's interface, address or Elastic IP,
+or a destination translation to one, or move a slot's interface out of
+the gateway namespace: with the group untracked, nothing in EC2 stands in
+front of it.
 
 ## Trust
 
@@ -168,7 +213,11 @@ trusted only to say which connections exist on its own egress addresses:
   (`<release>-statesync-ca`), creates it the first time a pool needs it, and
   rotates it 30 days before it expires: the new CA first goes into every
   gateway's bundle, and signs only 10 minutes after a pass has given that
-  bundle to every gateway; the old one is trusted until it expires. If
+  bundle to every gateway (a gateway whose certificate request is refused
+  still counts: it got the bundle); the old one is trusted until it
+  expires. If that never happens, the new CA signs anyway 7 days before
+  the old one expires, once it has been in the bundles for 10 minutes,
+  with a Warning (`StateSyncCAPromotedEarly`); if
   the signing CA becomes unusable while a new one is pending, the new
   one signs at once. It
   signs each gateway a 24-hour certificate for the key its agent publishes,
@@ -251,7 +300,11 @@ expires or the controller stops granting it the address.
   peer about 57 KB/s. It stays in the zone, over private addresses, which
   AWS does not charge for between instances in one Availability Zone.
 - **API calls.** Two EC2 calls per moved address (the move and the
-  association), on a failure only.
+  association), on a failure only. In a cluster whose only egress is
+  Natterjack they go through the `ec2` interface endpoint it already
+  needs; a `gatewayLoadBalancer` pool also needs the
+  `elasticloadbalancing` one, with or without state sync (see
+  [Install](../install/)).
 - **Memory and CPU.** Each gateway holds its peers' connections in memory:
   bounded to 65,536 per egress address.
 
@@ -268,4 +321,5 @@ expires or the controller stops granting it the address.
 | `natterjack_takeover_waits_expired_total` | A dead slot's routes or target address stopped waiting for its stand-in and moved without its connections. |
 | `natterjack_agent_statesync_waits_expired_total` | A gateway coming home stopped waiting for its stand-in's resync; the stand-in's connections of the address ended. |
 | Event `StateSyncCARotating`, `StateSyncCARotated` on the CA Secret | A new CA was made and goes to every gateway; ten minutes after every gateway has it, it signs. |
+| `natterjack_statesync_ca_rotation_pending_seconds`, Warning `StateSyncCARotationStalled` | A new CA has waited an hour or more to sign: passes keep failing to give every gateway its bundle. 0 when none is pending, no pool syncs, or the CA could not be read that pass (the controller's log says why). |
 | Condition `EgressAddressMissing` | Slots whose connections cannot survive their gateway's death, and why. |

@@ -35,6 +35,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	utilrand "k8s.io/apimachinery/pkg/util/rand"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
@@ -162,7 +163,7 @@ func lookalike(deployment, suffix string) string {
 	return deployment + suffix
 }
 
-type release struct{ fullname, deployment, controllerSA string }
+type release struct{ fullname, deployment, controllerSA, agentSA string }
 
 // load creates the rendering's admission policies and bindings, and reads
 // the names the test needs from it.
@@ -185,6 +186,8 @@ func load(t *testing.T, c client.Client, file string) release {
 			r.fullname = strings.TrimSuffix(r.deployment, "-controller")
 		case u.GetKind() == "ServiceAccount" && component == "controller":
 			r.controllerSA = u.GetName()
+		case u.GetKind() == "ServiceAccount" && component == "agent":
+			r.agentSA = u.GetName()
 		case strings.HasPrefix(u.GetKind(), "ValidatingAdmissionPolicy"):
 			if err := c.Create(context.Background(), u); err != nil {
 				t.Fatal(err)
@@ -200,9 +203,16 @@ func load(t *testing.T, c client.Client, file string) release {
 
 func as(t *testing.T, cfg *rest.Config, scheme *runtime.Scheme, user string) client.Client {
 	t.Helper()
+	return asWith(t, cfg, scheme, user, nil)
+}
+
+// asWith is as, with the extra user info a bound ServiceAccount token
+// carries (the pod it is bound to).
+func asWith(t *testing.T, cfg *rest.Config, scheme *runtime.Scheme, user string, extra map[string][]string) client.Client {
+	t.Helper()
 	c := rest.CopyConfig(cfg)
 	// RBAC is checked by the chart e2e; admission is what is tested here.
-	c.Impersonate = rest.ImpersonationConfig{UserName: user, Groups: []string{"system:masters", "system:authenticated"}}
+	c.Impersonate = rest.ImpersonationConfig{UserName: user, Groups: []string{"system:masters", "system:authenticated"}, Extra: extra}
 	cl, err := client.New(c, client.Options{Scheme: scheme})
 	if err != nil {
 		t.Fatal(err)
@@ -230,4 +240,135 @@ func evict(ctx context.Context, c client.Client, p *corev1.Pod) error {
 		return fmt.Errorf("%s: %w", p.Name, err)
 	}
 	return nil
+}
+
+// TestAgentChangesOnlyItsOwnPodStatus checks, for every rendered release,
+// that an agent may change its own pod's status conditions, and neither
+// another pod's status nor any pod's labels or annotations: those carry its
+// assignment and state sync certificate, which only the controller writes,
+// and a pods/status update would otherwise change them.
+func TestAgentChangesOnlyItsOwnPodStatus(t *testing.T) {
+	dir := os.Getenv("NATTERJACK_RENDERED")
+	if dir == "" {
+		t.Skip("run by make chart-lint, which renders the chart")
+	}
+	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
+		t.Fatal("KUBEBUILDER_ASSETS is not set; run make chart-lint")
+	}
+	env := &envtest.Environment{}
+	cfg, err := env.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = env.Stop() })
+	scheme := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	admin, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := admin.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil {
+		t.Fatal(err)
+	}
+	files, err := filepath.Glob(filepath.Join(dir, "*.yaml"))
+	if err != nil || len(files) == 0 {
+		t.Fatalf("no renderings in %s (%v)", dir, err)
+	}
+	for _, f := range files {
+		t.Run(strings.TrimSuffix(filepath.Base(f), ".yaml"), func(t *testing.T) {
+			r := load(t, admin, f)
+			if r.agentSA == "" {
+				t.Skip("renders no agent")
+			}
+			own := pod(t, admin, ns, "", r.fullname+"-agent-")
+			other := pod(t, admin, ns, "", r.fullname+"-agent-")
+			agent := asWith(t, cfg, scheme, "system:serviceaccount:"+ns+":"+r.agentSA, map[string][]string{"authentication.kubernetes.io/pod-name": {own.Name}})
+			// status sets a condition on p as the agent, after change edits
+			// the copy it sends.
+			status := func(p *corev1.Pod, change func(*corev1.Pod)) error {
+				cur := &corev1.Pod{}
+				if err := admin.Get(ctx, client.ObjectKeyFromObject(p), cur); err != nil {
+					t.Fatal(err)
+				}
+				cur.Status.Conditions = append(cur.Status.Conditions, corev1.PodCondition{Type: "natterjack.io/test", Status: corev1.ConditionTrue, Message: utilrand.String(8)})
+				cur.Status.Conditions = cur.Status.Conditions[len(cur.Status.Conditions)-1:]
+				if change != nil {
+					change(cur)
+				}
+				return agent.Status().Update(ctx, cur)
+			}
+			// Wait for the policy to load: another pod's status is refused.
+			deadline := time.Now().Add(30 * time.Second)
+			for err := status(other, nil); err == nil || !strings.Contains(err.Error(), "only change its own pod's status"); err = status(other, nil) {
+				if time.Now().After(deadline) {
+					t.Fatalf("the agent policy never took effect: %v", err)
+				}
+				time.Sleep(200 * time.Millisecond)
+			}
+			if err := status(own, nil); err != nil {
+				t.Fatalf("an agent may not set a condition on its own pod: %v", err)
+			}
+			for name, change := range map[string]func(*corev1.Pod){
+				"add an annotation": func(p *corev1.Pod) {
+					p.Annotations = map[string]string{"natterjack.io/statesync-cert": "forged"}
+				},
+				"add a label":     func(p *corev1.Pod) { p.Labels = map[string]string{"natterjack.io/gateway": "true"} },
+				"add a finalizer": func(p *corev1.Pod) { p.Finalizers = []string{"evil.example/block"} },
+			} {
+				err := status(own, change)
+				if err == nil || !strings.Contains(err.Error(), "may not change its pod's labels, annotations, finalizers or owner references") {
+					t.Errorf("%s through its own pod's status: %v; want refused by the policy", name, err)
+				}
+			}
+			// An annotation the controller wrote is neither changed nor
+			// removed by the agent.
+			cur := &corev1.Pod{}
+			if err := admin.Get(ctx, client.ObjectKeyFromObject(own), cur); err != nil {
+				t.Fatal(err)
+			}
+			cur.Annotations = map[string]string{"natterjack.io/gateway": "{}"}
+			if err := admin.Update(ctx, cur); err != nil {
+				t.Fatal(err)
+			}
+			for name, change := range map[string]func(*corev1.Pod){
+				"change it": func(p *corev1.Pod) { p.Annotations["natterjack.io/gateway"] = `{"slotID":"eni-x"}` },
+				"remove it": func(p *corev1.Pod) { p.Annotations = nil },
+			} {
+				err := status(own, change)
+				if err == nil || !strings.Contains(err.Error(), "may not change its pod's labels, annotations, finalizers or owner references") {
+					t.Errorf("%s: %v; want refused by the policy", name, err)
+				}
+			}
+			if err := status(own, nil); err != nil {
+				t.Fatalf("with an annotation on its pod, an agent may not set a condition: %v", err)
+			}
+			// Owner references: the API server's pod status strategy drops
+			// them from a status update (Kubernetes 1.37), so the policy
+			// sees no change; it would refuse one that got through.
+			err := status(own, func(p *corev1.Pod) {
+				p.OwnerReferences = []metav1.OwnerReference{{APIVersion: "v1", Kind: "ConfigMap", Name: "x", UID: "00000000-0000-0000-0000-000000000001"}}
+			})
+			after := &corev1.Pod{}
+			if gerr := admin.Get(ctx, client.ObjectKeyFromObject(own), after); gerr != nil {
+				t.Fatal(gerr)
+			}
+			if err == nil && len(after.OwnerReferences) > 0 {
+				t.Errorf("an agent gave its own pod an owner through its status: %v", after.OwnerReferences)
+			}
+			// The agent's own write, a strategic merge patch of one
+			// condition, is admitted, with metadata on the pod or none.
+			smp := []byte(`{"status":{"conditions":[{"type":"natterjack.io/test","status":"False","reason":"x","message":"y","lastTransitionTime":"2026-12-13T00:00:00Z"}]}}`)
+			if err := agent.Status().Patch(ctx, own.DeepCopy(), client.RawPatch(types.StrategicMergePatchType, smp)); err != nil {
+				t.Fatalf("the agent's condition patch: %v", err)
+			}
+			bare := pod(t, admin, ns, "", r.fullname+"-agent-")
+			bareAgent := asWith(t, cfg, scheme, "system:serviceaccount:"+ns+":"+r.agentSA, map[string][]string{"authentication.kubernetes.io/pod-name": {bare.Name}})
+			if err := bareAgent.Status().Patch(ctx, bare.DeepCopy(), client.RawPatch(types.StrategicMergePatchType, smp)); err != nil {
+				t.Fatalf("the agent's condition patch on a pod with no labels or annotations: %v", err)
+			}
+		})
+	}
 }

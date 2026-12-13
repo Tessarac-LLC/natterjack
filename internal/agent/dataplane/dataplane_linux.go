@@ -209,6 +209,9 @@ func (d *Dataplane) Apply(want *agent.Desired) (Status, error) {
 	if err := hostRuleset(c, want, d.cfg.MarkMask, d.cfg, gatewayTunnel, wgNext); err != nil {
 		return st, err
 	}
+	if err := slotGuard(c, want.SlotMACs); err != nil {
+		return st, err
+	}
 	switch {
 	case nat64(want):
 		gatewayTunnel6 := gatewayTunnel
@@ -1190,6 +1193,10 @@ func (d *Dataplane) Teardown() error {
 		c.DelTable(&nftables.Table{Family: nftables.TableFamilyIPv4, Name: TableName})
 		if err := c.Flush(); err != nil && !errors.Is(err, unix.ENOENT) {
 			errs = append(errs, fmt.Errorf("remove nftables table: %w", err))
+		}
+		deleteSlotGuard(c)
+		if err := c.Flush(); err != nil && !errors.Is(err, unix.ENOENT) && !isNoTable(err) {
+			errs = append(errs, fmt.Errorf("remove the slot guard table: %w", err))
 		}
 		if ipv6Available() {
 			deleteTable6(c)

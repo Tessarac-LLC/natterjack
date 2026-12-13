@@ -127,11 +127,6 @@ type StateSyncPeer struct {
 	// EgressIPs are the egress addresses the peer holds now: the only ones
 	// whose flows it may send.
 	EgressIPs []string `json:"egressIPs"`
-	// Down is set when the peer's gateway died without warning and holds
-	// these addresses only until they move: nothing more will come from
-	// it, so a gateway does not wait for its resync. A field of its own,
-	// ignored by agents that predate it.
-	Down bool `json:"down,omitempty"`
 }
 
 // EgressHeld are the egress addresses the pod's agent publishes its data

@@ -344,6 +344,13 @@ spec:
                       description: ID is the cloud identifier of the slot (on AWS,
                         the ENI ID).
                       type: string
+                    mac:
+                      description: |-
+                        MAC is the slot interface's hardware address. Every agent drops what
+                        arrives in its node's own network namespace addressed to a slot's
+                        MAC: a slot attached to the node sits there until its gateway moves
+                        it into the gateway namespace, and must take nothing meanwhile.
+                      type: string
                     node:
                       description: Node the slot is attached or assigned to.
                       type: string

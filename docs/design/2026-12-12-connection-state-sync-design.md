@@ -392,9 +392,8 @@ Third review (2026-12-13), and what changed:
   Elastic IP on the egress address, and quarantine it for a pass: the docs
   say to replace the zone's slots when turning it off, as when turning it
   on.
-- **A dead holder is listed down** to its peers (`StateSyncPeer.Down`), so
-  a gateway coming home does not wait `stateSyncWait` for a resync that
-  cannot come.
+- **A dead holder is listed down**: reverted in the fourth review (see
+  below).
 - **Giving up is kept**: a dead slot whose routes or target address gave
   up waiting keeps its clock until they have moved, so a failed move is
   retried every pass, not after another timeout.
@@ -415,6 +414,94 @@ Third review (2026-12-13), and what changed:
   (us-east-1): an address another interface holds is refused with
   `InvalidParameterValue`, "[ip] assigned, but move is not allowed.", and
   stays where it is.
+
+Fourth review (2026-12-13), and what changed:
+
+- **A dead holder is waited for again.** `StateSyncPeer.Down` is gone. A
+  holder whose node is not ready, or that agents see down, may still be
+  up and resync, so a gateway coming home waits for it, at most
+  `stateSyncWait`: a few minutes' delay coming home, against taking an
+  address back from a stand-in whose flows are not cached yet. A holder
+  whose node is gone is no peer at all, so there is no one to wait for.
+- **CA rotation cannot stall into expiry.** A `next.shipped-at` that is
+  not a time is written again, with a Warning. A refused certificate
+  request does not count against shipping: the bundle was written to that
+  pod first. A next CA never recorded as shipped signs anyway 7 days
+  before the signing CA expires (Warning `StateSyncCAPromotedEarly`), and
+  one waiting an hour or more is warned about and measured
+  (`natterjack_statesync_ca_rotation_pending_seconds`). A certificate as
+  long-lived as its CA allows is not signed again near the CA's end, which
+  re-signed every gateway every pass for the CA's last 8 hours.
+- **An agent cannot write its pod's labels or annotations.** The API
+  server takes them from a `pods/status` update too, and they carry the
+  agent's assignment and certificate. The `<release>-agent-own-pod`
+  admission policy, which already kept an agent to its own pod (checked
+  on an API server with the rendered policy), now also refuses any change
+  to them; the agent writes only conditions.
+- **A refused Elastic IP read** makes the leader not ready on any pool
+  whose slots carry egress tags, with or without `stateSync`; failover is
+  unaffected.
+
+Fifth review (2026-12-13), and what changed:
+
+- **`next.shipped-at` in the future** (more than 5 minutes of clock skew
+  ahead) is not believed: it is recorded again, with a Warning. The forced
+  promotion in the signing CA's last week no longer depends on it at all.
+- **The forced promotion waits for the bundle**: a next CA signs in the
+  last week only once it is 10 minutes old, as in the usual path, unless
+  the signing CA is unusable or expired.
+- **The agent admission policy** also keeps a pod's finalizers and owner
+  references as they were. Kubernetes 1.37 takes finalizers from a
+  `pods/status` update (an agent could have kept its pod from being
+  deleted) and drops owner references; both are checked.
+- **`stateSyncWait` cannot be 0**: the chart's schema refuses it, and the
+  agent takes 0 as the 3-minute default. Waiting for ever on a stand-in
+  that stopped resyncing while it stayed attached would have kept the slot
+  from coming home for good.
+- **`natterjack_statesync_ca_rotation_pending_seconds`** is 0 on any pass
+  that does not read the CA, as its help says.
+
+Untracked state sync slots (2026-12-13), found on EKS: TCP flows did not
+survive a takeover while UDP did, in both route modes, though the
+stand-in's conntrack entry was right (established, assured, the right
+translation). EC2's security group connection tracking is per interface,
+and the slot's group admits nothing from the internet, so a reply comes in
+only for a connection its interface saw start: never, for a taken-over TCP
+connection (UDP starts tracking on any datagram out). What changed:
+
+- **An untracked group on every state sync slot.** Terraform and
+  CloudFormation give state sync slots a second group admitting all
+  traffic from and to `0.0.0.0/0` (and `::/0` with NAT64) and nothing
+  else, the shape EC2 does not track ("Untracked connections" in the EC2
+  user guide). Installs without state sync, and zones not yet in
+  `state_sync_zones`, are unchanged.
+- **The safety check accepts exactly that shape, only with stateSync.**
+  The provider reports a group of exactly that shape (`cloud.Slot.Untracked`)
+  instead of the "inbound from outside the VPC" problem; the controller
+  quarantines such a slot when a pool without stateSync claims it, and
+  names a state sync slot without one in `EgressAddressMissing` (its TCP
+  connections end with its gateway).
+- **Security.** Section 7.1 of the main design already rests on it: the
+  slot lives in the gateway namespace, whose input and forward chains drop
+  what is not a reply, with no destination translation, so EC2's filter
+  was never what kept the internet out. The window it did cover is closed
+  too: a slot attached to a node sits in the node's own namespace until its
+  gateway moves it, and a host tool may bring it up with its addresses; the
+  agent now drops in the host namespace everything addressed to any slot's
+  MAC (`SlotStatus.MAC`, every slot of every pool, so the guard is there
+  before any slot is attached), in an inet table of its own,
+  `natterjack-slots`, at raw priority.
+- **A side benefit**: untracked flows do not use the instance's
+  connection tracking allowance.
+- **The kind suite models it.** The fake VPC now translates an egress
+  address and its Elastic IP one to one without state, as an internet
+  gateway does, tracks connections per slot (TCP from its SYN only, UDP
+  from any datagram out), forgets what was tracked for an address when it
+  moves, and admits everything to an untracked slot. With `SLOT_SG=tracked`
+  the state sync run fails on its TCP flow, as on EKS; with the untracked
+  group (the default) it passes. It also counts, in every gateway
+  namespace, the taken-over flows' packets conntrack finds invalid, and
+  requires none.
 
 Known gaps:
 

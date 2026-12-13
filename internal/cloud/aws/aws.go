@@ -172,7 +172,12 @@ func (p *Provider) Slots(ctx context.Context, d cloud.Discovery) ([]cloud.Slot, 
 			s.InstanceInCluster = inCluster[s.Instance]
 		}
 		egress := egressProblems(&s, eips, eipErr)
-		s.Problems = append(problems(e, ins.wide, igw, cidrs, s.EgressIP != ""), egress...)
+		s.Problems = append(problems(e, ins, igw, cidrs, s.EgressIP != ""), egress...)
+		for _, g := range e.Groups {
+			if ins.untracked[aws.ToString(g.GroupId)] {
+				s.Untracked = true
+			}
+		}
 		slots = append(slots, s)
 	}
 	sort.Slice(slots, func(i, j int) bool { return slots[i].ID < slots[j].ID })
@@ -185,7 +190,7 @@ func (p *Provider) Slots(ctx context.Context, d cloud.Discovery) ([]cloud.Slot, 
 const Router6 = "fe80:ec2::1"
 
 // problems returns every failed safety check for an ENI (design section 7.4).
-func problems(e *types.NetworkInterface, inbound, igw map[string]bool, cidrs map[string]string, egress bool) []string {
+func problems(e *types.NetworkInterface, ins groupRules, igw map[string]bool, cidrs map[string]string, egress bool) []string {
 	var out []string
 	if e.InterfaceType != "" && e.InterfaceType != types.NetworkInterfaceTypeInterface {
 		out = append(out, fmt.Sprintf("interface type is %q; only a plain ENI can be a slot", e.InterfaceType))
@@ -208,8 +213,12 @@ func problems(e *types.NetworkInterface, inbound, igw map[string]bool, cidrs map
 		out = append(out, "the ENI has no security group")
 	}
 	for _, g := range e.Groups {
-		if inbound[aws.ToString(g.GroupId)] {
-			out = append(out, fmt.Sprintf("security group %s allows inbound traffic from outside the VPC; a slot's security groups may admit only the VPC's own IPv4 and IPv6 blocks", aws.ToString(g.GroupId)))
+		id := aws.ToString(g.GroupId)
+		// A group of exactly the untracked shape is the one exception: a
+		// state sync slot needs it (cloud.Slot.Untracked), and the
+		// controller refuses it on any other slot.
+		if ins.wide[id] && !ins.untracked[id] {
+			out = append(out, fmt.Sprintf("security group %s allows inbound traffic from outside the VPC; a slot's security groups may admit only the VPC's own IPv4 and IPv6 blocks, or, for a state sync slot, all traffic from everywhere and nothing else (untracked)", id))
 		}
 	}
 	if cidrs[aws.ToString(e.SubnetId)] == "" {
@@ -321,6 +330,9 @@ type groupRules struct {
 	wide map[string]bool
 	// ruled holds the groups with any inbound rule.
 	ruled map[string]bool
+	// untracked holds the groups of exactly the untracked shape
+	// (untrackedShape).
+	untracked map[string]bool
 	// blocks are the IPv4 blocks of the ruled groups' VPCs.
 	blocks map[string][]netip.Prefix
 }
@@ -356,7 +368,7 @@ func (p *Provider) inboundRules(ctx context.Context, enis []types.NetworkInterfa
 	}
 	ids = unique(ids)
 	out := map[string]bool{}
-	in := groupRules{wide: out, ruled: map[string]bool{}}
+	in := groupRules{wide: out, ruled: map[string]bool{}, untracked: map[string]bool{}}
 	if len(ids) == 0 {
 		return in, nil
 	}
@@ -369,6 +381,7 @@ func (p *Provider) inboundRules(ctx context.Context, enis []types.NetworkInterfa
 		}
 		for _, g := range page.SecurityGroups {
 			out[aws.ToString(g.GroupId)] = false
+			in.untracked[aws.ToString(g.GroupId)] = untrackedShape(g)
 			if len(g.IpPermissions) > 0 {
 				withRules = append(withRules, g)
 				in.ruled[aws.ToString(g.GroupId)] = true
@@ -455,6 +468,45 @@ func prefixStrings(ps []netip.Prefix) []string {
 // withinVPC reports whether every inbound source is an IPv4 or IPv6 CIDR
 // inside one of the VPC's blocks of its family. Prefix lists and group
 // references never are.
+// untrackedShape reports whether a security group admits all traffic, of
+// every protocol, from everywhere, and nothing narrower or else, and lets
+// all traffic out everywhere: the shape that makes EC2 not track the
+// connections of the interfaces it is on ("Untracked connections" in the
+// EC2 user guide's security group connection tracking page). A state sync
+// slot needs its flows untracked: a stand-in's interface never saw a
+// taken-over TCP connection start, and a tracked one drops its replies.
+// Its ingress is all protocols from 0.0.0.0/0, and from ::/0 or not; its
+// egress includes all protocols to 0.0.0.0/0.
+func untrackedShape(g types.SecurityGroup) bool {
+	all := func(p types.IpPermission) bool {
+		return aws.ToString(p.IpProtocol) == "-1" && len(p.PrefixListIds) == 0 && len(p.UserIdGroupPairs) == 0
+	}
+	v4 := false
+	for _, p := range g.IpPermissions {
+		if !all(p) {
+			return false
+		}
+		for _, r := range p.IpRanges {
+			if aws.ToString(r.CidrIp) != "0.0.0.0/0" {
+				return false
+			}
+			v4 = true
+		}
+		for _, r := range p.Ipv6Ranges {
+			if aws.ToString(r.CidrIpv6) != "::/0" {
+				return false
+			}
+		}
+	}
+	out := false
+	for _, p := range g.IpPermissionsEgress {
+		if all(p) && slices.ContainsFunc(p.IpRanges, func(r types.IpRange) bool { return aws.ToString(r.CidrIp) == "0.0.0.0/0" }) {
+			out = true
+		}
+	}
+	return v4 && out
+}
+
 func withinVPC(perms []types.IpPermission, blocks []netip.Prefix) bool {
 	inside := func(cidr string) bool {
 		src, err := netip.ParsePrefix(cidr)

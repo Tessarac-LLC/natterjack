@@ -28,6 +28,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -53,6 +54,14 @@ const (
 // slot's Elastic IP; node traffic arriving from the kind network leaves
 // from the node public address. Nothing comes in unless it answers
 // something that went out, as with a slot's security group.
+//
+// An egress address and its Elastic IP are translated one to one, without
+// state, as an internet gateway does, and the security group's connection
+// tracking is modeled on its own: a flow's replies come in only if the
+// flow started on the slot holding the address now (for TCP, with its SYN;
+// for UDP, any datagram out), and moving the address loses what was
+// tracked for it, as EC2 tracks per interface. A slot with an untracked
+// group (SecurityGroup.Untracked) admits everything to its addresses.
 type World struct {
 	cfg   *Config
 	world netns.NsHandle
@@ -93,6 +102,12 @@ func NewWorld(ctx context.Context, cfg *Config) (*World, error) {
 	}
 	if err := w.nat(ctx); err != nil {
 		return nil, err
+	}
+	// Tracking starts only at a connection's start, for TCP its SYN: a
+	// mid-stream packet out of an address that moved starts nothing, as on
+	// an EC2 interface that did not see the connection begin.
+	if err := os.WriteFile("/proc/sys/net/netfilter/nf_conntrack_tcp_loose", []byte("0"), 0o600); err != nil {
+		return nil, fmt.Errorf("strict TCP tracking: %w", err)
 	}
 	if err := w.ipv6(ctx); err != nil {
 		return nil, err
@@ -306,6 +321,8 @@ func (w *World) nat(ctx context.Context) error {
 		}
 	}
 	fmt.Fprintf(&b, "  set egress_live { type ipv4_addr; }\n")
+	// The addresses of slots with an untracked group, now (MoveAddress).
+	fmt.Fprintf(&b, "  set untracked { type ipv4_addr; }\n")
 	if len(egress) > 0 {
 		fmt.Fprintf(&b, "  set egress_all { type ipv4_addr; elements = { %s }; }\n", strings.Join(egress, ", "))
 	} else {
@@ -320,20 +337,34 @@ func (w *World) nat(ctx context.Context) error {
 		if s.PublicIP != "" {
 			fmt.Fprintf(&b, "    oifname %q ip saddr %s snat to %s\n", internetLink, s.PrivateIP, s.PublicIP)
 		}
-		// An egress address leaves from its Elastic IP while that is
-		// associated where the address is (egress_live, kept by SetEgress).
-		if s.EgressIP != "" {
-			fmt.Fprintf(&b, "    oifname %q ip saddr %s ip saddr @egress_live snat to %s\n", internetLink, s.EgressIP, s.EgressEIP)
-		}
 	}
 	if w.cfg.NodePublicIP != "" {
 		fmt.Fprintf(&b, "    oifname %q ip saddr != { %s } snat to %s\n", internetLink, strings.Join(subnets, ", "), w.cfg.NodePublicIP)
 	}
+	fmt.Fprintf(&b, "  }\n")
+	// An egress address and its Elastic IP, one to one and without state,
+	// as an internet gateway translates: in before tracking sees the packet
+	// (raw), out after the forward filter.
+	fmt.Fprintf(&b, "  chain egress_in {\n    type filter hook prerouting priority raw - 10; policy accept;\n")
+	for _, s := range w.cfg.Slots {
+		if s.EgressIP != "" {
+			fmt.Fprintf(&b, "    iifname %q ip daddr %s ip daddr set %s\n", internetLink, s.EgressEIP, s.EgressIP)
+		}
+	}
+	fmt.Fprintf(&b, "  }\n  chain egress_out {\n    type filter hook postrouting priority srcnat + 10; policy accept;\n")
+	for _, s := range w.cfg.Slots {
+		if s.EgressIP != "" {
+			fmt.Fprintf(&b, "    oifname %q ip saddr %s ip saddr set %s\n", internetLink, s.EgressIP, s.EgressEIP)
+		}
+	}
 	fmt.Fprintf(&b, "  }\n  chain forward {\n    type filter hook forward priority filter; policy accept;\n")
 	// Nothing reaches or leaves an egress address whose Elastic IP is not
 	// associated where it is, replies to its flows included.
-	fmt.Fprintf(&b, "    iifname %q ct original ip saddr @egress_all ct original ip saddr != @egress_live drop\n", internetLink)
+	fmt.Fprintf(&b, "    iifname %q ip daddr @egress_all ip daddr != @egress_live drop\n", internetLink)
 	fmt.Fprintf(&b, "    oifname %q ip saddr @egress_all ip saddr != @egress_live drop\n", internetLink)
+	// The security groups: an untracked slot's addresses take everything;
+	// any other's only replies to what it started.
+	fmt.Fprintf(&b, "    iifname %q ip daddr @untracked accept\n", internetLink)
 	fmt.Fprintf(&b, "    iifname %q ct state established,related accept\n", internetLink)
 	fmt.Fprintf(&b, "    iifname %q drop\n", internetLink)
 	// A slot without an Elastic IP has no way out; nor has a subnet
@@ -647,4 +678,14 @@ func nodePID(node string) (int, error) {
 		return 0, fmt.Errorf("no running node %s; is the fake in the host's process namespace?", node)
 	}
 	return best, nil
+}
+
+// untracked reports whether one of slot s's groups is untracked.
+func (c *Config) untracked(s *Slot) bool {
+	for _, g := range c.SecurityGroups {
+		if g.Untracked && slices.Contains(s.Groups, g.ID) {
+			return true
+		}
+	}
+	return false
 }

@@ -351,7 +351,12 @@ Kubernetes Events and Prometheus metrics accompany every status change.
 The slot's interface or address is moved into a network namespace that only
 the agent's gateway function uses. Kubelet, host-network pods and every other
 process in the host namespace cannot see it or bind to it. Even if the cloud
-firewall allows all inbound traffic, nothing listens at the public IP.
+firewall allows all inbound traffic, nothing listens at the public IP. A
+pool with state sync relies on exactly this: its slots carry a security
+group that admits all traffic, so that EC2 does not track their connections
+(see the connection-state sync design). Until the gateway moves a newly
+attached slot into its namespace, the agent drops, in the host namespace,
+everything addressed to any slot's MAC.
 
 ### 7.2 Rules in the gateway namespace
 

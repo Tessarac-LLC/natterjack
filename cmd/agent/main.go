@@ -101,7 +101,7 @@ func run() error {
 		hostMounts         = flag.Bool("host-mounts", def.HostMounts, "the agent pins the gateway namespace and mounts the BPF filesystem itself (a privileged container with shared state and BPF directories); false leaves both to --prepare")
 		prepare            = flag.Bool("prepare", false, "mount the BPF filesystem and pin the gateway namespace, then exit: the agent pod's privileged init container")
 		syncPort           = flag.Uint("state-sync-port", daemon.DefaultStateSyncPort, "TCP port gateways of pools with stateSync exchange connection state on, over mutual TLS; 0 turns state sync off on this node")
-		syncWait           = flag.Duration("state-sync-wait", 3*time.Minute, "how long a gateway whose egress address is on a stand-in waits for the stand-in to sync it that address's flows before taking the address back anyway (those flows end); 0 waits for ever")
+		syncWait           = flag.Duration("state-sync-wait", daemon.DefaultStateSyncWait, "how long a gateway whose egress address is on a stand-in waits for the stand-in to sync it that address's flows before taking the address back anyway (those flows end); 0 or less is the default")
 		selfTestURL        = flag.String("self-test-url", "https://checkip.amazonaws.com", "URL that answers with the caller's public IPv4 address")
 		selfTestEvery      = flag.Duration("self-test-interval", 30*time.Second, "how often a gateway tests its slot")
 		resync             = flag.Duration("resync", 30*time.Second, "how often the data path is re-applied when nothing changes")

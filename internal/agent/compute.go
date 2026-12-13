@@ -17,9 +17,11 @@ limitations under the License.
 package agent
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/netip"
 	"slices"
 	"strings"
@@ -93,7 +95,7 @@ type Snapshot struct {
 // the rest of the data path is still built.
 func Compute(s *Snapshot, marks *Marks) (Desired, []string) {
 	var problems []string
-	d := Desired{Excluded: s.Excluded, Rings: map[string][Buckets]uint32{}}
+	d := Desired{Excluded: s.Excluded, Rings: map[string][Buckets]uint32{}, SlotMACs: slotMACs(s.Pools)}
 
 	ipOf := NodeAddrs(s.Nodes, s.Agents, s.RememberedIPv4)
 	if ip, ok := NodeIP(s.Node); ok {
@@ -428,7 +430,7 @@ func stateSync(g v1.Gateway, subnet netip.Prefix) (*StateSync, error) {
 		if _, dup := out.Peers[p.Node]; dup {
 			return nil, fmt.Errorf("gateway assignment for %s names state sync peer %q twice", g.SlotID, p.Node)
 		}
-		peer := SyncPeer{Addr: addr, Down: p.Down}
+		peer := SyncPeer{Addr: addr}
 		for _, s := range p.EgressIPs {
 			a, err := netip.ParseAddr(s)
 			if err != nil || !a.Is4() || !subnet.Contains(a) {
@@ -442,6 +444,23 @@ func stateSync(g v1.Gateway, subnet netip.Prefix) (*StateSync, error) {
 		out.Peers[p.Node] = peer
 	}
 	return out, nil
+}
+
+// slotMACs are the hardware addresses of every slot the pools list, sorted
+// and once each; one that does not parse is left out.
+func slotMACs(pools []v1.EgressPool) []net.HardwareAddr {
+	var out []net.HardwareAddr
+	for i := range pools {
+		for _, st := range pools[i].Status.Slots {
+			mac, err := net.ParseMAC(st.MAC)
+			if err != nil || len(mac) != 6 || slices.ContainsFunc(out, func(m net.HardwareAddr) bool { return bytes.Equal(m, mac) }) {
+				continue
+			}
+			out = append(out, mac)
+		}
+	}
+	slices.SortFunc(out, func(a, b net.HardwareAddr) int { return bytes.Compare(a, b) })
+	return out
 }
 
 // egressAddrs reads the assignment's egress addresses: each must be another

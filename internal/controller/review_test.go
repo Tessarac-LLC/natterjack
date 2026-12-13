@@ -47,6 +47,9 @@ func TestReviewVanishedEgressAddressIsAssignedBack(t *testing.T) {
 			slots[0].SecondaryIPs, slots[0].PrivateIP = nil, "10.0.1.10"
 			spec := syncSpec
 			spec.StateSync = mode
+			for i := range slots {
+				slots[i].Untracked = mode == v1.StateSyncEnabled
+			}
 			p := runEgress(spec, slots, nodes...)
 			if got := egressMovesOf(p); !slices.Equal(got, []string{"10.0.1.201 ->eni-1"}) {
 				t.Fatalf("moves %v; want 10.0.1.201 assigned back to eni-1", got)
@@ -377,7 +380,7 @@ func newEgressScene(t *testing.T, prefix string, mode v1.StateSync) *egressScene
 	mk := func(id, mac, priv, egress string) *cloud.Slot {
 		return &cloud.Slot{
 			ID: id, Zone: "us-east-2a", SubnetID: "subnet-a", PublicIP: "203.0.113." + id[4:], MAC: mac, PrivateIP: priv, SubnetCIDR: "10.0.0.0/24",
-			EgressIP: egress, EgressAllocationID: "eipalloc-" + id, SecondaryIPs: []string{egress}, Tags: map[string]string{},
+			EgressIP: egress, EgressAllocationID: "eipalloc-" + id, SecondaryIPs: []string{egress}, Tags: map[string]string{}, Untracked: mode == v1.StateSyncEnabled,
 		}
 	}
 	h.cloud.slots["eni-1"] = mk("eni-1", "02:00:00:00:00:01", "10.0.0.5", "10.0.0.51")
@@ -497,28 +500,6 @@ func TestReviewTargetStopsWaitingForASilentTaker(t *testing.T) {
 	}
 }
 
-// Third review, 2: a dead holder kept as a peer is listed down, so a
-// gateway waiting for its resync does not wait for one that cannot come.
-func TestReviewDeadHolderIsListedDown(t *testing.T) {
-	slots, nodes := egressCluster()
-	byName(nodes, "gw1").Ready = false
-	p := runEgress(syncSpec, slots, nodes...)
-	p.keepUnmoved(map[string]bool{"10.0.1.201": true})
-	for _, x := range p.Agents["agent-gw2"].Gateway.StateSync.Peers {
-		if x.Node == "gw1" && !x.Down {
-			t.Fatalf("gw1, whose node is not ready, is listed up: %+v", x)
-		}
-	}
-	for _, x := range runEgress(syncSpec, egressClusterSlots(), egressClusterNodes()...).Agents["agent-gw2"].Gateway.StateSync.Peers {
-		if x.Down {
-			t.Fatalf("a live peer is listed down: %+v", x)
-		}
-	}
-}
-
-func egressClusterSlots() []cloud.Slot { s, _ := egressCluster(); return s }
-func egressClusterNodes() []Node       { _, n := egressCluster(); return n }
-
 // Third review, 3: after a dead slot's route gave up waiting, a failed
 // route move is retried on the next pass, not after another timeout.
 func TestReviewGivenUpRouteRetriesEveryPass(t *testing.T) {
@@ -582,6 +563,9 @@ func TestReviewDeniedElasticIPReadFailsReadiness(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "UnauthorizedOperation") || !strings.Contains(err.Error(), "system:serviceaccount:") {
 		t.Fatalf("readiness %v; want the refused read, with the identity", err)
 	}
+	if strings.Contains(err.Error(), "describe addresses: describe addresses") {
+		t.Fatalf("readiness %q says it twice", err)
+	}
 	if c := meta.FindStatusCondition(sc.h.pool2(sc.pool).Conditions, v1.ConditionEgressAddressMissing); c == nil || c.Status != metav1.ConditionTrue {
 		t.Fatalf("EgressAddressMissing %+v", c)
 	}
@@ -631,5 +615,73 @@ func TestReviewUnassignableAddressNamedOnce(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("eni-1 named %d times: %v", n, p.EgressMissing["default"])
+	}
+}
+
+// Fourth review, F4: a holder whose node is not ready, or that agents see
+// down, may still be up and resync: it stays an ordinary peer, waited for
+// (at most stateSyncWait), and is not marked as unable to resync.
+func TestReviewNotReadyHolderIsWaitedFor(t *testing.T) {
+	slots, nodes := egressCluster()
+	byName(nodes, "gw1").Ready = false
+	p := runEgress(syncSpec, slots, nodes...)
+	p.keepUnmoved(map[string]bool{"10.0.1.201": true})
+	raw, err := json.Marshal(p.Agents["agent-gw2"].Gateway.StateSync)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"node":"gw1"`) || strings.Contains(string(raw), `"down"`) {
+		t.Fatalf("gw2's peers %s; want gw1 an ordinary peer holding its address", raw)
+	}
+	// A holder whose node is gone is no peer: there is no one to wait for.
+	slots, nodes = egressCluster()
+	nodes = slices.DeleteFunc(nodes, func(n Node) bool { return n.Name == "gw1" })
+	p = runEgress(syncSpec, slots, nodes...)
+	p.keepUnmoved(map[string]bool{"10.0.1.201": true})
+	for _, x := range p.Agents["agent-gw2"].Gateway.StateSync.Peers {
+		if x.Node == "gw1" {
+			t.Fatalf("a holder whose node is gone is a peer: %+v", x)
+		}
+	}
+}
+
+// Untracked security groups: a state sync slot whose groups let EC2 track
+// its connections is named (its TCP connections end with its gateway); an
+// untracked group on a slot of a pool without stateSync is refused.
+func TestUntrackedSecurityGroupOnlyWithStateSync(t *testing.T) {
+	slots, nodes := egressCluster()
+	slots[0].Untracked = false
+	p := runEgress(syncSpec, slots, nodes...)
+	if m := strings.Join(p.EgressMissing["default"], "; "); !strings.Contains(m, "eni-1: its security groups let EC2 track its connections") || strings.Contains(m, "eni-2:") {
+		t.Fatalf("missing %q; want eni-1 named as tracked, and only it", m)
+	}
+	if !slots[1].Usable() {
+		t.Fatal("fixture: eni-2 has problems")
+	}
+	spec := syncSpec
+	spec.StateSync = v1.StateSyncDisabled
+	slots, nodes = egressCluster()
+	p = runEgress(spec, slots, nodes...)
+	st := state(t, p, "default", "eni-1")
+	if st.State != v1.SlotQuarantined || !strings.Contains(st.Reason, "untracked") {
+		t.Fatalf("eni-1 in a pool without stateSync: %s %q; want quarantined for its untracked group", st.State, st.Reason)
+	}
+	if len(p.EgressMissing["default"]) != 0 {
+		t.Fatalf("a pool without stateSync names tracked slots: %v", p.EgressMissing["default"])
+	}
+}
+
+// Every slot's status carries its MAC, for the agents' host namespace
+// guard.
+func TestSlotStatusCarriesItsMAC(t *testing.T) {
+	slots, nodes := egressCluster()
+	p := runEgress(syncSpec, slots, nodes...)
+	for _, st := range p.Pools["default"] {
+		if st.MAC == "" {
+			t.Fatalf("slot %s's status has no MAC", st.ID)
+		}
+	}
+	if got := state(t, p, "default", "eni-1").MAC; got != slots[0].MAC {
+		t.Fatalf("eni-1's MAC %q, want %q", got, slots[0].MAC)
 	}
 }
