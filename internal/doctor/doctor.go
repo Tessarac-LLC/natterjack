@@ -512,17 +512,18 @@ func (r *run) pool(p *v1.EgressPool) {
 	if prefix := p.Spec.NAT64Prefix(); prefix != "" {
 		r.add(check, OK, "NAT64 on: IPv6 flows to %s leave as IPv4 through its gateways", prefix)
 	}
-	// A pool whose target group is missing, or kept by an older pool, carries
-	// no Gateway Load Balancer traffic at all, though its gateways are ready:
-	// everything routed to the load balancer (nodes before their agent runs,
-	// whatever follows the route tables) has no egress. That is a failure,
-	// as a pool with no ready gateway is.
-	for _, t := range []string{v1.ConditionTargetGroupMissing, v1.ConditionTargetGroupShared} {
-		if c := meta.FindStatusCondition(conds, t); c != nil && c.Status == metav1.ConditionTrue {
-			r.add(check, Fail, "%s: %s", t, c.Message)
-		}
+	// A pool whose target group is missing carries no Gateway Load Balancer
+	// traffic at all, though its gateways are ready: everything routed to the
+	// load balancer (nodes before their agent runs, whatever follows the
+	// route tables) has no target behind it. That is a failure, as a pool
+	// with no ready gateway is. A pool refused a shared target group is not:
+	// the older pool's targets still carry the routed traffic, and traffic a
+	// policy selects reaches this pool's gateways through the tunnel, never
+	// the load balancer.
+	if c := meta.FindStatusCondition(conds, v1.ConditionTargetGroupMissing); c != nil && c.Status == metav1.ConditionTrue {
+		r.add(check, Fail, "%s: %s", v1.ConditionTargetGroupMissing, c.Message)
 	}
-	for _, t := range []string{v1.ConditionDegraded, v1.ConditionCrossZoneEgress, v1.ConditionSlotsQuarantined, v1.ConditionSlotsUnschedulable, v1.ConditionForeignSlots, v1.ConditionRouteTablesUntagged, v1.ConditionUntargetedSlots} {
+	for _, t := range []string{v1.ConditionTargetGroupShared, v1.ConditionDegraded, v1.ConditionCrossZoneEgress, v1.ConditionSlotsQuarantined, v1.ConditionSlotsUnschedulable, v1.ConditionForeignSlots, v1.ConditionRouteTablesUntagged, v1.ConditionUntargetedSlots} {
 		if c := meta.FindStatusCondition(conds, t); c != nil && c.Status == metav1.ConditionTrue {
 			r.add(check, Warn, "%s: %s", t, c.Message)
 		}

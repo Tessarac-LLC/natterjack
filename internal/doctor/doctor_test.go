@@ -243,7 +243,7 @@ func TestEveryProblemIsReported(t *testing.T) {
 		{"target group shared", "", func(o map[string]client.Object) {
 			p := o["pool"].(*v1.EgressPool)
 			p.Status.Conditions = append(p.Status.Conditions, condition(v1.ConditionTargetGroupShared, metav1.ConditionTrue, "pool other, older, also names target group arn:x"))
-		}, Fail, "pool default: TargetGroupShared: pool other, older, also names target group arn:x"},
+		}, Warn, "pool default: TargetGroupShared: pool other, older, also names target group arn:x"},
 		{"quarantined slot", "", func(o map[string]client.Object) {
 			p := o["pool"].(*v1.EgressPool)
 			p.Status.Slots = append(p.Status.Slots, v1.SlotStatus{ID: "eni-3", Zone: "b", State: v1.SlotQuarantined, Reason: "security group sg-1 allows inbound traffic"})
