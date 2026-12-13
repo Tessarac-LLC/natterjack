@@ -461,6 +461,48 @@ Fifth review (2026-12-13), and what changed:
 - **`natterjack_statesync_ca_rotation_pending_seconds`** is 0 on any pass
   that does not read the CA, as its help says.
 
+Untracked state sync slots (2026-12-13), found on EKS: TCP flows did not
+survive a takeover while UDP did, in both route modes, though the
+stand-in's conntrack entry was right (established, assured, the right
+translation). EC2's security group connection tracking is per interface,
+and the slot's group admits nothing from the internet, so a reply comes in
+only for a connection its interface saw start: never, for a taken-over TCP
+connection (UDP starts tracking on any datagram out). What changed:
+
+- **An untracked group on every state sync slot.** Terraform and
+  CloudFormation give state sync slots a second group admitting all
+  traffic from and to `0.0.0.0/0` (and `::/0` with NAT64) and nothing
+  else, the shape EC2 does not track ("Untracked connections" in the EC2
+  user guide). Installs without state sync, and zones not yet in
+  `state_sync_zones`, are unchanged.
+- **The safety check accepts exactly that shape, only with stateSync.**
+  The provider reports a group of exactly that shape (`cloud.Slot.Untracked`)
+  instead of the "inbound from outside the VPC" problem; the controller
+  quarantines such a slot when a pool without stateSync claims it, and
+  names a state sync slot without one in `EgressAddressMissing` (its TCP
+  connections end with its gateway).
+- **Security.** Section 7.1 of the main design already rests on it: the
+  slot lives in the gateway namespace, whose input and forward chains drop
+  what is not a reply, with no destination translation, so EC2's filter
+  was never what kept the internet out. The window it did cover is closed
+  too: a slot attached to a node sits in the node's own namespace until its
+  gateway moves it, and a host tool may bring it up with its addresses; the
+  agent now drops in the host namespace everything addressed to any slot's
+  MAC (`SlotStatus.MAC`, every slot of every pool, so the guard is there
+  before any slot is attached), in an inet table of its own,
+  `natterjack-slots`, at raw priority.
+- **A side benefit**: untracked flows do not use the instance's
+  connection tracking allowance.
+- **The kind suite models it.** The fake VPC now translates an egress
+  address and its Elastic IP one to one without state, as an internet
+  gateway does, tracks connections per slot (TCP from its SYN only, UDP
+  from any datagram out), forgets what was tracked for an address when it
+  moves, and admits everything to an untracked slot. With `SLOT_SG=tracked`
+  the state sync run fails on its TCP flow, as on EKS; with the untracked
+  group (the default) it passes. It also counts, in every gateway
+  namespace, the taken-over flows' packets conntrack finds invalid, and
+  requires none.
+
 Known gaps:
 
 - An instance terminated so fast that EC2 detaches its slot before the

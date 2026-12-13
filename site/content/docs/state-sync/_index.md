@@ -79,6 +79,7 @@ What the module and templates do with `state_sync`:
 | One more secondary address per slot, tagged `natterjack.io/egress-ip` | The address the gateway translates flows to. Behind a Gateway Load Balancer, of a slot's two secondary addresses the lower is the target address and the higher the egress address. |
 | The Elastic IP's allocation ID in `natterjack.io/egress-eip`, the Elastic IP tagged `natterjack.io/cluster` | The controller associates the Elastic IP with the egress address wherever it is, and its role may associate only this cluster's Elastic IPs. Terraform holds no association that would fight it. |
 | `ec2:DescribeAddresses`, `ec2:AssignPrivateIpAddresses` and `ec2:AssociateAddress` for the controller | Only on ENIs tagged `natterjack.io/egress=true` and `natterjack.io/cluster=<cluster>`, and Elastic IPs tagged with the cluster. |
+| A second security group on each state sync slot (`natterjack-<cluster>-untracked`), admitting all traffic from and to everywhere (`0.0.0.0/0`, and `::/0` with NAT64) | So that EC2 tracks none of the slot's connections: see [Untracked security group](#untracked-security-group). |
 | TCP `state_sync_port` (6087) between the gateway nodes' security groups (`state_sync_security_group_ids`, by default every group in `node_security_group_ids`) | The gateways' sync connections. The slots' security group does not admit it: it listens on the node's own address. Pods that share a node security group (the VPC CNI's default) can reach it too; see Trust. |
 
 The agent's port is the chart's `agent.stateSyncPort` (6087; 0 turns state
@@ -162,6 +163,45 @@ controller not ready, with the identity it uses, as a refused discovery
 does: on any pool whose slots carry egress tags, with or without
 `stateSync`. Failover goes on meanwhile; only the Elastic IPs' state is
 unknown. `EgressAddressMissing` names each case.
+
+## Untracked security group
+
+A state sync slot must carry a security group that admits all traffic, of
+every protocol, from everywhere, and lets it all out, and nothing else:
+the module and the templates add one (`natterjack-<cluster>-untracked`).
+
+**Why.** EC2's security groups track connections per network interface,
+and let in a reply only to a connection that interface saw start. A
+stand-in's interface never saw a taken-over TCP connection start, so with
+a tracked group EC2 drops the server's replies before they reach the
+stand-in, and the connection ends with its gateway, state sync or not (a
+UDP flow survives: any datagram out starts tracking). A group that admits
+all traffic in both directions makes EC2 not track the interface's
+connections at all ([Untracked
+connections](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/security-group-connection-tracking.html#untracked-connections)),
+and the replies reach the stand-in. A slot of a state sync pool without it
+is named in `EgressAddressMissing`; the controller refuses it on a slot of
+a pool without state sync (`Quarantined`), and refuses any other group
+that admits traffic from outside the VPC, as before.
+
+**Why it is safe.** The filtering moves from EC2 to the gateway, where it
+always was: a slot's interface lives in the gateway namespace, which no
+other process, host-network pod or kubelet can see or bind to. Its input
+and forward chains drop everything that is not a reply to a flow the
+gateway let out, and no destination translation is ever configured, so
+nothing from the internet reaches a listener or a pod. Before its gateway
+moves it there, a slot attached to a node sits in the node's own
+namespace, where the agent drops everything addressed to any slot's MAC
+(the `natterjack-slots` table), from before any slot is attached.
+
+**A side benefit.** Untracked flows do not use the instance's connection
+tracking allowance, which a busy gateway can exhaust
+(`conntrack_allowance_exceeded` in the ENA driver's statistics).
+
+**Do not** add any listener on a slot's interface, address or Elastic IP,
+or a destination translation to one, or move a slot's interface out of
+the gateway namespace: with the group untracked, nothing in EC2 stands in
+front of it.
 
 ## Trust
 
