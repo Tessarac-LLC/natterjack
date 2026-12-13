@@ -193,7 +193,8 @@ func (f *fakeEC2) DescribeSecurityGroups(_ context.Context, in *ec2.DescribeSecu
 			out.SecurityGroups = append(out.SecurityGroups, g)
 		}
 	}
-	if len(in.Filters) > 0 {
+	// With neither IDs nor filters EC2 returns every group.
+	if len(in.Filters) > 0 || len(in.GroupIds) == 0 {
 		for _, id := range slices.Sorted(maps.Keys(f.sgs)) {
 			g := f.sgs[id]
 			ok := true
