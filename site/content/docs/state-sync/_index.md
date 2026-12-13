@@ -92,20 +92,24 @@ agree it is down, as for route failover, or its node is not ready), the
 controller moves every
 egress address it held to one live gateway of the same pool in the same
 subnet, the one holding the fewest, and associates each Elastic IP with its
-address there. In `Direct` mode the dead slot's routes go to that same
-gateway; behind a Gateway Load Balancer, its target addresses do. Before
-the stand-in takes an address, it writes that address's connections into
-its own connection tracking, with their translations, so each connection's
-next packet finds its public address and port. The order is the one
+address there. Before the stand-in takes an address, it writes that
+address's connections into its own connection tracking, with their
+translations, so each connection's next packet finds its public address
+and port; once it says it holds the address
+(`natterjack.io/egress-held` on its agent's pod), the dead slot's routes
+(`Direct`) or its target addresses (behind a Gateway Load Balancer) go to it
+too, about a second later. The order is the one
 measured on AWS: move the private address, take it on the stand-in, then
 re-associate the Elastic IP (which does not follow its private address on
 its own; about 2 seconds).
 
 **Coming home.** When the dead gateway's slot serves again on another node,
-its egress address comes home: its new gateway first reports, with its data
-path up, that it waits for the address (`EgressAway`), then commits the
-stand-in's connections of that address (the stand-in synced them to it),
-and takes the address. Its target address comes with it; in `Direct` mode
+its egress address comes home: its new gateway waits until the stand-in has
+synced it every connection of that address (`StateSyncPending`), then
+reports, with its data path up, that it waits for the address
+(`EgressAway`); it commits those connections and takes the address, and
+keeps it, with the routes or target address that came with it, while it
+passes its self-tests. Its target address comes with it; in `Direct` mode
 the routes the controller moved off the slot (remembered on the pool, in
 `natterjack.io/moved-routes`) come home with it in the same pass.
 

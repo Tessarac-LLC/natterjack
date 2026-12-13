@@ -44,6 +44,13 @@ const (
 	// certificates must chain to: the current CA and, while a rotation
 	// settles, the one before it.
 	AnnotationStateSyncCA = Group + "/statesync-ca"
+	// ConditionEgressHeld is the pod condition in which a gateway publishes
+	// the egress addresses its data path holds, comma-separated, in its
+	// message: each taken over from a dead gateway only once that gateway's
+	// flows of it were committed. The controller moves routes and target
+	// addresses to it only then, so their flows' first packets find their
+	// state.
+	ConditionEgressHeld corev1.PodConditionType = Group + "/egress-held"
 	// ConditionStateSyncCSR is the pod condition in which a gateway of a
 	// pool with stateSync publishes a certificate request for its key,
 	// base64 DER, in its message. Only the agent on a node can write it,
@@ -119,6 +126,24 @@ type StateSyncPeer struct {
 	EgressIPs []string `json:"egressIPs"`
 }
 
+// EgressHeld are the egress addresses the pod's agent publishes its data
+// path holds; nil when it has published none.
+func EgressHeld(p *corev1.Pod) []string {
+	for _, c := range p.Status.Conditions {
+		if c.Type != ConditionEgressHeld || c.Status != corev1.ConditionTrue {
+			continue
+		}
+		out := []string{}
+		for _, f := range strings.Split(c.Message, ",") {
+			if f = strings.TrimSpace(f); f != "" {
+				out = append(out, f)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
 // StateSyncCSR is the certificate request the pod's agent publishes, or
 // nil when it has published none.
 func StateSyncCSR(p *corev1.Pod) []byte {
@@ -157,6 +182,12 @@ type GatewayLoadBalancer struct {
 // egress address is on another slot, which carries its flows: its data path
 // is applied, and the controller brings the address home to it.
 const ReasonEgressAway = "EgressAway"
+
+// ReasonStateSyncPending is the gateway-ready reason of a gateway whose
+// slot's egress address is away, while it waits for the flows of that
+// address from the gateway holding it: it reports EgressAway once it has
+// them, so they survive the address coming home.
+const ReasonStateSyncPending = "StateSyncPending"
 
 // EgressAwayMessage is the message of a ReasonEgressAway condition; it
 // names the slot, as GatewayReadyMessage does.

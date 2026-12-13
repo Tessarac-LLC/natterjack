@@ -627,6 +627,7 @@ func agentOf(p *corev1.Pod) *Agent {
 		}
 	}
 	a.Down, a.Probed, a.Reported = v1.GatewaysDown(p)
+	a.Held = v1.EgressHeld(p)
 	if raw := p.Annotations[v1.AnnotationDrainStarted]; raw != "" {
 		if t, err := time.Parse(time.RFC3339, raw); err == nil {
 			a.DrainStarted = t

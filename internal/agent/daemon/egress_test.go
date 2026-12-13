@@ -90,6 +90,9 @@ func TestGatewayWaitsForItsEgressAddress(t *testing.T) {
 	if healthy, set := dp.health(); !set || healthy {
 		t.Fatalf("a load balancer would see this gateway healthy (%v, set %v)", healthy, set)
 	}
+	if c := podCondition(t, self.Name, v1.ConditionEgressHeld); c == nil || c.Message != "" {
+		t.Fatalf("held condition %+v; want it published, empty", c)
+	}
 
 	// Home, with a dead slot's address too.
 	gw.EgressIPs = []string{"10.0.9.88", "10.0.9.77"}
@@ -122,5 +125,9 @@ func TestGatewayWaitsForItsEgressAddress(t *testing.T) {
 	}
 	if c := condition(t, self.Name); c == nil || c.Reason != v1.ReasonSelfTestPending {
 		t.Fatalf("readiness %+v; want the self-tests under way", c)
+	}
+	// It says which egress addresses its data path holds.
+	if c := podCondition(t, self.Name, v1.ConditionEgressHeld); c == nil || c.Message != "10.0.9.77,10.0.9.88" {
+		t.Fatalf("held condition %+v; want both addresses", c)
 	}
 }

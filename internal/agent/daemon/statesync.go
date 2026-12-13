@@ -174,6 +174,7 @@ func (s *Syncer) credentials() statesync.Credentials {
 // server, replicator and source.
 type syncRun struct {
 	key       string
+	started   time.Time
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
 	cache     *statesync.Cache
@@ -260,7 +261,7 @@ func (s *Syncer) start(ctx context.Context, d *agent.Desired, key string) (*sync
 		}
 		ns = h
 	}
-	r := &syncRun{key: key, ns: ns, grants: map[string][]netip.Addr{}, addrs: map[netip.Addr]bool{}, committed: map[netip.Addr]bool{}}
+	r := &syncRun{key: key, ns: ns, started: time.Now(), grants: map[string][]netip.Addr{}, addrs: map[netip.Addr]bool{}, committed: map[netip.Addr]bool{}}
 	pol := syncPolicy(d, cfg)
 	r.policy.Store(&pol)
 	r.cache = statesync.NewCache(statesync.CacheConfig{Timeouts: timeouts, Xlat6: xlat6})
@@ -328,6 +329,28 @@ func (s *Syncer) start(ctx context.Context, d *agent.Desired, key string) (*sync
 }
 
 func (r *syncRun) currentPolicy() statesync.Policy { return *r.policy.Load() }
+
+// ReadyFor reports whether this gateway may take egress over now: the peer
+// holding it has resynced to it since its sync started, so its cache holds
+// that peer's flows of the address. An address no peer holds, or a gateway
+// that does not sync, is ready: there is nothing to wait for.
+func (s *Syncer) ReadyFor(egress netip.Addr) bool {
+	s.mu.Lock()
+	r := s.run
+	s.mu.Unlock()
+	if r == nil {
+		return true
+	}
+	r.mu.Lock()
+	holder := ""
+	for node, addrs := range r.grants {
+		if slices.Contains(addrs, egress) {
+			holder = node
+		}
+	}
+	r.mu.Unlock()
+	return holder == "" || !r.server.LastResync(holder).Before(r.started)
+}
 
 // allow returns the egress addresses node may sync for: those the
 // controller says it holds. A takeover commits before the grants change

@@ -78,6 +78,9 @@ type Agent struct {
 	// the pod: a restarted agent serves its saved assignment before the
 	// controller writes it again.
 	Serves string
+	// Held are the egress addresses the agent's data path holds
+	// (ConditionEgressHeld).
+	Held []string
 	// EgressAway is the slot whose gateway this agent runs with its data
 	// path up while the slot's egress address is on another slot
 	// (ReasonEgressAway), or "".

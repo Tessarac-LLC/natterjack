@@ -96,8 +96,38 @@ type egressPlan struct {
 	to map[string]string
 	// taker is the slot that takes a dead holder's addresses and routes.
 	taker map[string]string
-	// home holds the slots whose own address comes home this pass.
-	home map[string]bool
+	// home holds the slots whose own address comes home this pass, and
+	// settling those holding their own address whose gateway, on a live
+	// node, waits for its self-tests: it carries the address's flows, so
+	// its routes and target address stay.
+	home, settling map[string]bool
+	// holds reports, by slot, the egress addresses its gateway says its
+	// data path holds: a taken-over address only once its flows were
+	// committed. Routes and target addresses follow an address only then.
+	holds map[string]map[string]bool
+	// egressOf is each slot's own egress address.
+	egressOf map[string]string
+}
+
+// follows reports where the routes and target address of slot s go: the
+// slot its own egress address is on after this pass, once that slot's
+// gateway holds it. ok is false while they should wait where they are.
+func (e egressPlan) follows(s string) (to string, ok bool) {
+	to, moved := e.to[s]
+	if !moved {
+		return "", false
+	}
+	return to, e.held(to, e.egressOf[s])
+}
+
+// held reports whether slot's gateway holds every address in ips.
+func (e egressPlan) held(slot string, ips ...string) bool {
+	for _, ip := range ips {
+		if !e.holds[slot][ip] {
+			return false
+		}
+	}
+	return true
 }
 
 // planEgress places every slot's egress address and its Elastic IP.
@@ -122,7 +152,17 @@ type egressPlan struct {
 // after: the order the prototype measured (test/gwlb-proto/RESULTS.md,
 // sections 5 and 6).
 func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
-	out := egressPlan{to: map[string]string{}, taker: map[string]string{}, home: map[string]bool{}}
+	out := egressPlan{to: map[string]string{}, taker: map[string]string{}, home: map[string]bool{}, settling: map[string]bool{}, holds: map[string]map[string]bool{}, egressOf: map[string]string{}}
+	for _, s := range in.Slots {
+		n := byInstance[s.Instance]
+		if s.Instance == "" || n == nil || n.Agent == nil || n.Agent.Gateway == nil || n.Agent.Gateway.SlotID != s.ID {
+			continue
+		}
+		out.holds[s.ID] = map[string]bool{}
+		for _, ip := range n.Agent.Held {
+			out.holds[s.ID][ip] = true
+		}
+	}
 	l := newLiveness(in, p, byInstance)
 	draining := map[string]bool{}
 	for _, w := range p.Agents {
@@ -262,6 +302,15 @@ func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
 			}
 			final[ip] = to
 			out.to[s.ID] = to
+			out.egressOf[s.ID] = ip
+			if sync && to == s.ID && from == s.ID && !live(s) && s.Instance != "" {
+				// Pending: self-testing; EgressAway: not yet told the address
+				// is home.
+				if n := byInstance[s.Instance]; n != nil && n.Ready && l.down[n.Name] == "" && n.Agent != nil &&
+					(n.Agent.Pending && n.Agent.Gateway != nil && n.Agent.Gateway.SlotID == s.ID || n.Agent.EgressAway == s.ID) {
+					out.settling[s.ID] = true
+				}
+			}
 			if p.egressAt == nil {
 				p.egressAt = map[string]string{}
 			}
@@ -350,7 +399,7 @@ func planMovedRoutes(in Input, p *Plan, e egressPlan) {
 		// Routes moved this pass with a dead holder's addresses belong to
 		// the slot they belonged to before, or to the holder.
 		for _, m := range p.Routes {
-			if poolOf[m.From] != pool.Name || e.taker[m.From] != m.To || m.To == "" {
+			if to, ok := e.follows(m.From); poolOf[m.From] != pool.Name || !ok || to != m.To || m.To == "" {
 				continue
 			}
 			k := routeKey(m.Table, m.Destination)
@@ -367,7 +416,7 @@ func planMovedRoutes(in Input, p *Plan, e egressPlan) {
 				delete(moved, k) // the route is gone
 			case cur == owner:
 				delete(moved, k)
-			case e.home[owner] && zoneOf[owner] == routeHome(home[k], zoneOf[cur]):
+			case homeHeld(e, owner) && zoneOf[owner] == routeHome(home[k], zoneOf[cur]):
 				table, dest, _ := strings.Cut(k, " ")
 				back = append(back, RouteMove{Table: table, Destination: dest, From: cur, To: owner, Reason: "back with its slot's egress address, whose gateway is up again"})
 				delete(moved, k)
@@ -377,6 +426,14 @@ func planMovedRoutes(in Input, p *Plan, e egressPlan) {
 		p.Routes = append(p.Routes, back...)
 		p.MovedRoutes[pool.Name] = moved
 	}
+}
+
+// homeHeld reports whether slot's own egress address is home and its
+// gateway holds it, with the flows its stand-in synced: its routes may come
+// home.
+func homeHeld(e egressPlan, slot string) bool {
+	to, ok := e.follows(slot)
+	return ok && to == slot && e.held(slot, e.egressOf[slot])
 }
 
 // routeHome is a route's home zone, or the zone of the slot it is on when

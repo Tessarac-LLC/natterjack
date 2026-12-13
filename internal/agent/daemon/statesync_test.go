@@ -229,9 +229,17 @@ func TestSyncersExchangeFlowsAndTakeOver(t *testing.T) {
 	}
 	dA := desired("eni-a", []netip.Addr{egressA}, "gw-b", []netip.Addr{egressB})
 	dB := desired("eni-b", []netip.Addr{egressB}, "gw-a", []netip.Addr{egressA})
-	for n, d := range map[string]*agent.Desired{"gw-a": dA, "gw-b": dB} {
+	for _, n := range []string{"gw-b", "gw-a"} {
+		d := map[string]*agent.Desired{"gw-a": dA, "gw-b": dB}[n]
 		if err := syncers[n].Ensure(t.Context(), d); err != nil {
 			t.Fatal(err)
+		}
+		if n == "gw-b" {
+			// gw-a has not synced yet: gw-b is not ready for its address.
+			syncers[n].Update(d)
+			if syncers[n].ReadyFor(egressA) {
+				t.Fatal("gw-b is ready for gw-a's address before gw-a resynced to it")
+			}
 		}
 		// A sync that starts commits its own address, from an empty cache.
 		syncers[n].Takeover(d)
@@ -247,6 +255,24 @@ func TestSyncersExchangeFlowsAndTakeOver(t *testing.T) {
 	}
 	if n := cache.Len(stray); n != 0 {
 		t.Fatalf("gw-b cached %d flows for %s, which gw-a does not hold", n, stray)
+	}
+	// gw-b may take gw-a's address once gw-a has resynced to it; an address
+	// no peer holds has nothing to wait for.
+	for !syncers["gw-b"].ReadyFor(egressA) {
+		if time.Now().After(deadline) {
+			t.Fatal("gw-b never became ready to take gw-a's address over")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !syncers["gw-b"].ReadyFor(stray) {
+		t.Fatal("an address no peer holds is waited for")
+	}
+	lonely, err := NewSyncer("gw-c", 6087, dataplane.DefaultConfig(), logr.Discard())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !lonely.ReadyFor(egressA) {
+		t.Fatal("a gateway that does not sync waits")
 	}
 	if got := sources["gw-b"].egress; !slices.Equal(got, []netip.Addr{egressB}) {
 		t.Fatalf("gw-b syncs flows of %v", got)

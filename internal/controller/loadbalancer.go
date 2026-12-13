@@ -193,12 +193,20 @@ func planLoadBalancers(in Input, p *Plan, byInstance map[string]*Node, e egressP
 			to := from
 			reason := ""
 			h := byID[from]
-			follow, follows := e.to[s.ID]
+			pending := false
+			_, follows := e.to[s.ID]
 			follows = follows && pool.Spec.StateSyncEnabled()
 			switch {
 			case follows:
-				if follow != from {
+				// Once the gateway its egress address went to holds it, with
+				// the flows committed; until then it stays where it is.
+				follow, ok := e.follows(s.ID)
+				switch {
+				case ok && follow != from:
 					to, reason = follow, "with the slot's egress address"
+				case !ok:
+					// Registered meanwhile: it moves within a second.
+					pending = true
 				}
 			case live(s) && from != s.ID:
 				to, reason = s.ID, "back on its own slot, whose gateway serves again"
@@ -217,7 +225,7 @@ func planLoadBalancers(in Input, p *Plan, byInstance map[string]*Node, e egressP
 				p.TargetMoves = append(p.TargetMoves, TargetMove{Pool: pool.Name, IP: ip, From: from, To: to, Reason: reason})
 			}
 			final[ip] = to
-			want := live(byID[to]) || follows && e.home[to]
+			want := live(byID[to]) || follows && (e.home[to] || e.settling[to] || pending)
 			if !known {
 				continue
 			}

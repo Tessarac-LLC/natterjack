@@ -298,8 +298,23 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 	a.Prober.Update(a.targets(s, &d, pools))
 	a.serve(d.Gateway, st)
 	a.syncState(ctx, s.Self, &d, st)
+	// The egress addresses the data path holds now, each taken over only
+	// after its flows were committed (above, before the apply): the
+	// controller moves routes and target addresses to this gateway only
+	// once it says so.
+	if g := d.Gateway; g != nil && (g.Egress.IsValid() || len(g.Held) > 0) && st.Serving {
+		held := make([]string, len(g.Held))
+		for i, h := range g.Held {
+			held[i] = h.String()
+		}
+		a.setCondition(ctx, s.Self, v1.ConditionEgressHeld, true, corev1.ConditionTrue, "Held", strings.Join(held, ","))
+	}
 
 	status, reason, msg := a.gatewayCondition(d.Gateway, st)
+	if reason == v1.ReasonStateSyncPending && (requeue == 0 || requeue > time.Second) {
+		// Nothing else wakes the agent when the peer's resync ends.
+		requeue = time.Second
+	}
 	// A Gateway Load Balancer sends new flows to this gateway while it says
 	// it is ready, and to others otherwise: serving, its self-test passing,
 	// not draining.
@@ -632,7 +647,11 @@ func (a *Agent) gatewayCondition(role *agent.GatewayRole, st dataplane.Status) (
 		return corev1.ConditionFalse, "NotServing", st.Reason
 	}
 	if role.EgressAway() {
-		// The data path is up; the controller brings the address home.
+		// The data path is up. Once this gateway holds the stand-in's flows
+		// of the address, the controller brings the address home.
+		if a.StateSync != nil && role.StateSync != nil && !a.StateSync.ReadyFor(role.Egress) {
+			return corev1.ConditionFalse, v1.ReasonStateSyncPending, "waiting for the flows of egress address " + role.Egress.String() + " from the gateway holding it"
+		}
 		return corev1.ConditionFalse, v1.ReasonEgressAway, v1.EgressAwayMessage(role.SlotID)
 	}
 	a.mu.Lock()

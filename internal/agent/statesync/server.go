@@ -96,6 +96,8 @@ type Server struct {
 	handshakes int
 	perIP      map[netip.Addr]int
 	nodes      map[string][]*serverConn
+	// resynced is when each node's last full resync ended.
+	resynced map[string]time.Time
 }
 
 type serverConn struct {
@@ -139,7 +141,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	allowed := func(node string) bool { return len(cfg.Allow(node)) > 0 }
 	return &Server{
 		cfg: cfg, tls: serverTLS(cfg.Credentials, allowed),
-		perIP: map[netip.Addr]int{}, nodes: map[string][]*serverConn{},
+		perIP: map[netip.Addr]int{}, nodes: map[string][]*serverConn{}, resynced: map[string]time.Time{},
 	}, nil
 }
 
@@ -373,8 +375,19 @@ func (s *Server) receive(c net.Conn, node string) error {
 			s.cfg.Cache.Apply(node, gen, s.admit(f.Records), now)
 		case FrameResyncEnd:
 			sw.end(now)
+			s.mu.Lock()
+			s.resynced[node] = now
+			s.mu.Unlock()
 		}
 	}
+}
+
+// LastResync is when node's last full resync ended here: from then on, the
+// cache holds every flow node had at its start. Zero when none has.
+func (s *Server) LastResync(node string) time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.resynced[node]
 }
 
 // sweeper sweeps for one connection's resync ends, at most once per gap.

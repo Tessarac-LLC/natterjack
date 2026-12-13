@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	v1 "github.com/Tessarac-LLC/natterjack/api/v1alpha1"
 	"github.com/Tessarac-LLC/natterjack/internal/cloud"
@@ -169,6 +170,10 @@ func planRoutes(in Input, p *Plan, byInstance map[string]*Node, e egressPlan) {
 	}
 	for _, s := range in.Slots {
 		why, ok := serving(s)
+		// With state sync, a slot whose egress address just came home keeps
+		// its routes while its gateway passes its self-tests: it carries
+		// that address's flows.
+		ok = ok || e.settling[s.ID] || e.home[s.ID]
 		for _, r := range s.Routes {
 			// A route's home is the zone of the subnets its table serves;
 			// without one, the zone of the slot it was first pointed at.
@@ -190,7 +195,16 @@ func planRoutes(in Input, p *Plan, byInstance map[string]*Node, e egressPlan) {
 				}
 				reason = "back to a serving slot in its zone, " + home
 			default:
-				if t := e.taker[s.ID]; t != "" && home == s.Zone {
+				if t, moved := e.to[s.ID]; moved && t != s.ID && home == s.Zone {
+					// Its egress address went to t: the route follows once
+					// t's gateway holds it, with the dead gateway's flows
+					// committed, and waits where it is until then.
+					if _, ok := e.follows(s.ID); !ok {
+						if p.RequeueAfter == 0 || p.RequeueAfter > time.Second {
+							p.RequeueAfter = time.Second
+						}
+						continue
+					}
 					for i := range candidates {
 						if candidates[i].slot.ID == t {
 							to = &candidates[i].slot

@@ -224,15 +224,27 @@ they rest on:
 - **Coming home without a deadlock.** A slot re-attached to a new node has
   no public address of its own while its egress address is on the
   stand-in, so its gateway cannot pass a self-test. Its agent reports
-  `EgressAway` once its data path is up, and the controller brings the
-  address home on that, not on the gateway serving; the new gateway
-  commits the stand-in's flows of it (the stand-in synced them, as a peer),
-  then serves. A move that fails leaves the address, and its Elastic IP,
+  `StateSyncPending` until the stand-in has resynced to it (so its cache
+  holds the stand-in's flows of the address; a peer's resync end is
+  recorded by the receiver, `Server.LastResync`), then `EgressAway`, and
+  the controller brings the address home on that, not on the gateway
+  serving; the new gateway commits the stand-in's flows of it, then
+  serves. While it self-tests it keeps the routes and target address that
+  came home with the address ("settling"): moving them off a gateway that
+  only waits for its self-tests would strand the flows it just took. The
+  kind run found both: without the wait the address came home to an empty
+  cache, and without settling the routes left the next pass. A move that fails leaves the address, and its Elastic IP,
   with its holder.
-- **Order.** Per reconcile: route moves, target and egress address moves,
-  the agents' assignments, then the Elastic IP associations: the
-  prototype's order (RESULTS.md sections 5 and 6), with the agent's
-  commit-then-take between the move and the association.
+- **Order.** The egress address moves first, and its Elastic IP is
+  associated once the taker's assignment names it: the prototype's order
+  (RESULTS.md sections 5 and 6), with the agent's commit-then-take between
+  the two. The routes (Direct) and the target address (load balancer)
+  follow only once the taker's agent publishes that its data path holds
+  the address (`natterjack.io/egress-held`), a pass later: a packet of a
+  synced flow that reached the taker before its commit would be translated
+  anew, from the taker's own address, and a TCP server would reset it (the
+  kind run showed one such UDP packet). The target address stays
+  registered meanwhile; coming home works the same way.
 - **Peers are a pool's gateways in one slot subnet**, not one zone: only
   they can take each other's addresses, and an agent refuses a peer address
   outside its subnet. A gateway whose agent restarts stays a peer, holding

@@ -138,14 +138,31 @@ func TestDeadGatewaysEgressMovesWithItsRoutes(t *testing.T) {
 	if got := associationsOf(p); !slices.Equal(got, []string{"eipalloc-eni-1 10.0.1.201@eni-2"}) {
 		t.Fatalf("associations %v", got)
 	}
+	// The routes wait for the taker to hold the address, with the flows
+	// committed: a packet that reached it first would be translated anew.
+	if got := movesOf(p); len(got) != 0 || p.RequeueAfter == 0 || p.RequeueAfter > time.Second {
+		t.Fatalf("route moves %v, requeue %s; want none yet, and a pass within a second", got, p.RequeueAfter)
+	}
+	if got := held(p, "agent-gw4"); !slices.Equal(got, []string{"10.0.9.204"}) {
+		t.Fatalf("gw4, in another subnet, holds %v", got)
+	}
+	// The address is on eni-2 now; its gateway says it holds both.
+	slots[0].SecondaryIPs, slots[1].SecondaryIPs = nil, []string{"10.0.1.201", "10.0.1.202"}
+	slots[0].EgressAssociation = cloud.Association{Slot: "eni-2", PrivateIP: "10.0.1.201"}
+	p = runEgress(syncSpec, slots, nodes...)
+	if got := movesOf(p); len(got) != 0 {
+		t.Fatalf("route moves %v before the taker said it holds the address", got)
+	}
+	byName(nodes, "gw2").Agent.Held = []string{"10.0.1.201", "10.0.1.202"}
+	p = runEgress(syncSpec, slots, nodes...)
 	if got := movesOf(p); !slices.Equal(got, []string{"rtb-1 0.0.0.0/0 eni-1->eni-2", "rtb-1 64:ff9b::/96 eni-1->eni-2"}) {
 		t.Fatalf("route moves %v; want both with the address", got)
 	}
 	if want := (map[string]string{"rtb-1 0.0.0.0/0": "eni-1", "rtb-1 64:ff9b::/96": "eni-1"}); !mapsEqual(p.MovedRoutes["default"], want) {
 		t.Fatalf("moved routes %v, want %v", p.MovedRoutes["default"], want)
 	}
-	if got := held(p, "agent-gw4"); !slices.Equal(got, []string{"10.0.9.204"}) {
-		t.Fatalf("gw4, in another subnet, holds %v", got)
+	if len(p.EgressMoves) != 0 {
+		t.Fatalf("egress moves %v on the second pass", egressMovesOf(p))
 	}
 }
 
@@ -267,17 +284,27 @@ func TestEgressAndItsRoutesComeHome(t *testing.T) {
 	if got := egressMovesOf(p); !slices.Equal(got, []string{"10.0.1.201 eni-2->eni-1"}) || !strings.Contains(p.EgressMoves[0].Reason, "back on its own slot") {
 		t.Fatalf("moves %v", got)
 	}
-	if got := movesOf(p); !slices.Equal(got, []string{"rtb-1 0.0.0.0/0 eni-2->eni-1"}) {
-		t.Fatalf("route moves %v; want only rtb-1's, home", got)
-	}
-	if len(p.MovedRoutes["default"]) != 0 {
-		t.Fatalf("moved routes %v; want the returned and the vanished forgotten", p.MovedRoutes["default"])
+	if got := movesOf(p); len(got) != 0 {
+		t.Fatalf("route moves %v before eni-1's gateway holds its address", got)
 	}
 	if got := held(p, "agent-w5"); !slices.Equal(got, []string{"10.0.1.201"}) {
 		t.Fatalf("eni-1's new gateway holds %v", got)
 	}
 	if got := associationsOf(p); !slices.Equal(got, []string{"eipalloc-eni-1 10.0.1.201@eni-1"}) {
 		t.Fatalf("associations %v", got)
+	}
+	// The address is home and its gateway holds it: rtb-1's route comes
+	// home; rtb-2's stays; the vanished one is forgotten.
+	slots[0].SecondaryIPs, slots[1].SecondaryIPs = []string{"10.0.1.201"}, []string{"10.0.1.202"}
+	slots[0].EgressAssociation = cloud.Association{Slot: "eni-1", PrivateIP: "10.0.1.201"}
+	w5.Agent.EgressAway, w5.Agent.Pending, w5.Agent.Held = "", true, []string{"10.0.1.201"}
+	pools[0].MovedRoutes = p.MovedRoutes["default"]
+	p = Compute(Input{Pools: pools, Slots: slots, Nodes: nodes, Now: t0})
+	if got := movesOf(p); !slices.Equal(got, []string{"rtb-1 0.0.0.0/0 eni-2->eni-1"}) {
+		t.Fatalf("route moves %v; want only rtb-1's, home", got)
+	}
+	if len(p.MovedRoutes["default"]) != 0 {
+		t.Fatalf("moved routes %v; want the returned and the vanished forgotten", p.MovedRoutes["default"])
 	}
 }
 
@@ -333,6 +360,19 @@ func TestTargetFollowsEgress(t *testing.T) {
 	if got := egressMovesOf(p); !slices.Equal(got, []string{"10.0.1.201 eni-1->eni-2"}) {
 		t.Fatalf("egress moves %v", got)
 	}
+	// The target address waits for the taker to hold the egress address,
+	// registered meanwhile.
+	if got := movesOfTargets(p); len(got) != 0 {
+		t.Fatalf("target moves %v before the taker holds the egress address", got)
+	}
+	for _, c := range p.TargetChanges {
+		if !c.Register && slices.Contains(c.IPs, "10.0.1.101") {
+			t.Fatalf("a target waiting for its egress address's taker is deregistered: %+v", c)
+		}
+	}
+	slots[0].SecondaryIPs, slots[1].SecondaryIPs = []string{"10.0.1.101"}, []string{"10.0.1.102", "10.0.1.201", "10.0.1.202"}
+	byName(nodes, "gw2").Agent.Held = []string{"10.0.1.201", "10.0.1.202"}
+	p = Compute(Input{Pools: pool(spec), Slots: slots, Nodes: nodes, Now: t0, LoadBalancers: map[string]cloud.LoadBalancerState{tg: st}})
 	if got := movesOfTargets(p); !slices.Equal(got, []string{"10.0.1.101 eni-1->eni-2"}) || !strings.Contains(p.TargetMoves[0].Reason, "egress address") {
 		t.Fatalf("target moves %v (%+v)", got, p.TargetMoves)
 	}
@@ -349,6 +389,16 @@ func TestTargetFollowsEgress(t *testing.T) {
 	w5 := byName(nodes, "w5")
 	w5.Agent.Gateway = &v1.Gateway{Pool: "default", SlotID: "eni-1"}
 	w5.Agent.EgressAway = "eni-1"
+	p = Compute(Input{Pools: pool(spec), Slots: slots, Nodes: nodes, Now: t0, LoadBalancers: map[string]cloud.LoadBalancerState{tg: st}})
+	if got := movesOfTargets(p); len(got) != 0 {
+		t.Fatalf("target moves home %v before its gateway holds the egress address", got)
+	}
+	if got := egressMovesOf(p); !slices.Equal(got, []string{"10.0.1.201 eni-2->eni-1"}) {
+		t.Fatalf("egress moves home %v", got)
+	}
+	slots[0].SecondaryIPs = []string{"10.0.1.201"}
+	slots[1].SecondaryIPs = []string{"10.0.1.101", "10.0.1.102", "10.0.1.202"}
+	w5.Agent.EgressAway, w5.Agent.Pending, w5.Agent.Held = "", true, []string{"10.0.1.201"}
 	p = Compute(Input{Pools: pool(spec), Slots: slots, Nodes: nodes, Now: t0, LoadBalancers: map[string]cloud.LoadBalancerState{tg: st}})
 	if got := movesOfTargets(p); !slices.Equal(got, []string{"10.0.1.101 eni-2->eni-1"}) {
 		t.Fatalf("target moves home %v", got)
@@ -449,6 +499,16 @@ func TestReconcilerMovesEgressInOrder(t *testing.T) {
 	if !slices.Equal(heldAtAssociation, []string{"10.0.0.51", "10.0.0.61"}) {
 		t.Fatalf("at the association the taker's assignment held %v; want both addresses already", heldAtAssociation)
 	}
+	if slices.Contains(h.cloud.routes, "rtb-1 0.0.0.0/0 eni-2") {
+		t.Fatalf("routes %v: the route moved before the taker held the address", h.cloud.routes)
+	}
+	// The taker's agent says it holds both: the route follows.
+	tp := h.pod(taker)
+	tp.Status.Conditions = append(tp.Status.Conditions, corev1.PodCondition{Type: v1.ConditionEgressHeld, Status: corev1.ConditionTrue, Reason: "Held", Message: "10.0.0.51,10.0.0.61"})
+	if err := k8s.Status().Update(h.ctx, tp); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile()
 	if !slices.Contains(h.cloud.routes, "rtb-1 0.0.0.0/0 eni-2") {
 		t.Fatalf("routes %v; want rtb-1 on the taker", h.cloud.routes)
 	}
@@ -547,9 +607,10 @@ func TestRestartingGatewayStaysAPeer(t *testing.T) {
 // own: a new slot attaching, or one whose address just came home and whose
 // self-test has not passed yet; so does a slot on no node.
 func TestEgressStaysWithAGatewayComingUp(t *testing.T) {
-	// Home on the last pass; now self-testing on its new node.
+	// Home on the last pass, with its routes; now self-testing on its new
+	// node. Its routes stay on it: it carries its address's flows.
 	slots, nodes := egressCluster()
-	slots[0].Instance, slots[0].Routes = "i-w5", nil
+	slots[0].Instance = "i-w5"
 	byName(nodes, "gw1").Agent = &Agent{Pod: "agent-gw1", Ready: true, Reported: true, Probed: 4}
 	w5 := byName(nodes, "w5")
 	w5.Agent.Gateway = &v1.Gateway{Pool: "default", SlotID: "eni-1", EgressIP: "10.0.1.201", EgressIPs: []string{"10.0.1.201"}}
@@ -558,7 +619,22 @@ func TestEgressStaysWithAGatewayComingUp(t *testing.T) {
 	if len(p.EgressMoves) != 0 {
 		t.Fatalf("an address moved away again right after coming home: %v", egressMovesOf(p))
 	}
+	if len(p.Routes) != 0 {
+		t.Fatalf("routes moved off a slot whose address just came home: %v", movesOf(p))
+	}
 	expect(t, state(t, p, "default", "eni-1"), v1.SlotAttaching, "waiting for the gateway to report ready")
+	// The pass before: its agent has not applied the address yet, and still
+	// says it waits for it.
+	w5.Agent.Pending, w5.Agent.EgressAway = false, "eni-1"
+	if p := runEgress(syncSpec, slots, nodes...); len(p.Routes) != 0 || len(p.EgressMoves) != 0 {
+		t.Fatalf("an agent not yet told its address is home: route moves %v, egress moves %v; want none", movesOf(p), egressMovesOf(p))
+	}
+	w5.Agent.EgressAway = ""
+	// Its self-test fails: its routes go, as before.
+	w5.Agent.Pending = false
+	if p := runEgress(syncSpec, slots, nodes...); len(p.Routes) != 2 || len(p.EgressMoves) != 0 {
+		t.Fatalf("a slot whose self-test fails: route moves %v, egress moves %v; want the routes moved and the address kept", movesOf(p), egressMovesOf(p))
+	}
 
 	// A new slot: unattached, then attaching.
 	slots, nodes = egressCluster()
