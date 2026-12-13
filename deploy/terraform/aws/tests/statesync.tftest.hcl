@@ -268,3 +268,91 @@ run "sync_port_between_gateway_groups_only" {
     error_message = "The tunnels still open between every node group."
   }
 }
+
+# State sync slots carry a group of the untracked shape (all traffic in
+# and out), so EC2 tracks none of their connections and a stand-in's
+# interface does not drop the replies of a TCP connection it takes over.
+run "state_sync_slots_are_untracked" {
+  command = plan
+
+  assert {
+    condition = (length(aws_security_group.slot_untracked) == 1
+      && one(aws_vpc_security_group_ingress_rule.untracked_ipv4).ip_protocol == "-1"
+      && one(aws_vpc_security_group_ingress_rule.untracked_ipv4).cidr_ipv4 == "0.0.0.0/0"
+      && one(aws_vpc_security_group_egress_rule.untracked_ipv4).ip_protocol == "-1"
+      && one(aws_vpc_security_group_egress_rule.untracked_ipv4).cidr_ipv4 == "0.0.0.0/0"
+    && length(aws_vpc_security_group_ingress_rule.untracked_ipv6) == 0)
+    error_message = "One untracked group: all protocols in from and out to 0.0.0.0/0, and no IPv6 rule on IPv4-only slots."
+  }
+
+  assert {
+    condition     = alltrue([for e in aws_network_interface.slot : length(e.security_groups) == 2])
+    error_message = "Each state sync slot carries the slot group and the untracked group."
+  }
+}
+
+run "untracked_only_in_state_sync_zones" {
+  command   = apply
+  state_key = "untracked-zones"
+
+  variables {
+    slot_subnets = {
+      "us-east-1a" = "subnet-0000000000000000a"
+      "us-east-1b" = "subnet-0000000000000000b"
+    }
+    state_sync_zones = ["us-east-1a"]
+  }
+
+  override_resource {
+    target = aws_network_interface.slot["us-east-1b/0"]
+    values = { private_ip = "10.40.0.10", private_ips = ["10.40.0.10"] }
+  }
+  override_resource {
+    target = aws_network_interface.slot["us-east-1b/1"]
+    values = { private_ip = "10.40.0.11", private_ips = ["10.40.0.11"] }
+  }
+  override_data {
+    target = data.aws_subnet.slot["us-east-1b"]
+    values = { vpc_id = "vpc-0000000000000000a", availability_zone = "us-east-1b", cidr_block = "10.40.16.0/20" }
+  }
+
+  assert {
+    condition = (length(aws_network_interface.slot["us-east-1a/0"].security_groups) == 2
+    && length(aws_network_interface.slot["us-east-1b/0"].security_groups) == 1)
+    error_message = "Only the listed zone's slots carry the untracked group."
+  }
+}
+
+run "no_state_sync_no_untracked_group" {
+  command   = plan
+  state_key = "untracked-off"
+
+  variables {
+    state_sync = false
+  }
+
+  assert {
+    condition = (length(aws_security_group.slot_untracked) == 0 && length(aws_vpc_security_group_ingress_rule.untracked_ipv4) == 0
+    && alltrue([for e in aws_network_interface.slot : length(e.security_groups) == 1]))
+    error_message = "Without state_sync no slot is untracked."
+  }
+}
+
+run "no_zone_yet_no_untracked_group" {
+  command   = plan
+  state_key = "untracked-nozone"
+
+  variables {
+    state_sync_zones = []
+  }
+
+  override_resource {
+    target = aws_network_interface.slot
+    values = { private_ip = "10.40.0.10", private_ips = ["10.40.0.10"] }
+  }
+
+  assert {
+    condition     = length(aws_security_group.slot_untracked) == 0 && alltrue([for e in aws_network_interface.slot : length(e.security_groups) == 1])
+    error_message = "With no zone listed no slot is untracked."
+  }
+}

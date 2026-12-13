@@ -201,6 +201,44 @@ Resources:
         - Key: Name
           Value: !Sub natterjack-${ClusterName}-slot
 
+  # With StateSync, a second group of the untracked shape: all traffic in
+  # and out, so EC2 tracks none of the slots' connections. Tracking is per
+  # interface, and a stand-in's interface never saw a taken-over TCP
+  # connection start: tracked, it drops the server's replies. The slot
+  # stays closed all the same: its interface lives in the gateway
+  # namespace, which drops whatever is not a reply to a flow it let out,
+  # and nothing listens there. The controller refuses this group on a
+  # slot of a pool without stateSync.
+  UntrackedSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: HasStateSync
+    Properties:
+      GroupDescription: "Natterjack state sync slots: all traffic, so EC2 tracks no connection and a stand-in carries a dead gateway TCP flows. The gateway namespace drops what is not a reply."
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - Description: All traffic, so connections are untracked; the gateway namespace filters.
+          IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+        - !If
+          - HasNat64Route
+          - Description: All traffic, so connections are untracked; the gateway namespace filters.
+            IpProtocol: "-1"
+            CidrIpv6: ::/0
+          - !Ref AWS::NoValue
+      SecurityGroupEgress:
+        - Description: All traffic, so connections are untracked.
+          IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+        - !If
+          - HasNat64Route
+          - Description: All traffic, so connections are untracked.
+            IpProtocol: "-1"
+            CidrIpv6: ::/0
+          - !Ref AWS::NoValue
+      Tags:
+        - Key: Name
+          Value: !Sub natterjack-${ClusterName}-untracked
+
   # Direct mode only: behind a Gateway Load Balancer the slots receive routed
   # traffic inside GENEVE from the load balancer instead.
   RoutedIngress:
@@ -364,6 +402,7 @@ Resources:
           SubnetId: !Ref SubnetId
           GroupSet:
             - !Ref SlotSecurityGroup
+            - !If [HasStateSync, !Ref UntrackedSecurityGroup, !Ref AWS::NoValue]
           SourceDestCheck: false
           Ipv6AddressCount: !If [HasNat64Route, 1, !Ref AWS::NoValue]
           # In gatewayLoadBalancer mode, the slot's target address; with
@@ -450,6 +489,10 @@ Outputs:
   SlotSecurityGroupId:
     Description: Security group on every slot of this zone.
     Value: !Ref SlotSecurityGroup
+  UntrackedSecurityGroupId:
+    Condition: HasStateSync
+    Description: With StateSync, the group that keeps EC2 from tracking the slots' connections.
+    Value: !Ref UntrackedSecurityGroup
   EndpointId:
     Condition: IsGatewayLoadBalancer
     Description: The zone's Gateway Load Balancer endpoint, for routes you add yourself.
