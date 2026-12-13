@@ -226,9 +226,9 @@ func Compute(s *Snapshot, marks *Marks) (Desired, []string) {
 		}
 		switch {
 		case len(local) > 0:
-			d.Rings[pool] = Ring(local)
+			d.Rings[pool] = Ring(local, d.NodeIP)
 		case len(anyZone) > 0:
-			d.Rings[pool] = Ring(anyZone)
+			d.Rings[pool] = Ring(anyZone, d.NodeIP)
 			d.CrossZone = append(d.CrossZone, pool)
 		}
 	}
