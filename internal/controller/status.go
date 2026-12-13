@@ -164,9 +164,11 @@ func loadBalancerConditions(st *v1.EgressPoolStatus, pool *v1.EgressPool, plan P
 	if why, ok := plan.TargetGroupMissing[pool.Name]; ok {
 		cond(v1.ConditionTargetGroupMissing, true, "TargetGroupMissing",
 			"the pool's target group cannot be used, so its gateways take no load balancer traffic and nothing is registered: "+why)
-	} else {
+	} else if !plan.TargetGroupUnread[pool.Name] {
 		cond(v1.ConditionTargetGroupMissing, false, "TargetGroupFound", "the target group exists and carries IP targets over GENEVE")
 	}
+	// A group not read this pass is neither found nor missing: the
+	// condition stays as it was.
 	if owner := plan.TargetGroupShared[pool.Name]; owner != "" {
 		cond(v1.ConditionTargetGroupShared, true, "TargetGroupShared",
 			fmt.Sprintf("pool %s, older, also names target group %s, so this pool is refused: nothing of it is registered and its gateways take no load balancer traffic; give it a target group of its own", owner, lb.TargetGroupARN))

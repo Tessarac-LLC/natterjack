@@ -167,6 +167,10 @@ type Plan struct {
 	// TargetGroupMissing maps each GatewayLoadBalancer pool whose target
 	// group does not exist, or cannot carry it, to why.
 	TargetGroupMissing map[string]string
+	// TargetGroupUnread holds each GatewayLoadBalancer pool whose target
+	// group could not be read this pass, for a transient reason: whether it
+	// exists is not known.
+	TargetGroupUnread map[string]bool
 	// TargetGroupShared maps each GatewayLoadBalancer pool refused because
 	// an older pool names the same target group to that pool.
 	TargetGroupShared map[string]string

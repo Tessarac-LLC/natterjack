@@ -115,9 +115,17 @@ type fakeCloud struct {
 	deregistered [][]string
 	// health overrides a registered target's state, "healthy" otherwise.
 	health map[string]string
+	// lbErr, when set, is what every LoadBalancerState returns: a
+	// transient fault.
+	lbErr error
 }
 
-const lbARN = "arn:aws:elasticloadbalancing:us-east-1:111122223333:targetgroup/natterjack/0123456789abcdef"
+const (
+	lbARN = "arn:aws:elasticloadbalancing:us-east-1:111122223333:targetgroup/natterjack/0123456789abcdef"
+	// lbWrongARN is a target group of the wrong type: instance targets
+	// over TCP.
+	lbWrongARN = "arn:aws:elasticloadbalancing:us-east-1:111122223333:targetgroup/wrongtype/0123456789abcdef"
+)
 
 var providerID = regexp.MustCompile(`^aws:///([a-z0-9-]+)/(i-[a-z0-9-]+)$`)
 
@@ -155,6 +163,12 @@ func (f *fakeCloud) ReplaceRoute(_ context.Context, table, dest, slot string) er
 func (f *fakeCloud) LoadBalancerState(_ context.Context, arn string) (cloud.LoadBalancerState, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.lbErr != nil {
+		return cloud.LoadBalancerState{}, f.lbErr
+	}
+	if arn == lbWrongARN {
+		return cloud.LoadBalancerState{}, fmt.Errorf("%w: %s has instance targets over TCP", cloud.ErrUnusableTargetGroup, arn)
+	}
 	if arn != lbARN {
 		return cloud.LoadBalancerState{}, cloud.ErrNotFound
 	}
@@ -1560,8 +1574,8 @@ func TestMissingTargetGroupIsReported(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := meta.FindStatusCondition(p.Status.Conditions, v1.ConditionTargetGroupMissing)
-	if c == nil || c.Status != metav1.ConditionTrue || !strings.Contains(c.Message, "not found") {
-		t.Fatalf("TargetGroupMissing %+v; want true, saying it is not found", c)
+	if c == nil || c.Status != metav1.ConditionTrue || !strings.Contains(c.Message, "does not exist") {
+		t.Fatalf("TargetGroupMissing %+v; want true, saying it does not exist", c)
 	}
 	if n := drainEvents(rec, "TargetGroupMissing"); n != 1 {
 		t.Fatalf("%d TargetGroupMissing events over two passes; want one", n)

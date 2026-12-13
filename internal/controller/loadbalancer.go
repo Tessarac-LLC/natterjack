@@ -24,6 +24,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/aws/smithy-go"
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -97,6 +98,11 @@ func planLoadBalancers(in Input, p *Plan, byInstance map[string]*Node) {
 				p.TargetGroupMissing = map[string]string{}
 			}
 			p.TargetGroupMissing[pool.Name] = gone
+		} else if _, read := in.LoadBalancers[lb.TargetGroupARN]; !read {
+			if p.TargetGroupUnread == nil {
+				p.TargetGroupUnread = map[string]bool{}
+			}
+			p.TargetGroupUnread[pool.Name] = true
 		}
 		if o := owner[lb.TargetGroupARN]; o != pool.Name {
 			if p.TargetGroupShared == nil {
@@ -350,7 +356,7 @@ func (r *Reconciler) loadBalancers(ctx context.Context, pools []Pool, byName map
 			if gone == nil {
 				gone = map[string]string{}
 			}
-			gone[arn] = err.Error()
+			gone[arn] = goneReason(arn, err)
 			continue
 		}
 		if err != nil {
@@ -361,6 +367,22 @@ func (r *Reconciler) loadBalancers(ctx context.Context, pools []Pool, byName map
 		out[arn] = st
 	}
 	return out, gone, errs
+}
+
+// goneReason says why a target group cannot be used, in words that stay the
+// same from pass to pass: an SDK error's text carries the request's ID,
+// which would make the pool's condition, and its Warning event, change on
+// every pass.
+func goneReason(arn string, err error) string {
+	if errors.Is(err, cloud.ErrUnusableTargetGroup) {
+		// Built by the provider from the group's type and protocol.
+		return err.Error()
+	}
+	var api smithy.APIError
+	if errors.As(err, &api) {
+		return fmt.Sprintf("target group %s does not exist (%s: %s)", arn, api.ErrorCode(), api.ErrorMessage())
+	}
+	return fmt.Sprintf("target group %s does not exist", arn)
 }
 
 // targetsFinalizer holds a GatewayLoadBalancer pool until its targets are
@@ -452,7 +474,10 @@ func (r *Reconciler) deregisterAll(ctx context.Context, arn string, slots []clou
 		return errors.New("this cloud provider has no Gateway Load Balancer support")
 	}
 	st, err := lb.LoadBalancerState(ctx, arn)
-	if errors.Is(err, cloud.ErrNotFound) {
+	// A group that is gone, or of a type that cannot carry a pool, holds
+	// nothing of this cluster's: the controller registers only in a group
+	// LoadBalancerState accepts.
+	if errors.Is(err, cloud.ErrNotFound) || errors.Is(err, cloud.ErrUnusableTargetGroup) {
 		return nil
 	}
 	if err != nil {
