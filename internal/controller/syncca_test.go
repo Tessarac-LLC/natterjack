@@ -518,7 +518,6 @@ func TestStateSyncCAFutureShippedAt(t *testing.T) {
 	if string(secret().Data[caCertKey]) != string(cert) {
 		t.Fatal("the next CA did not sign after a future next.shipped-at was recorded again")
 	}
-
 }
 
 // Fifth review, F1: in the signing CA's last week, a next.shipped-at in
