@@ -112,9 +112,25 @@ fail() {
 	printf 'FAIL: %s\n' "$*" >&2
 	kubectl get egresspools -o yaml >&2 || true
 	kubectl -n "$ns" get pods -o wide >&2 || true
+	# The controller's decisions: slots attached, routes moved and why.
+	kubectl get events -A --field-selector involvedObject.kind=EgressPool --sort-by=.lastTimestamp >&2 || true
+	# What each agent publishes now: the gateways it sees down, and its
+	# gateway's readiness.
+	kubectl -n "$ns" get pods -o json 2>/dev/null | jq -r '.items[] | .spec.nodeName as $n | .status.conditions[]? |
+		select(.type | startswith("natterjack.io/")) | "\($n) \(.type)=\(.status) \(.reason): \(.message)"' >&2 || true
 	for p in $(kubectl -n "$ns" get pods -o name 2>/dev/null); do
 		printf -- '--- %s\n' "$p" >&2
 		kubectl -n "$ns" logs "$p" --tail=60 >&2 || true
+	done
+	# Every node's WireGuard devices, in the host and the gateway namespace:
+	# a device that sends but never receives has no working session.
+	for n in $(kind get nodes --name "$cluster" 2>/dev/null); do
+		printf -- '--- WireGuard on %s\n' "$n" >&2
+		docker exec "$n" sh -c 'ip -s -d link show type wireguard; ip -4 rule; ip -4 route show table all | grep -E "njw|table [0-9]"
+			[ -e /run/natterjack/netns/gateway ] && nsenter --net=/run/natterjack/netns/gateway ip -s -d link show type wireguard
+			echo "probe sockets:"; ss -uanpe "( dport = :6086 )"
+			echo "probe flows:"; conntrack -L -p udp --dport 6086 2>/dev/null
+			echo "drops:"; nstat -asz 2>/dev/null | grep -E "UdpNoPorts|UdpInErrors|IPReversePathFilter|InNoRoutes|InDiscards"' >&2 || true
 	done
 	# Every node's gateway namespace, if it has one: what its addresses,
 	# neighbours, rules and routes were when the check failed.
