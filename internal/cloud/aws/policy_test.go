@@ -107,7 +107,14 @@ func TestLoadBalancerPolicyScopesWrites(t *testing.T) {
 	if !slices.Equal(ps[2].Action, []string{"ec2:AssignPrivateIpAddresses"}) || eni["aws:ResourceTag/"+v1.TagEgress] != "true" || eni["aws:ResourceTag/"+v1.TagCluster] != "prod" {
 		t.Fatalf("address moves must be limited to this cluster's egress ENIs: %+v", ps[2])
 	}
-	for _, bad := range []string{"", "arn:aws:elasticloadbalancing:us-east-1:111122223333:loadbalancer/gwy/nj/0123456789abcdef", `arn:aws:elasticloadbalancing:us-east-1:111122223333:targetgroup/a"b/0123456789abcdef`} {
+	// A target group name from Terraform's name_prefix, and an ID longer
+	// than the 16 hex digits AWS's examples show: ELBv2 issued this one.
+	for _, good := range []string{"arn:aws:elasticloadbalancing:us-west-2:111122223333:targetgroup/njgw-61ea27a236729b6e00eef3c557/0010dbb008d702414f"} {
+		if _, err := LoadBalancerPolicy("prod", good); err != nil {
+			t.Errorf("target group %q refused: %v", good, err)
+		}
+	}
+	for _, bad := range []string{"", "arn:aws:elasticloadbalancing:us-east-1:111122223333:loadbalancer/gwy/nj/0123456789abcdef", `arn:aws:elasticloadbalancing:us-east-1:111122223333:targetgroup/a"b/0123456789abcdef`, "arn:aws:elasticloadbalancing:us-east-1:111122223333:targetgroup/nj/"} {
 		if _, err := LoadBalancerPolicy("prod", bad); err == nil {
 			t.Errorf("target group %q accepted", bad)
 		}

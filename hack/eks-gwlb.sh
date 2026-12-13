@@ -54,7 +54,8 @@ eventually() {
 record() { printf '%s\n' "$*" | tee -a "$OUT/gwlb.txt"; }
 
 outputs="$(terraform -chdir="$tf" output -json)"
-out() { jq -er ".$1.value" <<<"$outputs" || fail "no output $1"; }
+# out NAME[.FIELD...]: a Terraform output, or a field of an object output.
+out() { jq -er --arg p "$1" '($p | split(".")) as $k | .[$k[0]].value | getpath($k[1:])' <<<"$outputs" || fail "no output $1"; }
 [[ "$(out route_mode)" == GatewayLoadBalancer ]] || fail "test/eks was applied in $(out route_mode) mode; set TF_VAR_route_mode=gatewayLoadBalancer"
 cluster="$(out cluster_name)"
 region="$(out region)"

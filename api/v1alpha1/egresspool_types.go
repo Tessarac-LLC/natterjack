@@ -124,7 +124,7 @@ const (
 type GatewayLoadBalancerSpec struct {
 	// TargetGroupARN is the Gateway Load Balancer's GENEVE target group,
 	// with IP targets, that the controller registers the pool's gateways in.
-	// +kubebuilder:validation:Pattern=`^arn:aws[a-z-]*:elasticloadbalancing:[a-z0-9-]+:[0-9]{12}:targetgroup/[A-Za-z0-9-]{1,32}/[0-9a-f]{16}$`
+	// +kubebuilder:validation:Pattern=`^arn:aws[a-z-]*:elasticloadbalancing:[a-z0-9-]+:[0-9]{12}:targetgroup/[A-Za-z0-9-]{1,32}/[0-9a-f]+$`
 	TargetGroupARN string `json:"targetGroupARN"`
 	// HealthCheckPort is the TCP port each gateway answers the target
 	// group's HTTP health check on, at its target address: 200 while its
