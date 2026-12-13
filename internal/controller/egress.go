@@ -24,6 +24,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -370,6 +371,18 @@ func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
 			case !sync:
 				if from != s.ID {
 					to, reason = s.ID, "back on its own slot (stateSync is off)"
+				}
+			case from != s.ID && standing(s) && s.UntrackedGroup != "" && !s.Untracked && len(s.ForeignGroups) == 0:
+				// Not until the slot carries its untracked group: EC2 tracks
+				// connections per interface, so the address arriving on an
+				// interface that is still tracked would have it drop the
+				// replies of every TCP connection the stand-in carried, until
+				// each one's next retransmission after the group comes on. It
+				// comes on in this pass's last step, as the gateway holds the
+				// slot; the address follows the pass after (within a
+				// second). A slot that cannot get the group does not wait.
+				if p.RequeueAfter == 0 || p.RequeueAfter > time.Second {
+					p.RequeueAfter = time.Second
 				}
 			case from != s.ID && standing(s):
 				to, reason = s.ID, "back on its own slot, whose gateway is up again"
