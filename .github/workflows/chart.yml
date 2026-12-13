@@ -83,6 +83,9 @@ jobs:
         mesh: [""]
         family: [ipv4]
         tunnel: [geneve]
+        # An original key, so the Gateway Load Balancer entry below is a job
+        # of its own rather than merged into the base kindnet one.
+        route: [direct]
         include:
           # Service meshes redirect pod traffic to their proxies and mark
           # their own sockets.
@@ -126,7 +129,7 @@ jobs:
           IPFAMILY: ${{ matrix.family }}
           TUNNEL: ${{ matrix.tunnel }}
           SEND_NEXT_TUNNEL_PORT: ${{ matrix.next || 'false' }}
-          ROUTE_MODE: ${{ matrix.route || 'direct' }}
+          ROUTE_MODE: ${{ matrix.route }}
         run: make datapath-e2e CNI="$CNI" MESH="$MESH" IPFAMILY="${IPFAMILY:-ipv4}" TUNNEL="${TUNNEL:-geneve}" ROUTE_MODE="$ROUTE_MODE"
 
   release-dry-run:
