@@ -224,7 +224,10 @@ as soon as any of those stops: a node that dies or reboots is seen down
 by its peers' probes within about two seconds, and its agent's container
 is not ready again until the agent runs, so the group is off long before a
 rebooted host could configure the interface. Taking it off is retried
-every pass if it fails (a Warning `UntrackedGroupFailed`). A dead node's
+if it fails (a Warning `UntrackedGroupFailed`, and a pass again within
+10 seconds); a failure does not fail the pass, so every other timed step
+(an agent's grace, a drain's deadline, a route waiting for its stand-in)
+keeps its own timing. A dead node's
 slot is still detached, as failover must not wait, but no slot carrying
 the group is attached anywhere: it stays `Pending` ("waiting for its
 untracked security group … to come off") and the next free slot of its
@@ -273,15 +276,18 @@ in `EgressAddressMissing` (its TCP connections end with its gateway). A
 slot of a pool without state sync never needs it: the controller takes it
 off and names the slot in `EgressAddressMissing` until it is off, which is
 also what happens to every slot when a pool turns `stateSync` off. A
-security group on a state sync slot that is not tagged
-`natterjack.io/cluster` for this cluster keeps the controller from
-writing the slot's groups at all (its policy allows only the cluster's
-groups in the change): it is named in `EgressAddressMissing` until it is
-fixed, and every plan of the module warns of it. If it is the slot's own
+security group that is not tagged `natterjack.io/cluster` for this
+cluster, on a state sync slot or on any slot carrying the untracked
+group, keeps the controller from writing the slot's groups at all (its
+policy allows only the cluster's groups in the change): it tries no
+change to that slot, which would fail every pass, and names the slot in
+`EgressAddressMissing` until it is fixed; every plan of the module warns
+of it too. A slot that still carries the untracked group that way is
+attached nowhere. If it is the slot's own
 group (a stack or module built without state sync leaves it untagged),
 tag it `natterjack.io/cluster` with the cluster's name; any other, take
-off the slot. Any other group admitting traffic from outside the VPC quarantines
-the slot, as before.
+off the slot. Any other group admitting traffic from outside the VPC
+quarantines the slot, as before.
 
 **The controller's permission.** `ec2:ModifyNetworkInterfaceAttribute`,
 on network interfaces tagged `natterjack.io/egress=true` and

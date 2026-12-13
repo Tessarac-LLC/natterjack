@@ -569,6 +569,16 @@ Seventh review (2026-12-13), and what changed:
   review; `TestReconcilerAttachesNoSlotCarryingTheUntrackedGroup`). A
   held slot carrying another zone's group has it swapped for its own in
   one change.
+- **A failing change does not fail the pass** (ninth review). An error
+  returned from a pass puts it on controller-runtime's backoff, which
+  replaced the plan's own requeues (an agent's grace, a drain's deadline,
+  a route waiting for its stand-in), so every timed failover ran late
+  while one slot's group was stuck. The failure is a Warning, the metric
+  and a log line, and the pass comes back within the plan's requeue or 10
+  seconds (`TestStuckUntrackedGroupKeepsThePlansRequeue`). A slot with a
+  group the policy does not allow gets no change tried at all, which
+  would fail every pass, and is named; so is a slot of a pool without
+  state sync that carries the untracked group with one.
 - **A claim from before a reboot.** The agent withdraws
   `natterjack.io/slot-held` when it starts, before it applies anything
   (`TestStartWithdrawsTheSlotHeldClaim`), and the controller ignores a
