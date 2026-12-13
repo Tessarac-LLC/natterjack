@@ -580,3 +580,114 @@ func TestRingKnownAnswerAnotherNode(t *testing.T) {
 		t.Fatalf("ring %v\nwant %v", got, want)
 	}
 }
+
+// withPorts publishes the tunnel ports an agent's node receives on.
+func withPorts(p corev1.Pod, ports ...uint16) corev1.Pod {
+	p.Status.Conditions = append(p.Status.Conditions, corev1.PodCondition{Type: v1.ConditionTunnelPorts, Status: corev1.ConditionTrue, Message: v1.FormatTunnelPorts(ports)})
+	return p
+}
+
+// Every node's published tunnel ports reach the data path by node address,
+// so it can send to a peer's next port; a node that publishes nothing, an
+// agent being deleted and an agent without a known node address do not.
+func TestTunnelPortsByNode(t *testing.T) {
+	s := cluster()
+	src := withPorts(pod("", "agent-src", "", nil), 6081, 6181)
+	src.Spec.NodeName = "src"
+	gone := withPorts(pod("", "agent-a2", "", nil), 6081, 6181)
+	gone.Spec.NodeName = "a2"
+	gone.DeletionTimestamp = &metav1.Time{}
+	nowhere := withPorts(pod("", "agent-x", "", nil), 6081, 6181)
+	nowhere.Spec.NodeName = "no-such-node"
+	s.Agents = []corev1.Pod{withPorts(s.Gateways[0], 6081, 6181), s.Gateways[1], src, gone, nowhere}
+	d, problems := Compute(s, mustMarks(t))
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	want := map[netip.Addr][]uint16{ip("10.0.1.10"): {6081, 6181}, ip("10.0.1.50"): {6081, 6181}}
+	if len(d.TunnelPorts) != len(want) {
+		t.Fatalf("tunnel ports %v, want %v", d.TunnelPorts, want)
+	}
+	for addr, ports := range want {
+		if !slices.Equal(d.TunnelPorts[addr], ports) {
+			t.Fatalf("tunnel ports %v, want %v", d.TunnelPorts, want)
+		}
+	}
+}
+
+// A node keeps its published tunnel ports in the data path while its agent
+// pod is replaced, by the ports it published last; ports a live agent
+// publishes win. Without it, every agent restart would switch its peers'
+// routes to the first port and back.
+func TestTunnelPortsThroughAgentRestart(t *testing.T) {
+	s := cluster()
+	src := withPorts(pod("", "agent-src", "", nil), 6081)
+	src.Spec.NodeName = "src"
+	s.Agents = []corev1.Pod{src}
+	s.RememberedPorts = map[string][]uint16{"a1": {6081, 6181}, "src": {6081, 6181}}
+	d, problems := Compute(s, mustMarks(t))
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	if got := d.TunnelPorts[ip("10.0.1.10")]; !slices.Equal(got, []uint16{6081, 6181}) {
+		t.Fatalf("a1, whose agent is being replaced, has ports %v; want its last published 6081,6181", got)
+	}
+	if got := d.TunnelPorts[ip("10.0.1.50")]; !slices.Equal(got, []uint16{6081}) {
+		t.Fatalf("src has ports %v; want what its live agent publishes now, 6081", got)
+	}
+}
+
+// A finished agent pod, as one left over from another release, publishes
+// nothing that counts.
+func TestTunnelPortsIgnoreFinishedPods(t *testing.T) {
+	s := cluster()
+	failed := withPorts(pod("", "agent-old", "", nil), 6081, 6181)
+	failed.Spec.NodeName = "src"
+	failed.Status.Phase = corev1.PodFailed
+	s.Agents = []corev1.Pod{failed}
+	d, problems := Compute(s, mustMarks(t))
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	if got, ok := d.TunnelPorts[ip("10.0.1.50")]; ok {
+		t.Fatalf("a failed agent pod published ports %v", got)
+	}
+}
+
+// A ready agent that publishes no ports, as one of a release before the
+// next tunnel port, is the truth for its node: what its newer predecessor
+// published is no longer remembered, or peers would keep sending to a port
+// the node no longer routes.
+func TestTunnelPortsOfAReadyAgentOverrideRemembered(t *testing.T) {
+	s := cluster()
+	old := pod("", "agent-a1", "", nil)
+	old.Spec.NodeName = "a1"
+	old.Status.Conditions = append(old.Status.Conditions, corev1.PodCondition{Type: corev1.PodReady, Status: corev1.ConditionTrue})
+	s.Agents = []corev1.Pod{old}
+	s.RememberedPorts = map[string][]uint16{"a1": {6081, 6181}}
+	d, problems := Compute(s, mustMarks(t))
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	if got, ok := d.TunnelPorts[ip("10.0.1.10")]; ok {
+		t.Fatalf("a1, whose ready agent publishes no ports, has %v; want none", got)
+	}
+}
+
+// An agent that is live but not ready yet, as one restarting, has not
+// published its ports: what its node published last still holds.
+func TestTunnelPortsOfAnAgentNotReadyYetKeepRemembered(t *testing.T) {
+	s := cluster()
+	starting := pod("", "agent-a1", "", nil)
+	starting.Spec.NodeName = "a1"
+	starting.Status.Conditions = append(starting.Status.Conditions, corev1.PodCondition{Type: corev1.PodReady, Status: corev1.ConditionFalse})
+	s.Agents = []corev1.Pod{starting}
+	s.RememberedPorts = map[string][]uint16{"a1": {6081, 6181}}
+	d, problems := Compute(s, mustMarks(t))
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	if got := d.TunnelPorts[ip("10.0.1.10")]; !slices.Equal(got, []uint16{6081, 6181}) {
+		t.Fatalf("a1, whose agent is not ready yet, has ports %v; want the remembered 6081,6181", got)
+	}
+}

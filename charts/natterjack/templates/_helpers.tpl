@@ -85,6 +85,7 @@ so both see the same configuration.
 - --rule-priority={{ .Values.agent.rulePriority }}
 - --tunnel-port={{ .Values.agent.tunnelPort }}
 - --next-tunnel-port={{ .Values.agent.nextTunnelPort }}
+- --send-next-tunnel-port={{ .Values.agent.sendNextTunnelPort }}
 - --wireguard-port={{ .Values.agent.wireguardPort }}
 - --probe-port={{ .Values.agent.probePort }}
 - --gateway-link={{ .Values.agent.gatewayLink }}

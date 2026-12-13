@@ -69,6 +69,14 @@ case "$tunnel" in geneve | wireguard) ;; *)
 	exit 2
 	;;
 esac
+# SEND_NEXT_TUNNEL_PORT=true turns on agent.sendNextTunnelPort: nodes send the
+# tunnel to each other's next port, which the traffic step then checks.
+send_next="${SEND_NEXT_TUNNEL_PORT:-false}"
+case "$send_next" in true | false) ;; *)
+	echo "SEND_NEXT_TUNNEL_PORT must be true or false, not $send_next" >&2
+	exit 2
+	;;
+esac
 case "$cni" in kindnet | cilium | calico) ;; *)
 	echo "unknown CNI $cni; want kindnet, cilium or calico" >&2
 	exit 2
@@ -498,7 +506,7 @@ helm install "$release" "$root/charts/natterjack" -n "$ns" --create-namespace \
 	--set agent.image.repository=ko.local/agent --set agent.image.tag=e2e \
 	--set doctor.image.repository=ko.local/natterjack --set doctor.image.tag=e2e \
 	--set images.pullPolicy=Never --set agent.selfTest.url=https://203.0.113.1/ \
-	--set agent.selfTest.interval=5s
+	--set agent.selfTest.interval=5s --set agent.sendNextTunnelPort="$send_next"
 ds="natterjack-$release-agent"
 deploy="natterjack-$release-controller"
 # Test only: the controller talks to the fake, and the agents trust its CA.
@@ -716,6 +724,17 @@ if wg; then
 	sent=$(($(wg_tx) - before))
 	((sent >= 1000)) || fail "five steered requests sent ${sent} bytes through $pod_a's WireGuard devices"
 	echo "five steered requests crossed $pod_a's WireGuard devices (${sent} bytes)"
+fi
+# The tunnel's next port (nj1) carries the steered traffic exactly when
+# sending to it is on, which takes a GENEVE pool: the gateway received
+# there from the source, or nothing at all.
+next_rx="$(docker exec "$gw_a" cat /sys/class/net/nj1/statistics/rx_packets 2>/dev/null || echo 0)"
+if [[ "$send_next" == true ]] && ! wg; then
+	((next_rx > 0)) || fail "sending to the next tunnel port is on, but $gw_a received nothing on nj1"
+	echo "the tunnel used the next port: $gw_a received $next_rx packets on nj1"
+else
+	((next_rx == 0)) || fail "sending to the next tunnel port is off, but $gw_a received $next_rx packets on nj1"
+	echo "the tunnel kept to its first port: nothing on $gw_a's nj1"
 fi
 if v6; then
 	[[ "$(whoami6_from "$pod_a" 203.0.113.9)" == 198.51.100.200 ]] || fail "a node's NAT64 traffic was steered without nodeTraffic"

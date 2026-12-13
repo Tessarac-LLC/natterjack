@@ -259,13 +259,24 @@ steered.
 
 `True`, reason `Published`: the message lists the GENEVE ports the node
 receives on now, for example `6081,6181`. The tunnel is moving off UDP 6081
-in stages; a node sends to a peer's next port only once the peer lists it.
+in stages. In this release nodes only receive on the next port: they send to
+it only with `agent.sendNextTunnelPort` on, and then only to a peer that
+lists it. Allow UDP `agent.nextTunnelPort` between nodes (the Terraform
+module and CloudFormation stacks do, from this release) before turning it
+on; a node whose network still blocks it would lose its tunnel. A later
+release turns it on by default.
 If a node lists only `6081` while `agent.nextTunnelPort` is set, the agent
 could not open that port (another process on the node may hold it): the
 agent's log says why, and the node keeps working on 6081.
 
-**Rolling back** to a release from before the next tunnel port leaves its
-receive-only device, `nj1`, on every node, and the older agent neither
+**Rolling back** with `agent.sendNextTunnelPort` off is safe for traffic:
+nothing is sent to the next port. With it on, turn it off first and let that
+rollout finish, then roll back. Otherwise, while a node's agent is replaced
+by an older one, its peers keep sending to it on the next port until the
+older agent is ready, and a release from before the next port does not route
+what arrives there. Once the older agent is ready, its peers send to it on
+6081, which every release receives on. A release from before the next
+tunnel port leaves the device, `nj1`, on every node, and its agent neither
 firewalls nor removes it. Remove it on each node after the rollback
 (`ip link del nj1`, or reboot the node), or uninstalling first and then
 installing the older release removes it.

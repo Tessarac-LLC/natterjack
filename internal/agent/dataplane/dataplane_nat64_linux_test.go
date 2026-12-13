@@ -19,6 +19,7 @@ package dataplane
 import (
 	"net"
 	"net/netip"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -234,6 +235,23 @@ func TestSingleNodeNAT64(t *testing.T) {
 		must(t, err)
 		if !st.Serving {
 			t.Fatalf("apply %d: not serving: %s", i, st.Reason)
+		}
+	}
+	// NAT64 TCP leaving through either GENEVE device has its MSS clamped to
+	// the route.
+	ruleset := nftDump()
+	// The IPv6 table alone: from its header to the next table.
+	start := strings.Index(ruleset, "table ip6 ")
+	if start < 0 {
+		t.Fatalf("no IPv6 table with NAT64 on:\n%s", ruleset)
+	}
+	ip6 := ruleset[start:]
+	if i := strings.Index(ip6[1:], "\ntable "); i >= 0 {
+		ip6 = ip6[:i+1]
+	}
+	for _, dev := range []string{TunnelLink, NextTunnelLink} {
+		if !regexp.MustCompile(`(?s)chain mss \{[^}]*oifname "` + dev + `" tcp flags syn[^}]*maxseg size set rt mtu`).MatchString(ip6) {
+			t.Errorf("no IPv6 MSS clamp for TCP leaving %s:\n%s", dev, ip6)
 		}
 	}
 

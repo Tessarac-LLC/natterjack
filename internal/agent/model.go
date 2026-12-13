@@ -55,6 +55,11 @@ type Desired struct {
 	// WireGuard holds the public key of each gateway, by mark, whose pool
 	// encrypts its tunnel. Other gateways are reached over GENEVE.
 	WireGuard map[uint32]string
+	// TunnelPorts are the GENEVE ports each node's agent publishes that its
+	// node receives on, by node IP. A node sends to a peer's next tunnel port
+	// only when the peer has published it; to a peer not listed, it sends to
+	// the tunnel port every release receives on.
+	TunnelPorts map[netip.Addr][]uint16
 	// Failed are the marks of gateways this node's probes see as down. Flows
 	// pinned to them are flushed, so their next packet picks a live gateway.
 	Failed []uint32

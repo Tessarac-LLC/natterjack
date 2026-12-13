@@ -97,6 +97,9 @@ jobs:
           # WireGuard, over IPv4 and over NAT64.
           - {cni: kindnet, tunnel: wireguard}
           - {cni: kindnet, family: ipv6, tunnel: wireguard}
+          # The base kindnet job also sends the tunnel to the next port
+          # (agent.sendNextTunnelPort); every other job checks it is never used.
+          - {cni: kindnet, mesh: "", family: ipv4, tunnel: geneve, next: "true"}
     steps:
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
@@ -117,6 +120,7 @@ jobs:
           MESH: ${{ matrix.mesh }}
           IPFAMILY: ${{ matrix.family }}
           TUNNEL: ${{ matrix.tunnel }}
+          SEND_NEXT_TUNNEL_PORT: ${{ matrix.next || 'false' }}
         run: make datapath-e2e CNI="$CNI" MESH="$MESH" IPFAMILY="${IPFAMILY:-ipv4}" TUNNEL="${TUNNEL:-geneve}"
 
   release-dry-run:

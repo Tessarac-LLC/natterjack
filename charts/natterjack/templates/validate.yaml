@@ -20,3 +20,6 @@
 {{- fail "agent.nextTunnelPort must differ from agent.tunnelPort, agent.wireguardPort and agent.probePort" }}
 {{- end }}
 {{- end }}
+{{- if and .Values.agent.sendNextTunnelPort (eq (int .Values.agent.nextTunnelPort) 0) }}
+{{- fail "agent.sendNextTunnelPort needs agent.nextTunnelPort" }}
+{{- end }}

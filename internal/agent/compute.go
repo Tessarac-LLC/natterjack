@@ -83,6 +83,10 @@ type Snapshot struct {
 	// by node: a gateway keeps a node as a peer while its agent pod is
 	// replaced and the new one has not published yet.
 	RememberedKeys map[string]string
+	// RememberedPorts are the tunnel ports nodes' agents published lately,
+	// by node: a node's peers keep sending on its next port while its agent
+	// pod is replaced and the new one has not published yet.
+	RememberedPorts map[string][]uint16
 }
 
 // Compute derives the node's data path. Problems are reported, not fatal:
@@ -119,9 +123,23 @@ func Compute(s *Snapshot, marks *Marks) (Desired, []string) {
 	d.NAT64, problems = nat64Prefixes(s.Pools, problems)
 
 	keyOf := map[netip.Addr]string{}
+	// Nodes whose agent is live and ready: it publishes its ports before it
+	// reports ready, so whatever it publishes, nothing included, is the
+	// truth. (Should that publish fail, peers send on the first port, which
+	// every node receives on.)
+	readyAgent := map[netip.Addr]bool{}
 	for i := range s.Agents {
 		p := &s.Agents[i]
 		ip, ok := ipOf[p.Spec.NodeName]
+		if ok && p.DeletionTimestamp == nil && !Finished(p) && podReady(p) {
+			readyAgent[ip] = true
+		}
+		if ports := v1.TunnelPorts(p); ok && len(ports) > 0 && p.DeletionTimestamp == nil && !Finished(p) {
+			if d.TunnelPorts == nil {
+				d.TunnelPorts = map[netip.Addr][]uint16{}
+			}
+			d.TunnelPorts[ip] = ports
+		}
 		key := v1.WireGuardKey(p)
 		if !ok || key == "" || p.DeletionTimestamp != nil {
 			continue
@@ -131,6 +149,17 @@ func Compute(s *Snapshot, marks *Marks) (Desired, []string) {
 			continue
 		}
 		keyOf[ip] = key
+	}
+	// A node whose agent is being replaced keeps its last ports meanwhile,
+	// until a new agent is ready there: then what it publishes, nothing
+	// included (a release before the next port), wins.
+	for name, ports := range s.RememberedPorts {
+		if ip, ok := ipOf[name]; ok && len(ports) > 0 && d.TunnelPorts[ip] == nil && !readyAgent[ip] {
+			if d.TunnelPorts == nil {
+				d.TunnelPorts = map[netip.Addr][]uint16{}
+			}
+			d.TunnelPorts[ip] = ports
+		}
 	}
 	// A node whose agent is being replaced keeps its last key meanwhile; a
 	// key a live agent publishes wins.
@@ -385,6 +414,23 @@ func ShuttingDown(n *corev1.Node) bool {
 		}
 	}
 	return false
+}
+
+// podReady reports p's Ready condition.
+func podReady(p *corev1.Pod) bool {
+	for _, c := range p.Status.Conditions {
+		if c.Type == corev1.PodReady {
+			return c.Status == corev1.ConditionTrue
+		}
+	}
+	return false
+}
+
+// Finished reports whether p's containers have all stopped for good (Failed
+// or Succeeded): what such a pod publishes no longer describes its node, as
+// for one left over from another release.
+func Finished(p *corev1.Pod) bool {
+	return p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded
 }
 
 // NodeAddrs maps every node to its IPv4 address: its IPv4 InternalIP, or,

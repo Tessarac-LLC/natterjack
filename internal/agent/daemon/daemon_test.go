@@ -611,3 +611,51 @@ func TestConditionClearsItsMessage(t *testing.T) {
 		t.Fatalf("condition %+v; want its reason cleared", c)
 	}
 }
+
+// A node's published tunnel ports are remembered through its agent pod's
+// replacement, and a finished pod's are never recorded.
+func TestRememberPorts(t *testing.T) {
+	sel := labels.SelectorFromSet(labels.Set{"app": "agent"})
+	a := &Agent{AgentSelector: sel}
+	nodes := []corev1.Node{{ObjectMeta: metav1.ObjectMeta{Name: "n1"}}, {ObjectMeta: metav1.ObjectMeta{Name: "n2"}}}
+	agentOn := func(node string, phase corev1.PodPhase, ports ...uint16) corev1.Pod {
+		p := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "agent-" + node, Labels: map[string]string{"app": "agent"}}, Spec: corev1.PodSpec{NodeName: node}}
+		p.Status.Phase = phase
+		p.Status.Conditions = []corev1.PodCondition{{Type: v1.ConditionTunnelPorts, Status: corev1.ConditionTrue, Message: v1.FormatTunnelPorts(ports)}}
+		return p
+	}
+	now := time.Unix(1000, 0)
+	got := a.rememberPorts(nodes, []corev1.Pod{agentOn("n1", corev1.PodRunning, 6081, 6181), agentOn("n2", corev1.PodFailed, 6081, 6181)}, now)
+	if !slices.Equal(got["n1"], []uint16{6081, 6181}) || got["n2"] != nil {
+		t.Fatalf("remembered %v; want n1's ports and nothing from n2's failed pod", got)
+	}
+	// n1's agent is replaced: its ports are still known a moment later.
+	got = a.rememberPorts(nodes, nil, now.Add(time.Second))
+	if !slices.Equal(got["n1"], []uint16{6081, 6181}) {
+		t.Fatalf("remembered %v while n1's agent is replaced; want its last ports", got)
+	}
+}
+
+// The snapshot a reconcile computes from carries the tunnel ports agents
+// publish, remembered: the path TestRememberPorts does not take.
+func TestSnapshotRemembersTunnelPorts(t *testing.T) {
+	node(t, "ports-1", "10.0.1.91")
+	p := agentPod(t, "ports-1", nil)
+	p.Status.Phase = corev1.PodRunning
+	p.Status.Conditions = []corev1.PodCondition{{Type: v1.ConditionTunnelPorts, Status: corev1.ConditionTrue, Message: v1.FormatTunnelPorts([]uint16{6081, 6181})}}
+	if err := k8s.Status().Update(t.Context(), p); err != nil {
+		t.Fatal(err)
+	}
+	a := &Agent{
+		Client: k8s, Agents: k8s, AgentSelector: labels.SelectorFromSet(agentLabels), Node: "ports-1", Namespace: ns, Pod: p.Name, Log: logr.Discard(),
+		Prober: agent.NewProber(func(context.Context, uint32, netip.AddrPort) (net.Conn, error) { return nil, errors.New("no tunnel") }, netip.AddrPort{}),
+	}
+	defer a.Close()
+	s, _, err := a.snapshot(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.RememberedPorts["ports-1"]; !slices.Equal(got, []uint16{6081, 6181}) {
+		t.Fatalf("the snapshot remembers ports %v for ports-1; want 6081,6181", got)
+	}
+}
