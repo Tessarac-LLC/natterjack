@@ -354,9 +354,29 @@ type Status struct {
 	Diverted uint64
 	// NAT64 counts what a serving gateway's translator did.
 	NAT64 XlatStats
+	// GWLB counts what a serving gateway's load balancer programs did.
+	GWLB GWLBStats
 	// NAT64Error says why NAT64 is off on this node although a pool asks
 	// for it; the rest of the data path is applied.
 	NAT64Error string
+}
+
+// GWLBDropReasons name the load balancer programs' drop counters, in the
+// order the programs number them after the decapsulated, encapsulated and
+// stale counters.
+var GWLBDropReasons = []string{"source", "malformed", "options", "failed"}
+
+// GWLBStats are the load balancer programs' counters, summed over CPUs,
+// since the programs' maps were created.
+type GWLBStats struct {
+	// Decapsulated and Encapsulated count packets taken from and returned
+	// to the load balancer.
+	Decapsulated, Encapsulated uint64
+	// Stale counts replies to flows whose target moved to another gateway,
+	// sent as they were.
+	Stale uint64
+	// Dropped counts packets refused, by reason.
+	Dropped map[string]uint64
 }
 
 // XlatStats are the NAT64 translator's packet counters, summed over CPUs,

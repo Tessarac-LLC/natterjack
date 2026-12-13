@@ -65,7 +65,7 @@ var (
 
 func init() {
 	metrics.Registry.MustRegister(gatewaysDown, gatewayServing, problemCount, applyFailures, selfTestFailuresTotal, steeringMode, divertedTotal,
-		nat64Collector{})
+		nat64Collector{}, gwlbCollector{})
 }
 
 var nat64PacketsDesc = prometheus.NewDesc("natterjack_agent_nat64_packets_total",
@@ -107,6 +107,56 @@ func storeNAT64(x dataplane.XlatStats) {
 	nat64FourToSix.Store(x.FourToSix)
 	for reason, n := range x.Dropped {
 		v, _ := nat64Dropped.LoadOrStore(reason, new(atomic.Uint64))
+		v.(*atomic.Uint64).Store(n)
+	}
+}
+
+// The Gateway Load Balancer programs' counters, since their flow map was
+// created; like the translator's, they keep their last values while the
+// gateway does not serve a load balancer.
+var (
+	gwlbDecap, gwlbEncap, gwlbStale atomic.Uint64
+	gwlbDropped                     sync.Map // reason -> *atomic.Uint64
+)
+
+var gwlbPacketsDesc = prometheus.NewDesc("natterjack_agent_gwlb_packets_total",
+	"Packets this gateway's Gateway Load Balancer programs handled since they were loaded, by what: decapsulated (taken from the load balancer), encapsulated (replies returned to it), stale (replies to flows whose target moved to another gateway, sent unencapsulated).",
+	[]string{"what"}, nil)
+
+var gwlbDroppedDesc = prometheus.NewDesc("natterjack_agent_gwlb_dropped_packets_total",
+	"GENEVE packets to a load balancer target this gateway dropped since its programs were loaded, by reason: source (outside the load balancer's subnets), malformed (bad version, lengths, protocol or a control packet), options (the endpoint or flow cookie missing, too many, or an unknown critical option), failed (a kernel helper failed).",
+	[]string{"reason"}, nil)
+
+type gwlbCollector struct{}
+
+func (gwlbCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- gwlbPacketsDesc
+	ch <- gwlbDroppedDesc
+}
+
+func (gwlbCollector) Collect(ch chan<- prometheus.Metric) {
+	for what, v := range map[string]*atomic.Uint64{"decapsulated": &gwlbDecap, "encapsulated": &gwlbEncap, "stale": &gwlbStale} {
+		ch <- prometheus.MustNewConstMetric(gwlbPacketsDesc, prometheus.CounterValue, float64(v.Load()), what)
+	}
+	for _, reason := range dataplane.GWLBDropReasons {
+		var n uint64
+		if v, ok := gwlbDropped.Load(reason); ok {
+			n = v.(*atomic.Uint64).Load()
+		}
+		ch <- prometheus.MustNewConstMetric(gwlbDroppedDesc, prometheus.CounterValue, float64(n), reason)
+	}
+}
+
+// storeGWLB keeps the programs' counters for the metrics while they run.
+func storeGWLB(g dataplane.GWLBStats) {
+	if g.Dropped == nil {
+		return
+	}
+	gwlbDecap.Store(g.Decapsulated)
+	gwlbEncap.Store(g.Encapsulated)
+	gwlbStale.Store(g.Stale)
+	for reason, n := range g.Dropped {
+		v, _ := gwlbDropped.LoadOrStore(reason, new(atomic.Uint64))
 		v.(*atomic.Uint64).Store(n)
 	}
 }

@@ -112,3 +112,14 @@ variable "bench_receivers" {
     error_message = "bench_receivers must be a whole number of at least 1."
   }
 }
+
+variable "route_mode" {
+  description = "How the private route tables reach the gateways: direct (hack/eks-e2e.sh) or gatewayLoadBalancer (hack/eks-gwlb.sh)."
+  type        = string
+  default     = "direct"
+
+  validation {
+    condition     = contains(["direct", "gatewayLoadBalancer"], var.route_mode)
+    error_message = "route_mode must be direct or gatewayLoadBalancer."
+  }
+}

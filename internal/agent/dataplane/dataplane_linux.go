@@ -61,8 +61,18 @@ type Dataplane struct {
 	// for.
 	xlat       *ebpf.Collection
 	xlatParams xlatParams
+	// The Gateway Load Balancer programs this process attached, the health
+	// check servers, and what they answer.
+	gwlb    *ebpf.Collection
+	health  map[netip.AddrPort]*healthServer
+	healthy atomic.Bool
+	// lbSources are the load balancer's subnets, for the health check.
+	lbSources atomic.Pointer[[]netip.Prefix]
 	// ctDefaults are the kernel's conntrack timeouts, read once.
 	ctDefaults map[string]string
+	// gatewayFlowsSwept is set once flows into the gateway namespace that
+	// another source NAT rewrote were flushed in the current serving spell.
+	gatewayFlowsSwept bool
 	// wgRedirected is the next WireGuard port this process's last applied
 	// ruleset redirects to the WireGuard device, or 0. Only that port is
 	// published: a node that sends there before the redirect exists would
@@ -226,11 +236,17 @@ func (d *Dataplane) Apply(want *agent.Desired) (Status, error) {
 			d.wgRedirected.Store(uint32(wgNext))
 		}
 	}
+	d.sweepGatewayFlows(serving)
 	if st.Serving {
 		if x, err := d.xlatStats(); err != nil {
 			d.log.Error(err, "read the NAT64 translator's counters")
 		} else {
 			st.NAT64 = x
+		}
+		if g, err := d.gwlbStats(); err != nil {
+			d.log.Error(err, "read the load balancer counters")
+		} else {
+			st.GWLB = g
 		}
 	}
 	if nat64Err != nil && st.NAT64Error == "" {
@@ -628,6 +644,41 @@ func (d *Dataplane) syncRules(family int, want []netlink.Rule) error {
 	return nil
 }
 
+// sweepGatewayFlows flushes, once each time the gateway starts serving and
+// after the host's rules are in place, the flows into the gateway namespace
+// another source NAT rewrote to the host end of the link. Packets that came
+// before those rules (a node that just booted, an agent that just started)
+// meet the CNI's masquerade of addresses off the pod network, and the
+// namespace answers only nodes: a probe flow, refreshed every few hundred
+// milliseconds, would keep its translation and go unanswered for good, and
+// the gateway would stay down in its peers' eyes.
+func (d *Dataplane) sweepGatewayFlows(serving bool) {
+	if !serving {
+		d.gatewayFlowsSwept = false
+		return
+	}
+	if d.gatewayFlowsSwept {
+		return
+	}
+	n, err := netlink.ConntrackDeleteFilters(netlink.ConntrackTable, unix.AF_INET, translatedToHost{net.IP(d.cfg.HostAddr().AsSlice())})
+	if err != nil {
+		d.log.Error(err, "flush flows into the gateway namespace that another source NAT rewrote; retrying on the next apply")
+		return
+	}
+	d.gatewayFlowsSwept = true
+	if n > 0 {
+		d.log.Info("flushed flows into the gateway namespace that another source NAT rewrote", "flows", n)
+	}
+}
+
+// translatedToHost matches flows whose replies go to the host end of the
+// gateway link though they did not come from it: translated on their way in.
+type translatedToHost struct{ host net.IP }
+
+func (f translatedToHost) MatchConntrackFlow(flow *netlink.ConntrackFlow) bool {
+	return flow.Reverse.DstIP.Equal(f.host) && !flow.Forward.SrcIP.Equal(f.host)
+}
+
 // markFilter matches conntrack entries carrying one of the marks.
 type markFilter struct {
 	mask  uint32
@@ -800,6 +851,8 @@ func (d *Dataplane) applyGateway(want *agent.Desired, underlayMTU int) (Status, 
 func (d *Dataplane) applySlot(nh *netlink.Handle, want *agent.Desired) (Status, error) {
 	slot, st, err := d.claimSlot(nh, want.Gateway.MAC)
 	if err != nil || slot == nil {
+		// No slot, no load balancer traffic: its programs went with it.
+		d.closeGWLB()
 		return st, err
 	}
 	if err := d.configureSlot(nh, slot, want); err != nil {
@@ -821,6 +874,16 @@ func (d *Dataplane) applySlot(nh *netlink.Handle, want *agent.Desired) (Status, 
 	}
 	if err := c.Flush(); err != nil {
 		return Status{}, fmt.Errorf("apply gateway nftables: %w", err)
+	}
+	// A gateway of a load balancer's pool serves only once the load
+	// balancer can reach it and check it; it does not while either fails.
+	if lb := want.Gateway.LoadBalancer; lb != nil {
+		if err := d.applyGWLB(nh, slot, lb); err != nil {
+			d.log.Error(err, "the gateway does not serve the load balancer")
+			return Status{Reason: "Gateway Load Balancer: " + err.Error()}, nil
+		}
+	} else if err := d.removeGWLB(nh, slot); err != nil {
+		return Status{}, err
 	}
 	return Status{Serving: true}, nil
 }
@@ -934,12 +997,23 @@ func (d *Dataplane) configureSlot(nh *netlink.Handle, slot netlink.Link, want *a
 	if err := nh.AddrReplace(slot, addr); err != nil {
 		return fmt.Errorf("address %s on %s: %w", addr, EgressLink, err)
 	}
+	// A load balancer's targets, one host each: no route of their own.
+	keep := []net.IP{addr.IP}
+	if lb := g.LoadBalancer; lb != nil {
+		for _, t := range lb.Targets {
+			ta := &netlink.Addr{IPNet: hostPrefix(t)}
+			if err := nh.AddrReplace(slot, ta); err != nil {
+				return fmt.Errorf("target address %s on %s: %w", t, EgressLink, err)
+			}
+			keep = append(keep, ta.IP)
+		}
+	}
 	have, err := nh.AddrList(slot, netlink.FAMILY_V4)
 	if err != nil {
 		return fmt.Errorf("list %s addresses: %w", EgressLink, err)
 	}
 	for i := range have {
-		if !have[i].IP.Equal(addr.IP) {
+		if !slices.ContainsFunc(keep, have[i].IP.Equal) {
 			if err := nh.AddrDel(slot, &have[i]); err != nil {
 				return fmt.Errorf("remove stale address from %s: %w", EgressLink, err)
 			}
@@ -960,7 +1034,7 @@ func (d *Dataplane) configureSlot(nh *netlink.Handle, slot netlink.Link, want *a
 	}); err != nil {
 		return err
 	}
-	if err := d.routeRoutedFlows(nh, slot, g.Router); err != nil {
+	if err := d.routeRoutedFlows(nh, slot, g.Router, d.internetMTU(g)); err != nil {
 		return err
 	}
 	if err := d.configureSlot6(nh, slot, g); err != nil {
@@ -972,7 +1046,7 @@ func (d *Dataplane) configureSlot(nh *netlink.Handle, slot netlink.Link, want *a
 		return fmt.Errorf("find %s: %w", VethGateway, err)
 	}
 	host := net.IP(d.cfg.HostAddr().AsSlice())
-	want4 := []netlink.Route{{Dst: defaultDst(), LinkIndex: slot.Attrs().Index, Gw: net.IP(g.Router.AsSlice())}}
+	want4 := []netlink.Route{{Dst: defaultDst(), LinkIndex: slot.Attrs().Index, Gw: net.IP(g.Router.AsSlice()), MTU: d.internetMTU(g)}}
 	for _, n := range want.Nodes {
 		want4 = append(want4, netlink.Route{Dst: hostPrefix(n), LinkIndex: peer.Attrs().Index, Gw: host})
 	}
@@ -999,12 +1073,24 @@ func (d *Dataplane) configureSlot(nh *netlink.Handle, slot netlink.Link, want *a
 	return nil
 }
 
+// internetMTU is the MTU of the routes to the internet: with a load
+// balancer, the slot interface carries jumbo frames from it, but the
+// internet carries 1500 bytes. A packet too big for it is fragmented, or
+// refused with an ICMP error, here rather than lost beyond the VPC. Without
+// a load balancer the interface's own MTU (0) stays in force.
+func (d *Dataplane) internetMTU(g *agent.GatewayRole) int {
+	if g.LoadBalancer == nil {
+		return 0
+	}
+	return int(d.cfg.MSS) + 40
+}
+
 // routeRoutedFlows sends flows carrying routedMark, those a VPC route table
 // sent to the slot, back out the slot in both directions. The table and rule
 // live in the gateway namespace, so they take the agent's first table and
 // rule priority without meeting the host's.
-func (d *Dataplane) routeRoutedFlows(nh *netlink.Handle, slot netlink.Link, router netip.Addr) error {
-	r := netlink.Route{Table: d.cfg.TableBase, Dst: defaultDst(), LinkIndex: slot.Attrs().Index, Gw: net.IP(router.AsSlice())}
+func (d *Dataplane) routeRoutedFlows(nh *netlink.Handle, slot netlink.Link, router netip.Addr, mtu int) error {
+	r := netlink.Route{Table: d.cfg.TableBase, Dst: defaultDst(), LinkIndex: slot.Attrs().Index, Gw: net.IP(router.AsSlice()), MTU: mtu}
 	if err := nh.RouteReplace(&r); err != nil {
 		return fmt.Errorf("gateway route for routed flows: %w", err)
 	}
@@ -1036,6 +1122,7 @@ func (d *Dataplane) removeGateway() error {
 	}
 	d.closeResponder()
 	d.closeXlat()
+	d.closeGWLB()
 	if d.gw == nil {
 		return nil
 	}
@@ -1044,6 +1131,13 @@ func (d *Dataplane) removeGateway() error {
 		return fmt.Errorf("netlink in gateway namespace: %w", err)
 	}
 	defer nh.Close()
+	// The load balancer's programs stop at once; the slot waits for the
+	// cloud to detach it.
+	if slot, err := nh.LinkByName(EgressLink); err == nil {
+		if err := d.removeGWLB(nh, slot); err != nil {
+			return err
+		}
+	}
 	links, err := nh.LinkList()
 	if err != nil {
 		return fmt.Errorf("list gateway links: %w", err)

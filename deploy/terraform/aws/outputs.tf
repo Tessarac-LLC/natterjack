@@ -4,15 +4,43 @@ output "controller_role_arn" {
 }
 
 output "slots" {
-  description = "Every slot: ENI ID, zone, public IP, and IPv6 address (null unless slot_ipv6)."
+  description = "Every slot: ENI ID, zone, public IP, IPv6 address (null unless slot_ipv6), and Gateway Load Balancer target address (null in Direct mode)."
   value = {
-    for k, eni in aws_network_interface.slot : k => {
+    for k, eni in local.slot_enis : k => {
       network_interface_id = eni.id
       availability_zone    = data.aws_subnet.slot[split("/", k)[0]].availability_zone
       public_ip            = local.slot_eips[k].public_ip
       ipv6_address         = local.slot_ipv6 ? one(eni.ipv6_addresses) : null
+      # The slot's own Gateway Load Balancer target address; null in Direct mode.
+      target_ip = local.gwlb ? terraform_data.slot_target_ip[k].output : null
     }
   }
+}
+
+output "route_mode" {
+  description = "The route mode the module built for: the pools' spec.routeMode is \"GatewayLoadBalancer\" or \"Direct\" to match."
+  value       = local.gwlb ? "GatewayLoadBalancer" : "Direct"
+}
+
+output "target_group_arn" {
+  description = "The GENEVE target group the controller registers gateways in, for the pools' spec.gatewayLoadBalancer.targetGroupARN; null in Direct mode."
+  value       = local.gwlb ? aws_lb_target_group.gwlb[0].arn : null
+}
+
+output "gateway_load_balancer_endpoint_ids" {
+  description = "The Gateway Load Balancer endpoint of each zone, keyed as slot_subnets, for routes you add yourself; empty in Direct mode."
+  value       = { for z, e in aws_vpc_endpoint.gwlb : z => e.id }
+}
+
+output "egress_pool_route" {
+  description = "The route settings of an EgressPool for this install, as YAML to merge into its spec."
+  value = local.gwlb ? join("\n", [
+    "routeMode: GatewayLoadBalancer",
+    "gatewayLoadBalancer:",
+    "  targetGroupARN: ${aws_lb_target_group.gwlb[0].arn}",
+    "  healthCheckPort: ${var.health_check_port}",
+    "",
+  ]) : "routeMode: Direct\n"
 }
 
 output "nat64_prefix" {
@@ -26,6 +54,6 @@ output "public_ips" {
 }
 
 output "slot_security_group_id" {
-  description = "Security group on every slot. It admits only the bootstrap and NAT64 sources, if any; a rule from outside the VPC makes the controller quarantine the slots."
+  description = "Security group on every slot. In Direct mode it admits only the bootstrap and NAT64 sources, if any; in gatewayLoadBalancer mode, only GENEVE and the health check from the load balancer's subnets; a rule from outside the VPC makes the controller quarantine the slots."
   value       = aws_security_group.slot.id
 }

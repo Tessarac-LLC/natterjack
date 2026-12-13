@@ -43,6 +43,9 @@ type Config struct {
 	// NodePublicIP is the address node traffic that no gateway carries
 	// leaves from, as a NAT gateway would give it.
 	NodePublicIP string `json:"nodePublicIP"`
+	// LoadBalancer is a Gateway Load Balancer in front of the slots, for the
+	// GatewayLoadBalancer route mode; nil for none.
+	LoadBalancer *LoadBalancer `json:"loadBalancer,omitempty"`
 	// IPv6CIDR is the VPC's IPv6 block. With it, the VPC routes IPv6: each
 	// subnet with an IPv6 block gets an instance at its ::100 address, the
 	// subnet router answers at fe80:ec2::1 as in EC2, and the NAT gateway
@@ -63,6 +66,14 @@ type Subnet struct {
 	NoInternet bool `json:"noInternet,omitempty"`
 	// IPv6CIDR is the subnet's IPv6 block, a /64 inside the VPC's.
 	IPv6CIDR string `json:"ipv6CIDR,omitempty"`
+	// GWLBAddress is the private IPv4 address of the load balancer's own
+	// network interface in this subnet, where it sends GENEVE and health
+	// checks from. DescribeNetworkInterfaces lists that interface as EC2
+	// does: interface type gateway_load_balancer, managed by AWS, in this
+	// subnet, with this as its only address. Set only on a subnet the load
+	// balancer is in; without it, the load balancer has no interface there
+	// and the controller gives that zone's gateways no sources.
+	GWLBAddress string `json:"gwlbAddress,omitempty"`
 }
 
 // SecurityGroup is a security group. Inbound gives it an inbound rule from
@@ -93,6 +104,9 @@ type Slot struct {
 	// NAT64Route makes its subnet's route table send NAT64Prefix to the
 	// slot, and the fake VPC route that subnet's NAT64 traffic to it.
 	NAT64Route bool `json:"nat64Route,omitempty"`
+	// TargetIP is a secondary private IP the slot starts with, its Gateway
+	// Load Balancer target address (tag it natterjack.io/target-ip).
+	TargetIP string `json:"targetIP,omitempty"`
 }
 
 // Instance is a node's machine. Node is the kind node container's hostname.
@@ -113,6 +127,9 @@ type Links interface {
 	// RepointNAT64 sends subnet's NAT64 route to slot s, as ReplaceRoute
 	// does in EC2.
 	RepointNAT64(subnet string, s *Slot) error
+	// MoveAddress delivers a secondary private IP to slot s, as EC2 does
+	// once AssignPrivateIpAddresses moves it there.
+	MoveAddress(ip string, s *Slot) error
 }
 
 // attachment is a slot's current attachment.
@@ -146,6 +163,14 @@ type EC2 struct {
 	faults map[string]*fault // action -> fault
 	calls  map[string]int    // action -> count
 	seq    int
+	// secondary maps each secondary private IP to the slot holding it.
+	secondary map[string]string
+	// registered are the load balancer's registered IP targets; health is
+	// what its health check last found for each (healthy or unhealthy).
+	registered map[string]bool
+	health     map[string]string
+	// lbDrops counts replies the load balancer dropped.
+	lbDrops int
 }
 
 // NewEC2 returns the fake for cfg.
@@ -156,7 +181,19 @@ func NewEC2(cfg Config, links Links) (*EC2, error) {
 	return &EC2{
 		cfg: cfg, links: links, DetachDelay: time.Second,
 		attached: map[string]*attachment{}, faults: map[string]*fault{}, calls: map[string]int{}, nat64: map[string]string{},
+		secondary: initialSecondary(cfg), registered: map[string]bool{}, health: map[string]string{},
 	}, nil
+}
+
+// initialSecondary puts each slot's target address on the slot.
+func initialSecondary(cfg Config) map[string]string {
+	out := map[string]string{}
+	for _, s := range cfg.Slots {
+		if s.TargetIP != "" {
+			out[s.TargetIP] = s.ID
+		}
+	}
+	return out
 }
 
 func (c *Config) validate() error {
@@ -170,8 +207,28 @@ func (c *Config) validate() error {
 		vpc6 = p
 	}
 	ipv6Subnets := map[string]bool{}
+	taken := map[string]string{}
+	for _, s := range c.Slots {
+		taken[s.PrivateIP] = s.ID
+		if s.TargetIP != "" {
+			taken[s.TargetIP] = s.ID
+		}
+	}
 	for _, s := range c.Subnets {
 		subnets[s.ID] = true
+		if s.GWLBAddress != "" {
+			if c.LoadBalancer == nil || !slices.Contains(c.LoadBalancer.Subnets, s.ID) {
+				return fmt.Errorf("subnet %s: gwlbAddress %s, but the load balancer is not in this subnet", s.ID, s.GWLBAddress)
+			}
+			p, err := netip.ParsePrefix(s.CIDR)
+			a, aerr := netip.ParseAddr(s.GWLBAddress)
+			if err != nil || aerr != nil || !a.Is4() || !p.Contains(a) || a == p.Masked().Addr() {
+				return fmt.Errorf("subnet %s: gwlbAddress %q is not an IPv4 host address in %s", s.ID, s.GWLBAddress, s.CIDR)
+			}
+			if id := taken[s.GWLBAddress]; id != "" {
+				return fmt.Errorf("subnet %s: gwlbAddress %s is slot %s's address", s.ID, s.GWLBAddress, id)
+			}
+		}
 		if s.IPv6CIDR == "" {
 			continue
 		}
@@ -303,6 +360,10 @@ func (f *EC2) handle(action string, form map[string][]string) (any, error) {
 		return f.detach(q)
 	case "ReplaceRoute":
 		return f.replaceRoute(q)
+	case "AssignPrivateIpAddresses":
+		return f.assignPrivateIPs(q)
+	case "DescribeTargetGroups", "DescribeTargetGroupAttributes", "DescribeTargetHealth", "DescribeLoadBalancers", "RegisterTargets", "DeregisterTargets":
+		return f.loadBalancing(action, q)
 	}
 	return nil, &apiError{http.StatusBadRequest, "InvalidAction", fmt.Sprintf("The action %s is not valid for this web service", action)}
 }
@@ -375,6 +436,7 @@ type eniXML struct {
 	MAC              string     `xml:"macAddress"`
 	Status           string     `xml:"status"`
 	Type             string     `xml:"interfaceType"`
+	Description      string     `xml:"description,omitempty"`
 	RequesterManaged bool       `xml:"requesterManaged"`
 	SourceDestCheck  bool       `xml:"sourceDestCheck"`
 	Groups           []groupXML `xml:"groupSet>item"`
@@ -383,6 +445,12 @@ type eniXML struct {
 		PublicIP string `xml:"publicIp"`
 	} `xml:"association"`
 	Attachment *attachmentXML `xml:"attachment"`
+	Private    []privateIPXML `xml:"privateIpAddressesSet>item"`
+}
+
+type privateIPXML struct {
+	IP      string `xml:"privateIpAddress"`
+	Primary bool   `xml:"primary"`
 }
 
 // nat64Target is the slot subnet's NAT64 route targets now.
@@ -473,6 +541,12 @@ func (f *EC2) eniXML(s *Slot) eniXML {
 		e.Status = "in-use"
 		e.Attachment = &attachmentXML{ID: a.ID, Instance: a.Instance, DeviceIndex: a.Device, Status: a.Status}
 	}
+	e.Private = []privateIPXML{{IP: s.PrivateIP, Primary: true}}
+	for _, ip := range slices.Sorted(maps.Keys(f.secondary)) {
+		if f.secondary[ip] == s.ID {
+			e.Private = append(e.Private, privateIPXML{IP: ip})
+		}
+	}
 	return e
 }
 
@@ -498,12 +572,65 @@ func (f *EC2) describeENIs(q query) (any, error) {
 			out = append(out, f.eniXML(s))
 		}
 	}
+	// The load balancer's own interfaces, listed only when asked for by
+	// filter, as a list by ID names slots only.
+	if len(ids) == 0 && f.cfg.LoadBalancer != nil {
+		for i := range f.cfg.Subnets {
+			sn := &f.cfg.Subnets[i]
+			if sn.GWLBAddress == "" {
+				continue
+			}
+			e := f.gwlbENIXML(sn)
+			if gwlbENIMatches(e, filters) {
+				out = append(out, e)
+			}
+		}
+	}
 	return struct {
 		XMLName   xml.Name `xml:"DescribeNetworkInterfacesResponse"`
 		Xmlns     string   `xml:"xmlns,attr"`
 		RequestID string   `xml:"requestId"`
 		Items     []eniXML `xml:"networkInterfaceSet>item"`
 	}{Xmlns: xmlns, RequestID: f.requestID(), Items: out}, nil
+}
+
+// gwlbENIXML is the load balancer's network interface in sn, as EC2
+// describes one: its description names the load balancer, in a format AWS
+// does not document.
+func (f *EC2) gwlbENIXML(sn *Subnet) eniXML {
+	name := "natterjack"
+	if parts := strings.Split(f.cfg.LoadBalancer.ARN, "/"); len(parts) >= 3 {
+		name = strings.Join(parts[len(parts)-3:], "/")
+	}
+	return eniXML{
+		ID: "eni-gwlb-" + sn.ID, Zone: sn.Zone, Subnet: sn.ID, VPC: f.cfg.VPC, PrivateIP: sn.GWLBAddress,
+		MAC: "02:4e:4a:ff:00:01", Status: "in-use", Type: "gateway_load_balancer", RequesterManaged: true,
+		Description: "ELB " + name, Private: []privateIPXML{{IP: sn.GWLBAddress, Primary: true}},
+	}
+}
+
+// gwlbENIMatches applies the filters the fake knows to a load balancer
+// interface, which has no tags.
+func gwlbENIMatches(e eniXML, filters map[string][]string) bool {
+	for name, values := range filters {
+		switch name {
+		case "interface-type":
+			if !slices.Contains(values, e.Type) {
+				return false
+			}
+		case "subnet-id":
+			if !slices.Contains(values, e.Subnet) {
+				return false
+			}
+		case "vpc-id":
+			if !slices.Contains(values, e.VPC) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func (f *EC2) matches(s *Slot, filters map[string][]string) (bool, error) {
@@ -516,6 +643,18 @@ func (f *EC2) matches(s *Slot, filters map[string][]string) (bool, error) {
 			}
 		case name == "vpc-id":
 			if !slices.Contains(values, f.cfg.VPC) {
+				return false, nil
+			}
+		case name == "interface-type":
+			t := s.InterfaceType
+			if t == "" {
+				t = "interface"
+			}
+			if !slices.Contains(values, t) {
+				return false, nil
+			}
+		case name == "subnet-id":
+			if !slices.Contains(values, s.Subnet) {
 				return false, nil
 			}
 		default:
@@ -886,6 +1025,12 @@ func (f *EC2) requestID() string { return fmt.Sprintf("fake-%06d", f.seq) }
 type State struct {
 	Attached map[string]*attachment `json:"attached"`
 	Calls    map[string]int         `json:"calls"`
+	// Targets are the load balancer's registered targets and their health.
+	Targets map[string]string `json:"targets,omitempty"`
+	// Secondary is the slot holding each secondary private IP.
+	Secondary map[string]string `json:"secondary,omitempty"`
+	// LoadBalancerDrops counts replies the load balancer dropped.
+	LoadBalancerDrops int `json:"loadBalancerDrops,omitempty"`
 }
 
 // admin serves GET /_fake/state and POST /_fake/fault?action=&code=&count=.
@@ -895,7 +1040,7 @@ func (f *EC2) admin(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == "/_fake/state" && r.Method == http.MethodGet:
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(State{Attached: f.attached, Calls: f.calls})
+		_ = json.NewEncoder(w).Encode(State{Attached: f.attached, Calls: f.calls, Targets: f.targetStates(), Secondary: f.secondary, LoadBalancerDrops: f.lbDrops})
 	case r.URL.Path == "/_fake/fault" && r.Method == http.MethodPost:
 		n, err := strconv.Atoi(r.URL.Query().Get("count"))
 		if err != nil || r.URL.Query().Get("action") == "" || r.URL.Query().Get("code") == "" {

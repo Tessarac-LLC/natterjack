@@ -80,48 +80,64 @@ func probedDown(in Input, n *Node) string {
 // one serves there, otherwise in another zone. A route that failed over to
 // another zone returns home once a slot there serves again; a route on a
 // serving slot in its home zone never moves.
+// liveness says whether each slot's gateway serves now: its slot is active
+// in the plan, it is attached to a node of this cluster, and that node is
+// neither not ready nor seen down by agents that agree (probedDown).
+type liveness struct {
+	status     map[string]v1.SlotStatus
+	poolOf     map[string]string
+	down       map[string]string // node name -> why its gateway is not serving
+	byInstance map[string]*Node
+}
+
+func newLiveness(in Input, p *Plan, byInstance map[string]*Node) liveness {
+	l := liveness{status: map[string]v1.SlotStatus{}, poolOf: map[string]string{}, down: map[string]string{}, byInstance: byInstance}
+	for pool, ss := range p.Pools {
+		for _, s := range ss {
+			l.status[s.ID] = s
+			l.poolOf[s.ID] = pool
+		}
+	}
+	for i := range in.Nodes {
+		n := &in.Nodes[i]
+		switch {
+		case !n.Ready:
+			l.down[n.Name] = "node " + n.Name + " is not ready"
+		default:
+			if why := probedDown(in, n); why != "" {
+				l.down[n.Name] = why
+			}
+		}
+	}
+	return l
+}
+
+// serving reports whether s's gateway serves, or why not.
+func (l liveness) serving(s cloud.Slot) (string, bool) {
+	st, ok := l.status[s.ID]
+	if !ok || st.State != v1.SlotActive {
+		if ok && st.Reason != "" {
+			return st.Reason, false
+		}
+		return "slot is not active", false
+	}
+	n := l.byInstance[s.Instance]
+	if n == nil || s.Instance == "" {
+		return "slot is not attached to a node of this cluster", false
+	}
+	if why := l.down[n.Name]; why != "" {
+		return why, false
+	}
+	return "", true
+}
+
 func planRoutes(in Input, p *Plan, byInstance map[string]*Node) {
 	type live struct {
 		slot cloud.Slot
 		pool string
 	}
-	status := map[string]v1.SlotStatus{}
-	poolOf := map[string]string{}
-	for pool, ss := range p.Pools {
-		for _, s := range ss {
-			status[s.ID] = s
-			poolOf[s.ID] = pool
-		}
-	}
-	down := map[string]string{} // node name -> why its gateway is not serving
-	for i := range in.Nodes {
-		n := &in.Nodes[i]
-		switch {
-		case !n.Ready:
-			down[n.Name] = "node " + n.Name + " is not ready"
-		default:
-			if why := probedDown(in, n); why != "" {
-				down[n.Name] = why
-			}
-		}
-	}
-	serving := func(s cloud.Slot) (string, bool) {
-		st, ok := status[s.ID]
-		if !ok || st.State != v1.SlotActive {
-			if ok && st.Reason != "" {
-				return st.Reason, false
-			}
-			return "slot is not active", false
-		}
-		n := byInstance[s.Instance]
-		if n == nil || s.Instance == "" {
-			return "slot is not attached to a node of this cluster", false
-		}
-		if why := down[n.Name]; why != "" {
-			return why, false
-		}
-		return "", true
-	}
+	l := newLiveness(in, p, byInstance)
+	serving, poolOf := l.serving, l.poolOf
 	var candidates []live
 	for _, s := range in.Slots {
 		if _, ok := serving(s); ok && s.Usable() {

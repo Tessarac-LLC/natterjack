@@ -41,9 +41,14 @@ type fakeEC2 struct {
 	instances map[string]types.Instance
 
 	lastFilters []types.Filter
-	attaches    []ec2.AttachNetworkInterfaceInput
-	detaches    []string
-	forced      []bool
+	// lastManaged is the last list's IncludeManagedResources.
+	lastManaged *bool
+	// describeENIErr, when set, is what a filtered DescribeNetworkInterfaces
+	// returns.
+	describeENIErr error
+	attaches       []ec2.AttachNetworkInterfaceInput
+	detaches       []string
+	forced         []bool
 	// detachPolls is how many describes a detaching ENI stays "detaching".
 	detachPolls int
 	polls       int
@@ -51,6 +56,29 @@ type fakeEC2 struct {
 	// attachErr, when set, is what AttachNetworkInterface returns.
 	attachErr error
 	replaced  []ec2.ReplaceRouteInput
+	assigned  []ec2.AssignPrivateIpAddressesInput
+}
+
+func (f *fakeEC2) AssignPrivateIpAddresses(_ context.Context, in *ec2.AssignPrivateIpAddressesInput, _ ...func(*ec2.Options)) (*ec2.AssignPrivateIpAddressesOutput, error) { //nolint:revive // the EC2 SDK names it
+	to, ok := f.enis[aws.ToString(in.NetworkInterfaceId)]
+	if !ok {
+		return nil, notFound("InvalidNetworkInterfaceID.NotFound")
+	}
+	for _, ip := range in.PrivateIpAddresses {
+		for _, e := range f.enis {
+			if e == to {
+				continue
+			}
+			held := slices.ContainsFunc(e.PrivateIpAddresses, func(a types.NetworkInterfacePrivateIpAddress) bool { return aws.ToString(a.PrivateIpAddress) == ip })
+			if held && !aws.ToBool(in.AllowReassignment) {
+				return nil, &smithy.GenericAPIError{Code: "PrivateIpAddressInUse", Message: ip + " is in use"}
+			}
+			e.PrivateIpAddresses = slices.DeleteFunc(e.PrivateIpAddresses, func(a types.NetworkInterfacePrivateIpAddress) bool { return aws.ToString(a.PrivateIpAddress) == ip })
+		}
+		to.PrivateIpAddresses = append(to.PrivateIpAddresses, types.NetworkInterfacePrivateIpAddress{PrivateIpAddress: aws.String(ip), Primary: aws.Bool(false)})
+	}
+	f.assigned = append(f.assigned, *in)
+	return &ec2.AssignPrivateIpAddressesOutput{}, nil
 }
 
 func (f *fakeEC2) ReplaceRoute(_ context.Context, in *ec2.ReplaceRouteInput, _ ...func(*ec2.Options)) (*ec2.ReplaceRouteOutput, error) {
@@ -79,7 +107,11 @@ func (f *fakeEC2) DescribeNetworkInterfaces(_ context.Context, in *ec2.DescribeN
 		}
 		return out, nil
 	}
+	if f.describeENIErr != nil {
+		return nil, f.describeENIErr
+	}
 	f.lastFilters = in.Filters
+	f.lastManaged = in.IncludeManagedResources
 	ids := make([]string, 0, len(f.enis))
 	for id := range f.enis {
 		ids = append(ids, id)
@@ -89,9 +121,22 @@ next:
 	for _, id := range ids {
 		e := f.enis[id]
 		for _, flt := range in.Filters {
-			key, ok := strings.CutPrefix(aws.ToString(flt.Name), "tag:")
-			if !ok || !hasTag(e.TagSet, key, flt.Values[0]) {
-				continue next
+			name := aws.ToString(flt.Name)
+			switch key, ok := strings.CutPrefix(name, "tag:"); {
+			case ok:
+				if !hasTag(e.TagSet, key, flt.Values[0]) {
+					continue next
+				}
+			case name == "interface-type":
+				if !slices.Contains(flt.Values, string(e.InterfaceType)) {
+					continue next
+				}
+			case name == "subnet-id":
+				if !slices.Contains(flt.Values, aws.ToString(e.SubnetId)) {
+					continue next
+				}
+			default:
+				return nil, &smithy.GenericAPIError{Code: "InvalidParameterValue", Message: "unknown filter " + name}
 			}
 		}
 		out.NetworkInterfaces = append(out.NetworkInterfaces, *e)

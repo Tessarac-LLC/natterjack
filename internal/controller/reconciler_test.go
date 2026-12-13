@@ -109,7 +109,15 @@ type fakeCloud struct {
 	routes []string
 	// failAttach, when set, fails every attach.
 	failAttach error
+	// registered are the load balancer's targets.
+	registered map[string]bool
+	// deregistered records each DeregisterTargets call's addresses.
+	deregistered [][]string
+	// health overrides a registered target's state, "healthy" otherwise.
+	health map[string]string
 }
+
+const lbARN = "arn:aws:elasticloadbalancing:us-east-1:111122223333:targetgroup/natterjack/0123456789abcdef"
 
 var providerID = regexp.MustCompile(`^aws:///([a-z0-9-]+)/(i-[a-z0-9-]+)$`)
 
@@ -139,6 +147,56 @@ func (f *fakeCloud) ReplaceRoute(_ context.Context, table, dest, slot string) er
 		s.Routes = slices.DeleteFunc(s.Routes, func(x cloud.Route) bool { return x == r })
 	}
 	f.slots[slot].Routes = append(f.slots[slot].Routes, r)
+	return nil
+}
+
+// fakeCloud is a load balancer too: registered holds the targets of the
+// one target group it knows (lbARN).
+func (f *fakeCloud) LoadBalancerState(_ context.Context, arn string) (cloud.LoadBalancerState, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if arn != lbARN {
+		return cloud.LoadBalancerState{}, cloud.ErrNotFound
+	}
+	st := cloud.LoadBalancerState{Registered: map[string]string{}, Sources: map[string][]string{"us-east-1a": {"10.0.9.0/28"}}}
+	for ip := range f.registered {
+		st.Registered[ip] = "healthy"
+		if h := f.health[ip]; h != "" {
+			st.Registered[ip] = h
+		}
+	}
+	return st, nil
+}
+
+func (f *fakeCloud) RegisterTargets(_ context.Context, _ string, ips []string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.registered == nil {
+		f.registered = map[string]bool{}
+	}
+	for _, ip := range ips {
+		f.registered[ip] = true
+	}
+	return nil
+}
+
+func (f *fakeCloud) DeregisterTargets(_ context.Context, _ string, ips []string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deregistered = append(f.deregistered, slices.Clone(ips))
+	for _, ip := range ips {
+		delete(f.registered, ip)
+	}
+	return nil
+}
+
+func (f *fakeCloud) MoveTargetIP(_ context.Context, ip, slot string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, s := range f.slots {
+		s.SecondaryIPs = slices.DeleteFunc(s.SecondaryIPs, func(x string) bool { return x == ip })
+	}
+	f.slots[slot].SecondaryIPs = append(f.slots[slot].SecondaryIPs, ip)
 	return nil
 }
 
@@ -1175,6 +1233,202 @@ func TestUnclaimedSlotOnClusterNodeIsDetached(t *testing.T) {
 	}
 }
 
+// A GatewayLoadBalancer pool is held by a finalizer until its targets are
+// deregistered: deleted, the load balancer must not keep sending flows to
+// addresses no gateway serves. Leaving the mode deregisters them too.
+func TestLoadBalancerPoolDeregistersItsTargets(t *testing.T) {
+	h := newHarness(t, "lbfinal")
+	lbSpec := v1.EgressPoolSpec{RouteMode: v1.RouteModeGatewayLoadBalancer, GatewayLoadBalancer: &v1.GatewayLoadBalancerSpec{TargetGroupARN: lbARN, HealthCheckPort: 6088}}
+	pool := &v1.EgressPool{ObjectMeta: metav1.ObjectMeta{Name: "lbfinal"}, Spec: lbSpec}
+	if err := k8s.Create(h.ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	get := func() (*v1.EgressPool, bool) {
+		t.Helper()
+		p := &v1.EgressPool{}
+		err := k8s.Get(h.ctx, client.ObjectKey{Name: "lbfinal"}, p)
+		if apierrors.IsNotFound(err) {
+			return nil, false
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p, true
+	}
+	h.cloud.slots["eni-lb"] = &cloud.Slot{ID: "eni-lb", Zone: "us-east-1a", TargetIP: "10.0.1.20", SecondaryIPs: []string{"10.0.1.20"}, Tags: map[string]string{}}
+	h.cloud.registered = map[string]bool{"10.0.1.20": true, "10.0.1.99": true} // .99 is not this cluster's
+
+	h.reconcile()
+	p, _ := get()
+	if !slices.Contains(p.Finalizers, targetsFinalizer) || p.Annotations[AnnotationTargetGroup] != lbARN {
+		t.Fatalf("pool not held for its targets: finalizers %v annotations %v", p.Finalizers, p.Annotations)
+	}
+
+	// Out of the mode: deregistered and released.
+	p.Spec = v1.EgressPoolSpec{}
+	if err := k8s.Update(h.ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile()
+	p, _ = get()
+	if slices.Contains(p.Finalizers, targetsFinalizer) || h.cloud.registered["10.0.1.20"] || !h.cloud.registered["10.0.1.99"] {
+		t.Fatalf("leaving the mode: finalizers %v, registered %v; want this cluster's target deregistered and the pool released", p.Finalizers, h.cloud.registered)
+	}
+
+	// Back in the mode, then deleted: deregistered, then gone.
+	p.Spec = lbSpec
+	if err := k8s.Update(h.ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	h.cloud.registered["10.0.1.20"] = true
+	h.reconcile()
+	if err := k8s.Delete(h.ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := get(); !ok {
+		t.Fatal("the pool was deleted without waiting for its targets")
+	}
+	h.reconcile()
+	if _, ok := get(); ok {
+		t.Fatal("the pool is still there after its targets were deregistered")
+	}
+	if h.cloud.registered["10.0.1.20"] {
+		t.Fatalf("registered %v after the pool was deleted", h.cloud.registered)
+	}
+}
+
+// Two pools behind one target group: the older keeps it and the other is
+// refused, with a condition and one Warning event. Deleting or switching
+// either pool deregisters only its own slots' targets, never the other
+// pool's in the shared group.
+func TestPoolsInOneTargetGroup(t *testing.T) {
+	h := newHarness(t, "lbshare")
+	rec := h.r.Recorder.(*events.FakeRecorder)
+	spec := func(p string) v1.EgressPoolSpec {
+		return v1.EgressPoolSpec{
+			RouteMode: v1.RouteModeGatewayLoadBalancer, GatewayLoadBalancer: &v1.GatewayLoadBalancerSpec{TargetGroupARN: lbARN, HealthCheckPort: 6088},
+			Discovery: v1.Discovery{ExtraTags: map[string]string{v1.TagPool: p}},
+		}
+	}
+	a := &v1.EgressPool{ObjectMeta: metav1.ObjectMeta{Name: "lbshare-a"}, Spec: spec("a")}
+	h.create(a)
+	b := &v1.EgressPool{ObjectMeta: metav1.ObjectMeta{Name: "lbshare-b"}, Spec: spec("b")}
+	h.create(b)
+	get := func(name string) (*v1.EgressPool, bool) {
+		t.Helper()
+		p := &v1.EgressPool{}
+		err := k8s.Get(h.ctx, client.ObjectKey{Name: name}, p)
+		if apierrors.IsNotFound(err) {
+			return nil, false
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p, true
+	}
+	h.cloud.slots["eni-sa"] = &cloud.Slot{ID: "eni-sa", Zone: "us-east-1a", TargetIP: "10.0.1.21", SecondaryIPs: []string{"10.0.1.21"}, Tags: map[string]string{v1.TagPool: "a"}}
+	h.cloud.slots["eni-sb"] = &cloud.Slot{ID: "eni-sb", Zone: "us-east-1a", TargetIP: "10.0.1.22", SecondaryIPs: []string{"10.0.1.22"}, Tags: map[string]string{v1.TagPool: "b"}}
+	h.cloud.registered = map[string]bool{"10.0.1.21": true, "10.0.1.22": true}
+
+	h.reconcile()
+	h.reconcile()
+	pb, _ := get("lbshare-b")
+	c := meta.FindStatusCondition(pb.Status.Conditions, v1.ConditionTargetGroupShared)
+	if c == nil || c.Status != metav1.ConditionTrue || !strings.Contains(c.Message, "lbshare-a") {
+		t.Fatalf("pool b's TargetGroupShared condition %+v; want true, naming pool a", c)
+	}
+	pa, _ := get("lbshare-a")
+	if c := meta.FindStatusCondition(pa.Status.Conditions, v1.ConditionTargetGroupShared); c == nil || c.Status != metav1.ConditionFalse {
+		t.Fatalf("pool a's TargetGroupShared condition %+v; want false", c)
+	}
+	if n := drainEvents(rec, "TargetGroupShared"); n != 1 {
+		t.Fatalf("%d TargetGroupShared events over two passes; want one", n)
+	}
+
+	// Neither pool's gateway serves here, so the planner deregisters pool
+	// a's target as well, in a call of its own after the pools settle:
+	// the first call is the departing pool's, and holds only its target.
+	settled := func(want string) {
+		t.Helper()
+		if len(h.cloud.deregistered) == 0 || !slices.Equal(h.cloud.deregistered[0], []string{want}) {
+			t.Fatalf("deregistered %v; want the departing pool's %s alone first", h.cloud.deregistered, want)
+		}
+	}
+
+	// Pool b leaves the mode: only its slot's target goes.
+	pb.Spec.RouteMode, pb.Spec.GatewayLoadBalancer = v1.RouteModeDirect, nil
+	if err := k8s.Update(h.ctx, pb); err != nil {
+		t.Fatal(err)
+	}
+	h.cloud.registered = map[string]bool{"10.0.1.21": true, "10.0.1.22": true}
+	h.cloud.deregistered = nil
+	h.reconcile()
+	settled("10.0.1.22")
+	pb, _ = get("lbshare-b")
+	if meta.FindStatusCondition(pb.Status.Conditions, v1.ConditionTargetGroupShared) != nil || meta.FindStatusCondition(pb.Status.Conditions, v1.ConditionUntargetedSlots) != nil {
+		t.Fatalf("a Direct pool keeps load balancer conditions: %+v", pb.Status.Conditions)
+	}
+
+	// Back in the mode, then pool a is deleted: only its slot's target goes.
+	pb.Spec = spec("b")
+	if err := k8s.Update(h.ctx, pb); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile()
+	pa, _ = get("lbshare-a")
+	if err := k8s.Delete(h.ctx, pa); err != nil {
+		t.Fatal(err)
+	}
+	h.cloud.registered = map[string]bool{"10.0.1.21": true, "10.0.1.22": true}
+	h.cloud.deregistered = nil
+	h.reconcile()
+	if _, ok := get("lbshare-a"); ok {
+		t.Fatal("pool a is still there after its targets were deregistered")
+	}
+	settled("10.0.1.21")
+	// Pool b keeps the group now.
+	h.reconcile()
+	pb, _ = get("lbshare-b")
+	if c := meta.FindStatusCondition(pb.Status.Conditions, v1.ConditionTargetGroupShared); c == nil || c.Status != metav1.ConditionFalse {
+		t.Fatalf("pool b's TargetGroupShared condition %+v once alone; want false", c)
+	}
+}
+
+// A slot of a GatewayLoadBalancer pool without a target address is named in
+// a condition and one Warning event, though its gateway may report serving.
+func TestUntargetedSlotIsReported(t *testing.T) {
+	h := newHarness(t, "lbuntargeted")
+	rec := h.r.Recorder.(*events.FakeRecorder)
+	pool := &v1.EgressPool{ObjectMeta: metav1.ObjectMeta{Name: "lbuntargeted"}, Spec: v1.EgressPoolSpec{
+		RouteMode: v1.RouteModeGatewayLoadBalancer, GatewayLoadBalancer: &v1.GatewayLoadBalancerSpec{TargetGroupARN: lbARN, HealthCheckPort: 6088},
+		Discovery: v1.Discovery{ExtraTags: map[string]string{v1.TagPool: "untargeted"}},
+	}}
+	h.create(pool)
+	h.cloud.slots["eni-ut"] = &cloud.Slot{ID: "eni-ut", Zone: "us-east-1a", Tags: map[string]string{v1.TagPool: "untargeted"}}
+	h.reconcile()
+	h.reconcile()
+	p := &v1.EgressPool{}
+	if err := k8s.Get(h.ctx, client.ObjectKey{Name: "lbuntargeted"}, p); err != nil {
+		t.Fatal(err)
+	}
+	c := meta.FindStatusCondition(p.Status.Conditions, v1.ConditionUntargetedSlots)
+	if c == nil || c.Status != metav1.ConditionTrue || !strings.Contains(c.Message, "eni-ut: no natterjack.io/target-ip tag") {
+		t.Fatalf("UntargetedSlots %+v; want true, naming eni-ut", c)
+	}
+	if n := drainEvents(rec, "NoTargetAddress"); n != 1 {
+		t.Fatalf("%d NoTargetAddress events over two passes; want one", n)
+	}
+	// Tagged and holding its address: the condition clears.
+	h.cloud.slots["eni-ut"].TargetIP, h.cloud.slots["eni-ut"].SecondaryIPs = "10.0.1.30", []string{"10.0.1.30"}
+	h.reconcile()
+	if err := k8s.Get(h.ctx, client.ObjectKey{Name: "lbuntargeted"}, p); err != nil {
+		t.Fatal(err)
+	}
+	if c := meta.FindStatusCondition(p.Status.Conditions, v1.ConditionUntargetedSlots); c == nil || c.Status != metav1.ConditionFalse {
+		t.Fatalf("UntargetedSlots %+v once tagged; want false", c)
+	}
+}
+
 // A route table that sends traffic to a slot but lacks this cluster's routes
 // tag (Terraform's next apply stripped it, say) makes the pool say so, in a
 // condition and once in a Warning event, instead of failover silently
@@ -1249,5 +1503,78 @@ func TestRouteTablesUntaggedIsReported(t *testing.T) {
 	}
 	if w := warnings(); len(w) != 0 {
 		t.Fatalf("tagged again warned: %v", w)
+	}
+}
+
+// A registered target ELBv2 reports as unused (the zone left the load
+// balancer, or no listener uses the group) is still deregistered when its
+// pool leaves the mode, before the pool is released.
+func TestUnusedTargetIsDeregisteredWhenThePoolLeaves(t *testing.T) {
+	h := newHarness(t, "lbunused")
+	pool := &v1.EgressPool{ObjectMeta: metav1.ObjectMeta{Name: "lbunused"}, Spec: v1.EgressPoolSpec{
+		RouteMode: v1.RouteModeGatewayLoadBalancer, GatewayLoadBalancer: &v1.GatewayLoadBalancerSpec{TargetGroupARN: lbARN, HealthCheckPort: 6088},
+		Discovery: v1.Discovery{ExtraTags: map[string]string{v1.TagPool: "unused"}},
+	}}
+	h.create(pool)
+	h.cloud.slots["eni-un"] = &cloud.Slot{ID: "eni-un", Zone: "us-east-1a", TargetIP: "10.0.1.40", SecondaryIPs: []string{"10.0.1.40"}, Tags: map[string]string{v1.TagPool: "unused"}}
+	h.reconcile()
+	h.cloud.registered = map[string]bool{"10.0.1.40": true}
+	h.cloud.health = map[string]string{"10.0.1.40": "unused"}
+	h.cloud.deregistered = nil
+	p := &v1.EgressPool{}
+	if err := k8s.Get(h.ctx, client.ObjectKey{Name: "lbunused"}, p); err != nil {
+		t.Fatal(err)
+	}
+	p.Spec.RouteMode, p.Spec.GatewayLoadBalancer = v1.RouteModeDirect, nil
+	if err := k8s.Update(h.ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile()
+	if h.cloud.registered["10.0.1.40"] || len(h.cloud.deregistered) != 1 || !slices.Equal(h.cloud.deregistered[0], []string{"10.0.1.40"}) {
+		t.Fatalf("registered %v, deregistered %v; want the unused target deregistered", h.cloud.registered, h.cloud.deregistered)
+	}
+	if err := k8s.Get(h.ctx, client.ObjectKey{Name: "lbunused"}, p); err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(p.Finalizers, targetsFinalizer) {
+		t.Fatal("pool still held")
+	}
+}
+
+// A pool naming a target group that does not exist is told so in a
+// condition and one Warning event; the reconcile itself succeeds, as no
+// retry fixes it.
+func TestMissingTargetGroupIsReported(t *testing.T) {
+	h := newHarness(t, "lbmissing")
+	rec := h.r.Recorder.(*events.FakeRecorder)
+	const other = "arn:aws:elasticloadbalancing:us-east-1:111122223333:targetgroup/gone/fedcba9876543210"
+	pool := &v1.EgressPool{ObjectMeta: metav1.ObjectMeta{Name: "lbmissing"}, Spec: v1.EgressPoolSpec{
+		RouteMode: v1.RouteModeGatewayLoadBalancer, GatewayLoadBalancer: &v1.GatewayLoadBalancerSpec{TargetGroupARN: other, HealthCheckPort: 6088},
+		Discovery: v1.Discovery{ExtraTags: map[string]string{v1.TagPool: "missing"}},
+	}}
+	h.create(pool)
+	h.reconcile()
+	h.reconcile()
+	p := &v1.EgressPool{}
+	if err := k8s.Get(h.ctx, client.ObjectKey{Name: "lbmissing"}, p); err != nil {
+		t.Fatal(err)
+	}
+	c := meta.FindStatusCondition(p.Status.Conditions, v1.ConditionTargetGroupMissing)
+	if c == nil || c.Status != metav1.ConditionTrue || !strings.Contains(c.Message, "not found") {
+		t.Fatalf("TargetGroupMissing %+v; want true, saying it is not found", c)
+	}
+	if n := drainEvents(rec, "TargetGroupMissing"); n != 1 {
+		t.Fatalf("%d TargetGroupMissing events over two passes; want one", n)
+	}
+	p.Spec.GatewayLoadBalancer.TargetGroupARN = lbARN
+	if err := k8s.Update(h.ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile()
+	if err := k8s.Get(h.ctx, client.ObjectKey{Name: "lbmissing"}, p); err != nil {
+		t.Fatal(err)
+	}
+	if c := meta.FindStatusCondition(p.Status.Conditions, v1.ConditionTargetGroupMissing); c == nil || c.Status != metav1.ConditionFalse {
+		t.Fatalf("TargetGroupMissing %+v once the group exists; want false", c)
 	}
 }

@@ -12,12 +12,19 @@ Creates everything Natterjack needs in an AWS account for one cluster:
   or detach only this cluster's slots, and only on this cluster's instances.
   It is trusted by EKS Pod Identity (default) or, with `identity = "irsa"`,
   by the controller's ServiceAccount through the cluster's OIDC provider.
+- **In route mode `gatewayLoadBalancer` (the default)**, a Gateway Load
+  Balancer in the slot subnets, its GENEVE target group and listener, an
+  endpoint service, one endpoint per zone, a target address on every slot,
+  the slot rules for GENEVE and the health check, and a second controller
+  policy. See [Route modes](#route-modes).
 - **Optionally**, the agent tunnel rule between nodes
   (`node_security_group_ids`) and each zone's bootstrap route
   (`bootstrap_route_table_ids`), which sends a private subnet's default route
   to the zone's first slot so nodes reach the internet before their agent
   runs; and each zone's NAT64 route (`nat64_route_table_ids`), the same for
-  IPv6 pods and nodes reaching IPv4-only destinations.
+  IPv6 pods and nodes reaching IPv4-only destinations. In
+  `gatewayLoadBalancer` mode both routes point at the zone's endpoint
+  instead.
 
 ## Usage
 
@@ -63,19 +70,82 @@ addresses that destinations already allow-list, such as a NAT gateway's, pass
 their allocation IDs in `slot_eip_allocation_ids`, keyed by slot as
 `"us-east-1a/0"`; see [Moving off a NAT gateway](https://natterjack.io/docs/migrate/).
 
+## Route modes
+
+`route_mode` decides where the bootstrap and NAT64 routes point. Policies
+steer traffic straight from a node to its gateway in either mode.
+
+- **`gatewayLoadBalancer`** (default): at the zone's Gateway Load Balancer
+  endpoint. The load balancer spreads new flows over every serving gateway
+  of the zone. The pools must say so:
+
+  ```yaml
+  spec:
+    routeMode: GatewayLoadBalancer
+    gatewayLoadBalancer:
+      targetGroupARN: <target_group_arn output>
+      healthCheckPort: 6088 # health_check_port
+  ```
+
+  The `egress_pool_route` output holds these lines.
+- **`direct`**: at the zone's first slot ENI, which the controller repoints
+  at another slot when its gateway stops serving. No load balancer, no
+  endpoint charges. Pools keep `routeMode: Direct`, the API's default.
+
+Every load balancer setting is commented in [`gwlb.tf`](gwlb.tf) with what it
+does and why it has its value.
+
+Changing `route_mode` replaces every slot ENI, because a slot of
+`gatewayLoadBalancer` mode carries a secondary address that AWS cannot add
+to an existing ENI through Terraform, and recreates the bootstrap and NAT64
+routes. The Elastic IPs stay.
+
+> **Upgrading an install from before route modes stops its routed egress
+> unless you act.** `route_mode` defaults to `gatewayLoadBalancer`. An
+> install that never set it has Direct slots and pools that say
+> `routeMode: Direct` (the API's default). Upgrading the module without
+> setting `route_mode` replaces those slots with load balancer slots and
+> points the bootstrap and NAT64 routes at the load balancer's endpoints,
+> while the pools still say Direct: their gateways take no GENEVE, so
+> everything that follows the route tables (nodes before their agent runs,
+> EC2 instances, Lambda functions, NAT64 clients) loses egress until every
+> pool is changed. Before upgrading, either:
+>
+> - add `route_mode = "direct"` to keep the install as it is; or
+> - plan the switch: apply, then at once set every pool's spec from the
+>   `egress_pool_route` output.
+>
+> Every plan and apply warns, through the check
+> `route_mode_matches_existing_slots`, when the cluster's slots are of the
+> other mode than `route_mode`: Direct slots in `gatewayLoadBalancer` mode,
+> or load balancer slots in `direct` mode. A load balancer slot is one with
+> `natterjack.io/route-mode`, which the module sets when it creates the ENI,
+> or `natterjack.io/target-ip`; a Direct slot has neither. It reads the cluster's slot ENIs by their tags; it cannot read the
+> pools, so it says nothing about a pool you set by hand to the wrong mode.
+> The `route_mode` output gives the value every pool's `spec.routeMode` must
+> have.
+
 ## Keeping Terraform and the controller apart
 
 The controller moves slot ENIs between nodes. The module declares no
 `attachment` and ignores the attribute, so `terraform plan` stays empty while
 the controller works. Do not add an attachment for a slot ENI elsewhere.
 
-The slot security group has no inbound rules unless
+In `gatewayLoadBalancer` mode the controller also moves target addresses
+between slots. The module ignores the slots' secondary addresses after
+creating them, and records each slot's own address in its
+`natterjack.io/target-ip` tag when it is created, so a plan stays empty while
+another slot holds a dead gateway's address.
+
+In `direct` mode the slot security group has no inbound rules unless
 `bootstrap_route_table_ids` is set. A route that sends private subnets'
 traffic through an ENI is filtered by that ENI's security groups, so the
 module then admits the VPC's primary CIDR, or `bootstrap_source_cidrs`.
 Adding an inbound rule from anywhere outside the VPC's own IPv4 and IPv6
 blocks, turning the source/destination check back on, or removing a tag makes
-the controller quarantine the slot and report why.
+the controller quarantine the slot and report why. In
+`gatewayLoadBalancer` mode it admits UDP 6081 and TCP `health_check_port`
+from the slot subnets, where the load balancer is, and nothing else.
 
 ## Route tables Terraform already manages
 
@@ -182,26 +252,42 @@ No modules.
 | ---- | ---- |
 | [aws_ec2_tag.routes](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/ec2_tag) | resource |
 | [aws_ec2_tag.routes_nat64](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/ec2_tag) | resource |
+| [aws_ec2_tag.slot_target_ip](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/ec2_tag) | resource |
 | [aws_eip.slot](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/eip) | resource |
 | [aws_eip_association.slot](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/eip_association) | resource |
 | [aws_eks_pod_identity_association.controller](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/eks_pod_identity_association) | resource |
 | [aws_iam_role.controller](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/iam_role) | resource |
 | [aws_iam_role_policy.controller](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/iam_role_policy) | resource |
+| [aws_iam_role_policy.controller_gwlb](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/iam_role_policy) | resource |
+| [aws_lb.gwlb](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/lb) | resource |
+| [aws_lb_listener.gwlb](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/lb_listener) | resource |
+| [aws_lb_target_group.gwlb](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/lb_target_group) | resource |
 | [aws_network_interface.slot](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/network_interface) | resource |
+| [aws_network_interface.slot_gwlb](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/network_interface) | resource |
 | [aws_route.bootstrap](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/route) | resource |
 | [aws_route.nat64](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/route) | resource |
 | [aws_security_group.slot](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/security_group) | resource |
+| [aws_vpc_endpoint.gwlb](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_endpoint) | resource |
+| [aws_vpc_endpoint_service.gwlb](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_endpoint_service) | resource |
+| [aws_vpc_endpoint_service_allowed_principal.gwlb](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_endpoint_service_allowed_principal) | resource |
 | [aws_vpc_security_group_egress_rule.slot_ipv4](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_egress_rule) | resource |
 | [aws_vpc_security_group_egress_rule.slot_routed6](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_egress_rule) | resource |
 | [aws_vpc_security_group_ingress_rule.next_tunnel](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_ingress_rule) | resource |
 | [aws_vpc_security_group_ingress_rule.next_wireguard](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_ingress_rule) | resource |
+| [aws_vpc_security_group_ingress_rule.slot_geneve](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_ingress_rule) | resource |
+| [aws_vpc_security_group_ingress_rule.slot_health](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_ingress_rule) | resource |
 | [aws_vpc_security_group_ingress_rule.slot_routed](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_ingress_rule) | resource |
 | [aws_vpc_security_group_ingress_rule.slot_routed6](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_ingress_rule) | resource |
 | [aws_vpc_security_group_ingress_rule.tunnel](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_ingress_rule) | resource |
 | [aws_vpc_security_group_ingress_rule.wireguard](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_ingress_rule) | resource |
 | [terraform_data.first_slot](https://registry.terraform.io/providers/hashicorp/terraform/latest/docs/resources/data) | resource |
+| [terraform_data.slot_target_ip](https://registry.terraform.io/providers/hashicorp/terraform/latest/docs/resources/data) | resource |
+| [aws_caller_identity.gwlb](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/caller_identity) | data source |
 | [aws_ec2_public_ipv4_pool.slot](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/ec2_public_ipv4_pool) | data source |
 | [aws_eip.adopted](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/eip) | data source |
+| [aws_network_interfaces.existing_gwlb_slots](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/network_interfaces) | data source |
+| [aws_network_interfaces.existing_slots](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/network_interfaces) | data source |
+| [aws_partition.gwlb](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/partition) | data source |
 | [aws_subnet.slot](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/subnet) | data source |
 | [aws_vpc.slot](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/vpc) | data source |
 
@@ -211,21 +297,23 @@ No modules.
 | ---- | ----------- | ---- | ------- | :------: |
 | cluster\_name | Kubernetes cluster name. The same value as the chart's clusterName; slots are tagged with it and IAM is scoped to it. | `string` | n/a | yes |
 | slot\_subnets | Public subnets to create slots in, keyed by zone name, at most one per zone. Each must route 0.0.0.0/0 to an internet gateway. Slot ENIs can only attach to nodes in the same zone. The keys must be known when Terraform plans, so use zone names rather than subnet IDs: subnets created in the same apply have no ID yet. | `map(string)` | n/a | yes |
-| bootstrap\_route\_table\_ids | Private route tables, keyed by zone name as in slot\_subnets, whose 0.0.0.0/0 route should point at that zone's first slot. Nodes then reach the internet before their agent runs. Leave empty if the cluster keeps another default route. | `map(string)` | `{}` | no |
-| bootstrap\_source\_cidrs | Sources the slots admit when bootstrap\_route\_table\_ids is set: the addresses of the nodes and pods behind those route tables. Null admits the VPC's primary CIDR; list a secondary CIDR here if nodes or pods use one. | `list(string)` | `null` | no |
+| bootstrap\_route\_table\_ids | Private route tables, keyed by zone name as in slot\_subnets, whose 0.0.0.0/0 route should point at that zone's first slot (route\_mode "direct") or its Gateway Load Balancer endpoint (route\_mode "gatewayLoadBalancer"). Nodes then reach the internet before their agent runs. Leave empty if the cluster keeps another default route. | `map(string)` | `{}` | no |
+| bootstrap\_source\_cidrs | Sources the slots admit when bootstrap\_route\_table\_ids is set, in route\_mode "direct" (behind a Gateway Load Balancer the slots admit only its subnets): the addresses of the nodes and pods behind those route tables. Null admits the VPC's primary CIDR; list a secondary CIDR here if nodes or pods use one. | `list(string)` | `null` | no |
 | eip\_ipam\_pool\_id | An Amazon VPC IPAM pool with public IPv4 space (BYOIP or Amazon-provided) to allocate the slots' new Elastic IPs from, instead of eip\_public\_ipv4\_pool. Setting or changing it on an existing install replaces those Elastic IPs, as for eip\_public\_ipv4\_pool. Amazon-provided IPAM space is billed for every address from provisioning, at more than the usual public IPv4 rate; AWS's pricing page does not say how it bills a BYOIP address allocated through IPAM, so confirm with AWS. Null allocates Amazon's addresses for new slots; setting it back to null changes no existing address. | `string` | `null` | no |
 | eip\_public\_ipv4\_pool | An EC2 public IPv4 pool of addresses you brought to AWS (BYOIP, ipv4pool-ec2-...) to allocate the slots' new Elastic IPs from. AWS does not charge its hourly public IPv4 fee for BYOIP addresses. Setting or changing it on an existing install replaces those Elastic IPs, so the slots' public addresses change: use slot\_eip\_allocation\_ids to keep addresses others allow-list. Terraform releases each current address before allocating its replacement, so first confirm the pool has a free address for every slot: if it runs out, slots are left with no address. A pool ID naming no pool in the region fails the plan. Null allocates Amazon's addresses for new slots; setting it back to null changes no existing address. | `string` | `null` | no |
+| health\_check\_port | TCP port each gateway answers the Gateway Load Balancer's HTTP health check on, at its target address. Must match the pools' spec.gatewayLoadBalancer.healthCheckPort (default 6088). Used only when route\_mode is "gatewayLoadBalancer". | `number` | `6088` | no |
 | identity | How the controller gets AWS credentials: "pod-identity" (EKS Pod Identity; the eks-pod-identity-agent add-on must be installed) or "irsa" (IAM roles for service accounts). | `string` | `"pod-identity"` | no |
 | namespace | Namespace the chart is installed in. | `string` | `"natterjack"` | no |
 | nat64\_prefix | The NAT64 prefix nat64\_route\_table\_ids route to the slots: the /96 DNS64 synthesizes addresses in. The Route 53 Resolver uses the well-known prefix. | `string` | `"64:ff9b::/96"` | no |
-| nat64\_route\_table\_ids | Route tables, keyed by zone name as in slot\_subnets, whose nat64\_prefix route should point at that zone's first slot, for IPv6 pods and nodes (an EKS cluster with ip\_family ipv6, DNS64 on its subnets) reaching IPv4-only destinations through Natterjack instead of a NAT gateway. Pools must enable NAT64 with the same prefix. Leave empty to keep another NAT64 route. | `map(string)` | `{}` | no |
-| nat64\_source\_cidrs | IPv6 sources the slots admit when nat64\_route\_table\_ids is set: the addresses of the pods and nodes behind those route tables. Null admits the VPC's primary IPv6 CIDR; list the blocks yourself if the VPC has more than one. | `list(string)` | `null` | no |
+| nat64\_route\_table\_ids | Route tables, keyed by zone name as in slot\_subnets, whose nat64\_prefix route should point at that zone's first slot (or, in route\_mode "gatewayLoadBalancer", its endpoint), for IPv6 pods and nodes (an EKS cluster with ip\_family ipv6, DNS64 on its subnets) reaching IPv4-only destinations through Natterjack instead of a NAT gateway. Pools must enable NAT64 with the same prefix. Leave empty to keep another NAT64 route. | `map(string)` | `{}` | no |
+| nat64\_source\_cidrs | IPv6 sources the slots admit when nat64\_route\_table\_ids is set, in route\_mode "direct": the addresses of the pods and nodes behind those route tables. Null admits the VPC's primary IPv6 CIDR; list the blocks yourself if the VPC has more than one. | `list(string)` | `null` | no |
 | next\_tunnel\_port | Second UDP port of the agent tunnel, which every node also receives on during the staged move off 6081 (which the AWS Gateway Load Balancer and Cilium's GENEVE also use). Must match the chart's agent.nextTunnelPort; 0 opens no second port. | `number` | `6181` | no |
 | next\_wireguard\_port | Second UDP port gateways of encrypted pools also take WireGuard on, during the staged move off 51871 (which Cilium's WireGuard also uses). Must match the chart's agent.nextWireguardPort; 0 opens no second port. | `number` | `51881` | no |
 | node\_security\_group\_ids | Security groups of the cluster's nodes. The module allows the agent tunnels (UDP) from each of these groups to each. Empty to manage the rules yourself. | `list(string)` | `[]` | no |
 | oidc\_provider\_arn | ARN of the cluster's IAM OIDC provider. Required when identity is "irsa". | `string` | `null` | no |
 | permissions\_boundary | ARN of a permissions boundary for the controller's IAM role, for accounts that require one on every role. Null for none. | `string` | `null` | no |
-| repoint\_routes | Let the controller repoint the bootstrap and NAT64 routes at another of the pool's slots, in about a second, when the gateway they target stops serving: the module tags those route tables natterjack.io/routes=<cluster\_name>, the only tables the controller's policy may change. False leaves each route on its slot, which then recovers only when the slot moves to another node (tens of seconds). If Terraform also manages those route tables, give their provider ignore\_tags for natterjack.io/routes and natterjack.io/routes-nat64, or its next apply removes the tags; see the README. | `bool` | `true` | no |
+| repoint\_routes | Let the controller repoint the bootstrap and NAT64 routes at another of the pool's slots, in about a second, when the gateway they target stops serving: the module tags those route tables natterjack.io/routes=<cluster\_name>, the only tables the controller's policy may change. Direct mode only: in gatewayLoadBalancer mode the routes target endpoints that never move. False leaves each route on its slot, which then recovers only when the slot moves to another node (tens of seconds). If Terraform also manages those route tables, give their provider ignore\_tags for natterjack.io/routes and natterjack.io/routes-nat64, or its next apply removes the tags; see the README. | `bool` | `true` | no |
+| route\_mode | How the route tables reach the gateways. "gatewayLoadBalancer" points each zone's routes at a Gateway Load Balancer endpoint, which spreads flows over every serving gateway of the zone; the module then creates the load balancer, its GENEVE target group, an endpoint per zone, and gives each slot a target address. Set the pools' spec.routeMode to GatewayLoadBalancer and spec.gatewayLoadBalancer from the egress\_pool\_route output. "direct" points each zone's routes at one slot ENI, which the controller repoints on failover, with no load balancer cost. Changing it on an existing install replaces every slot ENI (the Elastic IPs stay) and recreates the bootstrap and NAT64 routes. | `string` | `"gatewayLoadBalancer"` | no |
 | service\_account | The controller's ServiceAccount name. The chart default is `<release>-controller`, so `natterjack-controller` for a release named natterjack. | `string` | `"natterjack-controller"` | no |
 | slot\_eip\_allocation\_ids | Existing Elastic IP allocations to give slots instead of new ones, keyed by slot as zone/index ("us-east-1a/0" is the zone's first slot). Use it to keep addresses others allow-list, such as a NAT gateway's after deleting the gateway. Terraform never releases an adopted address. | `map(string)` | `{}` | no |
 | slot\_ipv6 | Give every slot ENI an IPv6 address from its subnet, which must then have an IPv6 CIDR block. Null gives them one exactly when nat64\_route\_table\_ids is set: AWS asks that an appliance receiving routed IPv6 traffic support IPv6. | `bool` | `null` | no |
@@ -239,8 +327,12 @@ No modules.
 | Name | Description |
 | ---- | ----------- |
 | controller\_role\_arn | IAM role for the controller. With identity "irsa", set it as the chart's controller.serviceAccount.annotations."eks.amazonaws.com/role-arn". |
+| egress\_pool\_route | The route settings of an EgressPool for this install, as YAML to merge into its spec. |
+| gateway\_load\_balancer\_endpoint\_ids | The Gateway Load Balancer endpoint of each zone, keyed as slot\_subnets, for routes you add yourself; empty in Direct mode. |
 | nat64\_prefix | The NAT64 prefix routed to the slots, for the pools' spec.nat64.prefix; null without nat64\_route\_table\_ids. |
 | public\_ips | The addresses the cluster's selected traffic leaves from. Give these to anyone who allow-lists your egress. |
-| slot\_security\_group\_id | Security group on every slot. It admits only the bootstrap and NAT64 sources, if any; a rule from outside the VPC makes the controller quarantine the slots. |
-| slots | Every slot: ENI ID, zone, public IP, and IPv6 address (null unless slot\_ipv6). |
+| route\_mode | The route mode the module built for: the pools' spec.routeMode is "GatewayLoadBalancer" or "Direct" to match. |
+| slot\_security\_group\_id | Security group on every slot. In Direct mode it admits only the bootstrap and NAT64 sources, if any; in gatewayLoadBalancer mode, only GENEVE and the health check from the load balancer's subnets; a rule from outside the VPC makes the controller quarantine the slots. |
+| slots | Every slot: ENI ID, zone, public IP, IPv6 address (null unless slot\_ipv6), and Gateway Load Balancer target address (null in Direct mode). |
+| target\_group\_arn | The GENEVE target group the controller registers gateways in, for the pools' spec.gatewayLoadBalancer.targetGroupARN; null in Direct mode. |
 <!-- END_TF_DOCS -->

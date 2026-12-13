@@ -49,7 +49,11 @@
 # the failover included, then runs through WireGuard, and the run also
 # proves that steered flows cross the source node's WireGuard device.
 #
-# Usage: [MESH=istio|ambient|linkerd] [IPFAMILY=ipv4|ipv6] [TUNNEL=geneve|wireguard] [RESTART_LOOPS=n] hack/datapath-e2e.sh [kindnet|cilium|calico] [kindest/node image]
+# With ROUTE_MODE=gatewayLoadBalancer the pool runs behind the fake Gateway
+# Load Balancer instead, and lb_checks replaces the traffic, restart and
+# failover steps.
+#
+# Usage: [MESH=istio|ambient|linkerd] [IPFAMILY=ipv4|ipv6] [TUNNEL=geneve|wireguard] [ROUTE_MODE=direct|gatewayLoadBalancer] [RESTART_LOOPS=n] hack/datapath-e2e.sh [kindnet|cilium|calico] [kindest/node image]
 # RESTART_LOOPS repeats the agent-restart step n times (1 by default), to
 # catch a rare failure there in one run.
 set -euo pipefail
@@ -77,6 +81,21 @@ case "$send_next" in true | false) ;; *)
 	exit 2
 	;;
 esac
+# ROUTE_MODE=gatewayLoadBalancer runs the pool behind the fake Gateway Load
+# Balancer instead of the route-table checks: see lb_checks.
+route_mode="${ROUTE_MODE:-direct}"
+case "$route_mode" in direct) ;; gatewayLoadBalancer)
+	if [[ "${IPFAMILY:-ipv4}" != ipv4 || "${TUNNEL:-geneve}" != geneve || -n "${MESH:-}" ]]; then
+		echo "ROUTE_MODE=gatewayLoadBalancer runs on IPv4, with the GENEVE tunnel and no mesh" >&2
+		exit 2
+	fi
+	;;
+*)
+	echo "ROUTE_MODE must be direct or gatewayLoadBalancer, not $route_mode" >&2
+	exit 2
+	;;
+esac
+lb() { [[ "$route_mode" == gatewayLoadBalancer ]]; }
 case "$cni" in kindnet | cilium | calico) ;; *)
 	echo "unknown CNI $cni; want kindnet, cilium or calico" >&2
 	exit 2
@@ -186,6 +205,31 @@ fail() {
 			docker exec "$n" nsenter --net=/run/natterjack/netns/gateway sh -c \
 				'nft list table inet njdiag | grep -o "packets [0-9]*" | tr "\n" " "; echo; nft delete table inet njdiag; conntrack -L -f ipv6 2>/dev/null | grep -v "dport=6081"; conntrack -L -f ipv4 2>/dev/null | grep 203.0.113' >&2 || true
 		done
+	fi
+	if lb; then
+		# Where the load balancer's flows stop. On each gateway: what its
+		# programs took and refused, by reason (the agent's counters), what
+		# they are attached to, the addresses and sources its rules admit,
+		# and its flows. Decapsulated packets that never leave were refused
+		# by the gateway's rules: an empty routed set refuses them all.
+		for n in $(kind get nodes --name "$cluster" 2>/dev/null); do
+			docker exec "$n" test -e /run/natterjack/netns/gateway 2>/dev/null || continue
+			printf -- '--- load balancer on %s\n' "$n" >&2
+			if declare -F agent_metric >/dev/null; then
+				agent_metric "$n" natterjack_agent_gwlb >&2 || true
+			fi
+			docker exec "$n" nsenter --net=/run/natterjack/netns/gateway sh -c \
+				'ip -br addr show egress0; ip -d link show egress0 | head -1; tc filter show dev egress0 ingress; tc filter show dev egress0 egress
+				for s in routed lb_sources lb_targets; do nft list set ip natterjack $s 2>/dev/null | grep -E "set|elements"; done
+				nft list chain ip natterjack input; nft list chain ip natterjack forward
+				conntrack -L -f ipv4 2>/dev/null | grep -vE "dport=(6086|6088) " | head -20
+				nstat -asz 2>/dev/null | grep -E "IPReversePathFilter|InNoRoutes|InDiscards|UdpNoPorts"' >&2 || true
+		done
+		printf -- '--- fake load balancer (addresses %s %s): counters, then its drops\n' "$lb_addr_a" "$lb_addr_b" >&2
+		cat "$work/out/gwlb-stats.json" >&2 2>/dev/null || true
+		echo >&2
+		docker logs "$cloud" 2>&1 | grep -E "load balancer" | tail -n 20 >&2 || true
+		docker exec "$cloud" sh -c 'ip -br addr | grep njbr; ip neigh show nud permanent' >&2 || true
 	fi
 	printf -- '--- fake cloud\n' >&2
 	docker logs --tail=60 "$cloud" >&2 || true
@@ -339,9 +383,13 @@ EOF
 	;;
 esac
 kubectl wait --for=condition=Ready nodes --all --timeout=600s >/dev/null || fail "nodes not ready"
-# The agent refuses strict reverse-path filtering, which the Docker host
-# hands down to kind nodes; EKS AMIs ship loose mode.
-for n in $(kind get nodes --name "$cluster"); do docker exec "$n" sysctl -qw net.ipv4.conf.all.rp_filter=2; done
+# The agent refuses strict reverse-path filtering, which the kind node
+# image sets (/etc/sysctl.d/10-network-security.conf) at every boot; EKS
+# AMIs ship loose mode. Kept in a file that sorts after it, so a node that
+# is stopped and started again boots loose too.
+for n in $(kind get nodes --name "$cluster"); do
+	docker exec "$n" sh -c 'echo net.ipv4.conf.all.rp_filter=2 >/etc/sysctl.d/99-natterjack-e2e.conf && sysctl -qw net.ipv4.conf.all.rp_filter=2'
+done
 if v6; then
 	# The agents must find each node's IPv4 address themselves: no node may
 	# have an IPv4 InternalIP, and every node must have an IPv4 address.
@@ -394,6 +442,8 @@ if [[ -n "$mesh" ]]; then
 fi
 
 step "fake cloud"
+lb_arn="arn:aws:elasticloadbalancing:us-east-1:111122223333:loadbalancer/gwy/natterjack/0123456789abcdef"
+tg_arn="arn:aws:elasticloadbalancing:us-east-1:111122223333:targetgroup/natterjack/0123456789abcdef"
 tags='"tags": {"natterjack.io/egress": "true", "natterjack.io/cluster": "e2e", "node.k8s.amazonaws.com/no_manage": "true"}'
 # IPv6: the VPC has an IPv6 block, each subnet a /64 of it, and each
 # subnet's route table sends 64:ff9b::/96 to its zone's usable slot, whose
@@ -410,24 +460,50 @@ if v6; then
     {\"id\": \"eni-b9\", \"subnet\": \"subnet-b\", \"privateIP\": \"10.250.2.99\", \"publicIP\": \"198.51.100.29\",
      \"mac\": \"02:4e:4a:02:00:63\", \"groups\": [\"sg-open6\"], $tags}"
 fi
+# Behind the load balancer: a second usable slot in zone a, so a dead
+# gateway's target address has somewhere to go, and every usable slot with
+# a target address, as the Terraform module creates it.
+lbslot="" lbcfg="" a1="" b1="" lbgroups="" gwlba="" gwlbb=""
+# The fake load balancer's own address in each of its subnets (host 5,
+# which the fake uses): where it sends GENEVE and health checks from, as its
+# network interface there would, and what the fake EC2 reports as that
+# interface. The gateways must admit exactly these as sources.
+lb_addr_a=10.250.1.5 lb_addr_b=10.250.2.5
+if lb; then
+	# The slots' security group admits the load balancer's subnets (here
+	# every subnet), as the Terraform module's admits UDP 6081 and the
+	# health port from them. A group with no inbound rule at all would leave
+	# the gateways no routed sources, and they would drop every flow the
+	# load balancer brings, which reaches them only inside GENEVE.
+	usable='"groups": ["sg-gwlb"]'
+	lbgroups=', {"id": "sg-gwlb", "inboundFromVPC": true}'
+	gwlba=", \"gwlbAddress\": \"$lb_addr_a\"" gwlbb=", \"gwlbAddress\": \"$lb_addr_b\""
+	target() { printf '"targetIP": "%s", "tags": {"natterjack.io/egress": "true", "natterjack.io/cluster": "e2e", "node.k8s.amazonaws.com/no_manage": "true", "natterjack.io/target-ip": "%s"}' "$1" "$1"; }
+	a1="$(target 10.250.1.20)" b1="$(target 10.250.2.20)"
+	lbslot=",
+    {\"id\": \"eni-a2\", \"subnet\": \"subnet-a\", \"privateIP\": \"10.250.1.12\", \"publicIP\": \"198.51.100.12\",
+     \"mac\": \"02:4e:4a:01:00:0c\", $usable, $(target 10.250.1.21)}"
+	lbcfg="\"loadBalancer\": {\"arn\": \"$lb_arn\", \"targetGroupARN\": \"$tg_arn\",
+    \"subnets\": [\"subnet-a\", \"subnet-b\"], \"clients\": [\"subnet-a\"], \"deregistrationDelay\": 20, \"healthCheckPort\": 6088},"
+fi
 cat >"$work/config.json" <<EOF
 {
-  "cluster": "e2e", "vpc": "vpc-fake", "nodePublicIP": "198.51.100.200", $vpc6
+  "cluster": "e2e", "vpc": "vpc-fake", "nodePublicIP": "198.51.100.200", $vpc6 $lbcfg
   "subnets": [
-    {"id": "subnet-a", "zone": "zone-a", "cidr": "10.250.1.0/24"$subnet6a},
-    {"id": "subnet-b", "zone": "zone-b", "cidr": "10.250.2.0/24"$subnet6b}
+    {"id": "subnet-a", "zone": "zone-a", "cidr": "10.250.1.0/24"$subnet6a$gwlba},
+    {"id": "subnet-b", "zone": "zone-b", "cidr": "10.250.2.0/24"$subnet6b$gwlbb}
   ],
-  "securityGroups": [{"id": "sg-closed"}$groups6],
+  "securityGroups": [{"id": "sg-closed"}$groups6$lbgroups],
   "slots": [
     {"id": "eni-a1", "subnet": "subnet-a", "privateIP": "10.250.1.10", "publicIP": "198.51.100.11",
      "mac": "02:4e:4a:01:00:0a", $usable,
-     $tags},
+     ${a1:-$tags}},
     {"id": "eni-a9", "subnet": "subnet-a", "privateIP": "10.250.1.99",
      "mac": "02:4e:4a:01:00:63", "groups": ["sg-closed"], "sourceDestCheck": true,
      $tags},
     {"id": "eni-b1", "subnet": "subnet-b", "privateIP": "10.250.2.10", "publicIP": "198.51.100.21",
      "mac": "02:4e:4a:02:00:0a", $usable,
-     $tags}$open6
+     ${b1:-$tags}}$open6$lbslot
   ],
   "instances": [
 $(for i in "${!workers[@]}"; do
@@ -443,8 +519,8 @@ arch="$(docker version --format '{{.Server.Arch}}')"
 mkdir -p "$work/out"
 # Privileged in the host's process namespace: it moves interfaces into the
 # kind nodes' network namespaces, as EC2 moves an ENI to an instance.
-packages="nftables iproute2 tcpdump"
-if v6; then packages="$packages curl"; fi
+packages="nftables iproute2 tcpdump ethtool"
+if v6 || lb; then packages="$packages curl"; fi
 docker run -d --name "$cloud" --privileged --pid=host --network kind \
 	-v "$work:/fakecloud" "$alpine" \
 	sh -c "apk add -q --no-progress $packages >/dev/null && exec /fakecloud/fakecloud" >/dev/null
@@ -514,7 +590,7 @@ deploy="natterjack-$release-controller"
 # one), so there the controller reaches the fake over IPv6.
 endpoint="http://$cloud_ip:4566"
 if v6; then endpoint="http://[$cloud_ip6]:4566"; fi
-kubectl -n "$ns" set env "deploy/$deploy" AWS_ENDPOINT_URL_EC2="$endpoint" \
+kubectl -n "$ns" set env "deploy/$deploy" AWS_ENDPOINT_URL_EC2="$endpoint" AWS_ENDPOINT_URL_ELASTIC_LOAD_BALANCING_V2="$endpoint" \
 	AWS_ACCESS_KEY_ID=fake AWS_SECRET_ACCESS_KEY=fake AWS_EC2_METADATA_DISABLED=true >/dev/null
 kubectl -n "$ns" create configmap fakecloud-ca --from-file=ca.crt="$work/out/ca.crt" >/dev/null
 kubectl -n "$ns" patch ds "$ds" --type=json -p '[
@@ -555,6 +631,9 @@ nat64=""
 if v6; then nat64="nat64: {enabled: true}"; fi
 encrypt=""
 if wg; then encrypt="tunnel: WireGuard"; fi
+balanced=""
+if lb; then balanced="routeMode: GatewayLoadBalancer
+  gatewayLoadBalancer: {targetGroupARN: \"$tg_arn\"}"; fi
 kubectl apply -f - <<EOF >/dev/null
 apiVersion: natterjack.io/v1alpha1
 kind: EgressPool
@@ -563,6 +642,7 @@ spec:
   probe: {intervalMilliseconds: 200, failureThreshold: 5}
   $nat64
   $encrypt
+  $balanced
 EOF
 if v6; then
 	prefix="$(kubectl get egresspool default -o jsonpath='{.spec.nat64.prefix}')"
@@ -600,6 +680,18 @@ gw_ready() {
 	[[ "$(kubectl -n "$ns" get pods -l app.kubernetes.io/component=agent --field-selector spec.nodeName="$1" \
 		-o jsonpath='{.items[0].status.conditions[?(@.type=="natterjack.io/gateway-ready")].status}')" == True ]]
 }
+# The agents' metrics, for NAT64's checks and the load balancer's failure
+# dump.
+if v6 || lb; then
+	kubectl create serviceaccount -n "$ns" e2e-metrics >/dev/null
+	kubectl create clusterrole e2e-metrics --verb=get --non-resource-url=/metrics >/dev/null
+	kubectl create clusterrolebinding e2e-metrics --clusterrole=e2e-metrics --serviceaccount="${ns}:e2e-metrics" >/dev/null
+	# agent_metric NODE NAME: the agent's samples of metric NAME on NODE.
+	agent_metric() {
+		docker exec "$1" curl -fsSk --max-time 5 -H "Authorization: Bearer $(kubectl create token -n "$ns" e2e-metrics --duration=10m)" \
+			https://127.0.0.1:9751/metrics | grep "^$2"
+	}
+fi
 eventually 120 "the zone-a gateway passes its self-test" gw_ready "$gw_a"
 eventually 60 "the zone-b gateway passes its self-test" gw_ready "$gw_b"
 if v6; then
@@ -610,14 +702,6 @@ if v6; then
 	# A gateway of a translating pool is ready only once its NAT64 self-test
 	# passed, and that test's packets went through the translator: before
 	# any pod sends NAT64, each gateway's translator has carried both ways.
-	kubectl create serviceaccount -n "$ns" e2e-metrics >/dev/null
-	kubectl create clusterrole e2e-metrics --verb=get --non-resource-url=/metrics >/dev/null
-	kubectl create clusterrolebinding e2e-metrics --clusterrole=e2e-metrics --serviceaccount="${ns}:e2e-metrics" >/dev/null
-	# agent_metric NODE NAME: the agent's samples of metric NAME on NODE.
-	agent_metric() {
-		docker exec "$1" curl -fsSk --max-time 5 -H "Authorization: Bearer $(kubectl create token -n "$ns" e2e-metrics --duration=10m)" \
-			https://127.0.0.1:9751/metrics | grep "^$2"
-	}
 	translated() { # NODE DIRECTION: packets the translator on NODE carried in DIRECTION.
 		agent_metric "$1" natterjack_agent_nat64_packets_total | awk -v d="direction=\"$2\"" 'index($0, d) {print $2}'
 	}
@@ -630,6 +714,92 @@ if v6; then
 	done
 fi
 
+uninstall() {
+	step "uninstall"
+	kubectl delete egresspolicy -n app egress --ignore-not-found >/dev/null
+	kubectl delete egresspool default --wait=true --timeout=120s >/dev/null || fail "the pool was not deleted"
+	# Attachments only: a load balancer's target addresses stay on their
+	# slots, as the Terraform module creates them.
+	none_attached() { fake_state | jq -e '.attached | length == 0' >/dev/null; }
+	eventually 120 "every slot is detached once the pool is gone" none_attached
+	# Helm names the resource it could not delete only in its debug output.
+	helm uninstall "$release" -n "$ns" --wait --cascade foreground --timeout 180s --debug >"$work/uninstall.log" 2>&1 ||
+		fail "uninstall failed: $(grep -iE 'error|fail' "$work/uninstall.log" | tail -n 20)"
+	# No table in any family (ip, ip6, inet), no link, and no rule at the
+	# agent's priorities (1000-1002) or route in its tables (7700 on) in either
+	# family.
+	for n in $(kind get nodes --name "$cluster"); do
+		if docker exec "$n" sh -c 'nft list tables; ip link; ip -4 rule; ip -6 rule; ip -4 route show table all; ip -6 route show table all' |
+			grep -E 'natterjack|nj(gw|tun|wg|d0|64)|^100[0-2]:|table 77[0-9][0-9]\b'; then
+			fail "$n still holds Natterjack kernel objects"
+		fi
+	done
+	echo "PASS ($cni${mesh:+, $mesh}, $family${route_mode/direct/})"
+}
+
+# lb_checks proves the GatewayLoadBalancer route mode against the fake load
+# balancer: every serving slot's target address is registered and passes
+# the health check; the instance in subnet-a reaches the internet through
+# zone a's gateways, its flows spread over both, and every reply came back
+# through the load balancer as it accepts them; when a gateway dies without
+# warning, its target address moves to the other gateway of the zone and
+# new flows keep working within seconds; and the address comes home once
+# its slot serves again.
+# shellcheck disable=SC2329 # its checks run through eventually
+lb_checks() {
+	step "gateway load balancer"
+	eventually 180 "eni-a2 active" slot_is eni-a2 Active
+	healthy() {
+		local st ip
+		st="$(fake_state)"
+		for ip in "$@"; do
+			jq -e --arg ip "$ip" '.targets[$ip] == "healthy"' <<<"$st" >/dev/null || return 1
+		done
+	}
+	eventually 120 "the three target addresses registered and healthy" healthy 10.250.1.20 10.250.1.21 10.250.2.20
+	holder() { fake_state | jq -r --arg ip "$1" '.secondary[$ip] // ""'; }
+	drops() { fake_state | jq -r '.loadBalancerDrops // 0'; }
+	# lb_from PORT: what the internet host saw, from a flow out of local PORT.
+	lb_from() { docker exec "$cloud" ip netns exec vpc-subnet-a curl -fsS --max-time 5 --local-port "$1" http://203.0.113.1/; }
+	local seen=() p got
+	for p in $(seq 41001 41020); do
+		got="$(lb_from "$p")" || fail "a flow from subnet-a's instance through the load balancer failed (port $p)"
+		[[ "$got" == 198.51.100.11 || "$got" == 198.51.100.12 ]] || fail "a load-balanced flow left from $got, not a zone-a Elastic IP"
+		seen+=("$got")
+	done
+	[[ " ${seen[*]} " == *" 198.51.100.11 "* && " ${seen[*]} " == *" 198.51.100.12 "* ]] ||
+		fail "twenty flows all took one gateway: ${seen[*]}"
+	[[ "$(drops)" == 0 ]] || fail "the load balancer dropped $(drops) replies: a gateway re-encapsulated one wrong"
+	echo "twenty load-balanced flows left through both zone-a gateways; no reply dropped"
+
+	# Without warning: the node serving eni-a1 stops.
+	local gw start ok
+	gw="$(slot eni-a1 node)"
+	docker stop "$gw" >/dev/null
+	start=$(date +%s)
+	moved() { [[ "$(holder 10.250.1.20)" == eni-a2 ]]; }
+	eventually 60 "eni-a1's target address moves to eni-a2" moved
+	all_ok() {
+		local p
+		for p in $(seq 42001 42010); do
+			[[ "$(lb_from "$p")" == 198.51.100.12 ]] || return 1
+		done
+	}
+	eventually 60 "new load-balanced flows work again, all through eni-a2" all_ok
+	ok=$(($(date +%s) - start))
+	echo "eni-a1's node stopped; its target address moved to eni-a2 and new flows worked again after ${ok}s"
+	docker start "$gw" >/dev/null
+	home() { [[ "$(holder 10.250.1.20)" == eni-a1 ]] && slot_is eni-a1 Active; }
+	eventually 300 "eni-a1 serves again and its target address comes home" home
+	eventually 60 "eni-a1's target address healthy again" healthy 10.250.1.20
+	echo "eni-a1 serves on $(slot eni-a1 node) with its target address again"
+}
+
+if lb; then
+	lb_checks
+	uninstall
+	exit 0
+fi
 step "traffic"
 # A selected and an unselected pod on a non-gateway worker in each zone.
 pick() {
@@ -941,21 +1111,4 @@ if v6; then
 fi
 docker start "$gw_a" >/dev/null
 
-step "uninstall"
-kubectl delete egresspolicy -n app egress >/dev/null
-kubectl delete egresspool default --wait=true --timeout=120s >/dev/null || fail "the pool was not deleted"
-none_attached() { ! grep -q '"eni-' <<<"$(fake_state)"; }
-eventually 120 "every slot is detached once the pool is gone" none_attached
-# Helm names the resource it could not delete only in its debug output.
-helm uninstall "$release" -n "$ns" --wait --cascade foreground --timeout 180s --debug >"$work/uninstall.log" 2>&1 ||
-	fail "uninstall failed: $(grep -iE 'error|fail' "$work/uninstall.log" | tail -n 20)"
-# No table in any family (ip, ip6, inet), no link, and no rule at the
-# agent's priorities (1000-1002) or route in its tables (7700 on) in either
-# family.
-for n in $(kind get nodes --name "$cluster"); do
-	if docker exec "$n" sh -c 'nft list tables; ip link; ip -4 rule; ip -6 rule; ip -4 route show table all; ip -6 route show table all' |
-		grep -E 'natterjack|nj(gw|tun|wg|d0|64)|^100[0-2]:|table 77[0-9][0-9]\b'; then
-		fail "$n still holds Natterjack kernel objects"
-	fi
-done
-echo "PASS ($cni${mesh:+, $mesh}, $family)"
+uninstall

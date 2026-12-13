@@ -101,6 +101,9 @@ func run(configPath, listen, out string, detachDelay time.Duration) error {
 	if _, err := world.serveNAT64Gateway(ctx); err != nil {
 		return err
 	}
+	if err := world.serveGWLB(ctx, fake, filepath.Join(out, "gwlb-stats.json")); err != nil {
+		return err
+	}
 	if err := os.WriteFile(filepath.Join(out, "ready"), nil, 0o600); err != nil {
 		return fmt.Errorf("write ready marker: %w", err)
 	}

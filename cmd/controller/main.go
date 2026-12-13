@@ -28,6 +28,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
+	"github.com/aws/aws-sdk-go-v2/service/elasticloadbalancingv2"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -135,7 +136,7 @@ func run() error {
 	hint := identityHint()
 	r := &controller.Reconciler{
 		Client:             mgr.GetClient(),
-		Provider:           awsprovider.New(ec2.NewFromConfig(awsCfg), *clusterName),
+		Provider:           awsprovider.New(ec2.NewFromConfig(awsCfg), *clusterName).LoadBalancing(elasticloadbalancingv2.NewFromConfig(awsCfg)),
 		Recorder:           mgr.GetEventRecorder("natterjack-controller"),
 		ClusterName:        *clusterName,
 		Namespace:          *namespace,

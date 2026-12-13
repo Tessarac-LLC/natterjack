@@ -50,6 +50,15 @@ Parameters:
     Type: String
     Default: ""
     Description: ARN of a permissions boundary for the role, if your account requires one.
+  TargetGroupArn:
+    Type: String
+    Default: ""
+    Description: >-
+      For route mode gatewayLoadBalancer, the gateway-load-balancer.yaml
+      stack's TargetGroupArn output: the role may then register gateways in
+      that target group, and move target addresses onto this cluster's slots.
+      Empty for direct mode.
+    AllowedPattern: "^$|^arn:[a-z-]+:elasticloadbalancing:[a-z0-9-]+:[0-9]{12}:targetgroup/[A-Za-z0-9-]{1,32}/[0-9a-f]{16}$"
 
 Conditions:
   HasNodeGroup: !Not [!Equals [!Ref NodeSecurityGroupId, ""]]
@@ -60,6 +69,7 @@ Conditions:
     - !Condition HasNodeGroup
     - !Not [!Equals [!Ref NextWireGuardPort, "0"]]
   HasBoundary: !Not [!Equals [!Ref PermissionsBoundary, ""]]
+  HasGatewayLoadBalancer: !Not [!Equals [!Ref TargetGroupArn, ""]]
 
 Rules:
   NextWireGuardPortDiffers:
@@ -96,7 +106,8 @@ Resources:
               - sts:TagSession
       # A Sub'd JSON document, because a condition key below contains the
       # cluster name, which a YAML key cannot. It matches the Terraform
-      # module's policy statement for statement.
+      # module's policy statement for statement; internal/cloud/aws's
+      # policy_test.go checks it against policy.json.
       Policies:
         - PolicyName: natterjack-controller
           PolicyDocument: !Sub |
@@ -190,6 +201,53 @@ Resources:
                 }
               ]
             }
+        # Route mode gatewayLoadBalancer only. It matches the Terraform
+        # module's controller-policy-gwlb.json.tftpl statement for statement;
+        # policy_test.go checks it against policy_gwlb.json.
+        - !If
+          - HasGatewayLoadBalancer
+          - PolicyName: natterjack-controller-gwlb
+            PolicyDocument: !Sub |
+              {
+                "Version": "2012-10-17",
+                "Statement": [
+                  {
+                    "Sid": "ReadTheGatewayLoadBalancer",
+                    "Effect": "Allow",
+                    "Action": [
+                      "elasticloadbalancing:DescribeLoadBalancers",
+                      "elasticloadbalancing:DescribeTargetGroupAttributes",
+                      "elasticloadbalancing:DescribeTargetGroups",
+                      "elasticloadbalancing:DescribeTargetHealth"
+                    ],
+                    "Resource": "*"
+                  },
+                  {
+                    "Sid": "RegisterOnlyInThisTargetGroup",
+                    "Effect": "Allow",
+                    "Action": [
+                      "elasticloadbalancing:DeregisterTargets",
+                      "elasticloadbalancing:RegisterTargets"
+                    ],
+                    "Resource": "${TargetGroupArn}"
+                  },
+                  {
+                    "Sid": "MoveTargetAddressesOnlyOntoThisClustersEgressENIs",
+                    "Effect": "Allow",
+                    "Action": [
+                      "ec2:AssignPrivateIpAddresses"
+                    ],
+                    "Resource": "arn:${AWS::Partition}:ec2:*:*:network-interface/*",
+                    "Condition": {
+                      "StringEquals": {
+                        "aws:ResourceTag/natterjack.io/egress": "true",
+                        "aws:ResourceTag/natterjack.io/cluster": "${ClusterName}"
+                      }
+                    }
+                  }
+                ]
+              }
+          - !Ref AWS::NoValue
 
   PodIdentity:
     Type: AWS::EKS::PodIdentityAssociation
