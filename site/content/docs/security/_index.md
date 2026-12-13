@@ -148,11 +148,12 @@ token allowed to read them, checked with `TokenReview` and
   a slot whose group admits any other source (another CIDR, a prefix list or
   a security group), or whose source/destination check is turned back on.
   The one exception is a pool with [state sync](../state-sync/#untracked-security-group):
-  its slots carry a group that admits all traffic, of exactly that shape
-  and only there, so EC2 does not track their connections. The gateway
-  namespace's default-drop chains are what keep the internet out, as they
-  are for every slot, and the agent drops everything addressed to a slot's
-  MAC in the node's own namespace before its gateway takes it.
+  while its gateway holds a slot in its gateway namespace, the controller
+  adds a group that admits all traffic, so EC2 does not track the slot's
+  connections, and it takes it off before the slot leaves and as soon as
+  its node or agent stops reporting. The gateway namespace's default-drop
+  chains are what keep the internet out while it is on; and the agent
+  drops everything addressed to a slot's MAC in the node's own namespace.
 - **Behind a Gateway Load Balancer, slots take only the load balancer.** In
   `gatewayLoadBalancer` mode a slot's security group admits GENEVE (UDP 6081)
   and the health check (TCP 6088 by default) from the slot subnets, where the
