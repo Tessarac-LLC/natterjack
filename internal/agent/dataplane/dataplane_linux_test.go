@@ -25,6 +25,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -442,6 +443,23 @@ func TestSingleNodeGateway(t *testing.T) {
 	if _, err := netlink.LinkByName("eni-test"); err == nil {
 		t.Fatal("slot interface is still in the host namespace")
 	}
+	// Without NAT64, no tunnel device may carry IPv6, the one on the next
+	// port included, whether or not this node sends through it.
+	if ipv6Available() {
+		for _, dev := range []string{TunnelLink, NextTunnelLink} {
+			if v, err := readSysctl("net/ipv6/conf/" + dev + "/disable_ipv6"); err != nil || strings.TrimSpace(v) != "1" {
+				t.Errorf("IPv6 on %s: disable_ipv6 is %q (%v); want 1 without NAT64", dev, v, err)
+			}
+		}
+	}
+	// TCP leaving through either GENEVE device has its MSS clamped to the
+	// route, or large segments stall in the tunnel.
+	ruleset := nftDump()
+	for _, dev := range []string{TunnelLink, NextTunnelLink} {
+		if !regexp.MustCompile(`(?s)chain mss \{.*oifname "` + dev + `" tcp flags syn.*maxseg size set rt mtu`).MatchString(ruleset) {
+			t.Errorf("no MSS clamp for TCP leaving %s:\n%s", dev, ruleset)
+		}
+	}
 
 	if got := echo(t, seen); got != slotIP {
 		t.Fatalf("node traffic reached the internet from %q, want %s\n%s", got, slotIP, nftDump())
@@ -712,11 +730,49 @@ func TestTunnel(t *testing.T) {
 	must(t, writeSysctl("net/ipv4/ip_forward", "1"))
 	must(t, writeSysctl("net/ipv4/conf/all/rp_filter", "2"))
 	cfg := DefaultConfig()
-	if os.Getenv("NATTERJACK_TUNNEL_TYPE") == "GeneveNextPort" && role != "gateway" {
-		// The staged tunnel port move: the source sends to the gateway's
-		// next port, as a later release will, still listening on both; the
-		// outsider attacks that port. The gateway keeps today's defaults.
+	// The staged tunnel port move, second stage: the source and the gateway
+	// keep the defaults and each sends to the other's next port, because the
+	// other published it. The outsider attacks that port.
+	// GeneveNextPortSource switches sending to the next port on at the
+	// source alone, as while a values change rolls out: each side then
+	// receives on the port the other chose.
+	sourceOnly := os.Getenv("NATTERJACK_TUNNEL_TYPE") == "GeneveNextPortSource"
+	nextPort := os.Getenv("NATTERJACK_TUNNEL_TYPE") == "GeneveNextPort" || sourceOnly
+	if nextPort && role == "outsider" {
 		cfg.TunnelPort, cfg.NextTunnelPort = cfg.NextTunnelPort, cfg.TunnelPort
+	}
+	// Sending to the next port is switched on only in those variants; in the
+	// others it stays off, as in this release, though every peer publishes it.
+	cfg.SendNextTunnelPort = nextPort && (!sourceOnly || role != "gateway")
+	// published is what the peer's agent publishes: both ports, as every
+	// node that receives on the next one does.
+	published := func(peer netip.Addr) map[netip.Addr][]uint16 {
+		return map[netip.Addr][]uint16{peer: {cfg.TunnelPort, cfg.NextTunnelPort}}
+	}
+	// sendLink is the GENEVE device the source sends to the gateway through.
+	sendLink := TunnelLink
+	if nextPort {
+		sendLink = NextTunnelLink
+	}
+	// rxPackets counts what a tunnel device received.
+	rxPackets := func(name string) uint64 {
+		l, err := netlink.LinkByName(name)
+		must(t, err)
+		return l.Attrs().Statistics.RxPackets
+	}
+	// throughNext checks that the tunnel traffic used the port the peer
+	// published, and only that one.
+	throughNext := func(who string) {
+		next, first := rxPackets(NextTunnelLink), rxPackets(TunnelLink)
+		switch {
+		case sourceOnly && who == "source" && (next != 0 || first == 0):
+			t.Errorf("the source received %d packets on the next tunnel port and %d on the first; want all on the first, which the gateway, sending to the next off, chose", next, first)
+		case sourceOnly && who == "source":
+		case nextPort && (next == 0 || first != 0):
+			t.Errorf("the %s received %d packets on the next tunnel port and %d on the first; want all on the next, which its peer was told to use", who, next, first)
+		case !nextPort && !encrypted && (next != 0 || first == 0):
+			t.Errorf("the %s received %d packets on the next tunnel port and %d on the first; want all on the first: sending to the next is off, though the peer publishes it", who, next, first)
+		}
 	}
 	// Not t.TempDir: the gateway namespace stays pinned at exit, with the
 	// slot inside, as it would on a node.
@@ -770,6 +826,7 @@ func TestTunnel(t *testing.T) {
 		want := desired64(node)
 		want.Nodes = []netip.Addr{gateway, source}
 		want.Steers, want.Rings = nil, nil
+		want.TunnelPorts = published(source)
 		publish("gateway", dp)
 		if encrypted {
 			want.Gateway.WireGuard = true
@@ -811,6 +868,7 @@ func TestTunnel(t *testing.T) {
 			}
 		}
 		await("source-done")
+		throughNext("gateway")
 		if got, ok := heard(fromTunnel); ok {
 			t.Fatalf("tunneled IPv6 reached a pod on the gateway's node: %s", got)
 		}
@@ -848,6 +906,7 @@ func TestTunnel(t *testing.T) {
 		t.Cleanup(func() { _ = dp.Teardown() })
 		want := desired64(node)
 		want.Nodes = []netip.Addr{gateway, source}
+		want.TunnelPorts = published(gateway)
 		want.Gateways = map[uint32]netip.Addr{firstMark: gateway}
 		want.Rings = map[string][agent.Buckets]uint32{poolName: ring}
 		want.Gateway = nil
@@ -859,6 +918,8 @@ func TestTunnel(t *testing.T) {
 		_, err = dp.Apply(want)
 		must(t, err)
 		defer signal("source-done")
+		// Deferred, so it runs after every exchange, before source-done.
+		defer throughNext("source")
 		if os.Getenv("NATTERJACK_TUNNEL_HOLD") != "" {
 			defer time.Sleep(30 * time.Second)
 		}
@@ -897,7 +958,9 @@ func TestTunnel(t *testing.T) {
 			fa := ipnet(forged.String() + "/128")
 			fa.Flags = unix.IFA_F_NODAD
 			must(t, netlink.AddrAdd(dummy, fa))
-			tun, err := netlink.LinkByName(TunnelLink)
+			// Through the device the node uses, so the next tunnel port is
+			// attacked in its stage.
+			tun, err := netlink.LinkByName(sendLink)
 			must(t, err)
 			must(t, netlink.RouteAdd(&netlink.Route{Table: 98, Dst: hostPrefix6(netip.MustParseAddr(synth64(internet))), LinkIndex: tun.Attrs().Index, Encap: &tunnelEncap{ID: VNI, Dst: gateway}}))
 			rule := netlink.NewRule()
@@ -920,7 +983,7 @@ func TestTunnel(t *testing.T) {
 				tunnelSend(t, self, netip.MustParseAddr(pod6IP), dp.wireGuardName(firstMark), netip.Addr{}, "wireguard6-pod")
 				tunnelSend(t, self, netip.MustParseAddr(pod6IP), TunnelLink, gateway, "geneve6-pod")
 			} else {
-				tunnelSend(t, self, netip.MustParseAddr(pod6IP), TunnelLink, gateway, "geneve6-pod")
+				tunnelSend(t, self, netip.MustParseAddr(pod6IP), sendLink, gateway, "geneve6-pod")
 			}
 		})
 		if encrypted {

@@ -193,6 +193,28 @@ The controller records events on the pool:
 | `RouteMoved` | Normal | A route-table entry moved off a slot whose gateway stopped serving, or back to its zone; the message names the table, the route, both slots and why |
 | `RouteMoveFailed` | Warning | The cloud refused to repoint a route; the message has its error |
 
+And on its own pods, when one runs on a gateway node, where the node's death
+would also make route-table failover wait for a new leader:
+
+| Reason | Type | When |
+| --- | --- | --- |
+| `ControllerMoved` | Normal | A replica was evicted off a gateway node; another, ready on a node without a gateway, leads |
+| `ControllerMoveRefused` | Warning | The eviction was refused, by the PodDisruptionBudget (expected while a replica is not ready) or by admission or RBAC (a fault); retried after a wait that doubles, up to 30 minutes |
+| `ControllerOnGateway` | Warning | A replica on a gateway node is left there: no other replica is ready on a node without a gateway, or no node it can be scheduled on is free of gateways. Once per replica and reason |
+
+`natterjack_controller_on_gateway` is 1 while a replica runs on a gateway
+node, as the leader sees it (standbys report 0, so alert on the `max()`
+across replicas), and `natterjack_controller_evictions_total` counts attempts by result:
+`evicted`, `budget`, `denied` (alert on it) or `error`.
+
+A replica is rescheduled with the chart's anti-affinity, which only prefers
+nodes without a gateway. If its replacements keep landing on gateway nodes,
+the leader keeps moving them, after waits that double to 30 minutes and then
+every 30 minutes, and a new leader starts the waits over. To place the
+controller firmly, run gateways on dedicated, tainted nodes
+(`gatewayNodeSelector` and `gatewayTolerations`) or set a required
+`controller.affinity`.
+
 `UnclaimedSlots` usually means a slot has a `natterjack.io/pool` tag that names
 no pool, or the pool requires a tag the slot lacks. Slots tagged for another
 cluster are ignored; if they are meant for this one, fix their
@@ -237,13 +259,24 @@ steered.
 
 `True`, reason `Published`: the message lists the GENEVE ports the node
 receives on now, for example `6081,6181`. The tunnel is moving off UDP 6081
-in stages; a node sends to a peer's next port only once the peer lists it.
+in stages. In this release nodes only receive on the next port: they send to
+it only with `agent.sendNextTunnelPort` on, and then only to a peer that
+lists it. Allow UDP `agent.nextTunnelPort` between nodes (the Terraform
+module and CloudFormation stacks do, from this release) before turning it
+on; a node whose network still blocks it would lose its tunnel. A later
+release turns it on by default.
 If a node lists only `6081` while `agent.nextTunnelPort` is set, the agent
 could not open that port (another process on the node may hold it): the
 agent's log says why, and the node keeps working on 6081.
 
-**Rolling back** to a release from before the next tunnel port leaves its
-receive-only device, `nj1`, on every node, and the older agent neither
+**Rolling back** with `agent.sendNextTunnelPort` off is safe for traffic:
+nothing is sent to the next port. With it on, turn it off first and let that
+rollout finish, then roll back. Otherwise, while a node's agent is replaced
+by an older one, its peers keep sending to it on the next port until the
+older agent is ready, and a release from before the next port does not route
+what arrives there. Once the older agent is ready, its peers send to it on
+6081, which every release receives on. A release from before the next
+tunnel port leaves the device, `nj1`, on every node, and its agent neither
 firewalls nor removes it. Remove it on each node after the rollback
 (`ip link del nj1`, or reboot the node), or uninstalling first and then
 installing the older release removes it.

@@ -180,3 +180,38 @@ func TestListenPortsAndLinks(t *testing.T) {
 		t.Fatalf("GENEVE links without a next port %v", got)
 	}
 }
+
+// A node sends to a peer's next tunnel port only when sending there is on,
+// it has one configured, and the peer published that it receives there.
+func TestSendsNext(t *testing.T) {
+	c := DefaultConfig()
+	for _, tc := range []struct {
+		name string
+		send bool
+		next uint16
+		peer []uint16
+		want bool
+	}{
+		{"peer receives on both", true, 6181, []uint16{6081, 6181}, true},
+		{"sending there is off, as by default", false, 6181, []uint16{6081, 6181}, false},
+		{"peer published nothing: an older release", true, 6181, nil, false},
+		{"peer receives on the tunnel port only", true, 6181, []uint16{6081}, false},
+		{"peer's next port is another one", true, 6181, []uint16{6081, 7000}, false},
+		{"no next port here", true, 0, []uint16{6081, 6181}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c.SendNextTunnelPort, c.NextTunnelPort = tc.send, tc.next
+			if got := c.sendsNext(tc.peer); got != tc.want {
+				t.Fatalf("sendsNext(%v) with next port %d = %v, want %v", tc.peer, tc.next, got, tc.want)
+			}
+		})
+	}
+}
+
+// Sending to the next tunnel port is off unless asked for: this release's
+// upgrades must never send to a port node firewalls may still block.
+func TestSendNextTunnelPortIsOffByDefault(t *testing.T) {
+	if DefaultConfig().SendNextTunnelPort {
+		t.Fatal("DefaultConfig sends to the next tunnel port; want it off")
+	}
+}

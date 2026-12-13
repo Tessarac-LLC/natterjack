@@ -15,7 +15,7 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 {{- define "natterjack.selectorLabels" -}}
 app.kubernetes.io/name: natterjack-{{ .component }}
 app.kubernetes.io/component: {{ .component }}
-app.kubernetes.io/instance: {{ .root.Release.Name }}
+app.kubernetes.io/instance: {{ .root.Release.Name | quote }}
 {{- end -}}
 
 {{/* All labels of a component's objects. */}}
@@ -85,6 +85,7 @@ so both see the same configuration.
 - --rule-priority={{ .Values.agent.rulePriority }}
 - --tunnel-port={{ .Values.agent.tunnelPort }}
 - --next-tunnel-port={{ .Values.agent.nextTunnelPort }}
+- --send-next-tunnel-port={{ .Values.agent.sendNextTunnelPort }}
 - --wireguard-port={{ .Values.agent.wireguardPort }}
 - --probe-port={{ .Values.agent.probePort }}
 - --gateway-link={{ .Values.agent.gatewayLink }}

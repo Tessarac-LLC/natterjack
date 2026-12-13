@@ -102,9 +102,25 @@ spec:
   validationActions: [Deny]
 ---
 # The controller may evict only its own replicas: it moves one off a gateway
-# node, so a gateway and the leader cannot die together. An eviction names
-# the pod, not its labels; the controller cannot create pods, so no other
-# pod in this namespace can take its replicas' name prefix.
+# node, so a gateway and the leader cannot die together. Kubernetes runs no
+# pod DELETE policy for an eviction, so this policy is the only limit on it.
+# An eviction names the pod, not its labels, so the check is on the name its
+# Deployment gives it: <deployment>-<template hash>-<5 random>, the hash and
+# the random part both drawn from Kubernetes' safe alphabet. The API server
+# cuts the part before the random characters to 58, so a release whose
+# prefix is 48 characters or longer can also get a cut name of exactly 63,
+# and only then is that shape allowed. Dots in a release name are matched
+# literally. Anyone who may create pods in this namespace could name one to
+# match; the controller itself cannot.
+{{- $replicaPrefix := printf "%s-controller-" $fullname }}
+{{- $safe := "[bcdfghjklmnpqrstvwxz2456789]" }}
+{{- $quoted := replace "." "\\\\." $replicaPrefix }}
+{{- $cutShape := "" }}
+{{- if gt (len $replicaPrefix) 58 }}
+{{- $cutShape = printf "^%s%s{5}$" (replace "." "\\\\." (trunc 58 $replicaPrefix)) $safe }}
+{{- else if ge (len $replicaPrefix) 48 }}
+{{- $cutShape = printf "^%s%s{%d}$" $quoted $safe (sub 63 (len $replicaPrefix)) }}
+{{- end }}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -126,7 +142,8 @@ spec:
   validations:
     - expression: >-
         request.namespace == "{{ .Release.Namespace }}" &&
-        request.name.startsWith("{{ $fullname }}-controller-")
+        (request.name.matches("^{{ $quoted }}{{ $safe }}{1,10}-{{ $safe }}{5}$")
+        {{- with $cutShape }} || (size(request.name) == 63 && request.name.matches("{{ . }}")){{ end }})
       message: the controller may only evict its own replicas
       reason: Forbidden
 ---
