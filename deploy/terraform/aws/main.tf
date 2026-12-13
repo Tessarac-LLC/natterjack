@@ -101,7 +101,17 @@ resource "aws_eip" "slot" {
   for_each = { for k, v in local.slots : k => v if !contains(keys(var.slot_eip_allocation_ids), k) }
 
   domain = "vpc"
-  tags   = merge(var.tags, { Name = "natterjack-${var.cluster_name}-${each.key}" })
+  # The customer's own addresses (BYOIP), when given; Amazon's otherwise.
+  public_ipv4_pool = var.eip_public_ipv4_pool
+  ipam_pool_id     = var.eip_ipam_pool_id
+  tags             = merge(var.tags, { Name = "natterjack-${var.cluster_name}-${each.key}" })
+}
+
+# The BYOIP pool is looked up first: an ID that names no pool in this
+# region fails the plan, before any slot's current address is released.
+data "aws_ec2_public_ipv4_pool" "slot" {
+  count   = var.eip_public_ipv4_pool == null ? 0 : 1
+  pool_id = var.eip_public_ipv4_pool
 }
 
 data "aws_eip" "adopted" {

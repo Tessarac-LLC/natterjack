@@ -38,6 +38,26 @@ leaves through its own zone's gateway.
 NAT gateways: 3 × ($0.045 + $0.005) × 730 hours, plus $0.045 for each GB
 (1 TB is counted as 1,000 GB). Natterjack: 6 addresses × $0.005 × 730 hours.
 
+### Your own addresses (BYOIP)
+
+AWS does not charge its hourly public IPv4 fee for addresses you bring to AWS
+with BYOIP ([VPC pricing](https://aws.amazon.com/vpc/pricing/)), so the
+slots' $21.90 a month goes to nothing when their Elastic IPs come from your
+own pool. The Terraform module's `eip_public_ipv4_pool` (or the
+CloudFormation slot stack's `PublicIpv4Pool`) allocates them from an EC2
+BYOIP pool; `eip_ipam_pool_id` (`IpamPoolId`) from an Amazon VPC IPAM pool.
+Amazon-provided contiguous blocks in an IPAM pool cost $0.008 per address per
+hour, every address in the block from the moment it is provisioned; AWS's
+pricing page does not say how it bills a BYOIP address allocated through
+IPAM, so confirm that with AWS. IPAM's Advanced Tier, if you use it rather
+than the Free Tier, adds $0.00027 per active address per hour. Setting the
+Terraform variable on an existing install replaces the slots' Elastic IPs,
+so their public addresses change, and releases each one before allocating
+its replacement: first confirm the pool has a free address for every slot.
+To keep addresses others allow-list, adopt them with
+`slot_eip_allocation_ids` instead. In CloudFormation the pool applies when
+the slot stack is created.
+
 ## What Natterjack costs that the table does not show
 
 - **Node capacity.** A gateway forwards in the kernel, but the packets still
