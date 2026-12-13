@@ -869,3 +869,181 @@ func TestDisconnectedPeerLosesItsFlows(t *testing.T) {
 	allow.set("node-a", false)
 	eventually(t, "node-a to be forgotten", func() bool { return len(rx.cache.Peers()) == 0 })
 }
+
+// A resync end that comes within MinSweepGap of the last sweep is swept
+// for once the gap has passed, not skipped: a flow the second resync did
+// not name goes.
+func TestServerPostponesThrottledSweep(t *testing.T) {
+	ca := mustCA(t)
+	rx := startServerWith(t, ca, "node-b", newAllow("node-a").allow, nil, func(cfg *ServerConfig) {
+		cfg.MinSweepGap = 300 * time.Millisecond
+	})
+	c, err := tlsDial(rx.addr, clientTLS(mustCred(t, ca, "node-a"), "node-b"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	kept := udpRecord("10.0.0.5:1000", "198.51.100.1:53", "192.0.2.1:1000")
+	gone := udpRecord("10.0.0.6:1000", "198.51.100.1:53", "192.0.2.1:1001")
+	resync := func(recs ...Record) {
+		for _, f := range [][]byte{
+			func() []byte { b, _ := AppendFrame(nil, FrameResyncStart, nil); return b }(),
+			func() []byte { b, _ := AppendFrame(nil, FrameRecords, recs); return b }(),
+			func() []byte { b, _ := AppendFrame(nil, FrameResyncEnd, nil); return b }(),
+		} {
+			if err := WriteFrame(c, f); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	before := testutil.ToFloat64(sweepsThrottled)
+	resync(kept, gone)
+	resync(kept) // at once: throttled
+	eventually(t, "the throttled resync end", func() bool { return testutil.ToFloat64(sweepsThrottled) > before })
+	start := time.Now()
+	eventually(t, "the postponed sweep", func() bool { return rx.cache.Len(egressA) == 1 })
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("swept after %v", d)
+	}
+	if fl := rx.cache.Flows(egressA, time.Now()); fl[0].Key != kept.Key {
+		t.Fatalf("kept %+v", fl[0].Record)
+	}
+}
+
+// Peers' addresses have handshake slots no other client can take: four
+// addresses holding every general slot, and every per-address one, do not
+// keep a peer out.
+func TestHandshakeBudgetReservesPeers(t *testing.T) {
+	ca := mustCA(t)
+	raw, err := listen("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln := &fakeIPListener{Listener: raw}
+	rx := startServerWith(t, ca, "node-b", newAllow("node-a").allow, ln, func(cfg *ServerConfig) {
+		cfg.PeerAddr = func(a netip.Addr) bool { return a == netip.MustParseAddr("127.0.0.1") }
+		cfg.HandshakeTimeout = 5 * time.Second
+	})
+	cfg := clientTLS(mustCred(t, ca, "node-a"), "node-b")
+	port := 41000
+	attempt := func(n int) int {
+		ok := 0
+		for range n {
+			port++
+			if peerAccepted(rx.addr, port, cfg) {
+				ok++
+			}
+		}
+		return ok
+	}
+	if got := attempt(5); got != 5 {
+		t.Fatalf("baseline: %d/5", got)
+	}
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 64 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				c, err := dial(rx.addr)
+				if err != nil {
+					continue
+				}
+				var b [1]byte
+				_ = c.SetReadDeadline(time.Now().Add(6 * time.Second))
+				_, _ = c.Read(b[:])
+				_ = c.Close()
+			}
+		})
+	}
+	time.Sleep(time.Second)
+	before := testutil.ToFloat64(refusedPeers.WithLabelValues("limit"))
+	got := attempt(20)
+	close(stop)
+	wg.Wait()
+	if testutil.ToFloat64(refusedPeers.WithLabelValues("limit")) == before {
+		t.Fatal("the attack held no slots: the test proves nothing")
+	}
+	if got != 20 {
+		t.Fatalf("under attack from 4 unauthenticated addresses: %d/20 peer connections accepted", got)
+	}
+}
+
+// fakeIPListener makes every connection but those from local ports 41000
+// to 41999 (the peer's) look as if it came from one of four other
+// addresses.
+type fakeIPListener struct {
+	net.Listener
+	n atomic.Int64
+}
+
+type fakeIPConn struct {
+	net.Conn
+	ra net.Addr
+}
+
+func (c fakeIPConn) RemoteAddr() net.Addr { return c.ra }
+
+func (l *fakeIPListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return c, err
+	}
+	p := c.RemoteAddr().(*net.TCPAddr).Port
+	if p >= 41000 && p < 42000 {
+		return c, nil
+	}
+	i := l.n.Add(1) % 4
+	return fakeIPConn{c, &net.TCPAddr{IP: net.IPv4(10, 9, 0, byte(i+1)), Port: p}}, nil
+}
+
+// peerAccepted connects from port as node-a and reports whether the
+// server kept the connection after a frame: with TLS 1.3 its verdict on
+// the client comes after the client's handshake returns.
+func peerAccepted(addr string, port int, cfg *tls.Config) bool {
+	d := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}, Timeout: time.Second}
+	c, err := d.DialContext(context.Background(), "tcp", addr)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = c.Close() }()
+	tc := tls.Client(c, cfg)
+	_ = tc.SetDeadline(time.Now().Add(4 * time.Second))
+	if err := tc.HandshakeContext(context.Background()); err != nil {
+		return false
+	}
+	payload, _ := AppendFrame(nil, FrameRecords, []Record{udpRecord("10.0.0.5:1000", "198.51.100.1:53", "192.0.2.1:1000")})
+	if err := WriteFrame(tc, payload); err != nil {
+		return false
+	}
+	_ = tc.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	var b [1]byte
+	_, err = tc.Read(b[:])
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout() // still open: accepted
+}
+
+// An IPv6 client is counted by its /64, which one host can fill; a peer's
+// address by itself.
+func TestHandshakeKeys(t *testing.T) {
+	s := &Server{cfg: ServerConfig{PeerAddr: func(a netip.Addr) bool { return a == netip.MustParseAddr("2001:db8:1::5") }}}
+	for _, c := range []struct {
+		ip, key string
+		peer    bool
+	}{
+		{"10.0.0.5", "10.0.0.5", false},
+		{"2001:db8:2::1:2:3:4", "2001:db8:2::", false},
+		{"2001:db8:2::ffff", "2001:db8:2::", false},
+		{"2001:db8:1::5", "2001:db8:1::5", true},
+		{"2001:db8:1::6", "2001:db8:1::", false},
+	} {
+		key, peer := s.handshakeKey(netip.MustParseAddr(c.ip))
+		if key.String() != c.key || peer != c.peer {
+			t.Errorf("%s: %s %v, want %s %v", c.ip, key, peer, c.key, c.peer)
+		}
+	}
+}

@@ -60,9 +60,17 @@ type ServerConfig struct {
 	HandshakeTimeout time.Duration
 	// AllowRecheck is how often nodes are checked again. Default 1 second.
 	AllowRecheck time.Duration
-	// MaxHandshakes bounds the connections not yet past their handshake,
-	// from anyone, and MaxHandshakesPerIP from one address: unauthenticated
-	// clients can hold no more. Defaults 16 and 4.
+	// PeerAddr reports whether an address is one of this gateway's peers':
+	// a gateway of its pool and zone, the addresses its replicator sends
+	// to. Connections from a peer address have handshake slots of their
+	// own (MaxHandshakesPerIP each), which no other client can take, so
+	// unauthenticated clients cannot lock the peers out. Nil means none is
+	// known, and every client shares the general budget.
+	PeerAddr func(netip.Addr) bool
+	// MaxHandshakes bounds the connections from other addresses not yet
+	// past their handshake, and MaxHandshakesPerIP those from one address
+	// (one /64 for IPv6, which one host can fill): unauthenticated clients
+	// can hold no more. Defaults 16 and 4.
 	MaxHandshakes, MaxHandshakesPerIP int
 	// MaxConnsPerNode bounds one node's connections after the handshake.
 	// A node's newer connection closes its oldest past the bound: a peer
@@ -70,8 +78,8 @@ type ServerConfig struct {
 	// Default 2.
 	MaxConnsPerNode int
 	// MinSweepGap is the least time between two sweeps one connection
-	// causes (FrameResyncEnd); a resync end sooner is not swept for, and the
-	// next resync's sweep catches up. Default 1 second.
+	// causes (FrameResyncEnd); the sweep of a resync end that comes sooner
+	// waits until the gap has passed. Default 1 second.
 	MinSweepGap time.Duration
 	// ExpireEvery is how often the cache drops expired flows. Default 10
 	// seconds.
@@ -191,24 +199,43 @@ func remoteIP(c net.Conn) netip.Addr {
 	return netip.Addr{}
 }
 
+// handshakeKey is what a connection's handshake is counted under: its
+// address, or for IPv6 its /64; and whether it is a peer's address.
+func (s *Server) handshakeKey(ip netip.Addr) (netip.Addr, bool) {
+	if s.cfg.PeerAddr != nil && ip.IsValid() && s.cfg.PeerAddr(ip) {
+		return ip, true
+	}
+	if ip.Is6() {
+		p, _ := ip.Prefix(64)
+		return p.Addr(), false
+	}
+	return ip, false
+}
+
 // startHandshake takes a handshake slot for a connection from ip.
 func (s *Server) startHandshake(ip netip.Addr) bool {
+	key, peer := s.handshakeKey(ip)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.handshakes >= s.cfg.MaxHandshakes || s.perIP[ip] >= s.cfg.MaxHandshakesPerIP {
+	if s.perIP[key] >= s.cfg.MaxHandshakesPerIP || (!peer && s.handshakes >= s.cfg.MaxHandshakes) {
 		return false
 	}
-	s.handshakes++
-	s.perIP[ip]++
+	if !peer {
+		s.handshakes++
+	}
+	s.perIP[key]++
 	return true
 }
 
 func (s *Server) endHandshake(ip netip.Addr) {
+	key, peer := s.handshakeKey(ip)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.handshakes--
-	if s.perIP[ip]--; s.perIP[ip] <= 0 {
-		delete(s.perIP, ip)
+	if !peer {
+		s.handshakes--
+	}
+	if s.perIP[key]--; s.perIP[key] <= 0 {
+		delete(s.perIP, key)
 	}
 }
 
@@ -313,7 +340,8 @@ func (s *Server) receive(c net.Conn, node string) error {
 		return errRevoked
 	}
 	checked := time.Now()
-	var swept time.Time
+	sw := &sweeper{cache: s.cfg.Cache, node: node, gap: s.cfg.MinSweepGap, gen: gen}
+	defer sw.stop()
 	for {
 		if err := c.SetReadDeadline(time.Now().Add(s.cfg.IdleTimeout)); err != nil {
 			return fmt.Errorf("set deadline: %w", err)
@@ -339,17 +367,75 @@ func (s *Server) receive(c net.Conn, node string) error {
 		switch f.Type {
 		case FrameResyncStart:
 			gen = s.gens.Add(1)
+			sw.start(gen)
 		case FrameRecords:
 			receivedRecords.Add(float64(len(f.Records)))
 			s.cfg.Cache.Apply(node, gen, s.admit(f.Records), now)
 		case FrameResyncEnd:
-			if !swept.IsZero() && now.Sub(swept) < s.cfg.MinSweepGap {
-				sweepsThrottled.Inc()
-				continue
-			}
-			swept = now
-			s.cfg.Cache.Sweep(node, gen)
+			sw.end(now)
 		}
+	}
+}
+
+// sweeper sweeps for one connection's resync ends, at most once per gap.
+// A resync end that comes sooner is postponed, not skipped: its sweep runs
+// when the gap has passed, unless another resync has begun by then, whose
+// own end sweeps for it.
+type sweeper struct {
+	cache *Cache
+	node  string
+	gap   time.Duration
+
+	mu    sync.Mutex
+	gen   uint64
+	last  time.Time
+	timer *time.Timer
+}
+
+// start notes a resync's start: a postponed sweep for the one before is
+// no longer due.
+func (w *sweeper) start(gen uint64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.gen = gen
+	if w.timer != nil {
+		w.timer.Stop()
+		w.timer = nil
+	}
+}
+
+func (w *sweeper) end(now time.Time) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.last.IsZero() || now.Sub(w.last) >= w.gap {
+		w.last = now
+		w.cache.Sweep(w.node, w.gen)
+		return
+	}
+	sweepsThrottled.Inc()
+	if w.timer != nil {
+		return
+	}
+	gen := w.gen
+	w.timer = time.AfterFunc(w.gap-now.Sub(w.last), func() {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if w.timer == nil || w.gen != gen {
+			return
+		}
+		w.timer = nil
+		w.last = time.Now()
+		w.cache.Sweep(w.node, gen)
+	})
+}
+
+// stop drops a postponed sweep: the connection is gone.
+func (w *sweeper) stop() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.timer != nil {
+		w.timer.Stop()
+		w.timer = nil
 	}
 }
 

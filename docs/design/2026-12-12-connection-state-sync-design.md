@@ -128,9 +128,14 @@ address, never to open any other path:
 
 - **Ownership.** The receiver's `Allow(node)` returns the egress addresses
   a node may sync for: those of the slots it serves. A record for any other
-  address is dropped and counted (`cache_rejected_total{reason="not-owned"}`),
-  as is one for an address another peer already holds flows for. Only the
-  owner updates, destroys or sweeps an address's flows. When a node loses
+  address is dropped and counted (`cache_rejected_total{reason="not-owned"}`).
+  Only the owner updates, destroys or sweeps an address's flows. A peer
+  granted an address another peer still holds flows for (a slot moving
+  between two peers, whose grants the receiver learns of in either order)
+  has its flows for it kept aside, and they become the address's flows when
+  the old owner loses it. A gateway that gains an address also resyncs every
+  peer at once and again two seconds later, so a peer that learned of the
+  grant late gets the flows it dropped. When a node loses
   an address, or its place in the pool, its flows for it are dropped within
   a second (the receiver re-asks `Allow` for every node it holds flows of,
   connected or not). So a takeover still finds them, the caller's `Allow`
@@ -146,13 +151,16 @@ address, never to open any other path:
   out of the slot; its timeout is bounded by the gateway's own conntrack
   timeouts (by default the kernel's: TCP established 5 days, other TCP
   states their defaults, UDP stream 120 s, ICMP 30 s, read from Linux 7.0).
-- **Bounds.** Flows are bounded per egress address and NAT64 legs per peer,
-  never globally, so no peer crowds another out; a flow is kept no longer
-  than its bounded timeout plus a grace. A sweep (a resync's end) looks at
-  the sending peer's flows only, and a connection sweeps at most once a
-  second. Unauthenticated connections get a small handshake budget (16, 4
-  per address) and a 3-second deadline; after the handshake each node gets
-  two connections, its newest closing its oldest. An accept error such as
+- **Bounds.** Flows are bounded per egress address, and NAT64 legs per peer
+  per address it serves, never globally, so no peer crowds another out; a
+  flow is kept no longer than its bounded timeout plus a grace. A sweep (a
+  resync's end) looks at the sending peer's flows only, and a connection
+  sweeps at most once a second: a sooner resync end's sweep waits for the
+  second to pass, it is not skipped. Handshakes have a 3-second deadline;
+  the peers' own addresses (`PeerAddr`) have slots of their own, 4 each,
+  and every other client shares a budget of 16, 4 per address or IPv6 /64,
+  so unauthenticated clients cannot lock the peers out. After the handshake
+  each node gets two connections, its newest closing its oldest. An accept error such as
   running out of file descriptors is retried with a backoff.
 
 What remains trusted: the owner of an egress address can make a taker
@@ -169,10 +177,13 @@ translator maps one to the other port for port. Both are synced: the NAT66
 legs (translated to `Xlat6`, the same on every gateway) are held per peer,
 and a takeover pairs each NAT44 leg of the egress address with its owner's
 NAT66 leg of the same port, protocol and embedded destination, and commits
-both. The client's next packet then gets its old `Xlat6` port, so the
-translated packet finds the committed NAT44 leg. A NAT66 leg whose port the
-taker's own NAT64 flows already use is a conflict, counted, and that flow
-does not survive. The privileged suite proves the NAT66 half through real
+the NAT66 legs first. The client's next packet then gets its old `Xlat6`
+port, so the translated packet finds the committed NAT44 leg. A NAT44 leg
+is created only if its NAT66 leg was created, already there with the same
+binding, or replaced: a NAT66 leg whose port the taker's own NAT64 flows
+already use is a conflict, and its NAT44 leg, whose original tuple would
+then be the taker's own flow's, is not touched and is counted as a conflict
+too; that flow does not survive. A NAT44 leg with no NAT66 leg is refused. The privileged suite proves the NAT66 half through real
 NAT (the translator is not in that lab); the whole path through the
 translator is for the kind and EKS suites (see Delivery).
 

@@ -149,9 +149,22 @@ func (c *Cache) Grant(peer string, egress []netip.Addr) int {
 	return n
 }
 
-// dropBucket forgets an egress address's flows.
+// dropBucket forgets one peer's flows for an egress address. If they were
+// the address's flows, those another peer granted the address kept aside
+// take their place.
 func (c *Cache) dropBucket(a netip.Addr, b *bucket) int {
-	delete(c.egress, a)
+	if c.egress[a] == b {
+		delete(c.egress, a)
+		next := ""
+		for name, q := range c.peers {
+			if q.owned[a] != nil && q.owned[a] != b && q.granted[a] && (next == "" || name < next) {
+				next = name
+			}
+		}
+		if next != "" {
+			c.egress[a] = c.peers[next].owned[a]
+		}
+	}
 	c.n -= len(b.flows)
 	return len(b.flows)
 }
@@ -167,8 +180,12 @@ func (c *Cache) Peers() []string {
 	return out
 }
 
-// bucketFor returns the bucket r belongs in when peer sends it, or nil
-// when peer may not send it. It makes the bucket for an update.
+// bucketFor returns peer's bucket for r, or nil when peer may not send
+// it. It makes the bucket for an update. A peer granted an address another
+// peer holds flows for keeps its own flows for it aside, and they become
+// the address's flows when the other peer loses it: so when a slot moves
+// between two peers, the new owner's flows are all there, whichever of
+// their grants this cache learns of first.
 func (c *Cache) bucketFor(ps *peerState, peer string, r *Record) *bucket {
 	a := r.NAT.Addr()
 	if c.cfg.Xlat6.IsValid() && a == c.cfg.Xlat6 {
@@ -180,16 +197,25 @@ func (c *Cache) bucketFor(ps *peerState, peer string, r *Record) *bucket {
 	if !ps.granted[a] {
 		return nil
 	}
-	b := c.egress[a]
-	switch {
-	case b != nil && b.owner != peer:
-		return nil
-	case b == nil && r.Op == OpUpdate:
+	b := ps.owned[a]
+	if b == nil && r.Op == OpUpdate {
 		b = &bucket{owner: peer, flows: map[FlowKey]*cached{}}
-		c.egress[a] = b
 		ps.owned[a] = b
+		if c.egress[a] == nil {
+			c.egress[a] = b
+		}
 	}
 	return b
+}
+
+// limit is the most flows b may hold: MaxFlows for an egress address's,
+// and MaxFlows per granted address for a peer's NAT64 legs, which carry
+// the NAT64 flows of every address the peer serves.
+func (c *Cache) limit(ps *peerState, b *bucket) int {
+	if b == ps.legs {
+		return c.cfg.MaxFlows * max(1, len(ps.granted))
+	}
+	return c.cfg.MaxFlows
 }
 
 // Apply stores records from peer, stamped with gen (see Sweep). Records
@@ -223,7 +249,7 @@ func (c *Cache) Apply(peer string, gen uint64, recs []Record, now time.Time) {
 		}
 		e, ok := b.flows[r.Key]
 		if !ok {
-			if len(b.flows) >= c.cfg.MaxFlows {
+			if len(b.flows) >= c.limit(ps, b) {
 				c.stats.Rejected++
 				continue
 			}
@@ -245,10 +271,10 @@ func (c *Cache) Apply(peer string, gen uint64, recs []Record, now time.Time) {
 }
 
 // mayDestroy reports whether a destroy that found no bucket is harmless: one
-// for a granted address nobody holds flows for yet.
+// for a granted address the peer holds no flows for yet.
 func (c *Cache) mayDestroy(ps *peerState, r *Record) bool {
 	a := r.NAT.Addr()
-	return (ps.granted[a] && c.egress[a] == nil) || (c.cfg.Xlat6.IsValid() && a == c.cfg.Xlat6)
+	return ps.granted[a] || (c.cfg.Xlat6.IsValid() && a == c.cfg.Xlat6)
 }
 
 func (c *Cache) sync() {
@@ -347,29 +373,34 @@ type legKey struct {
 	dst         netip.Addr
 }
 
-// takeover returns egress's flows and, for those that are a NAT64 flow's
-// IPv4 leg (from Xlat4), the IPv6 legs their owner sent.
-func (c *Cache) takeover(egress netip.Addr, p *Policy, now time.Time) (flows, legs []CachedFlow) {
+// takeover returns egress's flows and the IPv6 legs their owner sent for
+// those that are a NAT64 flow's IPv4 leg (from Xlat4): pair[i] is the
+// index in legs of flows[i]'s IPv6 leg, or -1.
+func (c *Cache) takeover(egress netip.Addr, p *Policy, now time.Time) (flows, legs []CachedFlow, pair []int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	b := c.egress[egress.Unmap()]
 	flows = live(b, now)
+	pair = make([]int, len(flows))
+	for i := range pair {
+		pair[i] = -1
+	}
 	if b == nil || !p.NAT64.IsValid() || !p.Xlat4.IsValid() || !p.Xlat6.IsValid() {
-		return flows, nil
+		return flows, nil, pair
 	}
 	ps := c.peers[b.owner]
 	if ps == nil || ps.legs == nil {
-		return flows, nil
+		return flows, nil, pair
 	}
-	want := map[legKey]bool{}
+	want := map[legKey]int{}
 	for i := range flows {
 		k := &flows[i].Key
 		if k.Src == p.Xlat4 {
-			want[legKey{proto: k.Proto, port: k.SrcPort, dport: k.DstPort, dst: k.Dst}] = true
+			want[legKey{proto: k.Proto, port: k.SrcPort, dport: k.DstPort, dst: k.Dst}] = i
 		}
 	}
 	if len(want) == 0 {
-		return flows, nil
+		return flows, nil, pair
 	}
 	for _, l := range live(ps.legs, now) {
 		if l.NAT.Addr() != p.Xlat6 {
@@ -386,11 +417,12 @@ func (c *Cache) takeover(egress netip.Addr, p *Policy, now time.Time) (flows, le
 			}
 			k.proto, k.dport = ProtoICMP, 8<<8|k.dport&0xff
 		}
-		if want[k] {
+		if i, ok := want[k]; ok && pair[i] < 0 {
+			pair[i] = len(legs)
 			legs = append(legs, l)
 		}
 	}
-	return flows, legs
+	return flows, legs, pair
 }
 
 // CachedFlow is a cached record and the seconds its timeout has left.

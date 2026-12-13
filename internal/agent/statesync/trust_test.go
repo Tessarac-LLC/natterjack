@@ -84,8 +84,10 @@ func TestCacheOnlyTheOwnerChangesAFlow(t *testing.T) {
 			if c.Owner(egressA) != "node-a" {
 				t.Fatalf("owner %q", c.Owner(egressA))
 			}
-			if s := c.Stats(); s.NotOwned != 2 {
-				t.Fatalf("refusals not counted: %+v", s)
+			// Not granted, node-c's records are refused; granted too, they
+			// are kept aside as its own, in case the slot moves to it.
+			if s := c.Stats(); !overlap && s.NotOwned != 2 || overlap && s.NotOwned != 0 {
+				t.Fatalf("refusals: %+v", s)
 			}
 			// The owner's own sweep still covers it.
 			if n := c.Sweep("node-a", 2); n != 1 {
@@ -243,18 +245,22 @@ func TestTakeoverPairsNAT64Legs(t *testing.T) {
 		t.Fatalf("legs %d %d, flows %d", c.Legs("node-a"), c.Legs("node-c"), c.Len(egressA))
 	}
 	p := testPolicy()
-	flows, legs := c.takeover(egressA, &p, t0)
+	flows, legs, pair := c.takeover(egressA, &p, t0)
 	if len(flows) != 2 || len(legs) != 2 {
 		t.Fatalf("flows %+v\nlegs %+v", flows, legs)
 	}
-	for _, l := range legs {
-		if l.Record != v6tcp && l.Record != v6ping {
-			t.Fatalf("paired the wrong leg: %+v", l.Record)
+	for i, f := range flows {
+		want := v6tcp
+		if f.Key.Proto == ProtoICMP {
+			want = v6ping
+		}
+		if pair[i] < 0 || legs[pair[i]].Record != want {
+			t.Fatalf("%+v paired with %v", f.Record, pair[i])
 		}
 	}
 	// Without NAT64 in the policy, no legs.
 	p.NAT64 = netip.Prefix{}
-	if _, legs := c.takeover(egressA, &p, t0); len(legs) != 0 {
+	if _, legs, _ := c.takeover(egressA, &p, t0); len(legs) != 0 {
 		t.Fatalf("legs without NAT64: %+v", legs)
 	}
 }
@@ -317,5 +323,61 @@ func TestPolicyAdmit(t *testing.T) {
 		if err := p.admit(&r, egressA); err == nil {
 			t.Errorf("%s admitted without NAT64", name)
 		}
+	}
+}
+
+// When a slot moves between two other peers, the new owner's flows are
+// kept whichever grant the cache learns of first, and become the address's
+// flows when the old owner loses it.
+func TestCacheSlotMoveKeepsNewOwnersFlows(t *testing.T) {
+	for _, newFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("new owner granted first %v", newFirst), func(t *testing.T) {
+			c := NewCache(CacheConfig{})
+			c.Grant("p1", []netip.Addr{egressA})
+			c.Apply("p1", 1, []Record{udpRecord("10.0.0.5:1000", "198.51.100.1:53", "192.0.2.1:1000")}, t0)
+			moved := udpRecord("10.0.0.6:1000", "198.51.100.1:53", "192.0.2.1:2000")
+			if newFirst {
+				c.Grant("p2", []netip.Addr{egressA}) // both hold it, briefly
+				c.Apply("p2", 2, []Record{moved}, t0)
+				if c.Owner(egressA) != "p1" || c.Len(egressA) != 1 {
+					t.Fatalf("before p1 lost it: owner %q, %d flows", c.Owner(egressA), c.Len(egressA))
+				}
+				c.Grant("p1", nil)
+			} else {
+				c.Grant("p1", nil)
+				c.Grant("p2", []netip.Addr{egressA})
+				c.Apply("p2", 2, []Record{moved}, t0)
+			}
+			fl := c.Flows(egressA, t0)
+			if c.Owner(egressA) != "p2" || len(fl) != 1 || fl[0].Record != moved {
+				t.Fatalf("after the move: owner %q, flows %+v", c.Owner(egressA), fl)
+			}
+			if s := c.Stats(); s.NotOwned != 0 || s.Flows != 1 {
+				t.Fatalf("stats %+v", s)
+			}
+			// p2's own sweep and destroy reach them.
+			c.Apply("p2", 2, []Record{{Op: OpDestroy, Key: moved.Key, NAT: moved.NAT}}, t0)
+			if c.Len(egressA) != 0 {
+				t.Fatal("the new owner's destroy missed its flow")
+			}
+		})
+	}
+}
+
+// A peer's NAT64 legs are bounded by MaxFlows per address it serves: they
+// carry the NAT64 flows of every one of its addresses.
+func TestCacheLegBoundScalesWithGrants(t *testing.T) {
+	c := NewCache(CacheConfig{MaxFlows: 2, Xlat6: xlat6})
+	c.Grant("node-a", []netip.Addr{egressA, egressB, netip.MustParseAddr("192.0.2.3")})
+	var legs []Record
+	for i := range 8 {
+		legs = append(legs, udpRecord(fmt.Sprintf("[fd00::5]:%d", 1000+i), "[64:ff9b::c633:6401]:53", fmt.Sprintf("[fd6e:6a36:3400::2]:%d", 3000+i)))
+	}
+	c.Apply("node-a", 1, legs, t0)
+	if n := c.Legs("node-a"); n != 6 {
+		t.Fatalf("%d legs held, want 2 per granted address, 6", n)
+	}
+	if s := c.Stats(); s.Rejected != 2 {
+		t.Fatalf("stats %+v", s)
 	}
 }

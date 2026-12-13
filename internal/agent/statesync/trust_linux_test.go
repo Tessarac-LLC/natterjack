@@ -23,6 +23,7 @@ import (
 	"net/netip"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -471,5 +472,98 @@ func TestNAT64LegKeepsItsPort(t *testing.T) {
 	}
 	if got := other.who(t); got == other.seen {
 		t.Fatalf("control: the flow whose IPv4 leg B never had kept its port %s", got)
+	}
+}
+
+// TestNAT64CollisionKeepsOwnFlow: the taker's own NAT64 flow already uses
+// the synced flow's Xlat6 port, to the same destination. The synced IPv6
+// leg cannot have its binding, so its IPv4 leg, whose original tuple is the
+// taker's own flow's, is not created either: the taker's own flow keeps
+// its binding, and the pair counts as conflicts.
+func TestNAT64CollisionKeepsOwnFlow(t *testing.T) {
+	privileged(t)
+	ns := commitNS(t)
+	egress, own := netip.MustParseAddr(egressIP), netip.MustParseAddr(bOwnIP)
+	p := labPolicy()
+	p.Sources = prefixes("10.0.0.0/8", "fd00::/8")
+	p.NAT64, p.Xlat4, p.Xlat6 = nat64p, xlat4, xlat6
+	dst6 := "[64:ff9b::cb00:710a]:443" // serverIP
+
+	before := NewCache(CacheConfig{Xlat6: xlat6})
+	before.Grant("me", []netip.Addr{own})
+	before.Apply("me", 1, []Record{
+		udpRecord(xlat4.String()+":5000", serverIP+":443", bOwnIP+":7000"),
+		udpRecord("[fd00::7]:1234", dst6, "["+xlat6.String()+"]:5000"),
+	}, time.Now())
+	res, err := NewCommitter(ns, before, testr.New(t)).Commit(own, p)
+	must(t, err)
+	if res.Created != 2 {
+		t.Fatalf("setup: %+v", res)
+	}
+
+	cache := NewCache(CacheConfig{Xlat6: xlat6})
+	cache.Grant("node-a", []netip.Addr{egress})
+	cache.Apply("node-a", 1, []Record{
+		udpRecord(xlat4.String()+":5000", serverIP+":443", egressIP+":9000"),
+		udpRecord("[fd00::8]:2222", dst6, "["+xlat6.String()+"]:5000"),
+		// A NAT64 flow whose IPv6 leg never arrived: no use without it.
+		udpRecord(xlat4.String()+":5001", serverIP+":443", egressIP+":9001"),
+	}, time.Now())
+	res, err = NewCommitter(ns, cache, testr.New(t)).Commit(egress, p)
+	must(t, err)
+	if res.Conflict != 2 || res.Replaced != 0 || res.Created != 0 || res.Refused != 1 || res.Errors[errNoLeg.Error()] != 1 {
+		t.Fatalf("commit: %+v", res)
+	}
+	for _, e := range dumpEntries(t, ns, afInet) {
+		if e.orig.src == xlat4 && (e.reply.dst != own || e.reply.dport != 7000) {
+			t.Fatalf("the taker's own NAT64 flow now translates to %s:%d", e.reply.dst, e.reply.dport)
+		}
+	}
+	if n := len(dumpEntries(t, ns, afInet6)); n != 1 {
+		t.Fatalf("%d IPv6 entries, want the taker's own one", n)
+	}
+}
+
+// countingSink counts a source's resyncs.
+type countingSink struct{ resyncs atomic.Int64 }
+
+func (*countingSink) Publish([]Record) {}
+func (s *countingSink) Resync()        { s.resyncs.Add(1) }
+
+// TestSourceResyncsOnGain: an egress address added to the source sends
+// every peer a resync at once and another GainResyncDelay later, so a
+// peer that learns late of the address still gets its flows; the same set
+// again, or a smaller one, sends none.
+func TestSourceResyncsOnGain(t *testing.T) {
+	privileged(t)
+	ns := commitNS(t)
+	src := NewSource(SourceConfig{NS: ns, Log: testr.New(t), BatchInterval: 10 * time.Millisecond, GainResyncDelay: 300 * time.Millisecond})
+	src.SetEgress([]netip.Addr{egressB})
+	sink := &countingSink{}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- src.Run(ctx, sink) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("source: %v", err)
+		}
+	}()
+	time.Sleep(100 * time.Millisecond)
+	if n := sink.resyncs.Load(); n != 0 {
+		t.Fatalf("%d resyncs before any change", n)
+	}
+	src.SetEgress([]netip.Addr{egressB, egressA})
+	eventually(t, "the first resync", func() bool { return sink.resyncs.Load() == 1 })
+	start := time.Now()
+	eventually(t, "the second resync", func() bool { return sink.resyncs.Load() == 2 })
+	if d := time.Since(start); d < 200*time.Millisecond {
+		t.Fatalf("the second resync came after %v, before the delay", d)
+	}
+	src.SetEgress([]netip.Addr{egressA, egressB})
+	src.SetEgress([]netip.Addr{egressA})
+	time.Sleep(500 * time.Millisecond)
+	if n := sink.resyncs.Load(); n != 2 {
+		t.Fatalf("%d resyncs, want 2: no address was added", n)
 	}
 }

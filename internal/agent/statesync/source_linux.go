@@ -54,6 +54,10 @@ type SourceConfig struct {
 	// for after losing changes, so a flood does not turn into a dump storm.
 	// Default 5 seconds.
 	MinResyncGap time.Duration
+	// GainResyncDelay is how long after an egress address is added the
+	// second resync goes out (see SetEgress). It must exceed the peers'
+	// AllowRecheck. Default 2 seconds.
+	GainResyncDelay time.Duration
 }
 
 // Sink takes the source's batches. Replicator implements it.
@@ -75,6 +79,9 @@ type Source struct {
 	snapMu sync.Mutex
 	seq    atomic.Uint32
 
+	// gained counts the SetEgress calls that added an address.
+	gained atomic.Uint64
+
 	// Counters for tests; the metrics carry the same.
 	events, dropped, lost atomic.Uint64
 }
@@ -90,6 +97,9 @@ func NewSource(cfg SourceConfig) *Source {
 	if cfg.MinResyncGap <= 0 {
 		cfg.MinResyncGap = 5 * time.Second
 	}
+	if cfg.GainResyncDelay <= 0 {
+		cfg.GainResyncDelay = 2 * time.Second
+	}
 	s := &Source{cfg: cfg}
 	s.SetEgress(nil)
 	return s
@@ -97,12 +107,26 @@ func NewSource(cfg SourceConfig) *Source {
 
 // SetEgress replaces the egress addresses whose flows are synced: this
 // gateway's own, and a slot's it took over.
+//
+// When the set gains an address (a takeover), every peer gets a resync at
+// once and another GainResyncDelay later: until a peer's receiver has
+// learned that this gateway now serves the address, it drops the
+// address's flows, and the second resync sends them again once it has.
 func (s *Source) SetEgress(addrs []netip.Addr) {
 	m := make(map[netip.Addr]bool, len(addrs))
 	for _, a := range addrs {
 		m[a.Unmap()] = true
 	}
-	s.egress.Store(&m)
+	old := s.egress.Swap(&m)
+	if old == nil {
+		return
+	}
+	for a := range m {
+		if !(*old)[a] {
+			s.gained.Add(1)
+			return
+		}
+	}
 }
 
 func (s *Source) isEgress(a netip.Addr) bool {
@@ -193,12 +217,20 @@ func (s *Source) Run(ctx context.Context, sink Sink) error {
 
 	t := time.NewTicker(s.cfg.BatchInterval)
 	defer t.Stop()
-	var lastResync time.Time
+	var lastResync, followUp time.Time
+	seenGain := s.gained.Load()
 	for {
 		select {
 		case err := <-done:
 			return err
 		case <-t.C:
+		}
+		gainResync := false
+		if g := s.gained.Load(); g != seenGain {
+			seenGain, gainResync = g, true
+			followUp = time.Now().Add(s.cfg.GainResyncDelay)
+		} else if !followUp.IsZero() && !time.Now().Before(followUp) {
+			followUp, gainResync = time.Time{}, true
 		}
 		mu.Lock()
 		batch := make([]Record, 0, len(pending))
@@ -212,7 +244,7 @@ func (s *Source) Run(ctx context.Context, sink Sink) error {
 		}
 		mu.Unlock()
 		sink.Publish(batch)
-		if resync {
+		if resync || gainResync {
 			lastResync = time.Now()
 			sink.Resync()
 		}

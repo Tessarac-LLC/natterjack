@@ -32,13 +32,14 @@ var errLinuxOnly = errors.New("conntrack state sync runs only on Linux")
 
 // SourceConfig configures the source side; off Linux there is none.
 type SourceConfig struct {
-	NS            netns.NsHandle
-	Log           logr.Logger
-	MarkMask      uint32
-	Xlat6         netip.Addr
-	BatchInterval time.Duration
-	MaxPending    int
-	MinResyncGap  time.Duration
+	NS              netns.NsHandle
+	Log             logr.Logger
+	MarkMask        uint32
+	Xlat6           netip.Addr
+	BatchInterval   time.Duration
+	MaxPending      int
+	MinResyncGap    time.Duration
+	GainResyncDelay time.Duration
 }
 
 // Sink takes the source's batches.

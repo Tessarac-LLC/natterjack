@@ -77,25 +77,59 @@ func (c *Committer) Commit(egress netip.Addr, policy Policy) (CommitResult, erro
 	defer c.mu.Unlock()
 	var res CommitResult
 	egress = egress.Unmap()
-	flows, legs := c.cache.takeover(egress, &policy, time.Now())
-	recs := make([]CachedFlow, 0, len(flows)+len(legs))
-	for _, set := range [][]CachedFlow{flows, legs} {
-		for _, f := range set {
-			if err := policy.admit(&f.Record, egress); err != nil {
-				res.Refused++
-				res.addErr(err)
-				continue
-			}
-			if len(recs) >= policy.maxFlows() {
-				res.Refused++
-				res.addErr(errTooMany)
-				continue
-			}
-			recs = append(recs, f)
+	flows, legs, pair := c.cache.takeover(egress, &policy, time.Now())
+	defer func() { c.report(egress, &res) }()
+	budget := policy.maxFlows()
+	admit := func(f *CachedFlow) bool {
+		if err := policy.admit(&f.Record, egress); err != nil {
+			res.Refused++
+			res.addErr(err)
+			return false
+		}
+		if budget == 0 {
+			res.Refused++
+			res.addErr(errTooMany)
+			return false
+		}
+		budget--
+		return true
+	}
+	// The IPv6 legs go first: a NAT64 flow's IPv4 leg is created only once
+	// its IPv6 leg holds the synced binding here. Otherwise the client's
+	// next packet gets another Xlat6 port, and the IPv4 leg, which then
+	// matches nothing of the synced flow, could only take the original
+	// tuple of a flow of this gateway's own that uses that port.
+	legAt := make([]int, len(legs)) // legs[i]'s index in legRecs, or -1
+	var legRecs []CachedFlow
+	for i := range legs {
+		legAt[i] = -1
+		if admit(&legs[i]) {
+			legAt[i] = len(legRecs)
+			legRecs = append(legRecs, legs[i])
 		}
 	}
-	defer func() { c.report(egress, &res) }()
-	if len(recs) == 0 {
+	nat64 := policy.NAT64.IsValid() && policy.Xlat4.IsValid() && policy.Xlat6.IsValid()
+	var recs []CachedFlow
+	var recLeg []int // recs[i]'s IPv6 leg in legRecs, or -1
+	for i := range flows {
+		f := flows[i]
+		if !admit(&f) {
+			continue
+		}
+		leg := -1
+		if nat64 && f.Key.Src == policy.Xlat4 {
+			if pair[i] < 0 || legAt[pair[i]] < 0 {
+				budget++
+				res.Refused++
+				res.addErr(errNoLeg)
+				continue
+			}
+			leg = legAt[pair[i]]
+		}
+		recs = append(recs, f)
+		recLeg = append(recLeg, leg)
+	}
+	if len(legRecs)+len(recs) == 0 {
 		return res, nil
 	}
 	sock, err := openNetlink(c.ns, 0)
@@ -108,35 +142,93 @@ func (c *Committer) Commit(egress netip.Addr, policy Policy) (CommitResult, erro
 		return res, err
 	}
 	minTimeout := int64(c.MinTimeout / time.Second)
-	timeout := func(f *CachedFlow) uint32 {
+	cm := &commitRun{c: c, sock: sock, res: &res, timeout: func(f *CachedFlow) uint32 {
 		return uint32(min(max(f.Left, minTimeout), int64(policy.Timeouts.limit(&f.Record)))) //nolint:gosec // within a uint32 limit
+	}}
+	legOut := cm.create(legRecs)
+	kept := recs[:0]
+	for i := range recs {
+		if l := recLeg[i]; l >= 0 {
+			switch legOut[l] {
+			case outCreated, outExisting, outReplaced:
+			default:
+				// The pair cannot have its binding here.
+				res.Conflict++
+				continue
+			}
+		}
+		kept = append(kept, recs[i])
 	}
-	m := msgBuilder{b: make([]byte, 0, commitChunk*256)}
-	var seq uint32
-	for len(recs) > 0 {
-		chunk := recs[:min(commitChunk, len(recs))]
-		recs = recs[len(chunk):]
-		m.b = m.b[:0]
-		first := seq + 1
-		for i := range chunk {
-			seq++
-			appendCreate(&m, &chunk[i].Record, seq, timeout(&chunk[i]))
-		}
-		if err := sock.send(m.b); err != nil {
-			// The kernel took none of the chunk.
-			res.Failed += len(chunk)
-			res.addErr(errors.Unwrap(err))
-			continue
-		}
-		var exist []int
-		c.acks(sock, first, seq, &res, func(i int) { exist = append(exist, i) })
-		for _, i := range exist {
-			seq++
-			c.resolve(sock, &chunk[i], &seq, timeout(&chunk[i]), &res)
-		}
-	}
+	cm.create(kept)
 	return res, nil
 }
+
+// outcome is what became of one create.
+type outcome uint8
+
+const (
+	outFailed outcome = iota
+	outCreated
+	outExisting
+	outReplaced
+	outConflict
+)
+
+func (r *CommitResult) count(o outcome) {
+	switch o {
+	case outCreated:
+		r.Created++
+	case outExisting:
+		r.Existing++
+	case outReplaced:
+		r.Replaced++
+	case outConflict:
+		r.Conflict++
+	default:
+		r.Failed++
+	}
+}
+
+// commitRun is one Commit's socket and counters.
+type commitRun struct {
+	c       *Committer
+	sock    *nlSocket
+	res     *CommitResult
+	timeout func(*CachedFlow) uint32
+	seq     uint32
+	m       msgBuilder
+}
+
+// create creates recs in chunks, settles every create the kernel answers
+// EEXIST, counts each outcome and returns them in recs' order.
+func (r *commitRun) create(recs []CachedFlow) []outcome {
+	out := make([]outcome, len(recs))
+	for at := 0; at < len(recs); at += commitChunk {
+		chunk := recs[at:min(at+commitChunk, len(recs))]
+		r.m.b = r.m.b[:0]
+		first := r.seq + 1
+		for i := range chunk {
+			r.seq++
+			appendCreate(&r.m, &chunk[i].Record, r.seq, r.timeout(&chunk[i]))
+		}
+		if err := r.sock.send(r.m.b); err != nil {
+			// The kernel took none of the chunk: they stay outFailed.
+			r.res.addErr(errors.Unwrap(err))
+			continue
+		}
+		exists := r.c.acks(r.sock, first, r.seq, out[at:at+len(chunk)], r.res)
+		for _, i := range exists {
+			r.seq++
+			out[at+i] = r.c.resolve(r.sock, &chunk[i], &r.seq, r.timeout(&chunk[i]), r.res)
+		}
+	}
+	for _, o := range out {
+		r.res.count(o)
+	}
+	return out
+}
+
+var errNoLeg = errors.New("NAT64 flow without its IPv6 leg")
 
 var errTooMany = errors.New("more flows than the policy's bound")
 
@@ -168,42 +260,45 @@ func errnoOf(code int32) unix.Errno {
 	return unix.Errno(-int64(code)) //nolint:gosec // a kernel errno, small and positive once negated
 }
 
-// acks reads the acks of creates first through last, calling exists with
-// the index of each the kernel answered EEXIST.
-func (c *Committer) acks(sock *nlSocket, first, last uint32, res *CommitResult, exists func(int)) {
+// acks reads the acks of creates first through last into out (one per
+// request, outFailed for any whose answer is lost) and returns the indexes
+// of those the kernel answered EEXIST.
+func (c *Committer) acks(sock *nlSocket, first, last uint32, out []outcome, res *CommitResult) []int {
 	want := int(last - first + 1)
 	got := 0
+	var exists []int
 	for got < want {
 		msgs, err := sock.recv()
 		if err != nil {
 			// A lost or late ack: the rest of the chunk is unknown, so it
 			// counts as failed. A retry creates what is missing.
-			res.Failed += want - got
 			res.addErr(errors.Unwrap(err))
 			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.ENOBUFS) {
 				c.drain(sock)
 			}
-			return
+			return exists
 		}
 		for _, m := range msgs {
 			if m.typ != nlmError || m.seq < first || m.seq > last {
 				continue
 			}
 			got++
+			i := int(m.seq - first)
 			code, err := errno(m)
 			switch {
 			case err != nil:
-				res.Failed++
+				out[i] = outFailed
 			case code == 0:
-				res.Created++
+				out[i] = outCreated
 			case errnoOf(code) == unix.EEXIST:
-				exists(int(m.seq - first))
+				exists = append(exists, i)
 			default:
-				res.Failed++
+				out[i] = outFailed
 				res.addErr(errnoOf(code))
 			}
 		}
 	}
+	return exists
 }
 
 // drain empties the socket after a lost ack so late acks do not count
@@ -220,58 +315,54 @@ func (c *Committer) drain(sock *nlSocket) {
 
 // resolve settles a create the kernel answered EEXIST: it reads the entry
 // with the flow's original tuple and compares its binding (see Commit).
-func (c *Committer) resolve(sock *nlSocket, f *CachedFlow, seq *uint32, timeout uint32, res *CommitResult) {
+func (c *Committer) resolve(sock *nlSocket, f *CachedFlow, seq *uint32, timeout uint32, res *CommitResult) outcome {
 	r := &f.Record
 	m := msgBuilder{}
 	appendGet(&m, r, *seq)
 	e, code, err := c.request(sock, m.b, *seq, true)
 	switch {
 	case err != nil:
-		res.Failed++
 		res.addErr(err)
-		return
+		return outFailed
 	case code == unix.ENOENT:
 		// No entry has the original tuple: another holds the translated
 		// one.
-		res.Conflict++
-		return
+		return outConflict
 	case code != 0:
-		res.Failed++
 		res.addErr(code)
-		return
+		return outFailed
 	}
 	if sameBinding(&e, r) {
-		res.Existing++
-		return
+		return outExisting
 	}
 	if e.status&ipsAssured != 0 {
-		res.Conflict++
-		return
+		return outConflict
 	}
 	*seq++
 	m.b = m.b[:0]
 	appendDelete(&m, r, *seq)
 	if _, code, err := c.request(sock, m.b, *seq, false); err != nil || (code != 0 && code != unix.ENOENT) {
-		res.Failed++
+		if err == nil {
+			err = code
+		}
 		res.addErr(err)
-		res.addErr(code)
-		return
+		return outFailed
 	}
 	*seq++
 	m.b = m.b[:0]
 	appendCreate(&m, r, *seq, timeout)
 	switch _, code, err := c.request(sock, m.b, *seq, false); {
 	case err != nil:
-		res.Failed++
 		res.addErr(err)
+		return outFailed
 	case code == 0:
-		res.Replaced++
+		return outReplaced
 	case code == unix.EEXIST:
 		// Taken again in between.
-		res.Conflict++
+		return outConflict
 	default:
-		res.Failed++
 		res.addErr(code)
+		return outFailed
 	}
 }
 
