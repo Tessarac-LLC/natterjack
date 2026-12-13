@@ -104,7 +104,7 @@ every other detail exact (UDP and ICMP, timeouts, TCP window tracking).
 
 | # | Question | How |
 | --- | --- | --- |
-| 1 | Does conntrack accept entries created over netlink with a source NAT binding, and do they translate the next packets like the original's? | Privileged test, two namespaces |
+| 1 | Does conntrack accept entries created over netlink with a source NAT binding, and do they translate the next packets like the original's? | **Answered, yes** (2026-12-12, Linux 7.0, conntrack-tools 1.4.8, a client, gateway and server namespace): an entry created with the *untranslated* reply tuple and the NAT result (`--src-nat 192.0.2.1:41234`) translated the client's next packet to 192.0.2.1:41234, a remapped port, and the server's reply to that port reached the client. Created with the already-translated reply tuple, the entry translated nothing: the kernel saw no translation left to do. So a sync record carries the original tuple and the NAT result, and the receiver rebuilds the reply side. |
 | 2 | What does replication cost per flow in CPU and bytes, and how many flows a second can one gateway sync? | A benchmark in the privileged suite |
 | 3 | How long from a gateway's death until its flows resume, end to end, in each mode? | The kind data path suite, a long TCP transfer and a UDP stream through a gateway stopped without warning |
 | 4 | In what order must the private address move and the Elastic IP re-association happen? | The prototype's measurements (RESULTS.md §5, 6); the fake cloud models both calls |
