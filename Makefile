@@ -121,6 +121,10 @@ datapath-e2e: chart-tools ## Send real egress traffic through a kind cluster and
 eks-e2e: chart-tools ## Run the end-to-end suite on the EKS cluster test/eks built (needs AWS credentials, OUT, TF_VAR_run_id, TF_VAR_api_allowed_cidrs)
 	PATH="$(CHART_PATH)" ./hack/eks-e2e.sh
 
+.PHONY: eks-statesync
+eks-statesync: chart-tools ## Prove connection state sync on the EKS cluster test/eks built with TF_VAR_state_sync=true: flows survive a gateway's death and its slot's return (needs AWS credentials, OUT, TF_VAR_run_id; STATESYNC_CASES, STREAM_SECONDS, MAX_GAP_MS, KEEP_ON_FAIL optional)
+	PATH="$(CHART_PATH)" ./hack/eks-statesync.sh
+
 .PHONY: chart-tools
 chart-tools: $(HELM) $(KUBECONFORM) $(KIND) $(KO) $(HELM_DOCS) $(CRANE)
 	mkdir -p $(BIN)/chart-tools

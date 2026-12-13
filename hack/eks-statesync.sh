@@ -1,0 +1,714 @@
+#!/usr/bin/env bash
+# Proves connection state sync on a real EKS cluster: test/eks applied with
+# TF_VAR_state_sync=true, in whichever route mode (TF_VAR_route_mode) and IP
+# family (TF_VAR_ip_family) it was built with. A pod in a private subnet that
+# no policy selects holds a TCP connection and a UDP flow open to "outside"
+# through its route (Direct: the zone's route table names a slot; behind a
+# Gateway Load Balancer: the zone's endpoint, which picks a gateway per
+# flow), IPv4 or, on the IPv6 variant, NAT64. The gateway they leave through
+# dies without warning, and the suite proves:
+#   1. before anything dies, EC2 itself (not only the pool's status) shows
+#      every slot holding its egress address with its Elastic IP associated
+#      on it, and the sync port is open between nodes and to nothing else;
+#   2. both flows keep exactly one public source, address AND port, at the
+#      receiver for their whole life, are answered to their end, and the TCP
+#      connection is never reset; the longest gap between answers is
+#      measured and bounded (MAX_GAP_MS);
+#   3. the dead slot's egress address moves to the zone's other slot, its
+#      Elastic IP is re-associated there, and its route (Direct) or target
+#      address (load balancer) follows: each timed from the failure;
+#   4. the slot comes home on another node with its egress address, Elastic
+#      IP and route or target address, while the flows still run, and they
+#      go on through the return; gateways recorded committing the address's
+#      flows twice (the takeover and the coming home);
+#   5. the control: with stateSync Disabled the same flows break on the same
+#      failure, so the checks above can fail.
+# Failures (STATESYNC_CASES, comma-separated, in this order):
+#   terminate  aws ec2 terminate-instances on the gateway's node: EC2 shuts
+#              it down and detaches the slot itself.
+#   stop       aws ec2 stop-instances --force: the node loses power; the slot
+#              stays attached to a stopped instance until the controller (or
+#              the node group replacing the instance) lets it go.
+#   control    terminate, with the pool's stateSync Disabled.
+# Each failure waits for the node group to replace the instance before the
+# next. Timings, the flows' records, the EC2 timeline of the move, events
+# and the natterjack_* takeover metrics go to $OUT/statesync.txt and files
+# beside it; a failure dumps diagnostics to $OUT/statesync-diag-*/.
+# KEEP_ON_FAIL=1 leaves everything as it failed (test pods, metrics access,
+# the work directory with its kubeconfig); otherwise the test pods are
+# removed, and on success Natterjack is uninstalled. RUN_BUDGET bounds the
+# whole run (seconds). Destroy the cluster afterwards (hack/eks-e2e-sweep.sh
+# first, if a run stopped part-way).
+#
+# Usage: OUT=dir TF_VAR_run_id=... TF_VAR_api_allowed_cidrs=... \
+#   [STATESYNC_CASES=terminate,stop,control] [STREAM_SECONDS=600] [CONTROL_SECONDS=180] \
+#   [MAX_GAP_MS=15000] [RUN_BUDGET=9000] [KEEP_ON_FAIL=1] hack/eks-statesync.sh
+set -euo pipefail
+((BASH_VERSINFO[0] >= 4)) || {
+	echo "hack/eks-statesync.sh needs bash 4 or later (associative arrays); macOS: brew install bash" >&2
+	exit 1
+}
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+tf="$root/test/eks"
+: "${OUT:?OUT is required: where results are written}"
+: "${TF_VAR_run_id:?TF_VAR_run_id is required, as when test/eks was applied}"
+cases="${STATESYNC_CASES:-terminate,stop,control}"
+stream_secs="${STREAM_SECONDS:-600}"
+control_secs="${CONTROL_SECONDS:-180}"
+max_gap_ms="${MAX_GAP_MS:-15000}"
+budget="${RUN_BUDGET:-9000}"
+keep="${KEEP_ON_FAIL:-0}"
+whole() {
+	[[ "$2" =~ ^[0-9]+$ ]] || {
+		echo "$1 must be a whole number, not $2" >&2
+		exit 2
+	}
+}
+whole STREAM_SECONDS "$stream_secs"
+whole CONTROL_SECONDS "$control_secs"
+whole MAX_GAP_MS "$max_gap_ms"
+whole RUN_BUDGET "$budget"
+# The flows must outlast a failure, a move and a coming home.
+((stream_secs >= 240)) || {
+	echo "STREAM_SECONDS must be at least 240: the flows must outlast the slot's coming home" >&2
+	exit 2
+}
+((control_secs >= 90)) || {
+	echo "CONTROL_SECONDS must be at least 90" >&2
+	exit 2
+}
+IFS=, read -r -a case_list <<<"$cases"
+((${#case_list[@]} > 0)) || {
+	echo "STATESYNC_CASES names no case" >&2
+	exit 2
+}
+for c in "${case_list[@]}"; do
+	case "$c" in terminate | stop | control) ;; *)
+		echo "STATESYNC_CASES: unknown case \"$c\" (terminate, stop, control)" >&2
+		exit 2
+		;;
+	esac
+done
+mkdir -p "$OUT"
+OUT="$(cd "$OUT" && pwd)"
+results="$OUT/statesync.txt"
+ns=natterjack
+release=natterjack
+work="$(mktemp -d)"
+export KUBECONFIG="$work/kubeconfig"
+netshoot=docker.io/nicolaka/netshoot:v0.16@sha256:b09d9b21381f47a79b3cbcb30da25266dc17186ea00ae65e99fdc51396f48e70
+role=natterjack-e2e/role
+
+failed=false
+# Instances this run stopped, terminated on the way out so the node group
+# replaces them; background watchers and the run's watchdog.
+stopped=()
+bg=()
+watchdog=""
+cleanup() {
+	local rc=$? p i
+	((rc == 0)) || failed=true
+	[[ -n "$watchdog" ]] && kill "$watchdog" 2>/dev/null || true
+	for p in "${bg[@]}"; do kill "$p" 2>/dev/null || true; done
+	if $failed && [[ "$keep" == 1 ]]; then
+		echo "KEEP_ON_FAIL=1: left as it failed; KUBECONFIG=$KUBECONFIG, work directory $work" >&2
+		((${#stopped[@]} == 0)) || echo "stopped instances left for the node group to replace: ${stopped[*]}" >&2
+		return
+	fi
+	for i in "${stopped[@]}"; do
+		aws ec2 terminate-instances --instance-ids "$i" >/dev/null 2>&1 || true
+	done
+	kubectl delete namespace e2e --wait=false >/dev/null 2>&1 || true
+	kubectl delete clusterrolebinding e2e-statesync-metrics --ignore-not-found >/dev/null 2>&1 || true
+	kubectl delete clusterrole e2e-statesync-metrics --ignore-not-found >/dev/null 2>&1 || true
+	rm -rf "$work"
+}
+trap cleanup EXIT
+
+step() { printf '\n== %s (%s)\n' "$*" "$(date -u +%H:%M:%S)"; }
+record() { printf '%s\n' "$*" | tee -a "$results"; }
+fail() {
+	$failed && exit 1
+	failed=true
+	printf 'FAIL: %s\n' "$*" >&2
+	printf 'FAIL: %s\n' "$*" >>"$results"
+	diag
+	exit 1
+}
+# The watchdog: the whole run is bounded.
+trap 'fail "the run went past its budget of ${budget}s (RUN_BUDGET)"' USR1
+(
+	sleep "$budget"
+	kill -USR1 $$ 2>/dev/null
+) &
+watchdog=$!
+eventually() {
+	local secs="$1" what="$2" end
+	shift 2
+	end=$(($(date +%s) + secs))
+	while (($(date +%s) < end)); do
+		if "$@" >/dev/null 2>&1; then return 0; fi
+		sleep 2
+	done
+	fail "$what (after ${secs}s)"
+}
+
+outputs="$(terraform -chdir="$tf" output -json)"
+# out NAME[.FIELD...]: a Terraform output, or a field of an object output.
+out() { jq -er --arg p "$1" '($p | split(".")) as $k | .[$k[0]].value | getpath($k[1:])' <<<"$outputs" || fail "no output $1"; }
+[[ "$(jq -r '.state_sync.value // false' <<<"$outputs")" == true ]] ||
+	fail "test/eks was applied without state sync; apply it with TF_VAR_state_sync=true"
+mode="$(out route_mode)"
+cluster="$(out cluster_name)"
+region="$(out region)"
+registry="$(out registry)"
+registry_host="${registry%%/*}"
+outside_ip="$(out outside.public_ip)"
+attacker_id="$(out attacker.instance_id)"
+pool_route="$(out egress_pool_route)"
+grep -qx 'stateSync: Enabled' <<<"$pool_route" || fail "the module's egress_pool_route does not turn stateSync on: $pool_route"
+read -r -a zones <<<"$(jq -r '.zones.value | join(" ")' <<<"$outputs")"
+z="${zones[0]}"
+v6=false
+[[ "$(jq -r '.ip_family.value // "ipv4"' <<<"$outputs")" == ipv6 ]] && v6=true
+export AWS_REGION="$region"
+lb=false
+[[ "$mode" == GatewayLoadBalancer ]] && lb=true
+# Where the flows go: outside's stream port, over NAT64 on the IPv6 variant,
+# and which route a Direct zone sends them by.
+target="$outside_ip:7000"
+dest=0.0.0.0/0
+nat64_spec=""
+if $v6; then
+	nat64_prefix="$(out nat64_prefix)"
+	nat64_base="${nat64_prefix%/96}"
+	[[ "$nat64_base" == *:: ]] || fail "the suite needs a NAT64 prefix ending in ::, not $nat64_prefix"
+	IFS=. read -r a b c d <<<"$outside_ip"
+	target="[$(printf '%s%x:%x' "$nat64_base" $((a << 8 | b)) $((c << 8 | d)))]:7000"
+	dest="$nat64_prefix"
+	nat64_spec="nat64: {enabled: true, prefix: \"$nat64_prefix\"}"
+fi
+
+# The slots as Terraform made them: ENI, zone, Elastic IP, egress address
+# and (load balancer) target address.
+slot_ids() { jq -r '.slots.value[].network_interface_id' <<<"$outputs"; }
+zone_slots() { jq -r --arg z "$1" '.slots.value[] | select(.availability_zone == $z) | .network_interface_id' <<<"$outputs"; }
+sfield() { jq -er --arg e "$1" --arg f "$2" '.slots.value[] | select(.network_interface_id == $e) | .[$f]' <<<"$outputs"; }
+slot_of_ip() { jq -r --arg ip "$1" '.slots.value[] | select(.public_ip == $ip) | .network_interface_id' <<<"$outputs"; }
+
+# --- EC2's view ---------------------------------------------------------------
+vpc=""
+# holder IP: the interface in the cluster VPC that holds private address IP.
+holder() {
+	aws ec2 describe-network-interfaces --filters "Name=vpc-id,Values=$vpc" "Name=addresses.private-ip-address,Values=$1" \
+		--query 'NetworkInterfaces[].NetworkInterfaceId' --output text
+}
+holder_is() { [[ "$(holder "$1")" == "$2" ]]; }
+# eip_on PUBLIC: "ENI PRIVATE-IP" the Elastic IP is associated with.
+eip_on() {
+	aws ec2 describe-addresses --public-ips "$1" --query 'Addresses[0].[NetworkInterfaceId, PrivateIpAddress]' --output text | tr '\t' ' '
+}
+eip_is() { [[ "$(eip_on "$1")" == "$2 $3" ]]; }
+# route_eni: the slot zone z's private route table sends the flows to.
+route_eni() {
+	aws ec2 describe-route-tables --filters "Name=tag:Name,Values=$cluster-private-$z" \
+		--query "RouteTables[0].Routes[?DestinationCidrBlock=='$dest' || DestinationIpv6CidrBlock=='$dest'].NetworkInterfaceId | [0]" --output text
+}
+# path_on SLOT: where SLOT's routed flows reach: the route's slot (Direct), or
+# the slot holding SLOT's target address (load balancer).
+path_on() { if $lb; then holder "$(sfield "$1" target_ip)"; else route_eni; fi; }
+path_is() { [[ "$(path_on "$1")" == "$2" ]]; }
+tg=""
+$lb && tg="$(out target_group_arn)"
+target_healthy() {
+	[[ "$(aws elbv2 describe-target-health --target-group-arn "$tg" \
+		--query "TargetHealthDescriptions[?Target.Id=='$1'].TargetHealth.State" --output text)" == healthy ]]
+}
+# egress_home SLOT: EC2 shows SLOT holding its egress address, with its
+# Elastic IP associated on it, and its tag naming the address.
+egress_home() {
+	local eg pub
+	eg="$(sfield "$1" egress_ip)" pub="$(sfield "$1" public_ip)"
+	holder_is "$eg" "$1" && eip_is "$pub" "$1" "$eg" &&
+		[[ "$(aws ec2 describe-network-interfaces --network-interface-ids "$1" \
+			--query "NetworkInterfaces[0].TagSet[?Key=='natterjack.io/egress-ip'].Value | [0]" --output text)" == "$eg" ]]
+}
+all_egress_home() {
+	local s
+	for s in $(slot_ids); do egress_home "$s" || return 1; done
+}
+
+# --- Kubernetes ---------------------------------------------------------------
+nodes_ready() { (($(kubectl get nodes --no-headers | grep -cw Ready) >= 8)); }
+node_instance() { kubectl get node "$1" -o jsonpath='{.spec.providerID}' | sed 's|.*/||'; }
+declare -A ipv4_of=()
+# node_ipv4 NODE: the IPv4 address EC2 gives the node's instance, where its
+# agent listens for sync and serves metrics.
+node_ipv4() {
+	if [[ -z "${ipv4_of[$1]:-}" ]]; then
+		ipv4_of[$1]="$(aws ec2 describe-instances --instance-ids "$(node_instance "$1")" \
+			--query 'Reservations[0].Instances[0].PrivateIpAddress' --output text)"
+	fi
+	echo "${ipv4_of[$1]}"
+}
+label_gateways() {
+	local n
+	for n in $(kubectl get nodes -l "!$role" -o jsonpath='{.items[*].metadata.name}'); do
+		kubectl label node "$n" "$role=gateway" --overwrite >/dev/null
+	done
+}
+slot() { kubectl get egresspool default -o jsonpath="{.status.slots[?(@.id==\"$1\")].$2}"; }
+active() { kubectl get egresspool default -o jsonpath='{range .status.slots[?(@.state=="Active")]}{.id}{"\n"}{end}' | grep -c .; }
+all_active() { (($(active) == $(slot_ids | grep -c .))); }
+gateways() { kubectl get egresspool default -o jsonpath='{range .status.slots[?(@.state=="Active")]}{.node}{"\n"}{end}'; }
+eligible_in() { kubectl get nodes -l "topology.kubernetes.io/zone=$1,$role=gateway" -o jsonpath='{.items[*].metadata.name}'; }
+# has_spare ZONE: an eligible, ready node of ZONE that is no gateway, for a
+# dead gateway's slot to come home to.
+has_spare() {
+	local n
+	for n in $(eligible_in "$1"); do
+		[[ "$(kubectl get node "$n" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" == True ]] || continue
+		grep -qxF "$n" <<<"$(gateways)" || return 0
+	done
+	return 1
+}
+agent_pod() {
+	kubectl -n "$ns" get pods -l app.kubernetes.io/component=agent --field-selector spec.nodeName="$1" -o jsonpath='{.items[0].metadata.name}'
+}
+gw_ready() {
+	[[ "$(kubectl -n "$ns" get pods -l app.kubernetes.io/component=agent --field-selector spec.nodeName="$1" \
+		-o jsonpath='{.items[0].status.conditions[?(@.type=="natterjack.io/gateway-ready")].status}')" == True ]]
+}
+# Metrics, read from a host-network pod on the source node with a token
+# allowed /metrics. agent_metric NODE NAME: the agent's samples of NAME.
+token() { kubectl create token -n "$ns" e2e-statesync-metrics --duration=10m; }
+agent_metrics() {
+	kubectl -n e2e exec probe -- curl -fsSk --max-time 5 -H "Authorization: Bearer $(token)" "https://$(node_ipv4 "$1"):9751/metrics"
+}
+agent_metric() { agent_metrics "$1" | grep "^$2" || true; }
+# sync_port NODE: NODE's sync port answers a node. The agent listens on it
+# while its gateway syncs, and closes it when the sync stops.
+sync_port() { kubectl -n e2e exec probe -- timeout 4 bash -c "exec 3<>/dev/tcp/$(node_ipv4 "$1")/6087" >/dev/null 2>&1; }
+sync_running() { [[ "$(agent_metric "$1" natterjack_agent_statesync_running | awk '{print $2}')" == 1 ]] && sync_port "$1"; }
+# Not the metric: natterjack_agent_statesync_running keeps its last value
+# when a pool stops syncing.
+sync_stopped() { ! sync_port "$1"; }
+caches() {
+	local n
+	n="$(agent_metric "$1" natterjack_agent_statesync_cached_flows | awk '{ s += $2 } END { print s + 0 }')"
+	((${n%.*} >= $2))
+}
+controller_metrics() {
+	local ip
+	for ip in $(kubectl -n "$ns" get pods -l app.kubernetes.io/component=controller -o jsonpath='{.items[*].status.podIP}'); do
+		[[ "$ip" == *:* ]] && ip="[$ip]"
+		kubectl -n e2e exec probe -- curl -gfsSk --max-time 5 -H "Authorization: Bearer $(token)" "https://$ip:8443/metrics" |
+			grep -E '^natterjack_egress_(moves|associations)_total' | sed "s|^|$ip |" || true
+	done
+}
+# snapshot WHAT: the takeover metrics of every ready gateway-eligible node
+# and the controllers, into $results.
+snapshot() {
+	local n
+	record "-- metrics, $1:"
+	for n in $(kubectl get nodes -l "$role=gateway" -o jsonpath='{.items[*].metadata.name}'); do
+		[[ "$(kubectl get node "$n" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" == True ]] || continue
+		agent_metrics "$n" 2>/dev/null | grep -E '^natterjack_agent_statesync_(running|cached_flows|takeovers_total|committed_flows_total|takeover_seconds_(sum|count))' |
+			sed "s|^|   $n |" | tee -a "$results" || true
+	done
+	controller_metrics 2>/dev/null | sed 's|^|   controller |' | tee -a "$results" || true
+}
+
+# diag: everything that explains a failure, into $OUT/statesync-diag-*.
+diag() {
+	local d p s
+	d="$OUT/statesync-diag-$(date -u +%Y%m%dT%H%M%S)"
+	mkdir -p "$d"
+	echo "diagnostics in $d" >&2
+	{
+		kubectl get egresspools -o yaml
+		kubectl get nodes -o wide -L "topology.kubernetes.io/zone,$role"
+		kubectl -n "$ns" get pods -o wide
+	} >"$d/cluster.txt" 2>&1 || true
+	kubectl get events -A --sort-by=.metadata.creationTimestamp >"$d/events.txt" 2>&1 || true
+	for p in $(kubectl -n "$ns" get pods -o name 2>/dev/null); do
+		kubectl -n "$ns" logs "$p" --since=20m >"$d/${p#pod/}.log" 2>&1 || true
+		kubectl -n "$ns" get "$p" -o yaml >"$d/${p#pod/}.yaml" 2>&1 || true
+	done
+	{
+		for s in $(slot_ids); do
+			echo "--- $s ($(sfield "$s" public_ip), egress $(sfield "$s" egress_ip))"
+			aws ec2 describe-network-interfaces --network-interface-ids "$s" \
+				--query 'NetworkInterfaces[0].{status: Status, attachment: Attachment, ips: PrivateIpAddresses}' --output json
+			echo "Elastic IP on: $(eip_on "$(sfield "$s" public_ip)")"
+		done
+		if $lb; then
+			aws elbv2 describe-target-health --target-group-arn "$tg" --output json
+		else
+			# shellcheck disable=SC2016 # a JMESPath literal, not a shell expansion
+			aws ec2 describe-route-tables --filters "Name=tag:Name,Values=$cluster-private-*" \
+				--query 'RouteTables[].[Tags[?Key==`Name`].Value | [0], Routes]' --output json
+		fi
+	} >"$d/ec2.txt" 2>&1 || true
+	cp "$work"/*.json "$work"/timeline-* "$d/" 2>/dev/null || true
+	snapshot "at the failure" >"$d/metrics.txt" 2>&1 || true
+	kubectl get egresspools -o yaml >&2 2>/dev/null || true
+	kubectl -n "$ns" get pods -o wide >&2 2>/dev/null || true
+	kubectl get events -A --field-selector involvedObject.kind=EgressPool >&2 2>/dev/null || true
+	kubectl -n "$ns" get events --field-selector reason=StateSyncTakeover >&2 2>/dev/null || true
+}
+
+printf '\n# %s: %s mode, %s, cases %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$mode" "$($v6 && echo "IPv6 (NAT64)" || echo IPv4)" "$cases" >>"$results"
+
+step "cluster $cluster in $region ($mode, $($v6 && echo NAT64 || echo IPv4))"
+aws eks update-kubeconfig --name "$cluster" --kubeconfig "$KUBECONFIG" >/dev/null
+eventually 900 "eight nodes ready" nodes_ready
+vpc="$(aws ec2 describe-network-interfaces --network-interface-ids "$(slot_ids | head -n 1)" --query 'NetworkInterfaces[0].VpcId' --output text)"
+src=()
+for zz in "${zones[@]}"; do
+	s="$(kubectl get nodes -l "topology.kubernetes.io/zone=$zz,kubernetes.io/arch=amd64" -o jsonpath='{.items[0].metadata.name}')"
+	src+=("$s")
+	kubectl label node "$s" "$role=source" --overwrite >/dev/null
+done
+label_gateways
+src_a="${src[0]}"
+# The stream client runs on the source node, which is amd64.
+[[ "$(kubectl get node "$src_a" -o jsonpath='{.metadata.labels.kubernetes\.io/arch}')" == amd64 ]] || fail "$src_a is not amd64"
+
+step "images"
+pw="$(aws ecr get-login-password)"
+crane auth login "$registry_host" -u AWS -p "$pw" >/dev/null
+helm registry login "$registry_host" --username AWS --password-stdin <<<"$pw" >/dev/null 2>&1
+crane copy "$netshoot" "$registry/netshoot:test" >/dev/null
+test_image="$registry/netshoot@$(crane digest "$registry/netshoot:test")"
+version="v0.0.0-statesync.$(date -u +%Y%m%d%H%M%S)"
+VERSION="$version" REGISTRY="$registry" OUT="$work/dist" "$root/hack/release.sh" >"$work/release.log" 2>&1 ||
+	fail "release failed: $(tail -n 30 "$work/release.log")"
+# The stream client: hack/fakecloud's, which the kind suite uses too.
+(cd "$root" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOWORK=off go build -o "$work/stream" ./hack/fakecloud) ||
+	fail "could not build the stream client"
+
+step "install"
+helm upgrade --install "$release" "oci://$registry/charts/natterjack" --version "${version#v}" -n "$ns" --create-namespace \
+	--set clusterName="$cluster" --set controller.aws.region="$region" >/dev/null
+kubectl -n "$ns" rollout status deploy/natterjack-controller --timeout=300s >/dev/null || fail "controller did not roll out"
+kubectl -n "$ns" rollout status ds/natterjack-agent --timeout=600s >/dev/null || fail "agents did not become ready"
+# Steered flows do not survive a gateway (the docs' limits): only routed
+# flows are tested, and nothing may steer them.
+policies="$(kubectl get egresspolicies -A -o name 2>/dev/null; kubectl get clusteregresspolicies -o name 2>/dev/null)"
+[[ -z "$policies" ]] || fail "policies would steer the test's flows; remove them first: $policies"
+# The pool's route settings and stateSync come from the module's output.
+kubectl apply -f - >/dev/null <<EOF
+apiVersion: natterjack.io/v1alpha1
+kind: EgressPool
+metadata: {name: default}
+spec:
+  gatewayNodeSelector: {$role: gateway}
+  probe: {intervalMilliseconds: 200, failureThreshold: 5}
+  drainSeconds: 20
+  $nat64_spec
+$(sed '/^$/d; s/^/  /' <<<"$pool_route")
+EOF
+[[ "$(kubectl get egresspool default -o jsonpath='{.spec.stateSync}')" == Enabled ]] || fail "the pool did not take stateSync: Enabled"
+eventually 600 "every slot active" all_active
+for n in $(gateways); do eventually 120 "$n passes its self-tests" gw_ready "$n"; done
+missing() { [[ "$(kubectl get egresspool default -o jsonpath='{.status.conditions[?(@.type=="EgressAddressMissing")].status}')" != True ]]; }
+missing || fail "the pool reports slots without an egress address: $(kubectl get egresspool default -o jsonpath='{.status.conditions[?(@.type=="EgressAddressMissing")].message}')"
+kubectl get egresspool default -o wide
+record "install: $(slot_ids | grep -c .) slots active in $mode mode; pool route settings from the module: $(tr '\n' ' ' <<<"$pool_route")"
+
+step "egress addresses and Elastic IPs, as EC2 reports them"
+eventually 300 "every slot holds its egress address with its Elastic IP associated on it (EC2)" all_egress_home
+for s in $(slot_ids); do
+	record "ec2: $s ($(sfield "$s" availability_zone)) holds egress $(sfield "$s" egress_ip); $(sfield "$s" public_ip) associated with $(eip_on "$(sfield "$s" public_ip)")"
+done
+if $lb; then
+	for s in $(slot_ids); do eventually 600 "$(sfield "$s" target_ip) registered and healthy" target_healthy "$(sfield "$s" target_ip)"; done
+	record "ec2: every target address registered and healthy"
+fi
+
+step "test pods and metrics access"
+kubectl create namespace e2e --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+sa_ready() { kubectl -n e2e get serviceaccount default >/dev/null 2>&1; }
+eventually 60 "namespace e2e has its default service account" sa_ready
+kubectl -n "$ns" create serviceaccount e2e-statesync-metrics --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+kubectl create clusterrole e2e-statesync-metrics --verb=get --non-resource-url=/metrics --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+kubectl create clusterrolebinding e2e-statesync-metrics --clusterrole=e2e-statesync-metrics \
+	--serviceaccount="$ns:e2e-statesync-metrics" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+# probe: host network, for metrics and the sync port's positive control.
+# flow: an ordinary pod no policy selects, whose flows follow the route.
+kubectl -n e2e apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: probe}
+spec:
+  nodeName: $src_a
+  hostNetwork: true
+  terminationGracePeriodSeconds: 0
+  containers: [{name: c, image: "$test_image", command: [sleep, infinity]}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: flow}
+spec:
+  nodeName: $src_a
+  terminationGracePeriodSeconds: 0
+  containers: [{name: c, image: "$test_image", command: [sleep, infinity]}]
+EOF
+kubectl -n e2e wait pod/probe pod/flow --for=condition=Ready --timeout=300s >/dev/null || fail "test pods did not start"
+kubectl -n e2e exec -i flow -- sh -c 'cat >/tmp/stream && chmod +x /tmp/stream' <"$work/stream" || fail "could not copy the stream client into the flow pod"
+if $v6; then
+	ips="$(kubectl -n e2e get pod flow -o jsonpath='{.status.podIPs[*].ip}')"
+	[[ "$ips" == *:* && "$ips" != *.* ]] || fail "the flow pod has addresses $ips, not IPv6 alone"
+fi
+for n in $(gateways); do eventually 120 "$n's agent metrics are readable" agent_metrics "$n"; done
+
+step "the sync port"
+# The module opens TCP 6087 between the node security groups (the cluster
+# security group here, referencing itself).
+cluster_sg="$(aws eks describe-cluster --name "$cluster" --query cluster.resourcesVpcConfig.clusterSecurityGroupId --output text)"
+# shellcheck disable=SC2016 # a JMESPath literal, not a shell expansion
+rule="$(aws ec2 describe-security-group-rules --filters "Name=group-id,Values=$cluster_sg" \
+	--query 'SecurityGroupRules[?!IsEgress && IpProtocol==`tcp` && FromPort==`6087` && ToPort==`6087`].ReferencedGroupInfo.GroupId' --output text)"
+[[ "$rule" == "$cluster_sg" ]] || fail "the node security group $cluster_sg has no TCP 6087 rule from itself: '$rule'"
+record "sync port: $cluster_sg admits TCP 6087 from itself (the module's rule)"
+# Positive control: a node reaches every gateway's sync port.
+gw_ips=()
+for n in $(gateways); do
+	gw_ips+=("$(node_ipv4 "$n")")
+	eventually 60 "$n's sync port answers a node" sync_port "$n"
+done
+# Nothing outside the nodes reaches it: not the attacker in a slot subnet,
+# on the gateways' own addresses or on any slot address.
+probe_ips=("${gw_ips[@]}")
+for s in $(slot_ids); do
+	probe_ips+=("$(sfield "$s" egress_ip)")
+	$lb && probe_ips+=("$(sfield "$s" target_ip)")
+	probe_ips+=("$(aws ec2 describe-network-interfaces --network-interface-ids "$s" --query 'NetworkInterfaces[0].PrivateIpAddress' --output text)")
+done
+cid="$(aws ssm send-command --instance-ids "$attacker_id" --document-name AWS-RunShellScript \
+	--parameters "$(jq -n --arg c "for ip in ${probe_ips[*]}; do if timeout 4 bash -c \"exec 3<>/dev/tcp/\$ip/6087\" 2>/dev/null; then echo \"\$ip open\"; else echo \"\$ip closed\"; fi; done" '{commands: [$c]}')" \
+	--query Command.CommandId --output text)" || fail "could not run the attacker's probe"
+ssm_done() { [[ "$(aws ssm get-command-invocation --command-id "$cid" --instance-id "$attacker_id" --query Status --output text 2>/dev/null)" =~ ^(Success|Failed|TimedOut|Cancelled)$ ]]; }
+eventually 300 "the attacker's probe of the sync port finished" ssm_done
+probed="$(aws ssm get-command-invocation --command-id "$cid" --instance-id "$attacker_id" --query StandardOutputContent --output text)"
+[[ "$(grep -c ' closed$' <<<"$probed")" == "${#probe_ips[@]}" ]] ||
+	fail "the attacker reached the sync port, or its probe did not run: $(tr '\n' ' ' <<<"$probed")"
+record "sync port: every gateway's is open to a node; from the attacker in the slot subnet, all ${#probe_ips[@]} gateway and slot addresses were closed"
+
+# --- The flows ----------------------------------------------------------------
+# start_flow PROTO SECONDS WANT: a PROTO flow from the flow pod to outside's
+# stream port for SECONDS, in the background, through the gateway whose
+# public address is WANT (any of zone z's when WANT is empty): a flow the
+# load balancer gives another gateway is ended and opened again from another
+# port. Sets flow_first to the first source outside saw (not printed: a
+# failure inside a command substitution would not end the run).
+flow_first=""
+start_flow() {
+	local p="$1" secs="$2" want="$3" first="" i
+	for ((i = 0; i < 20; i++)); do
+		# pkill run by itself, not from a shell whose command line would
+		# match its own pattern.
+		kubectl -n e2e exec flow -- pkill -f "stream -proto $p " >/dev/null 2>&1 || true
+		kubectl -n e2e exec flow -- sh -c "rm -f /tmp/$p.*; nohup sh -c '/tmp/stream stream -proto $p -target $target -duration ${secs}s -first /tmp/$p.first >/tmp/$p.part 2>&1; mv /tmp/$p.part /tmp/$p.json' >/dev/null 2>&1 &" ||
+			fail "could not start the $p flow"
+		first=""
+		for _ in $(seq 75); do
+			first="$(kubectl -n e2e exec flow -- cat "/tmp/$p.first" 2>/dev/null || true)"
+			[[ -n "$first" ]] && break
+			sleep 0.2
+		done
+		if [[ -n "$first" ]] && { [[ -n "$want" && "$first" == "$want:"* ]] || [[ -z "$want" && -n "$(slot_of_ip "${first%:*}")" ]]; }; then
+			flow_first="$first"
+			return 0
+		fi
+		echo "the $p flow left from \"$first\", not ${want:-a slot}; again" >&2
+	done
+	fail "no $p flow left through ${want:-a slot} in 20 tries"
+}
+flows_done() { kubectl -n e2e exec flow -- sh -c 'test -s /tmp/tcp.json && test -s /tmp/udp.json'; }
+# fetch_flows CASE: the flows' records, into $work and $OUT.
+fetch_flows() {
+	local p
+	for p in tcp udp; do
+		kubectl -n e2e exec flow -- cat "/tmp/$p.json" >"$work/$1-$p.json" || fail "could not read the $p flow's record"
+		cp "$work/$1-$p.json" "$OUT/statesync-$1-$p.json"
+	done
+}
+# survived CASE PUBLIC SECONDS: both flows kept one source, on PUBLIC, were
+# answered to their end with no gap of MAX_GAP_MS or more, and the TCP one
+# saw no error (a reset, or the server closing it).
+survived() {
+	local p r
+	for p in tcp udp; do
+		r="$(cat "$work/$1-$p.json")"
+		jq -e --arg pub "$2:" --argjson end $((($3 - 3) * 1000)) --argjson gap "$max_gap_ms" \
+			'(.sources | length) == 1 and (.sources[0] | startswith($pub)) and .lastMs >= $end and .maxGapMs < $gap and (.proto == "udp" or .err == null)' <<<"$r" >/dev/null ||
+			fail "$1: the $p flow did not survive its gateway's death: $r"
+		record "$1: $p kept one source, $(jq -r '.sources[0]' <<<"$r"); $(jq -r '.received' <<<"$r") of $(jq -r '.sent' <<<"$r") answered; longest gap $(jq -r '.maxGapMs' <<<"$r") ms; last answer at $(jq -r '.lastMs' <<<"$r") ms of ${3}s; error: $(jq -r '.err // "none"' <<<"$r")"
+	done
+}
+# broke CASE SECONDS: both flows lost their source or their answers, or the
+# TCP one was reset.
+broke() {
+	local p r
+	for p in tcp udp; do
+		r="$(cat "$work/$1-$p.json")"
+		jq -e --argjson end $((($2 - 3) * 1000)) '(.sources | length) > 1 or .lastMs < $end or (.proto == "tcp" and .err != null)' <<<"$r" >/dev/null ||
+			fail "$1: the $p flow survived its gateway's death without state sync, so the suite cannot tell: $r"
+		record "$1: $p broke, as without state sync: $r"
+	done
+}
+# took_over ADDRESS N SINCE: gateways recorded committing ADDRESS's flows,
+# creating some, at least N times since SINCE (RFC 3339).
+took_over() {
+	local evs n
+	evs="$(kubectl -n "$ns" get events -o json |
+		jq -r --arg since "$3" '.items[] | select(.reason == "StateSyncTakeover" and ((.series.lastObservedTime // .lastTimestamp // .eventTime // .metadata.creationTimestamp // "") >= $since)) | "\(.involvedObject.name): \(.message)"')"
+	n="$(grep -cE "egress address $1: [1-9][0-9]* flows created" <<<"$evs" || true)"
+	((n >= $2)) || fail "gateways recorded committing $1's flows $n times since $3, not $2: $evs"
+	grep -E "egress address $1:" <<<"$evs" | sed 's|^|   |' | tee -a "$results"
+}
+# timeline SLOT FILE: every 2s, where EC2 has SLOT's egress
+# address, its Elastic IP and its route or target address, and the pool's
+# view of SLOT, until killed.
+timeline() {
+	set +e
+	local s="$1" f="$2" eg pub
+	eg="$(sfield "$s" egress_ip)" pub="$(sfield "$s" public_ip)"
+	while :; do
+		printf '%s egress-on=%s eip-on=%s path-on=%s slot=%s@%s\n' "$(date -u +%H:%M:%S)" \
+			"$(holder "$eg" 2>/dev/null)" "$(eip_on "$pub" 2>/dev/null | tr ' ' /)" "$(path_on "$s" 2>/dev/null)" \
+			"$(slot "$s" state 2>/dev/null)" "$(slot "$s" node 2>/dev/null)" >>"$f"
+		sleep 2
+	done
+}
+
+# run_case CASE: one gateway failure, as described at the top.
+run_case() {
+	local c="$1" synced=true secs="$stream_secs" first_tcp victim_pub victim taker victim_node taker_node victim_instance eg start since tl wd n leader leader_node held
+	[[ "$c" == control ]] && synced=false secs="$control_secs"
+	step "case $c: preconditions"
+	eventually 1500 "every slot active" all_active
+	eventually 300 "every slot holds its egress address with its Elastic IP (EC2)" all_egress_home
+	eventually 900 "$z has a spare node for a slot to come home to" has_spare "$z"
+	for n in $(gateways); do eventually 120 "$n passes its self-tests" gw_ready "$n"; done
+	if $synced; then
+		for n in $(gateways); do eventually 120 "$n syncs" sync_running "$n"; done
+	else
+		kubectl patch egresspool default --type merge -p '{"spec":{"stateSync":"Disabled"}}' >/dev/null || fail "could not turn stateSync off"
+		for n in $(gateways); do eventually 120 "$n stops syncing" sync_stopped "$n"; done
+		record "$c: the pool's stateSync is Disabled; no gateway syncs"
+	fi
+
+	step "case $c: flows"
+	start_flow tcp "$secs" ""
+	first_tcp="$flow_first"
+	victim_pub="${first_tcp%:*}"
+	victim="$(slot_of_ip "$victim_pub")"
+	[[ "$(sfield "$victim" availability_zone)" == "$z" ]] || fail "the flow left from $victim_pub, a slot outside $z"
+	start_flow udp "$secs" "$victim_pub"
+	taker="$(zone_slots "$z" | grep -vxF "$victim")"
+	[[ "$(grep -c . <<<"$taker")" == 1 ]] || fail "$z has slots $(zone_slots "$z" | tr '\n' ' '); the suite needs two"
+	victim_node="$(slot "$victim" node)" taker_node="$(slot "$taker" node)"
+	[[ -n "$victim_node" && -n "$taker_node" ]] || fail "$victim or $taker is on no node"
+	victim_instance="$(node_instance "$victim_node")"
+	eg="$(sfield "$victim" egress_ip)"
+	path_is "$victim" "$victim" || fail "the flows leave from $victim_pub, but $victim's route or target address is on $(path_on "$victim")"
+	record "$c: TCP from $first_tcp and UDP from $flow_first, through $victim (egress $eg) on $victim_node ($victim_instance); its stand-in is $taker on $taker_node"
+	leader="$(kubectl -n "$ns" get lease natterjack-controller -o jsonpath='{.spec.holderIdentity}' 2>/dev/null || true)"
+	leader_node="$(kubectl -n "$ns" get pod "${leader%%_*}" -o jsonpath='{.spec.nodeName}' 2>/dev/null || true)"
+	record "$c: controller leader ${leader%%_*} on ${leader_node:-?}$([[ "$leader_node" == "$victim_node" ]] && echo ", which dies with the gateway")"
+	if $synced; then
+		eventually 90 "$taker_node caches the flows of $victim's egress address" caches "$taker_node" 2
+	fi
+	snapshot "$c, before"
+	tl="$work/timeline-$c"
+	timeline "$victim" "$tl" &
+	wd=$!
+	bg+=("$wd")
+	sleep 5
+
+	step "case $c: $victim_node dies"
+	since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+	start=$(date +%s)
+	case "$c" in
+	stop)
+		aws ec2 stop-instances --instance-ids "$victim_instance" --force >/dev/null || fail "could not stop $victim_instance"
+		stopped+=("$victim_instance")
+		;;
+	*) aws ec2 terminate-instances --instance-ids "$victim_instance" >/dev/null || fail "could not terminate $victim_instance" ;;
+	esac
+	t() { echo "$(($(date +%s) - start))s"; }
+	if $synced; then
+		eventually 180 "$victim's egress address $eg moves to $taker (EC2)" holder_is "$eg" "$taker"
+		record "$c: egress address $eg on $taker after $(t)"
+		# The design's assumption 2: the Elastic IP does not follow its
+		# private address by itself (the timeline has every reading).
+		record "$c: AWS-EVIDENCE eip-after-move: as $eg reached $taker, EC2 reported $victim_pub on $(eip_on "$victim_pub")"
+		eventually 120 "$victim_pub is associated with $eg on $taker (EC2)" eip_is "$victim_pub" "$taker" "$eg"
+		record "$c: $victim_pub associated with $eg on $taker after $(t)"
+		eventually 120 "$victim's $($lb && echo "target address" || echo route) follows to $taker" path_is "$victim" "$taker"
+		record "$c: $($lb && echo "target address $(sfield "$victim" target_ip)" || echo "route $dest") on $taker after $(t)"
+		held="$(kubectl -n "$ns" get pod "$(agent_pod "$taker_node")" \
+			-o jsonpath='{.status.conditions[?(@.type=="natterjack.io/egress-held")].status} {.status.conditions[?(@.type=="natterjack.io/egress-held")].message}' 2>/dev/null || true)"
+		record "$c: $taker_node's egress-held condition: ${held:-none}"
+	else
+		# Without state sync the address stays with its slot; only the
+		# route or target address fails over.
+		eventually 180 "$victim's $($lb && echo "target address" || echo route) fails over to $taker" path_is "$victim" "$taker"
+		record "$c: $($lb && echo "target address" || echo route) on $taker after $(t)"
+	fi
+	elsewhere() { [[ -n "$(slot "$victim" node)" && "$(slot "$victim" node)" != "$victim_node" ]]; }
+	eventually 900 "$victim moves to another node" elsewhere
+	record "$c: $victim assigned to $(slot "$victim" node) after $(t)"
+	if $synced; then
+		home() { egress_home "$victim" && [[ "$(slot "$victim" state)" == Active ]] && path_is "$victim" "$victim"; }
+		eventually 900 "$victim serves again with its egress address, Elastic IP and $($lb && echo "target address" || echo route) home" home
+		record "$c: $victim home on $(slot "$victim" node), with $eg, $victim_pub and its $($lb && echo "target address" || echo route), after $(t)"
+		! flows_done || fail "$c: the flows ended before $victim came home: raise STREAM_SECONDS (now $secs)"
+		if $lb; then
+			eventually 300 "$(sfield "$victim" target_ip) healthy again" target_healthy "$(sfield "$victim" target_ip)"
+		fi
+		eventually $((secs + 120)) "the flows finish" flows_done
+		kill "$wd" 2>/dev/null || true
+		fetch_flows "$c"
+		survived "$c" "$victim_pub" "$secs"
+		took_over "$eg" 2 "$since"
+		if ! $lb; then
+			[[ -z "$(kubectl get egresspool default -o jsonpath='{.metadata.annotations.natterjack\.io/moved-routes}')" ]] ||
+				fail "$c: the pool still remembers moved routes once they are home"
+		fi
+	else
+		eventually $((secs + 120)) "the flows finish" flows_done
+		kill "$wd" 2>/dev/null || true
+		fetch_flows "$c"
+		broke "$c" "$secs"
+		! grep -q "egress-on=$taker " "$tl" || fail "$c: $eg moved to $taker with stateSync Disabled"
+		record "$c: $eg never left $victim"
+	fi
+	cp "$tl" "$OUT/statesync-timeline-$c.txt"
+	record "$c: EC2 timeline in statesync-timeline-$c.txt"
+	snapshot "$c, after"
+	kubectl get events -A --field-selector involvedObject.kind=EgressPool --sort-by=.metadata.creationTimestamp >"$OUT/statesync-events-$c.txt" 2>&1 || true
+	kubectl -n "$ns" get events --sort-by=.metadata.creationTimestamp >>"$OUT/statesync-events-$c.txt" 2>&1 || true
+
+	step "case $c: the node group replaces $victim_instance"
+	if [[ "$c" == stop ]]; then
+		aws ec2 terminate-instances --instance-ids "$victim_instance" >/dev/null || fail "could not terminate the stopped $victim_instance"
+	fi
+	eventually 1500 "the node group replaces $victim_instance" nodes_ready
+	label_gateways
+	if ! $synced; then
+		kubectl patch egresspool default --type merge -p '{"spec":{"stateSync":"Enabled"}}' >/dev/null || fail "could not turn stateSync on again"
+	fi
+	eventually 900 "every slot active again" all_active
+}
+
+for c in "${case_list[@]}"; do run_case "$c"; done
+
+step "uninstall"
+kubectl delete egresspool default --timeout=300s >/dev/null || fail "the pool was not deleted"
+helm uninstall "$release" -n "$ns" --wait --timeout 300s >/dev/null || fail "uninstall failed"
+record "PASS: $mode, $($v6 && echo NAT64 || echo IPv4), cases $cases"

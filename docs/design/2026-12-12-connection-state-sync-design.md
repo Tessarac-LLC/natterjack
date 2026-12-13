@@ -277,7 +277,8 @@ Known gaps:
   node with its own address: no takeover, and its flows end, as without
   state sync.
 
-Assumptions only AWS can settle, for the EKS suite:
+Assumptions only AWS can settle, for the EKS suite (`hack/eks-statesync.sh`,
+against `test/eks` applied with `state_sync = true`):
 
 1. `ec2:AssociateAddress` is authorized against the Elastic IP's tags
    (`aws:ResourceTag/natterjack.io/cluster` on `elastic-ip/*`) as well as

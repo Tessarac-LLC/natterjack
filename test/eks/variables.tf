@@ -123,3 +123,9 @@ variable "route_mode" {
     error_message = "route_mode must be direct or gatewayLoadBalancer."
   }
 }
+
+variable "state_sync" {
+  description = "Build the slots for connection state sync (the module's state_sync): each slot gets an egress address carrying its Elastic IP, the controller may move it and re-associate the Elastic IP, and the nodes reach each other on the sync port. hack/eks-statesync.sh runs against it; the pool's spec.stateSync comes from the egress_pool_route output."
+  type        = bool
+  default     = false
+}

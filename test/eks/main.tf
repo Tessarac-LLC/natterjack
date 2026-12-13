@@ -418,6 +418,9 @@ module "natterjack" {
   nat64_route_table_ids   = local.ipv6 ? { for z, r in aws_route_table.private : z => r.id } : {}
   node_security_group_ids = [aws_eks_cluster.this.vpc_config[0].cluster_security_group_id]
   permissions_boundary    = var.permissions_boundary
+  # hack/eks-statesync.sh: egress addresses, the controller's moves and
+  # associations, and the sync port between the nodes.
+  state_sync = var.state_sync
 }
 
 resource "aws_ecr_repository" "this" {
@@ -515,8 +518,9 @@ resource "aws_security_group" "outside" {
 }
 
 resource "aws_vpc_security_group_ingress_rule" "outside" {
-  # Keyed by slot: the addresses are unknown until the EIPs exist.
-  for_each = { for p in setproduct(keys(module.natterjack.slots), [["tcp", 80], ["tcp", 5201], ["udp", 5201]]) : "${p[0]}/${p[1][0]}/${p[1][1]}" => p }
+  # Keyed by slot: the addresses are unknown until the EIPs exist. 7000 is
+  # the stream server hack/eks-statesync.sh holds connections open to.
+  for_each = { for p in setproduct(keys(module.natterjack.slots), [["tcp", 80], ["tcp", 5201], ["udp", 5201], ["tcp", 7000], ["udp", 7000]]) : "${p[0]}/${p[1][0]}/${p[1][1]}" => p }
 
   security_group_id = aws_security_group.outside.id
   cidr_ipv4         = "${module.natterjack.slots[each.value[0]].public_ip}/32"
