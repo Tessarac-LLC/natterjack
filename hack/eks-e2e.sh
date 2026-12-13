@@ -849,7 +849,10 @@ id="$(kubectl get egresspool default -o jsonpath="{.status.slots[?(@.node==\"$gw
 # The test pods are on the source nodes, so draining a gateway leaves them.
 watch_flows steered-a 300
 held=""
-if $v6; then held="$(route_eni "${zones[0]}" "$nat64_prefix")"; fi
+if $v6; then
+	held="$(route_eni "${zones[0]}" "$nat64_prefix" || true)"
+	[[ "$held" == eni-* ]] || fail "could not read which slot ${zones[0]}'s NAT64 route names: $held"
+fi
 if $v6; then watch_flows routed-a 300; fi
 start=$(date +%s)
 cordoned+=("$gw")
@@ -951,7 +954,7 @@ step "gateway instance terminated"
 # The node that holds the slot the zone's route names dies (the NAT64 route
 # on an IPv6 cluster, else the bootstrap route), so routed traffic must
 # follow too: the controller repoints the route.
-if $v6; then held="$(route_eni "${zones[0]}" "$nat64_prefix")"; else held="$(route_eni "${zones[0]}" 0.0.0.0/0)"; fi
+if $v6; then held="$(route_eni "${zones[0]}" "$nat64_prefix" || true)"; else held="$(route_eni "${zones[0]}" 0.0.0.0/0 || true)"; fi
 id="$held"
 [[ "$id" == eni-* ]] || fail "no slot holds ${zones[0]}'s route: $id"
 gw="$(slot "$id" node)"
@@ -1002,7 +1005,10 @@ gw="$(gw_in "${zones[0]}")"
 id="$(kubectl get egresspool default -o jsonpath="{.status.slots[?(@.node==\"$gw\")].id}")"
 watch_flows steered-a 600
 held=""
-if $v6; then held="$(route_eni "${zones[0]}" "$nat64_prefix")"; fi
+if $v6; then
+	held="$(route_eni "${zones[0]}" "$nat64_prefix" || true)"
+	[[ "$held" == eni-* ]] || fail "could not read which slot ${zones[0]}'s NAT64 route names: $held"
+fi
 if $v6; then watch_flows routed-a 600; fi
 sleep 5
 start=$(date +%s)
