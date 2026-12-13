@@ -140,6 +140,21 @@ func TestReportsFromNotReadyNodesOrSilentAgentsDoNotCount(t *testing.T) {
 	}
 }
 
+// An agent whose container is not ready, crash-looping or restarting, left
+// its last report on the pod: it says nothing about now, so it does not count.
+func TestReportsFromNotReadyAgentsDoNotCount(t *testing.T) {
+	slots, nodes := routedCluster()
+	gw1 := byName(nodes, "gw1").Addr
+	sees(nodes, gw1, "w4", "w5")
+	if p := run(pool(v1.EgressPoolSpec{}), slots, nodes...); len(p.Routes) == 0 {
+		t.Fatal("two ready agents in two zones seeing the gateway down moved no route")
+	}
+	byName(nodes, "w5").Agent.Ready = false
+	if p := run(pool(v1.EgressPoolSpec{}), slots, nodes...); len(p.Routes) != 0 {
+		t.Fatalf("a not-ready agent's report counted: %v", movesOf(p))
+	}
+}
+
 func TestRoutesMoveOffANotReadyNode(t *testing.T) {
 	slots, nodes := routedCluster()
 	byName(nodes, "gw1").Ready = false

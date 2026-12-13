@@ -207,7 +207,8 @@ for the slot:
 - **The controller waits for agreement.** It acts once agents on at least two
   other nodes agree, from at least two zones when the cluster spans several.
   An agent that sees every gateway down is cut off itself, and does not
-  count.
+  count; nor does one whose container is not ready, whose report is from
+  before it stopped.
 - **The route moves, the slot does not.** The controller points the route at
   another serving slot of the same pool, in the route's zone when one serves
   there. That takes about a second, well before Kubernetes marks the node
