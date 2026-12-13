@@ -174,10 +174,8 @@ declare -A hostnet=()
 dest() { if $v6 && [[ -z "${hostnet[$1]:-}" ]]; then echo "$outside6"; else echo "$outside_ip"; fi; }
 url_host() { if $v6 && [[ -z "${hostnet[$1]:-}" ]]; then echo "[$outside6]"; else echo "$outside_ip"; fi; }
 export AWS_REGION="$region"
-# slot_ips ZONE: the zone's Elastic IPs. slot0_ip ZONE: its first slot's,
-# where the zone's bootstrap route points.
+# slot_ips ZONE: the zone's Elastic IPs.
 slot_ips() { jq -r --arg z "$1" '.slots.value | to_entries[] | select(.value.availability_zone == $z) | .value.public_ip' <<<"$outputs"; }
-slot0_ip() { jq -r --arg z "$1" '.slots.value[$z + "/0"].public_ip' <<<"$outputs"; }
 all_ips="$(jq -r '.public_ips.value[]' <<<"$outputs")"
 in_zone() { grep -qxF "$2" <<<"$(slot_ips "$1")"; }
 refresh_outputs() { outputs="$(terraform -chdir="$tf" output -json)"; }
@@ -465,7 +463,8 @@ gw_in() { local n; for n in $(eligible_in "$1"); do grep -qxF "$n" <<<"$(gateway
 
 step "node traffic and the bootstrap route"
 # Before any policy, a node's traffic follows the private route table to
-# its zone's first slot.
+# the slot its bootstrap route names (the zone's first, unless the controller
+# repointed it while the slots attached).
 host_pod node-a "$src_a"
 host_pod node-b "$src_b"
 kubectl -n e2e wait pod/node-a pod/node-b --for=condition=Ready --timeout=300s >/dev/null || fail "host pods did not start"
@@ -473,8 +472,8 @@ from() { http "$1" "" "${2:-5}"; }
 # leaves_from POD IP: POD's next request leaves from IP. A function, so that
 # eventually asks again on every try.
 leaves_from() { [[ "$(from "$1")" == "$2" ]]; }
-eventually 120 "node traffic in ${zones[0]} leaves from its bootstrap slot" leaves_from node-a "$(slot0_ip "${zones[0]}")"
-eventually 60 "node traffic in ${zones[1]} leaves from its bootstrap slot" leaves_from node-b "$(slot0_ip "${zones[1]}")"
+eventually 120 "node traffic in ${zones[0]} leaves from its bootstrap slot" leaves_via_route node-a "${zones[0]}" 0.0.0.0/0
+eventually 60 "node traffic in ${zones[1]} leaves from its bootstrap slot" leaves_via_route node-b "${zones[1]}" 0.0.0.0/0
 kubectl apply -f - >/dev/null <<EOF
 apiVersion: natterjack.io/v1alpha1
 kind: ClusterEgressPolicy
@@ -500,7 +499,7 @@ eventually 60 "node traffic in ${zones[1]} uses every gateway in its zone" sprea
 kubectl -n e2e run pull --image="$pullable" --restart=Never --overrides="{\"spec\":{\"nodeName\":\"$src_a\"}}" -- true >/dev/null
 pulled() { [[ "$(kubectl -n e2e get pod pull -o jsonpath='{.status.phase}')" == Succeeded ]]; }
 eventually 300 "a node pulls an image from Docker Hub" pulled
-record "node traffic: bootstrap route to $(slot0_ip "${zones[0]}") and $(slot0_ip "${zones[1]}"), then steered within its zone; Docker Hub pull worked"
+record "node traffic: bootstrap route to $(eni_ip "$(route_eni "${zones[0]}" 0.0.0.0/0)") and $(eni_ip "$(route_eni "${zones[1]}" 0.0.0.0/0)"), then steered within its zone; Docker Hub pull worked"
 if $v6; then
 	# ghcr.io had only an A record when this was written: a node reaches it
 	# over NAT64. Should it gain a real AAAA record, the check says so and
@@ -545,7 +544,20 @@ node_ipv4() {
 	aws ec2 describe-instances --instance-ids "$(node_instance "$1")" \
 		--query 'Reservations[0].Instances[0].PrivateIpAddress' --output text
 }
-slot0_eni() { jq -r --arg z "$1" '.slots.value[$z + "/0"].network_interface_id' <<<"$outputs"; }
+# route_eni ZONE DEST: the slot ENI the zone's private route table sends DEST
+# to now. The module points it at the zone's first slot; the controller then
+# repoints it at another serving slot of the zone whenever the slot it names
+# stops serving, and never moves it back while that one serves.
+route_eni() {
+	aws ec2 describe-route-tables --filters "Name=tag:Name,Values=$cluster-private-$1" \
+		--query "RouteTables[0].Routes[?DestinationCidrBlock=='$2' || DestinationIpv6CidrBlock=='$2'].NetworkInterfaceId | [0]" --output text
+}
+# eni_ip ENI, eni_ipv6 ENI: a slot's Elastic IP and IPv6 address.
+eni_ip() { jq -r --arg e "$1" '.slots.value[] | select(.network_interface_id == $e) | .public_ip' <<<"$outputs"; }
+eni_ipv6() { jq -r --arg e "$1" '.slots.value[] | select(.network_interface_id == $e) | .ipv6_address' <<<"$outputs"; }
+# leaves_via_route POD ZONE DEST: POD leaves from the slot the zone's DEST
+# route names now.
+leaves_via_route() { leaves_from "$1" "$(eni_ip "$(route_eni "$2" "$3")")"; }
 # tries N POD: whether POD gets an answer from outside in N tries; prints it.
 tries() {
 	local i ip
@@ -591,13 +603,13 @@ if $v6; then
 	fi
 
 	# The routed path: pods no policy selects follow the NAT64 route to the
-	# zone's first slot, as node traffic follows the bootstrap route.
+	# slot it names, as node traffic follows the bootstrap route.
 	pod routed-a "$src_a" no
 	pod routed-b "$src_b" no
 	kubectl -n e2e wait pod/routed-a pod/routed-b --for=condition=Ready --timeout=300s >/dev/null || fail "routed pods did not start"
-	eventually 120 "routed-a leaves through ${zones[0]}'s NAT64 route" leaves_from routed-a "$(slot0_ip "${zones[0]}")"
-	eventually 60 "routed-b leaves through ${zones[1]}'s NAT64 route" leaves_from routed-b "$(slot0_ip "${zones[1]}")"
-	record "NAT64, routed: unselected pods left from $(slot0_ip "${zones[0]}") and $(slot0_ip "${zones[1]}"), each zone's NAT64 route slot"
+	eventually 120 "routed-a leaves through ${zones[0]}'s NAT64 route" leaves_via_route routed-a "${zones[0]}" "$nat64_prefix"
+	eventually 60 "routed-b leaves through ${zones[1]}'s NAT64 route" leaves_via_route routed-b "${zones[1]}" "$nat64_prefix"
+	record "NAT64, routed: unselected pods left from $(eni_ip "$(route_eni "${zones[0]}" "$nat64_prefix")") and $(eni_ip "$(route_eni "${zones[1]}" "$nat64_prefix")"), each zone's NAT64 route slot"
 	if [[ "$ghcr6" == *"$nat64_base"* ]]; then
 		eventually 60 "routed-a reaches ghcr.io (IPv4 only) over the NAT64 route" ghcr_reached routed-a
 		record "NAT64, routed: routed-a reached ghcr.io"
@@ -606,10 +618,10 @@ if $v6; then
 	# What AWS does not document, settled here. 1: a route for an IPv6 prefix
 	# may target an ENI.
 	for z in "${zones[@]}"; do
-		r="$(aws ec2 describe-route-tables --filters "Name=route.network-interface-id,Values=$(slot0_eni "$z")" \
+		r="$(aws ec2 describe-route-tables --filters "Name=route.network-interface-id,Values=$(route_eni "$z" "$nat64_prefix")" \
 			--query "RouteTables[].Routes[?DestinationIpv6CidrBlock=='$nat64_prefix'].[DestinationIpv6CidrBlock, NetworkInterfaceId, State][]" --output text)" ||
 			fail "could not read the route tables of $z"
-		[[ "$r" == *"$nat64_prefix"*active* ]] || fail "no active $nat64_prefix route to $(slot0_eni "$z"): $r"
+		[[ "$r" == *"$nat64_prefix"*active* ]] || fail "no active $nat64_prefix route in $z: $r"
 		record "AWS-EVIDENCE ipv6-route-to-eni: accepted and active in $z: $(tr '\t\n' '  ' <<<"$r")"
 	done
 	record "AWS-EVIDENCE ipv6-source-dest-check: with the ENI's source/destination check off, routed IPv6 replies left the slot from $nat64_prefix addresses, which are not the ENI's"
@@ -630,10 +642,10 @@ if $v6; then
 	fi
 	tf_apply
 	refresh_outputs
-	eventually 120 "routed-a works again once Terraform restores the rule" leaves_from routed-a "$(slot0_ip "${zones[0]}")"
+	eventually 120 "routed-a works again once Terraform restores the rule" leaves_via_route routed-a "${zones[0]}" "$nat64_prefix"
 	# 3: whether the slot ENI needs an IPv6 address to receive routed IPv6.
-	eni="$(slot0_eni "${zones[0]}")"
-	addr6="$(jq -r --arg z "${zones[0]}" '.slots.value[$z + "/0"].ipv6_address' <<<"$outputs")"
+	eni="$(route_eni "${zones[0]}" "$nat64_prefix")"
+	addr6="$(eni_ipv6 "$eni")"
 	[[ "$addr6" == *:* ]] || fail "slot $eni has no IPv6 address in the outputs"
 	aws ec2 unassign-ipv6-addresses --network-interface-id "$eni" --ipv6-addresses "$addr6" >/dev/null ||
 		fail "could not remove $addr6 from $eni"
@@ -647,7 +659,7 @@ if $v6; then
 		fail "could not give $eni an IPv6 address again"
 	tf_apply
 	refresh_outputs
-	eventually 120 "routed-a works again once $eni has an IPv6 address" leaves_from routed-a "$(slot0_ip "${zones[0]}")"
+	eventually 120 "routed-a works again once $eni has an IPv6 address" leaves_via_route routed-a "${zones[0]}" "$nat64_prefix"
 	record "AWS-EVIDENCE: with the module's rule and address restored, routed NAT64 worked again"
 
 	# Embedded private IPv4 addresses are never translated (RFC 6052 3.1),
@@ -760,27 +772,29 @@ flows_in_zone() {
 	return 1
 }
 
-# routed_check STEP SLOT SECONDS: after a gateway failure, routed-a's NAT64
-# flows, which its subnet's route table sends to the zone's first slot
-# wherever it is attached. They may wait while that slot moves (SECONDS, how
-# long the move took, and 15s for the attach to settle), but not otherwise,
-# and every answered request left from that slot's Elastic IP.
+# routed_check STEP SLOT HELD: after a gateway failure on slot SLOT,
+# routed-a's NAT64 flows, which its subnet's route table sends to a slot of
+# its zone (HELD, read before the failure). When the failure hit HELD, the
+# controller repoints the route at another serving slot of the zone: about
+# three seconds at the default probe settings, a request's own one-second
+# timeout, and six more if the controller's leader died with the gateway.
+# Otherwise they must not wait. Every answered request left from a slot of
+# the zone.
 routed_check() {
-	local gap bound ip bad
+	local gap bound bad
 	stop_flows routed-a
 	gap="$(flow_gap routed-a)"
-	ip="$(slot0_ip "${zones[0]}")"
-	if [[ "$2" == "$(slot0_eni "${zones[0]}")" ]]; then
-		bound=$((($3 + 15) * 1000))
+	if [[ "$2" == "$3" ]]; then
+		bound=12000
 	else
 		bound=3000
 	fi
-	((gap <= bound)) || gap_fail routed-a "$1: routed NAT64 failed for ${gap}ms (bound ${bound}ms; slot $2 moved in ${3}s)"
-	bad="$(awk -v ip="$ip" '$2 != "FAIL" && $2 != ip' "$work/flows-routed-a" | head -n 5)"
-	[[ -z "$bad" ]] || gap_fail routed-a "$1: routed NAT64 left from somewhere other than $ip: $bad"
-	eventually 120 "$1: routed-a leaves from $ip again" leaves_from routed-a "$ip"
+	((gap <= bound)) || gap_fail routed-a "$1: routed NAT64 failed for ${gap}ms (bound ${bound}ms; failed slot $2, route on $3, now on $(route_eni "${zones[0]}" "$nat64_prefix"))"
+	bad="$(awk -v ips="$(slot_ips "${zones[0]}" | paste -sd, -)" 'BEGIN { n = split(ips, a, ","); for (i = 1; i <= n; i++) ok[a[i]] = 1 } $2 != "FAIL" && !($2 in ok)' "$work/flows-routed-a" | head -n 5)"
+	[[ -z "$bad" ]] || gap_fail routed-a "$1: routed NAT64 left from outside ${zones[0]}'s slots: $bad"
+	eventually 120 "$1: routed-a leaves through ${zones[0]} again" node_steered routed-a "${zones[0]}"
 	keep_flows routed-a
-	record "$1: routed NAT64 through ${zones[0]}'s route, longest run of failed new connections ${gap}ms (slot $2 moved: $([[ "$2" == "$(slot0_eni "${zones[0]}")" ]] && echo yes || echo no))"
+	record "$1: routed NAT64 through ${zones[0]}'s route, longest run of failed new connections ${gap}ms (route on the failed slot: $([[ "$2" == "$3" ]] && echo "yes, repointed to $(route_eni "${zones[0]}" "$nat64_prefix")" || echo no))"
 }
 
 step "agent restart"
@@ -834,6 +848,11 @@ spare="$(spare_in "${zones[0]}")"
 id="$(kubectl get egresspool default -o jsonpath="{.status.slots[?(@.node==\"$gw\")].id}")"
 # The test pods are on the source nodes, so draining a gateway leaves them.
 watch_flows steered-a 300
+held=""
+if $v6; then
+	held="$(route_eni "${zones[0]}" "$nat64_prefix" || true)"
+	[[ "$held" == eni-* ]] || fail "could not read which slot ${zones[0]}'s NAT64 route names: $held"
+fi
 if $v6; then watch_flows routed-a 300; fi
 start=$(date +%s)
 cordoned+=("$gw")
@@ -851,7 +870,7 @@ gap="$(flow_gap steered-a)"
 flows_in_zone steered-a "${zones[0]}" || fail "a connection left outside ${zones[0]} during the drain"
 kubectl uncordon "$gw" >/dev/null
 record "drain: $id moved from $gw to $(slot "$id" node) after ${moved_after}s (drainSeconds 20); no new connection failed"
-if $v6; then routed_check drain "$id" "$moved_after"; fi
+if $v6; then routed_check drain "$id" "$held"; fi
 if ((moved_after > 90)); then
   # EC2 waits for the guest to release the interface; keep what the guest
   # said about it while the node still exists.
@@ -932,9 +951,12 @@ kubectl uncordon "$gw" >/dev/null
 record "interface limit: once freed, $id attached to $spare"
 
 step "gateway instance terminated"
-# The node that holds the zone's first slot dies: the slot its bootstrap
-# and NAT64 routes name, so routed traffic must follow it too.
-id="$(slot0_eni "${zones[0]}")"
+# The node that holds the slot the zone's route names dies (the NAT64 route
+# on an IPv6 cluster, else the bootstrap route), so routed traffic must
+# follow too: the controller repoints the route.
+if $v6; then held="$(route_eni "${zones[0]}" "$nat64_prefix" || true)"; else held="$(route_eni "${zones[0]}" 0.0.0.0/0 || true)"; fi
+id="$held"
+[[ "$id" == eni-* ]] || fail "no slot holds ${zones[0]}'s route: $id"
 gw="$(slot "$id" node)"
 [[ -n "$gw" ]] || fail "$id is attached to no node"
 watch_flows steered-a 420
@@ -952,7 +974,7 @@ gap="$(flow_gap steered-a)"
 ((gap <= 3000)) || gap_fail steered-a "new connections failed for ${gap}ms after the gateway died"
 flows_in_zone steered-a "${zones[0]}" || fail "a new connection left outside ${zones[0]} after the gateway died"
 record "failover: longest run of failed new connections ${gap}ms; $id active on $(slot "$id" node) after ${moved_after}s"
-if $v6; then routed_check "gateway terminated" "$id" "$moved_after"; fi
+if $v6; then routed_check "gateway terminated" "$id" "$held"; fi
 eventually 900 "the node group replaces the terminated node" nodes_ready
 label_gateways
 
@@ -982,6 +1004,11 @@ unmanaged() {
 gw="$(gw_in "${zones[0]}")"
 id="$(kubectl get egresspool default -o jsonpath="{.status.slots[?(@.node==\"$gw\")].id}")"
 watch_flows steered-a 600
+held=""
+if $v6; then
+	held="$(route_eni "${zones[0]}" "$nat64_prefix" || true)"
+	[[ "$held" == eni-* ]] || fail "could not read which slot ${zones[0]}'s NAT64 route names: $held"
+fi
 if $v6; then watch_flows routed-a 600; fi
 sleep 5
 start=$(date +%s)
@@ -1001,7 +1028,7 @@ gap="$(flow_gap steered-a)"
 flows_in_zone steered-a "${zones[0]}" || fail "a new connection left outside ${zones[0]} after $gw rebooted"
 unmanaged || fail "the VPC CNI added addresses to a slot interface after the reboot"
 record "reboot: $gw back after ${up_after}s; $id on $(slot "$id" node); longest run of failed new connections ${gap}ms; no slot interface gained a secondary address"
-if $v6; then routed_check reboot "$id" "$up_after"; fi
+if $v6; then routed_check reboot "$id" "$held"; fi
 
 step "slot deleted"
 id="$(jq -r --arg z "${zones[1]}" '.slots.value[$z + "/1"].network_interface_id' <<<"$outputs")"
@@ -1266,7 +1293,7 @@ if $v6; then
 	# The advertisements changed nothing: steered and routed NAT64 still
 	# leave from the zone.
 	eventually 60 "steered-a still leaves through ${zones[0]} after router advertisements" node_steered steered-a "${zones[0]}"
-	eventually 60 "routed-a still leaves through ${zones[0]} after router advertisements" leaves_from routed-a "$(slot0_ip "${zones[0]}")"
+	eventually 60 "routed-a still leaves through ${zones[0]} after router advertisements" node_steered routed-a "${zones[0]}"
 	record "attack, Warn: router advertisements sent to a slot changed no NAT64 path"
 fi
 # shellcheck disable=SC2086 # one ID per word
