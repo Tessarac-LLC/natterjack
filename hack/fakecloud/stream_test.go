@@ -18,6 +18,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net"
 	"os"
@@ -69,8 +70,107 @@ func TestStream(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 		_ = c.Close()
 	}()
-	res := streamFlow("tcp", ln.Addr().String(), 500*time.Millisecond, 20*time.Millisecond, nil)
+	res := streamFlow("tcp", ln.Addr().String(), 500*time.Millisecond, 20*time.Millisecond, streamOptions{})
 	if res.Err == "" {
 		t.Fatalf("a closed stream reported no error: %+v", res)
+	}
+}
+
+// pipeDial dials one end of an in-memory connection whose other end the
+// test holds: a write blocks until that end reads.
+func pipeDial(peer chan<- net.Conn) func(context.Context, string, string) (net.Conn, error) {
+	return func(context.Context, string, string) (net.Conn, error) {
+		a, b := net.Pipe()
+		peer <- b
+		return a, nil
+	}
+}
+
+// A peer that stops taking data (a TCP connection whose window closed)
+// must not keep the client past its duration: each write gives up after
+// stallTimeout, is counted, and the client ends on time with its record.
+func TestStreamEndsOnTimeWhenThePeerStopsReading(t *testing.T) {
+	peer := make(chan net.Conn, 1)
+	start := time.Now()
+	res := streamFlow("tcp", "peer", 1500*time.Millisecond, 20*time.Millisecond, streamOptions{dial: pipeDial(peer)})
+	took := time.Since(start)
+	_ = (<-peer).Close()
+	if took > 1500*time.Millisecond+stallTimeout+shutdownGrace+500*time.Millisecond {
+		t.Fatalf("the client took %s for a 1.5s stream", took)
+	}
+	if res.WriteStalls == 0 || res.Sent != 0 || res.Received != 0 {
+		t.Fatalf("writes to a peer that never reads: %+v", res)
+	}
+}
+
+// stuckConn's reads ignore deadlines and closing, as a read that never
+// returns would.
+type stuckConn struct {
+	net.Conn
+	block chan struct{}
+}
+
+func (c stuckConn) Read([]byte) (int, error) { <-c.block; return 0, net.ErrClosed }
+
+// A reader that never returns does not keep the client either: it ends
+// shutdownGrace after its duration and says so.
+func TestStreamEndsWhenItsReaderIsStuck(t *testing.T) {
+	block := make(chan struct{})
+	defer close(block)
+	dial := func(context.Context, string, string) (net.Conn, error) {
+		a, b := net.Pipe()
+		go func() { _, _ = b.Read(make([]byte, 1<<20)) }() // takes the first write, then nothing
+		return stuckConn{Conn: a, block: block}, nil
+	}
+	start := time.Now()
+	res := streamFlow("udp", "peer", 300*time.Millisecond, 20*time.Millisecond, streamOptions{dial: dial})
+	if took := time.Since(start); took > 300*time.Millisecond+stallTimeout+shutdownGrace+500*time.Millisecond {
+		t.Fatalf("the client took %s for a 300ms stream", took)
+	}
+	if res.Err != "the reader did not stop" {
+		t.Fatalf("a stuck reader was not reported: %+v", res)
+	}
+}
+
+// With -progress the client writes partial records while it runs (the
+// first as soon as the first answer comes, naming its source), then the
+// final one, which is not partial.
+func TestStreamProgress(t *testing.T) {
+	tcp, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	udp, err := (&net.ListenConfig{}).ListenPacket(t.Context(), "udp4", tcp.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	serveStream(t.Context(), tcp, udp)
+	var out bytes.Buffer
+	if err := runStream([]string{"-proto", "tcp", "-target", tcp.Addr().String(), "-duration", "700ms", "-interval", "20ms", "-progress", "200ms"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	var recs []StreamResult
+	for _, l := range lines {
+		var r StreamResult
+		if err := json.Unmarshal([]byte(l), &r); err != nil {
+			t.Fatalf("line %q: %v", l, err)
+		}
+		recs = append(recs, r)
+	}
+	if len(recs) < 3 {
+		t.Fatalf("want partial records and a final one, got %d lines: %s", len(recs), out.String())
+	}
+	first, final := recs[0], recs[len(recs)-1]
+	if !first.Partial || len(first.Sources) != 1 || first.Received != 1 {
+		t.Fatalf("the first record is not the first answer's: %+v", first)
+	}
+	for _, r := range recs[:len(recs)-1] {
+		if !r.Partial || r.AtMs <= 0 {
+			t.Fatalf("a progress record is not marked partial with its time: %+v", r)
+		}
+	}
+	if final.Partial || final.AtMs != 0 || len(final.Sources) != 1 || final.Received < 10 || final.Err != "" {
+		t.Fatalf("final record: %+v", final)
 	}
 }

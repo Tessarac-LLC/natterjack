@@ -86,13 +86,42 @@ type StreamResult struct {
 	Sources  []string `json:"sources"`
 	// MaxGapMs is the longest time between two answers, and LastMs when
 	// the last answer came, both from the start.
-	MaxGapMs int64  `json:"maxGapMs"`
-	LastMs   int64  `json:"lastMs"`
-	Err      string `json:"err,omitempty"`
+	MaxGapMs int64 `json:"maxGapMs"`
+	LastMs   int64 `json:"lastMs"`
+	// WriteStalls counts messages a TCP connection could not take within
+	// stallTimeout: the peer stopped taking data. The client goes on, so
+	// it still ends on time.
+	WriteStalls int    `json:"writeStalls,omitempty"`
+	Err         string `json:"err,omitempty"`
+	// Partial marks a progress record, written while the flow runs; AtMs
+	// is when it was taken, from the start. The last record has neither.
+	Partial bool  `json:"partial,omitempty"`
+	AtMs    int64 `json:"atMs,omitempty"`
+}
+
+// stallTimeout bounds one write, and shutdownGrace how long the client
+// waits for its reader once the duration is up: a peer that stops taking
+// data, or a read that does not return, must not keep the client past its
+// duration (an EKS run lost both records of a flow that never ended).
+const (
+	stallTimeout  = time.Second
+	shutdownGrace = 3 * time.Second
+)
+
+// streamOptions are the client's hooks: onFirst is told the first answer's
+// source; report gets a progress record every progress interval and as
+// soon as the first answer comes; dial replaces the network, for tests.
+type streamOptions struct {
+	onFirst  func(src string)
+	progress time.Duration
+	report   func(StreamResult)
+	dial     func(ctx context.Context, proto, target string) (net.Conn, error)
 }
 
 // runStream is "fakecloud stream": it sends a message every interval for
-// duration and prints a StreamResult.
+// duration and prints a StreamResult as one JSON line; with -progress, a
+// partial one every progress interval before it, so a flow that never
+// ends still shows how far it got.
 func runStream(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("stream", flag.ContinueOnError)
 	proto := fs.String("proto", "tcp", "tcp or udp")
@@ -100,26 +129,41 @@ func runStream(args []string, out io.Writer) error {
 	duration := fs.Duration("duration", time.Minute, "how long to stream")
 	every := fs.Duration("interval", 100*time.Millisecond, "time between messages")
 	first := fs.String("first", "", "file to write the first answer's source to, as soon as it comes")
+	progress := fs.Duration("progress", 0, "write a partial record this often, and on the first answer (0: only the last)")
 	if err := fs.Parse(args); err != nil {
 		return fmt.Errorf("stream: %w", err)
 	}
-	var onFirst func(string)
-	if *first != "" {
-		onFirst = func(src string) { _ = os.WriteFile(*first, []byte(src+"\n"), 0o644) } //nolint:gosec // read by the test as another user
+	var outMu sync.Mutex
+	write := func(r StreamResult) error {
+		outMu.Lock()
+		defer outMu.Unlock()
+		return json.NewEncoder(out).Encode(r)
 	}
-	res := streamFlow(*proto, *target, *duration, *every, onFirst)
-	if err := json.NewEncoder(out).Encode(res); err != nil {
+	opts := streamOptions{progress: *progress}
+	if *first != "" {
+		opts.onFirst = func(src string) { _ = os.WriteFile(*first, []byte(src+"\n"), 0o644) } //nolint:gosec // read by the test as another user
+	}
+	if *progress > 0 {
+		opts.report = func(r StreamResult) { _ = write(r) }
+	}
+	res := streamFlow(*proto, *target, *duration, *every, opts)
+	if err := write(res); err != nil {
 		return fmt.Errorf("stream: %w", err)
 	}
 	return nil
 }
 
-// streamFlow streams; onFirst, when set, is told the first answer's source.
-func streamFlow(proto, target string, duration, every time.Duration, onFirst func(string)) StreamResult {
+// streamFlow streams for duration, and returns by then (and shutdownGrace)
+// whatever the network does.
+func streamFlow(proto, target string, duration, every time.Duration, opts streamOptions) StreamResult {
 	res := StreamResult{Proto: proto}
 	ctx, cancel := context.WithTimeout(context.Background(), duration)
 	defer cancel()
-	c, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, proto, target)
+	dial := opts.dial
+	if dial == nil {
+		dial = (&net.Dialer{Timeout: 5 * time.Second}).DialContext
+	}
+	c, err := dial(ctx, proto, target)
 	if err != nil {
 		res.Err = err.Error()
 		return res
@@ -128,9 +172,17 @@ func streamFlow(proto, target string, duration, every time.Duration, onFirst fun
 	start := time.Now()
 	var mu sync.Mutex
 	last := start
-	got := func(line string) {
+	// snapshot is a progress record; the caller holds no lock.
+	snapshot := func() StreamResult {
 		mu.Lock()
 		defer mu.Unlock()
+		r := res
+		r.Sources = slices.Clone(res.Sources)
+		r.Partial, r.AtMs = true, time.Since(start).Milliseconds()
+		return r
+	}
+	got := func(line string) {
+		mu.Lock()
 		now := time.Now()
 		if gap := now.Sub(last).Milliseconds(); gap > res.MaxGapMs {
 			res.MaxGapMs = gap
@@ -138,11 +190,22 @@ func streamFlow(proto, target string, duration, every time.Duration, onFirst fun
 		last = now
 		res.LastMs = now.Sub(start).Milliseconds()
 		res.Received++
+		firstSrc := ""
 		if _, src, ok := strings.Cut(strings.TrimSpace(line), " "); ok && !slices.Contains(res.Sources, src) {
 			res.Sources = append(res.Sources, src)
-			if len(res.Sources) == 1 && onFirst != nil {
-				onFirst(src)
+			if len(res.Sources) == 1 {
+				firstSrc = src
 			}
+		}
+		mu.Unlock()
+		if firstSrc == "" {
+			return
+		}
+		if opts.onFirst != nil {
+			opts.onFirst(firstSrc)
+		}
+		if opts.report != nil {
+			opts.report(snapshot())
 		}
 	}
 	fail := func(err error) {
@@ -186,26 +249,65 @@ func streamFlow(proto, target string, duration, every time.Duration, onFirst fun
 			got(string(buf[:n]))
 		}
 	}()
+	if opts.report != nil && opts.progress > 0 {
+		go func() {
+			t := time.NewTicker(opts.progress)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.C:
+					opts.report(snapshot())
+				}
+			}
+		}()
+	}
 	tick := time.NewTicker(every)
 	defer tick.Stop()
 	for n := 1; ; n++ {
 		select {
 		case <-ctx.Done():
 			_ = c.SetDeadline(time.Now())
-			<-readDone
+			select {
+			case <-readDone:
+			case <-time.After(shutdownGrace):
+				mu.Lock()
+				if res.Err == "" {
+					res.Err = "the reader did not stop"
+				}
+				mu.Unlock()
+			}
 			mu.Lock()
 			defer mu.Unlock()
 			if gap := time.Since(last).Milliseconds(); gap > res.MaxGapMs {
 				res.MaxGapMs = gap
 			}
-			return res
+			r := res
+			r.Sources = slices.Clone(res.Sources)
+			return r
 		case <-tick.C:
+			// A tick that fired while a write stalled is not a reason to
+			// write again once the duration is up: the end comes first.
+			if ctx.Err() != nil {
+				continue
+			}
 		}
 		msg := strconv.Itoa(n)
 		if proto == "tcp" {
 			msg += "\n"
 		}
+		// Never longer than stallTimeout: a write that blocks would keep the
+		// loop from seeing the end.
+		_ = c.SetWriteDeadline(time.Now().Add(stallTimeout))
 		if _, err := c.Write([]byte(msg)); err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				mu.Lock()
+				res.WriteStalls++
+				mu.Unlock()
+				continue
+			}
 			fail(err)
 			if proto == "tcp" {
 				continue

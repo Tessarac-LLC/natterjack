@@ -31,9 +31,15 @@
 #              the node group replacing the instance) lets it go.
 #   control    terminate, with the pool's stateSync Disabled.
 # Each failure waits for the node group to replace the instance before the
-# next. Timings, the flows' records, the EC2 timeline of the move, events
-# and the natterjack_* takeover metrics go to $OUT/statesync.txt and files
-# beside it; a failure dumps diagnostics to $OUT/statesync-diag-*/.
+# next. Each flow runs as its own pod's only process (hack/fakecloud's
+# stream client, in an image built on the test image), which logs a partial
+# record every 5s and its final one. Timings, the flows' records, the EC2
+# timeline of the move (and the move itself, sampled as fast as EC2
+# answers), the stand-in's and home gateway's connection tracking for the
+# flows, events and the natterjack_* takeover metrics go to
+# $OUT/statesync.txt and files beside it; a failure dumps diagnostics to
+# $OUT/statesync-diag-*/, the flow pods' state, records and processes and
+# the case's gateways' connection tracking included.
 # KEEP_ON_FAIL=1 leaves everything as it failed (test pods, metrics access,
 # the work directory with its kubeconfig); otherwise the test pods are
 # removed, and on success Natterjack is uninstalled. RUN_BUDGET bounds the
@@ -320,9 +326,48 @@ snapshot() {
 	controller_metrics 2>/dev/null | sed 's|^|   controller |' | tee -a "$results" || true
 }
 
+# gw_conntrack NODE: the gateway namespace's connection tracking on NODE for
+# outside's stream port, from a throwaway privileged pod (the agent's image
+# has no conntrack tool). Bounded: a pod that cannot run says so.
+diag_nodes=()
+gw_conntrack() {
+	local pod phase="" i
+	pod="ct-$(date +%s)-$RANDOM"
+	kubectl -n e2e apply -f - >/dev/null <<EOF || return 1
+apiVersion: v1
+kind: Pod
+metadata: {name: $pod}
+spec:
+  nodeName: $1
+  hostNetwork: true
+  restartPolicy: Never
+  tolerations: [{operator: Exists}]
+  containers:
+    - name: ct
+      image: "$test_image"
+      command: [sh, -c, $(jq -Rn --arg s "$ct_script" '$s')]
+      securityContext: {privileged: true}
+      volumeMounts: [{name: run, mountPath: /run/natterjack, mountPropagation: HostToContainer}]
+  volumes: [{name: run, hostPath: {path: /run/natterjack}}]
+EOF
+	for ((i = 0; i < 45; i++)); do
+		phase="$(kubectl -n e2e get pod "$pod" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+		[[ "$phase" == Succeeded || "$phase" == Failed ]] && break
+		sleep 2
+	done
+	echo "conntrack on $1 (pod $phase), $(date -u +%H:%M:%S):"
+	kubectl -n e2e logs "$pod" 2>&1 || true
+	kubectl -n e2e delete pod "$pod" --wait=false >/dev/null 2>&1 || true
+}
+# shellcheck disable=SC2016 # expanded on the node, not here
+ct_script='for f in ipv4 ipv6; do
+	echo "-- $f"
+	nsenter --net=/run/natterjack/netns/gateway conntrack -L -f "$f" 2>&1 | grep -E "port=7000|conntrack" || true
+done'
+
 # diag: everything that explains a failure, into $OUT/statesync-diag-*.
 diag() {
-	local d p s
+	local d p s n
 	d="$OUT/statesync-diag-$(date -u +%Y%m%dT%H%M%S)"
 	mkdir -p "$d"
 	echo "diagnostics in $d" >&2
@@ -351,7 +396,21 @@ diag() {
 				--query 'RouteTables[].[Tags[?Key==`Name`].Value | [0], Routes]' --output json
 		fi
 	} >"$d/ec2.txt" 2>&1 || true
-	cp "$work"/*.json "$work"/timeline-* "$d/" 2>/dev/null || true
+	cp "$work"/*.json "$OUT"/statesync-timeline-* "$d/" 2>/dev/null || true
+	# The flows: each pod's state, every record, and what runs in it.
+	kubectl -n e2e get pods -o wide >"$d/e2e-pods.txt" 2>&1 || true
+	for p in $(kubectl -n e2e get pods -l app=statesync-flow -o name 2>/dev/null); do
+		kubectl -n e2e describe "$p" >"$d/${p#pod/}.describe.txt" 2>&1 || true
+		kubectl -n e2e logs "$p" >"$d/${p#pod/}.log" 2>&1 || true
+		kubectl -n e2e exec "${p#pod/}" -- sh -c 'ps -o pid,stat,etime,args; ls -la /tmp' >"$d/${p#pod/}.ps.txt" 2>&1 || true
+	done
+	progress >"$d/flows-progress.txt" 2>&1 || true
+	# The flows' connection tracking on the case's gateways, as their
+	# kernels have it now.
+	for n in "${diag_nodes[@]}"; do
+		[[ -n "$n" ]] || continue
+		gw_conntrack "$n" >"$d/conntrack-$n.txt" 2>&1 || true
+	done
 	snapshot "at the failure" >"$d/metrics.txt" 2>&1 || true
 	kubectl get egresspools -o yaml >&2 2>/dev/null || true
 	kubectl -n "$ns" get pods -o wide >&2 2>/dev/null || true
@@ -373,8 +432,8 @@ for zz in "${zones[@]}"; do
 done
 label_gateways
 src_a="${src[0]}"
-# The stream client runs on the source node, which is amd64.
-[[ "$(kubectl get node "$src_a" -o jsonpath='{.metadata.labels.kubernetes\.io/arch}')" == amd64 ]] || fail "$src_a is not amd64"
+src_arch="$(kubectl get node "$src_a" -o jsonpath='{.metadata.labels.kubernetes\.io/arch}')"
+[[ "$src_arch" == amd64 || "$src_arch" == arm64 ]] || fail "$src_a's architecture is '$src_arch'"
 
 step "images"
 pw="$(aws ecr get-login-password)"
@@ -385,9 +444,18 @@ test_image="$registry/netshoot@$(crane digest "$registry/netshoot:test")"
 version="v0.0.0-statesync.$(date -u +%Y%m%d%H%M%S)"
 VERSION="$version" REGISTRY="$registry" OUT="$work/dist" "$root/hack/release.sh" >"$work/release.log" 2>&1 ||
 	fail "release failed: $(tail -n 30 "$work/release.log")"
-# The stream client: hack/fakecloud's, which the kind suite uses too.
-(cd "$root" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOWORK=off go build -o "$work/stream" ./hack/fakecloud) ||
+# The stream client, hack/fakecloud's as in the kind suite, in an image of
+# its own: each flow runs as its pod's only process, so its end, exit code
+# and every progress record are the kubelet's to keep, not a background
+# process's under kubectl exec (the first EKS run lost both flows' records
+# that way).
+mkdir -p "$work/layer/usr/local/bin"
+(cd "$root" && CGO_ENABLED=0 GOOS=linux GOARCH="$src_arch" GOWORK=off go build -o "$work/layer/usr/local/bin/stream" ./hack/fakecloud) ||
 	fail "could not build the stream client"
+tar -C "$work/layer" -cf "$work/stream.tar" usr
+crane append --platform "linux/$src_arch" -b "$test_image" -f "$work/stream.tar" -t "$registry/netshoot:stream-${version#v0.0.0-}" >/dev/null ||
+	fail "could not push the stream client's image"
+stream_image="$registry/netshoot@$(crane digest "$registry/netshoot:stream-${version#v0.0.0-}")"
 
 step "install"
 helm upgrade --install "$release" "oci://$registry/charts/natterjack" --version "${version#v}" -n "$ns" --create-namespace \
@@ -437,7 +505,7 @@ kubectl create clusterrole e2e-statesync-metrics --verb=get --non-resource-url=/
 kubectl create clusterrolebinding e2e-statesync-metrics --clusterrole=e2e-statesync-metrics \
 	--serviceaccount="$ns:e2e-statesync-metrics" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 # probe: host network, for metrics and the sync port's positive control.
-# flow: an ordinary pod no policy selects, whose flows follow the route.
+# The flows run in pods of their own (start_flow).
 kubectl -n e2e apply -f - >/dev/null <<EOF
 apiVersion: v1
 kind: Pod
@@ -447,21 +515,8 @@ spec:
   hostNetwork: true
   terminationGracePeriodSeconds: 0
   containers: [{name: c, image: "$test_image", command: [sleep, infinity]}]
----
-apiVersion: v1
-kind: Pod
-metadata: {name: flow}
-spec:
-  nodeName: $src_a
-  terminationGracePeriodSeconds: 0
-  containers: [{name: c, image: "$test_image", command: [sleep, infinity]}]
 EOF
-kubectl -n e2e wait pod/probe pod/flow --for=condition=Ready --timeout=300s >/dev/null || fail "test pods did not start"
-kubectl -n e2e exec -i flow -- sh -c 'cat >/tmp/stream && chmod +x /tmp/stream' <"$work/stream" || fail "could not copy the stream client into the flow pod"
-if $v6; then
-	ips="$(kubectl -n e2e get pod flow -o jsonpath='{.status.podIPs[*].ip}')"
-	[[ "$ips" == *:* && "$ips" != *.* ]] || fail "the flow pod has addresses $ips, not IPv6 alone"
-fi
+kubectl -n e2e wait pod/probe --for=condition=Ready --timeout=300s >/dev/null || fail "the probe pod did not start"
 for n in $(gateways); do eventually 120 "$n's agent metrics are readable" agent_metrics "$n"; done
 
 step "the sync port"
@@ -498,42 +553,83 @@ probed="$(aws ssm get-command-invocation --command-id "$cid" --instance-id "$att
 record "sync port: every gateway's is open to a node; from the attacker in the slot subnet, all ${#probe_ips[@]} gateway and slot addresses were closed"
 
 # --- The flows ----------------------------------------------------------------
-# start_flow PROTO SECONDS WANT: a PROTO flow from the flow pod to outside's
-# stream port for SECONDS, in the background, through the gateway whose
-# public address is WANT (any of zone z's when WANT is empty): a flow the
-# load balancer gives another gateway is ended and opened again from another
-# port. Sets flow_first to the first source outside saw (not printed: a
-# failure inside a command substitution would not end the run).
-flow_first=""
+# start_flow PROTO SECONDS WANT: a PROTO flow to outside's stream port for
+# SECONDS, from a pod of its own on the source node that no policy selects
+# (its flows follow the route), through the gateway whose public address is
+# WANT (any of zone z's when WANT is empty): a flow the load balancer gives
+# another gateway is ended and opened again, from another port. The pod's
+# log is the client's: a partial record as soon as the first answer comes
+# and every 5s, and the final record when it ends. Sets flow_pod and
+# flow_first, the first source outside saw (not printed: a failure inside a
+# command substitution would not end the run).
+flow_pod="" flow_first="" tcp_pod="" udp_pod="" case_name=""
+# first_source POD: the first source in POD's records, if any yet.
+# Never fails: a pod still starting has no log yet.
+first_source() { kubectl -n e2e logs "$1" 2>/dev/null | jq -Rr 'fromjson? | select(.sources | length > 0) | .sources[0]' | head -n 1 || true; }
 start_flow() {
-	local p="$1" secs="$2" want="$3" first="" i
+	local p="$1" secs="$2" want="$3" first="" i pod phase ips
 	for ((i = 0; i < 20; i++)); do
-		# pkill run by itself, not from a shell whose command line would
-		# match its own pattern.
-		kubectl -n e2e exec flow -- pkill -f "stream -proto $p " >/dev/null 2>&1 || true
-		kubectl -n e2e exec flow -- sh -c "rm -f /tmp/$p.*; nohup sh -c '/tmp/stream stream -proto $p -target $target -duration ${secs}s -first /tmp/$p.first >/tmp/$p.part 2>&1; mv /tmp/$p.part /tmp/$p.json' >/dev/null 2>&1 &" ||
-			fail "could not start the $p flow"
+		pod="flow-$p-$case_name-$i"
+		kubectl -n e2e delete pod "$pod" --ignore-not-found --grace-period=0 >/dev/null 2>&1 || true
+		kubectl -n e2e apply -f - >/dev/null <<EOF || fail "could not create $pod"
+apiVersion: v1
+kind: Pod
+metadata: {name: $pod, labels: {app: statesync-flow, case: $case_name, proto: $p}}
+spec:
+  nodeName: $src_a
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 0
+  containers:
+    - name: stream
+      image: "$stream_image"
+      command: [/usr/local/bin/stream, stream, -proto, $p, -target, "$target", -duration, ${secs}s, -progress, 5s]
+EOF
 		first=""
-		for _ in $(seq 75); do
-			first="$(kubectl -n e2e exec flow -- cat "/tmp/$p.first" 2>/dev/null || true)"
+		for _ in $(seq 90); do
+			first="$(first_source "$pod")"
 			[[ -n "$first" ]] && break
-			sleep 0.2
+			phase="$(kubectl -n e2e get pod "$pod" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+			[[ "$phase" == Succeeded || "$phase" == Failed ]] && break
+			sleep 1
 		done
 		if [[ -n "$first" ]] && { [[ -n "$want" && "$first" == "$want:"* ]] || [[ -z "$want" && -n "$(slot_of_ip "${first%:*}")" ]]; }; then
-			flow_first="$first"
+			flow_pod="$pod" flow_first="$first"
+			if $v6; then
+				ips="$(kubectl -n e2e get pod "$pod" -o jsonpath='{.status.podIPs[*].ip}')"
+				[[ "$ips" == *:* && "$ips" != *.* ]] || fail "$pod has addresses $ips, not IPv6 alone"
+			fi
 			return 0
 		fi
-		echo "the $p flow left from \"$first\", not ${want:-a slot}; again" >&2
+		echo "the $p flow of $pod left from \"$first\", not ${want:-a slot}; again: $(kubectl -n e2e logs "$pod" 2>&1 | tail -n 2 | tr '\n' ' ')" >&2
+		kubectl -n e2e delete pod "$pod" --grace-period=0 --wait=false >/dev/null 2>&1 || true
 	done
 	fail "no $p flow left through ${want:-a slot} in 20 tries"
 }
-flows_done() { kubectl -n e2e exec flow -- sh -c 'test -s /tmp/tcp.json && test -s /tmp/udp.json'; }
-# fetch_flows CASE: the flows' records, into $work and $OUT.
+pod_phase() { kubectl -n e2e get pod "$1" -o jsonpath='{.status.phase}'; }
+flows_done() { [[ "$(pod_phase "$tcp_pod")" =~ ^(Succeeded|Failed)$ && "$(pod_phase "$udp_pod")" =~ ^(Succeeded|Failed)$ ]]; }
+# fetch_flows CASE: every record of both flows into $OUT, and each final
+# record into $work. A client that did not end well is a failure that says
+# how far its flow got.
 fetch_flows() {
-	local p
+	local p pod
 	for p in tcp udp; do
-		kubectl -n e2e exec flow -- cat "/tmp/$p.json" >"$work/$1-$p.json" || fail "could not read the $p flow's record"
+		pod="${p}_pod"
+		pod="${!pod}"
+		kubectl -n e2e logs "$pod" >"$OUT/statesync-$1-$p.log" 2>&1 || fail "could not read $pod's records"
+		jq -Rc 'fromjson? | select(.partial != true)' "$OUT/statesync-$1-$p.log" | tail -n 1 >"$work/$1-$p.json"
+		[[ "$(pod_phase "$pod")" == Succeeded && -s "$work/$1-$p.json" ]] ||
+			fail "$1: the $p client ($pod) did not end with a record: $(kubectl -n e2e get pod "$pod" -o jsonpath='{.status.containerStatuses[0].state}' 2>&1); last: $(tail -n 1 "$OUT/statesync-$1-$p.log")"
 		cp "$work/$1-$p.json" "$OUT/statesync-$1-$p.json"
+	done
+}
+# progress: how far each flow has got, from its last record.
+progress() {
+	local p pod
+	for p in tcp udp; do
+		pod="${p}_pod"
+		pod="${!pod}"
+		[[ -n "$pod" ]] || continue
+		echo "   $p ($pod): $(kubectl -n e2e logs "$pod" 2>/dev/null | tail -n 1)"
 	done
 }
 # survived CASE PUBLIC SECONDS: both flows kept one source, on PUBLIC, were
@@ -570,7 +666,7 @@ took_over() {
 	((n >= $2)) || fail "gateways recorded committing $1's flows $n times since $3, not $2: $evs"
 	grep -E "egress address $1:" <<<"$evs" | sed 's|^|   |' | tee -a "$results"
 }
-# timeline SLOT FILE: every 2s, where EC2 has SLOT's egress
+# timeline SLOT FILE: as often as its calls allow (a few seconds), where EC2 has SLOT's egress
 # address, its Elastic IP and its route or target address, and the pool's
 # view of SLOT, until killed.
 timeline() {
@@ -578,17 +674,18 @@ timeline() {
 	local s="$1" f="$2" eg pub
 	eg="$(sfield "$s" egress_ip)" pub="$(sfield "$s" public_ip)"
 	while :; do
-		printf '%s egress-on=%s eip-on=%s path-on=%s slot=%s@%s\n' "$(date -u +%H:%M:%S)" \
+		printf '%s egress-on=%s eip-on=%s path-on=%s slot=%s\n' "$(date -u +%H:%M:%S)" \
 			"$(holder "$eg" 2>/dev/null)" "$(eip_on "$pub" 2>/dev/null | tr ' ' /)" "$(path_on "$s" 2>/dev/null)" \
-			"$(slot "$s" state 2>/dev/null)" "$(slot "$s" node 2>/dev/null)" >>"$f"
-		sleep 2
+			"$(kubectl get egresspool default -o jsonpath="{.status.slots[?(@.id==\"$s\")].state}@{.status.slots[?(@.id==\"$s\")].node}" 2>/dev/null)" >>"$f"
+		sleep 1
 	done
 }
 
 # run_case CASE: one gateway failure, as described at the top.
 run_case() {
-	local c="$1" synced=true secs="$stream_secs" first_tcp victim_pub victim taker victim_node taker_node victim_instance eg start since tl wd n leader leader_node held
+	local c="$1" synced=true secs="$stream_secs" first_tcp victim_pub victim taker victim_node taker_node victim_instance eg start since tl wd mv n leader leader_node held home_node
 	[[ "$c" == control ]] && synced=false secs="$control_secs"
+	case_name="$c" tcp_pod="" udp_pod="" diag_nodes=()
 	step "case $c: preconditions"
 	eventually 1500 "every slot active" all_active
 	eventually 300 "every slot holds its egress address with its Elastic IP (EC2)" all_egress_home
@@ -604,16 +701,18 @@ run_case() {
 
 	step "case $c: flows"
 	start_flow tcp "$secs" ""
-	first_tcp="$flow_first"
+	first_tcp="$flow_first" tcp_pod="$flow_pod"
 	victim_pub="${first_tcp%:*}"
 	victim="$(slot_of_ip "$victim_pub")"
 	[[ "$(sfield "$victim" availability_zone)" == "$z" ]] || fail "the flow left from $victim_pub, a slot outside $z"
 	start_flow udp "$secs" "$victim_pub"
+	udp_pod="$flow_pod"
 	taker="$(zone_slots "$z" | grep -vxF "$victim")"
 	[[ "$(grep -c . <<<"$taker")" == 1 ]] || fail "$z has slots $(zone_slots "$z" | tr '\n' ' '); the suite needs two"
 	victim_node="$(slot "$victim" node)" taker_node="$(slot "$taker" node)"
 	[[ -n "$victim_node" && -n "$taker_node" ]] || fail "$victim or $taker is on no node"
 	victim_instance="$(node_instance "$victim_node")"
+	diag_nodes=("$taker_node")
 	eg="$(sfield "$victim" egress_ip)"
 	path_is "$victim" "$victim" || fail "the flows leave from $victim_pub, but $victim's route or target address is on $(path_on "$victim")"
 	record "$c: TCP from $first_tcp and UDP from $flow_first, through $victim (egress $eg) on $victim_node ($victim_instance); its stand-in is $taker on $taker_node"
@@ -624,7 +723,9 @@ run_case() {
 		eventually 90 "$taker_node caches the flows of $victim's egress address" caches "$taker_node" 2
 	fi
 	snapshot "$c, before"
-	tl="$work/timeline-$c"
+	# The timeline goes straight to $OUT, so a failure keeps it as it was.
+	tl="$OUT/statesync-timeline-$c.txt"
+	: >"$tl"
 	timeline "$victim" "$tl" &
 	wd=$!
 	bg+=("$wd")
@@ -641,6 +742,16 @@ run_case() {
 	*) aws ec2 terminate-instances --instance-ids "$victim_instance" >/dev/null || fail "could not terminate $victim_instance" ;;
 	esac
 	t() { echo "$(($(date +%s) - start))s"; }
+	# The move, sampled as fast as EC2 answers for a minute: where the
+	# egress address and the Elastic IP are, in that order, each sample.
+	(
+		set +e
+		for _ in $(seq 60); do
+			printf '%s egress-on=%s eip-on=%s\n' "$(date -u +%H:%M:%S)" "$(holder "$eg" 2>/dev/null)" "$(eip_on "$victim_pub" 2>/dev/null | tr ' ' /)"
+		done >"$OUT/statesync-move-$c.txt"
+	) &
+	mv=$!
+	bg+=("$mv")
 	if $synced; then
 		eventually 180 "$victim's egress address $eg moves to $taker (EC2)" holder_is "$eg" "$taker"
 		record "$c: egress address $eg on $taker after $(t)"
@@ -654,6 +765,9 @@ run_case() {
 		held="$(kubectl -n "$ns" get pod "$(agent_pod "$taker_node")" \
 			-o jsonpath='{.status.conditions[?(@.type=="natterjack.io/egress-held")].status} {.status.conditions[?(@.type=="natterjack.io/egress-held")].message}' 2>/dev/null || true)"
 		record "$c: $taker_node's egress-held condition: ${held:-none}"
+		gw_conntrack "$taker_node" >"$OUT/statesync-conntrack-$c-standin.txt" 2>&1 || true
+		record "$c: the stand-in's connection tracking for port 7000 in statesync-conntrack-$c-standin.txt; flows so far:"
+		progress | tee -a "$results"
 	else
 		# Without state sync the address stays with its slot; only the
 		# route or target address fails over.
@@ -666,7 +780,12 @@ run_case() {
 	if $synced; then
 		home() { egress_home "$victim" && [[ "$(slot "$victim" state)" == Active ]] && path_is "$victim" "$victim"; }
 		eventually 900 "$victim serves again with its egress address, Elastic IP and $($lb && echo "target address" || echo route) home" home
-		record "$c: $victim home on $(slot "$victim" node), with $eg, $victim_pub and its $($lb && echo "target address" || echo route), after $(t)"
+		home_node="$(slot "$victim" node)"
+		diag_nodes+=("$home_node")
+		record "$c: $victim home on $home_node, with $eg, $victim_pub and its $($lb && echo "target address" || echo route), after $(t)"
+		gw_conntrack "$home_node" >"$OUT/statesync-conntrack-$c-home.txt" 2>&1 || true
+		record "$c: the home gateway's connection tracking in statesync-conntrack-$c-home.txt; flows so far:"
+		progress | tee -a "$results"
 		! flows_done || fail "$c: the flows ended before $victim came home: raise STREAM_SECONDS (now $secs)"
 		if $lb; then
 			eventually 300 "$(sfield "$victim" target_ip) healthy again" target_healthy "$(sfield "$victim" target_ip)"
@@ -676,6 +795,13 @@ run_case() {
 		fetch_flows "$c"
 		survived "$c" "$victim_pub" "$secs"
 		took_over "$eg" 2 "$since"
+		# The order EC2 and the controller moved things in: the fast samples
+		# (statesync-move-*) against the controller's own events.
+		record "$c: first sample with $eg on $taker: $(grep -m 1 "egress-on=$taker " "$OUT/statesync-move-$c.txt" || echo none)"
+		kubectl get events -o json | jq -r --arg ip "$eg" --arg since "$since" '.items[]
+			| select((.reason == "EgressMoved" or .reason == "ElasticIPAssociated") and (.message | contains($ip))
+				and ((.series.lastObservedTime // .lastTimestamp // .eventTime // .metadata.creationTimestamp // "") >= $since))
+			| "   \(.eventTime // .lastTimestamp // .metadata.creationTimestamp) \(.reason): \(.message)"' | tee -a "$results" || true
 		if ! $lb; then
 			[[ -z "$(kubectl get egresspool default -o jsonpath='{.metadata.annotations.natterjack\.io/moved-routes}')" ]] ||
 				fail "$c: the pool still remembers moved routes once they are home"
@@ -688,8 +814,8 @@ run_case() {
 		! grep -q "egress-on=$taker " "$tl" || fail "$c: $eg moved to $taker with stateSync Disabled"
 		record "$c: $eg never left $victim"
 	fi
-	cp "$tl" "$OUT/statesync-timeline-$c.txt"
-	record "$c: EC2 timeline in statesync-timeline-$c.txt"
+	kill "$mv" 2>/dev/null || true
+	record "$c: EC2 timeline in statesync-timeline-$c.txt, the move sampled in statesync-move-$c.txt"
 	snapshot "$c, after"
 	kubectl get events -A --field-selector involvedObject.kind=EgressPool --sort-by=.metadata.creationTimestamp >"$OUT/statesync-events-$c.txt" 2>&1 || true
 	kubectl -n "$ns" get events --sort-by=.metadata.creationTimestamp >>"$OUT/statesync-events-$c.txt" 2>&1 || true
