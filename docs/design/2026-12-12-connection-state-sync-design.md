@@ -207,6 +207,12 @@ they rest on:
   its egress address has no public address on its primary, so translating
   to the primary would leave it without internet. `stateSync` decides only
   whether addresses move and flows are synced.
+- **Only a gateway that died gives its addresses up**: its slot attached to
+  an instance with no node, to a node that is not ready, or to one agents
+  agree is down. A gateway still coming up (attaching, self-testing, its
+  agent restarting) keeps its own address, or it could never pass its
+  self-test; a slot on no node keeps its own and gives up only addresses
+  it took over.
 - **One taker per dead holder.** Every address on a dead gateway's slot
   goes to one live slot of the same subnet (a private address cannot leave
   it), the one holding the fewest. In Direct mode the dead slot's routes
@@ -227,6 +233,10 @@ they rest on:
   the agents' assignments, then the Elastic IP associations: the
   prototype's order (RESULTS.md sections 5 and 6), with the agent's
   commit-then-take between the move and the association.
+- **Peers are a pool's gateways in one slot subnet**, not one zone: only
+  they can take each other's addresses, and an agent refuses a peer address
+  outside its subnet. A gateway whose agent restarts stays a peer, holding
+  its addresses, so its peers keep its flows.
 - **The caller contract for `Allow`.** The agent commits a taken-over
   address between computing its data path and applying it, and updates
   its peers' grants only after applying: the dead peer's grant, which the

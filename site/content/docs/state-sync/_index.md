@@ -81,13 +81,15 @@ dead gateway, as addresses of its slot interface.
 
 **Replication.** Each gateway reads its connection tracking events (new,
 update, destroy; translated flows only) and sends them, batched every
-100 ms, to every other gateway of its pool and zone: its possible stand-ins.
+100 ms, to every other gateway of its pool in its slot subnet: its possible
+stand-ins.
 Each gateway keeps its peers' connections in memory, by egress address, not
 in its kernel. A full resync on every connection and every minute heals a
 lost batch.
 
-**Takeover.** When a gateway stops serving without warning (agents on two
-nodes agree it is down, as for route failover), the controller moves every
+**Takeover.** When a gateway dies without warning (agents on two nodes
+agree it is down, as for route failover, or its node is not ready), the
+controller moves every
 egress address it held to one live gateway of the same pool in the same
 subnet, the one holding the fewest, and associates each Elastic IP with its
 address there. In `Direct` mode the dead slot's routes go to that same

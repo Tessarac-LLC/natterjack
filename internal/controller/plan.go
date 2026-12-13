@@ -195,14 +195,25 @@ type Plan struct {
 	// MovedRoutes is, by pool, what AnnotationMovedRoutes should hold: nil
 	// or empty clears it.
 	MovedRoutes map[string]map[string]string
-	// gateways describes each agent pod in Agents, for syncPeers.
-	gateways map[string]gatewayNode
+	// gateways describes each agent pod in Agents, and restarting each
+	// slot kept on a node while its agent restarts, for syncPeers.
+	gateways   map[string]gatewayNode
+	restarting map[string]restartingGateway
+	// egressAt is the slot each egress address ends up on, after this
+	// pass's moves.
+	egressAt map[string]string
 }
 
-// gatewayNode is where an agent pod runs, for its peers.
+// gatewayNode is where a gateway runs, for its peers.
 type gatewayNode struct {
-	node, zone string
-	addr       netip.Addr
+	node, subnet string
+	addr         netip.Addr
+}
+
+// restartingGateway is a gateway whose agent is restarting.
+type restartingGateway struct {
+	gatewayNode
+	pool string
 }
 
 // UntaggedRoute is a route to a slot in a route table the controller may not
@@ -271,9 +282,9 @@ func Compute(in Input) Plan {
 	planRoutes(in, &p, byInstance, e)
 	planMovedRoutes(in, &p, e)
 	planLoadBalancers(in, &p, byInstance, e)
-	zoneOf := map[string]string{}
+	subnetOf := map[string]string{}
 	for _, s := range in.Slots {
-		zoneOf[s.ID] = s.Zone
+		subnetOf[s.ID] = s.SubnetID
 	}
 	p.gateways = map[string]gatewayNode{}
 	for i := range in.Nodes {
@@ -282,8 +293,12 @@ func Compute(in Input) Plan {
 			continue
 		}
 		if w, ok := p.Agents[n.Agent.Pod]; ok {
-			p.gateways[n.Agent.Pod] = gatewayNode{node: n.Name, zone: zoneOf[w.Gateway.SlotID], addr: n.Addr}
+			p.gateways[n.Agent.Pod] = gatewayNode{node: n.Name, subnet: subnetOf[w.Gateway.SlotID], addr: n.Addr}
 		}
+	}
+	for slot, q := range p.restarting {
+		q.subnet = subnetOf[slot]
+		p.restarting[slot] = q
 	}
 	syncs := map[string]bool{}
 	for _, pool := range in.Pools {
@@ -420,6 +435,10 @@ func (pp *planner) run(slots []cloud.Slot, owners map[string][]string) []v1.Slot
 			state = v1.SlotActive
 		}
 		set(s, state, node.Name, fmt.Sprintf("the agent on node %s is restarting; the slot moves if it is not back in %s", node.Name, left.Round(time.Second)))
+		if pp.plan.restarting == nil {
+			pp.plan.restarting = map[string]restartingGateway{}
+		}
+		pp.plan.restarting[s.ID] = restartingGateway{gatewayNode: gatewayNode{node: node.Name, addr: node.Addr}, pool: pp.pool.Name}
 	}
 	for _, zone := range slices.Sorted(maps.Keys(serving)) {
 		for _, s := range serving[zone] {

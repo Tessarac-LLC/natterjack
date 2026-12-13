@@ -168,6 +168,24 @@ func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
 			n := byInstance[s.Instance]
 			return n != nil && n.Ready && l.down[n.Name] == "" && n.Agent != nil && n.Agent.Ready && l.status[s.ID].State == v1.SlotAttaching
 		}
+		// dead reports why the slot's gateway is gone without warning: it
+		// is attached to an instance with no node, or a node that is not
+		// ready or that agents agree is down.
+		dead := func(h cloud.Slot) (string, bool) {
+			if h.Instance == "" {
+				return "", false
+			}
+			n := byInstance[h.Instance]
+			switch {
+			case n == nil:
+				return "slot " + h.ID + " is attached to no node of this cluster", true
+			case !n.Ready:
+				return "node " + n.Name + " is not ready", true
+			case l.down[n.Name] != "":
+				return l.down[n.Name], true
+			}
+			return "", false
+		}
 		held := map[string]int{}
 		var missing []string
 		var owned []cloud.Slot // slots with a usable egress address, by ID
@@ -205,25 +223,36 @@ func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
 			to, reason := from, ""
 			h := byID[from]
 			switch {
-			case from == s.ID && (!sync || live(s) || draining[s.ID]):
 			case !sync:
-				to, reason = s.ID, "back on its own slot (stateSync is off)"
+				if from != s.ID {
+					to, reason = s.ID, "back on its own slot (stateSync is off)"
+				}
 			case from != s.ID && standing(s):
 				to, reason = s.ID, "back on its own slot, whose gateway is up again"
 				out.home[s.ID] = true
-			case live(h) || draining[from]:
+			case draining[from]:
+				// Drained on purpose: the address moves with its slot.
 			default:
-				// The holder's gateway is not serving: every address on it
-				// goes to one taker, so the flows of one route table, on
-				// whichever of them, stay together.
+				// Only a gateway that died gives its addresses up: one still
+				// coming up (attaching, self-testing, restarting) keeps them,
+				// and so does a slot on no node, but for addresses it took
+				// over, which go on to a live slot. Every address on a dead
+				// holder goes to one taker, so the flows of one route table,
+				// on whichever of them, stay together.
+				why, gone := dead(h)
+				if !gone && h.Instance == "" && from != s.ID {
+					why, gone = "the slot holding it is on no node", true
+				}
+				if !gone {
+					break
+				}
 				t, ok := out.taker[from]
 				if !ok {
 					t = pick(h.SubnetID, from)
 					out.taker[from] = t
 				}
 				if t != "" {
-					why, _ := l.serving(h)
-					to, reason = t, "the gateway holding it is not serving: "+why
+					to, reason = t, "the gateway holding it is gone: "+why
 				}
 			}
 			if to != from {
@@ -233,6 +262,10 @@ func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
 			}
 			final[ip] = to
 			out.to[s.ID] = to
+			if p.egressAt == nil {
+				p.egressAt = map[string]string{}
+			}
+			p.egressAt[ip] = to
 			want := cloud.Association{Slot: to, PrivateIP: ip}
 			if s.EgressAssociation != want {
 				why := "its egress address is on slot " + to
@@ -393,6 +426,7 @@ func (p *Plan) keepUnmoved(failed map[string]bool) {
 	for _, m := range p.EgressMoves {
 		if failed[m.IP] {
 			from[m.IP] = m.From
+			p.egressAt[m.IP] = m.From
 		}
 	}
 	for pod, w := range p.Agents {
@@ -410,23 +444,45 @@ func (p *Plan) keepUnmoved(failed map[string]bool) {
 }
 
 // syncPeers lists, for each gateway of a pool with stateSync, the other
-// gateways of its pool and zone, with the egress addresses each holds: who
-// it streams its flows to, and whose flows, for which addresses, it keeps.
-// A gateway whose node has no known IPv4 address cannot be reached, and is
-// left out.
+// gateways of its pool and slot subnet, with the egress addresses each
+// holds after this pass's moves: who it streams its flows to, and whose
+// flows, for which addresses, it keeps. Only a slot of the same subnet can
+// take an address over, so only those are peers. A gateway whose agent is
+// restarting is still a peer, as its slot still serves. A gateway whose
+// node has no known IPv4 address cannot be reached, and is left out.
 func (p *Plan) syncPeers() {
+	type member struct {
+		pod string // "" for a gateway whose agent is restarting
+		gatewayNode
+		pool, slot string
+	}
+	var members []member
+	for pod, w := range p.Agents {
+		members = append(members, member{pod: pod, gatewayNode: p.gateways[pod], pool: w.Gateway.Pool, slot: w.Gateway.SlotID})
+	}
+	for slot, q := range p.restarting {
+		members = append(members, member{gatewayNode: q.gatewayNode, pool: q.pool, slot: slot})
+	}
+	held := map[string][]string{}
+	for ip, slot := range p.egressAt {
+		held[slot] = append(held[slot], ip)
+	}
 	for pod, w := range p.Agents {
 		if w.Gateway.StateSync == nil {
 			continue
 		}
 		me := p.gateways[pod]
 		peers := []v1.StateSyncPeer{}
-		for other, o := range p.Agents {
-			g := p.gateways[other]
-			if other == pod || o.Gateway.Pool != w.Gateway.Pool || g.zone != me.zone || !g.addr.Is4() {
+		for _, m := range members {
+			if m.pod == pod || m.pool != w.Gateway.Pool || m.subnet != me.subnet || !m.addr.Is4() {
 				continue
 			}
-			peers = append(peers, v1.StateSyncPeer{Node: g.node, Address: g.addr.String(), EgressIPs: append([]string{}, o.Gateway.EgressIPs...)})
+			ips := slices.Clone(held[m.slot])
+			slices.Sort(ips)
+			if ips == nil {
+				ips = []string{}
+			}
+			peers = append(peers, v1.StateSyncPeer{Node: m.node, Address: m.addr.String(), EgressIPs: ips})
 		}
 		slices.SortFunc(peers, func(a, b v1.StateSyncPeer) int { return strings.Compare(a.Node, b.Node) })
 		w.Gateway.StateSync = &v1.GatewayStateSync{Peers: peers}

@@ -23,6 +23,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -128,7 +129,7 @@ func TestDeadGatewaysEgressMovesWithItsRoutes(t *testing.T) {
 	slots, nodes := egressCluster()
 	sees(nodes, byName(nodes, "gw1").Addr, "w5", "w6")
 	p := runEgress(syncSpec, slots, nodes...)
-	if got := egressMovesOf(p); !slices.Equal(got, []string{"10.0.1.201 eni-1->eni-2"}) || !strings.Contains(p.EgressMoves[0].Reason, "not serving") {
+	if got := egressMovesOf(p); !slices.Equal(got, []string{"10.0.1.201 eni-1->eni-2"}) || !strings.Contains(p.EgressMoves[0].Reason, "is gone") {
 		t.Fatalf("moves %v (%+v)", got, p.EgressMoves)
 	}
 	if got := held(p, "agent-gw2"); !slices.Equal(got, []string{"10.0.1.201", "10.0.1.202"}) {
@@ -476,8 +477,9 @@ func (h *harness) pool2(name string) v1.EgressPoolStatus {
 }
 
 // Each gateway of a state sync pool lists the other gateways of its pool
-// and zone, with the addresses each holds after this pass's moves; a pool
-// without state sync lists none.
+// and slot subnet (only those can take its addresses over, and an agent
+// refuses a peer address outside its subnet), with the addresses each holds
+// after this pass's moves; a pool without state sync lists none.
 func TestSyncPeers(t *testing.T) {
 	slots, nodes := egressCluster()
 	sees(nodes, byName(nodes, "gw1").Addr, "w5", "w6")
@@ -495,15 +497,18 @@ func TestSyncPeers(t *testing.T) {
 		return out
 	}
 	// gw1 is seen down but its node is ready: it keeps its assignment,
-	// now holding nothing; gw2 holds both subnet-a addresses.
-	if got, want := peers("agent-gw2"), []string{"gw1@10.0.0.1=", "gw4@10.0.0.4=10.0.9.204"}; !slices.Equal(got, want) {
+	// now holding nothing; gw2 holds both subnet-a addresses. gw4, in
+	// another subnet of zone a, is no one's peer.
+	if got, want := peers("agent-gw2"), []string{"gw1@10.0.0.1="}; !slices.Equal(got, want) {
 		t.Fatalf("gw2's peers %v, want %v", got, want)
 	}
-	if got, want := peers("agent-gw4"), []string{"gw1@10.0.0.1=", "gw2@10.0.0.2=10.0.1.201,10.0.1.202"}; !slices.Equal(got, want) {
-		t.Fatalf("gw4's peers %v, want %v", got, want)
+	if got, want := peers("agent-gw1"), []string{"gw2@10.0.0.2=10.0.1.201,10.0.1.202"}; !slices.Equal(got, want) {
+		t.Fatalf("gw1's peers %v, want %v", got, want)
 	}
-	if got := peers("agent-gw3"); len(got) != 0 {
-		t.Fatalf("gw3, alone in zone b, has peers %v", got)
+	for _, pod := range []string{"agent-gw3", "agent-gw4"} {
+		if got := peers(pod); len(got) != 0 {
+			t.Fatalf("%s, alone in its subnet, has peers %v", pod, got)
+		}
 	}
 	spec := syncSpec
 	spec.StateSync = v1.StateSyncDisabled
@@ -513,7 +518,78 @@ func TestSyncPeers(t *testing.T) {
 	// A move that fails gives the address back to its holder, in the peers'
 	// lists too.
 	p.keepUnmoved(map[string]bool{"10.0.1.201": true})
-	if got, want := peers("agent-gw4"), []string{"gw1@10.0.0.1=10.0.1.201", "gw2@10.0.0.2=10.0.1.202"}; !slices.Equal(got, want) {
-		t.Fatalf("after a failed move gw4's peers %v, want %v", got, want)
+	if got, want := peers("agent-gw2"), []string{"gw1@10.0.0.1=10.0.1.201"}; !slices.Equal(got, want) {
+		t.Fatalf("after a failed move gw2's peers %v, want %v", got, want)
+	}
+}
+
+// A gateway whose agent is restarting keeps its slot and its address, so it
+// stays its peers' peer: they keep its flows, for a takeover if its node
+// then dies.
+func TestRestartingGatewayStaysAPeer(t *testing.T) {
+	slots, nodes := egressCluster()
+	gw1 := byName(nodes, "gw1")
+	gw1.Agent, gw1.AgentGone, gw1.LastServed = nil, t0.Add(-5*time.Second), "eni-1"
+	p := Compute(Input{Pools: pool(syncSpec), Slots: slots, Nodes: nodes, Now: t0, AgentGrace: time.Minute})
+	if len(p.EgressMoves) != 0 {
+		t.Fatalf("moves %v while an agent restarts", egressMovesOf(p))
+	}
+	var got []string
+	for _, x := range p.Agents["agent-gw2"].Gateway.StateSync.Peers {
+		got = append(got, x.Node+"="+strings.Join(x.EgressIPs, ","))
+	}
+	if want := []string{"gw1=10.0.1.201"}; !slices.Equal(got, want) {
+		t.Fatalf("gw2's peers %v, want %v", got, want)
+	}
+}
+
+// Only a gateway that died gives its address up. One coming up keeps its
+// own: a new slot attaching, or one whose address just came home and whose
+// self-test has not passed yet; so does a slot on no node.
+func TestEgressStaysWithAGatewayComingUp(t *testing.T) {
+	// Home on the last pass; now self-testing on its new node.
+	slots, nodes := egressCluster()
+	slots[0].Instance, slots[0].Routes = "i-w5", nil
+	byName(nodes, "gw1").Agent = &Agent{Pod: "agent-gw1", Ready: true, Reported: true, Probed: 4}
+	w5 := byName(nodes, "w5")
+	w5.Agent.Gateway = &v1.Gateway{Pool: "default", SlotID: "eni-1", EgressIP: "10.0.1.201", EgressIPs: []string{"10.0.1.201"}}
+	w5.Agent.Pending = true
+	p := runEgress(syncSpec, slots, nodes...)
+	if len(p.EgressMoves) != 0 {
+		t.Fatalf("an address moved away again right after coming home: %v", egressMovesOf(p))
+	}
+	expect(t, state(t, p, "default", "eni-1"), v1.SlotAttaching, "waiting for the gateway to report ready")
+
+	// A new slot: unattached, then attaching.
+	slots, nodes = egressCluster()
+	s5 := slot("eni-5", "a")
+	s5.SubnetID, s5.EgressIP, s5.EgressAllocationID = "subnet-a", "10.0.1.205", "eipalloc-eni-5"
+	s5.SecondaryIPs = []string{"10.0.1.205"}
+	s5.EgressAssociation = cloud.Association{Slot: "eni-5", PrivateIP: "10.0.1.205"}
+	slots = append(slots, s5)
+	if p := runEgress(syncSpec, slots, nodes...); len(p.EgressMoves) != 0 {
+		t.Fatalf("a new slot's address was taken over: %v", egressMovesOf(p))
+	}
+	slots[4] = attached(slots[4], "i-w5")
+	byName(nodes, "w5").Agent.Gateway = &v1.Gateway{Pool: "default", SlotID: "eni-5"}
+	byName(nodes, "w5").Agent.Pending = true
+	if p := runEgress(syncSpec, slots, nodes...); len(p.EgressMoves) != 0 {
+		t.Fatalf("an attaching slot's address was taken over: %v", egressMovesOf(p))
+	}
+
+	// A slot on no node keeps its own address, and gives up one it took
+	// over.
+	slots, nodes = egressCluster()
+	slots[0].Instance, slots[0].Routes = "", nil
+	slots[0].SecondaryIPs = []string{"10.0.1.201", "10.0.1.202"}
+	slots[1].SecondaryIPs = nil
+	byName(nodes, "gw1").Agent = &Agent{Pod: "agent-gw1", Ready: true, Reported: true, Probed: 4}
+	s5 = attached(slot("eni-5", "a"), "i-w5")
+	s5.SubnetID = "subnet-a"
+	slots = append(slots, s5)
+	nodes[4] = serving(nodes[4], s5)
+	p = runEgress(syncSpec, slots, nodes...)
+	if got := egressMovesOf(p); !slices.Equal(got, []string{"10.0.1.202 eni-1->eni-2"}) {
+		t.Fatalf("moves %v; want only the taken-over address to leave the slot on no node, back to its own live slot", got)
 	}
 }
