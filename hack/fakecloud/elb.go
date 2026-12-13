@@ -191,7 +191,8 @@ func (f *EC2) assignPrivateIPs(q query) (any, error) {
 	subnet, _ := netip.ParsePrefix(f.subnet(to.Subnet).CIDR)
 	for _, ip := range ips {
 		if from, ok := f.secondary[ip]; ok && from != to.ID && q.get("AllowReassignment") != "true" {
-			return nil, &apiError{http.StatusBadRequest, "PrivateIpAddressInUse", fmt.Sprintf("%s is in use by %s", ip, from)}
+			// As EC2 answers (measured, us-east-1, 2026-12-13).
+			return nil, &apiError{http.StatusBadRequest, "InvalidParameterValue", fmt.Sprintf("[%s] assigned, but move is not allowed.", ip)}
 		}
 		// EC2 assigns an interface only addresses of its own subnet.
 		if a, err := netip.ParseAddr(ip); err != nil || !subnet.Contains(a) {

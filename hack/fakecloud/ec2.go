@@ -85,11 +85,17 @@ type Subnet struct {
 // SecurityGroup is a security group. Inbound gives it an inbound rule from
 // anywhere; InboundIPv6 one from every IPv6 address; InboundFromVPC one from
 // the VPC's own IPv4 and IPv6 blocks, as a bootstrap or NAT64 route needs.
+// Untracked gives it all protocols in from and out to 0.0.0.0/0, the shape
+// that makes EC2 not track the connections of the interfaces it is on: the
+// fake VPC then admits all inbound internet traffic to their addresses,
+// where for any other slot it admits only replies to flows that started on
+// that slot (World.nat).
 type SecurityGroup struct {
 	ID             string `json:"id"`
 	Inbound        bool   `json:"inbound,omitempty"`
 	InboundIPv6    bool   `json:"inboundIPv6,omitempty"`
 	InboundFromVPC bool   `json:"inboundFromVPC,omitempty"`
+	Untracked      bool   `json:"untracked,omitempty"`
 }
 
 // Slot is an ENI. Its fields default to a slot that passes every safety check.
@@ -750,9 +756,10 @@ func (f *EC2) describeGroups(q query) (any, error) {
 		Ranges6  []range6XML `xml:"ipv6Ranges>item"`
 	}
 	type sgXML struct {
-		ID    string    `xml:"groupId"`
-		VPC   string    `xml:"vpcId"`
-		Perms []permXML `xml:"ipPermissions>item"`
+		ID     string    `xml:"groupId"`
+		VPC    string    `xml:"vpcId"`
+		Perms  []permXML `xml:"ipPermissions>item"`
+		Egress []permXML `xml:"ipPermissionsEgress>item"`
 	}
 	var out []sgXML
 	for _, id := range q.list("GroupId") {
@@ -766,6 +773,10 @@ func (f *EC2) describeGroups(q query) (any, error) {
 		}
 		if f.cfg.SecurityGroups[i].InboundIPv6 {
 			g.Perms = append(g.Perms, permXML{Protocol: "tcp", Ranges6: []range6XML{{"::/0"}}})
+		}
+		if f.cfg.SecurityGroups[i].Untracked {
+			g.Perms = append(g.Perms, permXML{Protocol: "-1", Ranges: []rangeXML{{"0.0.0.0/0"}}})
+			g.Egress = append(g.Egress, permXML{Protocol: "-1", Ranges: []rangeXML{{"0.0.0.0/0"}}})
 		}
 		if f.cfg.SecurityGroups[i].InboundFromVPC {
 			p := permXML{Protocol: "-1"}

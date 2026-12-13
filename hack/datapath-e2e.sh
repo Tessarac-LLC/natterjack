@@ -64,7 +64,11 @@
 # target address) moved to the other gateway of the zone, which committed
 # the flows it had synced, and that they all come home once the slot
 # serves again. With IPFAMILY=ipv6 the flows are NAT64, from the subnet's
-# instance through its NAT64 route.
+# instance through its NAT64 route. The fake VPC tracks connections per
+# slot as EC2's security groups do, and a state sync slot carries an
+# untracked group, as the Terraform module gives it: with SLOT_SG=tracked
+# it carries none, and the TCP flow must break (the stand-in's interface
+# never saw it start), which the run then fails on.
 #
 # Usage: [MESH=istio|ambient|linkerd] [IPFAMILY=ipv4|ipv6] [TUNNEL=geneve|wireguard] [ROUTE_MODE=direct|gatewayLoadBalancer] [STATE_SYNC=true|false] [RESTART_LOOPS=n] hack/datapath-e2e.sh [kindnet|cilium|calico] [kindest/node image]
 # RESTART_LOOPS repeats the agent-restart step n times (1 by default), to
@@ -101,6 +105,12 @@ case "$state_sync" in true | false) ;; *)
 	;;
 esac
 synced() { [[ "$state_sync" == true ]]; }
+slot_sg="${SLOT_SG:-untracked}"
+case "$slot_sg" in untracked | tracked) ;; *)
+	echo "SLOT_SG must be untracked or tracked, not $slot_sg" >&2
+	exit 2
+	;;
+esac
 # ROUTE_MODE=gatewayLoadBalancer runs the pool behind the fake Gateway Load
 # Balancer instead of the route-table checks: see lb_checks.
 route_mode="${ROUTE_MODE:-direct}"
@@ -551,6 +561,15 @@ if lb; then
 	lbcfg="\"loadBalancer\": {\"arn\": \"$lb_arn\", \"targetGroupARN\": \"$tg_arn\",
     \"subnets\": [\"subnet-a\", \"subnet-b\"], \"clients\": [\"subnet-a\"], \"deregistrationDelay\": 20, \"healthCheckPort\": 6088},"
 fi
+# With state sync, every usable slot carries the untracked group too, so
+# the fake VPC does not track its connections, as the Terraform module's
+# state sync slots: a stand-in then gets the replies of a TCP connection
+# it did not see start. SLOT_SG=tracked leaves it off.
+untracked=""
+if synced && [[ "$slot_sg" == untracked ]]; then
+	usable="${usable/\"groups\": [\"/\"groups\": [\"sg-untracked\", \"}"
+	untracked=', {"id": "sg-untracked", "untracked": true}'
+fi
 if lb || synced; then
 	lbslot=",
     $(usable_slot eni-a2 subnet-a 10.250.1.12 02:4e:4a:01:00:0c 198.51.100.12 10.250.1.32 "$ta2")"
@@ -562,7 +581,7 @@ cat >"$work/config.json" <<EOF
     {"id": "subnet-a", "zone": "zone-a", "cidr": "10.250.1.0/24"$subnet6a$gwlba},
     {"id": "subnet-b", "zone": "zone-b", "cidr": "10.250.2.0/24"$subnet6b$gwlbb}$private
   ],
-  "securityGroups": [{"id": "sg-closed"}$groups6$lbgroups$groups4],
+  "securityGroups": [{"id": "sg-closed"}$groups6$lbgroups$groups4$untracked],
   "slots": [
     $(usable_slot eni-a1 subnet-a 10.250.1.10 02:4e:4a:01:00:0a 198.51.100.11 10.250.1.30 "$ta1"),
     {"id": "eni-a9", "subnet": "subnet-a", "privateIP": "10.250.1.99",
@@ -612,6 +631,36 @@ caches() {
 	local n
 	n="$(agent_metric "$1" natterjack_agent_statesync_cached_flows | awk '{print $2}')"
 	[[ -n "$n" ]] && ((${n%.*} >= $2))
+}
+# watch_invalid: counts, in every worker's gateway namespace, the packets
+# of the internet host's flows that conntrack finds invalid (count only, no
+# verdict); no_invalid fails if any were. A taken-over or homecoming flow
+# must never look invalid to the gateway that carries it.
+watch_invalid() {
+	local n
+	for n in $(kind get nodes --name "$cluster" | grep -v control-plane); do
+		docker exec -i "$n" nsenter --net=/run/natterjack/netns/gateway nft -f - <<'NFT' 2>/dev/null || true
+table inet njinvalid
+delete table inet njinvalid
+table inet njinvalid {
+	chain forward {
+		type filter hook forward priority -150; policy accept;
+		ip daddr 203.0.113.0/24 ct state invalid counter
+		ip saddr 203.0.113.0/24 ct state invalid counter
+	}
+}
+NFT
+	done
+}
+no_invalid() {
+	local n c total=0
+	for n in $(kind get nodes --name "$cluster" | grep -v control-plane); do
+		c="$(docker exec "$n" nsenter --net=/run/natterjack/netns/gateway nft list table inet njinvalid 2>/dev/null |
+			grep -oE 'packets [0-9]+' | awk '{s += $2} END {print s + 0}')" || c=0
+		echo "$n: ${c:-0} invalid packets of the internet host's flows in its gateway namespace"
+		total=$((total + ${c:-0}))
+	done
+	((total == 0)) || fail "gateway namespaces found $total packets of the taken-over flows invalid"
 }
 # took_over ADDRESS N: gateways recorded committing ADDRESS's flows, and
 # creating some, at least N times (the takeover, and the coming home).
@@ -935,6 +984,7 @@ lb_checks() {
 	start_streams vpc-subnet-a 203.0.113.1:7000 "$secs" 198.51.100.11
 	if synced; then
 		eventually 90 "$gw2 caches the flows of eni-a1's egress address" caches "$gw2" 2
+		watch_invalid
 	fi
 	sleep 5
 
@@ -971,6 +1021,7 @@ lb_checks() {
 		eventually $((secs + 60)) "the long flows finish" streams_done
 		streams_survived 198.51.100.11 "$secs"
 		took_over 10.250.1.30 2
+		no_invalid
 		docker start "$gw" >/dev/null
 	else
 		eventually $((secs + 60)) "the long flows finish" streams_done
@@ -1015,6 +1066,7 @@ state_sync_checks() {
 	# The flows run until the slot is home again, on another node.
 	start_streams "$inst" "$(at 203.0.113.1):7000" 240 "${public[$x]}"
 	eventually 90 "$gw2 caches the flows of $x's egress address" caches "$gw2" 2
+	watch_invalid
 	sleep 5
 
 	start=$(date +%s)
@@ -1039,6 +1091,7 @@ state_sync_checks() {
 	eventually 300 "the long flows finish" streams_done
 	streams_survived "${public[$x]}" 240
 	took_over "${egress[$x]}" 2
+	no_invalid
 	docker start "$gw" >/dev/null
 	eventually 60 "the instance leaves from $x's Elastic IP again" routed_from "${public[$x]}"
 	[[ -z "$(kubectl get egresspool default -o jsonpath='{.metadata.annotations.natterjack\.io/moved-routes}')" ]] ||
