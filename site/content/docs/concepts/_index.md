@@ -106,6 +106,9 @@ language.
 | `ForeignSlots` | A slot is attached outside this cluster. |
 | `CloudAccess` | The controller can read the cloud. When false, the message names the failing call and the identity the controller used. |
 | `RouteTablesUntagged` | A route table sends traffic to one of the pool's slots without this cluster's routes tag, so that route never moves to another gateway. The message names each table, route and slot. |
+| `UntargetedSlots` | Gateway Load Balancer pools only: slots that cannot take the load balancer's traffic, having no target address tag, or a target address on no slot of the pool. The message names them. |
+| `TargetGroupShared` | Gateway Load Balancer pools only: an older pool names the same target group, so this one is refused and takes no load balancer traffic. |
+| `TargetGroupMissing` | Gateway Load Balancer pools only: the target group does not exist, or does not have IP targets over GENEVE, so the pool takes no load balancer traffic. Left as it was while the group cannot be read. |
 
 ```sh
 kubectl get egresspools

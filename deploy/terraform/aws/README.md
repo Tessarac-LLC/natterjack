@@ -30,8 +30,10 @@ Creates everything Natterjack needs in an AWS account for one cluster:
 
 ```hcl
 provider "aws" {
-  # Required when Terraform also manages the route tables passed below, as
-  # module.vpc does: see "Route tables Terraform already manages".
+  # Required in route_mode "direct" when Terraform also manages the route
+  # tables passed below, as module.vpc does: see "Route tables Terraform
+  # already manages". Harmless in the default "gatewayLoadBalancer" mode,
+  # which tags no route table.
   ignore_tags {
     keys = ["natterjack.io/routes", "natterjack.io/routes-nat64"]
   }
@@ -149,7 +151,12 @@ from the slot subnets, where the load balancer is, and nothing else.
 
 ## Route tables Terraform already manages
 
-**If an `aws_route_table` (yours, or one inside a module such as
+This applies to route_mode `"direct"` only. In `"gatewayLoadBalancer"` mode
+the routes point at the zone's endpoint, which never moves, so the module
+tags no route table and the controller repoints none; `ignore_tags` is then
+unneeded, and harmless.
+
+**In `direct` mode, if an `aws_route_table` (yours, or one inside a module such as
 `terraform-aws-modules/vpc`) manages the tables you pass in
 `bootstrap_route_table_ids` or `nat64_route_table_ids`, add `ignore_tags`
 for the two routes keys to the provider that manages those tables, as in the

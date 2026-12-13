@@ -253,6 +253,14 @@ The controller records events on the pool:
 | `RouteTablesUntagged` | Warning | A route table sends traffic to the pool's slots without this cluster's routes tag; the message names the tables (cut at 1 kB; the condition has the full list) |
 | `RouteMoved` | Normal | A route-table entry moved off a slot whose gateway stopped serving, or back to its zone; the message names the table, the route, both slots and why |
 | `RouteMoveFailed` | Warning | The cloud refused to repoint a route; the message has its error |
+| `TargetMoved` | Normal | Behind a Gateway Load Balancer, a slot's target address moved off a slot whose gateway stopped serving, or back to its own slot; the message names the address, both slots and why |
+| `TargetMoveFailed` | Warning | The cloud refused to move a target address; the message has its error |
+| `TargetsRegistered`, `TargetsDeregistered` | Normal | Target addresses were registered in, or deregistered from, the pool's target group, with why; `TargetsDeregistered` also when the pool is deleted or leaves the mode or its target group |
+| `RegisterTargetsFailed`, `DeregisterTargetsFailed` | Warning | The cloud refused a registration change; the message has its error |
+| `TargetGroupUnreadable` | Warning | The pool's target group could not be read this pass (throttling, a denied call); its targets and the gateways' sources are left as they are |
+| `TargetGroupMissing` | Warning | The pool's target group does not exist or cannot carry a pool; see [TargetGroupMissing](#targetgroupmissing). Once per change |
+| `TargetGroupShared` | Warning | An older pool names the same target group; see [TargetGroupShared](#targetgroupshared). Once per change |
+| `NoTargetAddress` | Warning | Slots that cannot take the load balancer's traffic; see [UntargetedSlots](#untargetedslots). Once per change |
 
 And on its own pods, when one runs on a gateway node, where the node's death
 would also make route-table failover wait for a new leader:
