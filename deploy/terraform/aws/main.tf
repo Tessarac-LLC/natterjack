@@ -76,7 +76,9 @@ resource "aws_security_group" "slot" {
   name_prefix = "natterjack-${var.cluster_name}-slot-"
   description = "Natterjack egress slots: only replies from the internet return."
   vpc_id      = one(local.vpc_ids)
-  tags        = merge(var.tags, { Name = "natterjack-${var.cluster_name}-slot" })
+  # With state_sync, natterjack.io/cluster: the controller may set a slot's
+  # security groups only to this cluster's, and a slot keeps this one.
+  tags = merge(var.tags, { Name = "natterjack-${var.cluster_name}-slot" }, var.state_sync ? { "natterjack.io/cluster" = var.cluster_name } : {})
 
   lifecycle {
     create_before_destroy = true
@@ -105,7 +107,7 @@ resource "aws_network_interface" "slot" {
   for_each = local.direct ? local.slots : {}
 
   subnet_id          = each.value.subnet_id
-  security_groups    = concat([aws_security_group.slot.id], contains(local.sync_zones, each.value.zone) ? aws_security_group.slot_untracked[*].id : [])
+  security_groups    = [aws_security_group.slot.id]
   source_dest_check  = false
   ipv6_address_count = local.slot_ipv6 ? 1 : null
   # With state_sync, one secondary address: the slot's egress address.
@@ -119,7 +121,10 @@ resource "aws_network_interface" "slot" {
   # Turning state_sync on adds no address to an existing slot: replace it
   # (statesync.tf says how).
   lifecycle {
-    ignore_changes = [attachment, private_ips, private_ip_list, private_ip_list_enabled, private_ips_count]
+    # With state_sync the controller adds the untracked group to a slot
+    # while its gateway holds it, and takes it off otherwise (statesync.tf):
+    # Terraform sets the slot's groups at creation and leaves them after.
+    ignore_changes = [attachment, private_ips, private_ip_list, private_ip_list_enabled, private_ips_count, security_groups]
 
     # Keying by zone keeps it to one subnet per zone, as long as the key is
     # the subnet's own zone.

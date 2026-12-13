@@ -314,6 +314,14 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 		a.setCondition(ctx, s.Self, v1.ConditionEgressHeld, true, corev1.ConditionTrue, v1.EgressHeldReason(raw), strings.Join(held, ","))
 	}
 
+	// Whether the gateway namespace holds the slot interface: the
+	// controller gives a state sync slot its untracked security group only
+	// while it does.
+	if d.Gateway != nil && st.Serving {
+		a.setCondition(ctx, s.Self, v1.ConditionSlotHeld, true, corev1.ConditionTrue, "InGatewayNamespace", d.Gateway.SlotID)
+	} else {
+		a.setCondition(ctx, s.Self, v1.ConditionSlotHeld, false, corev1.ConditionFalse, "NotHeld", "")
+	}
 	status, reason, msg := a.gatewayCondition(d.Gateway, st)
 	if reason == v1.ReasonStateSyncPending && (requeue == 0 || requeue > time.Second) {
 		// Nothing else wakes the agent when the peer's resync ends.

@@ -19,6 +19,7 @@ package aws
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -64,6 +65,8 @@ type fakeEC2 struct {
 	addressCalls int
 	// addressErr, when set, is what DescribeAddresses returns.
 	addressErr error
+	// modified records the ModifyNetworkInterfaceAttribute calls.
+	modified []ec2.ModifyNetworkInterfaceAttributeInput
 }
 
 func (f *fakeEC2) DescribeAddresses(_ context.Context, in *ec2.DescribeAddressesInput, _ ...func(*ec2.Options)) (*ec2.DescribeAddressesOutput, error) {
@@ -190,7 +193,39 @@ func (f *fakeEC2) DescribeSecurityGroups(_ context.Context, in *ec2.DescribeSecu
 			out.SecurityGroups = append(out.SecurityGroups, g)
 		}
 	}
+	// With neither IDs nor filters EC2 returns every group.
+	if len(in.Filters) > 0 || len(in.GroupIds) == 0 {
+		for _, id := range slices.Sorted(maps.Keys(f.sgs)) {
+			g := f.sgs[id]
+			ok := true
+			for _, flt := range in.Filters {
+				k, isTag := strings.CutPrefix(aws.ToString(flt.Name), "tag:")
+				if !isTag || !slices.ContainsFunc(g.Tags, func(t types.Tag) bool {
+					return aws.ToString(t.Key) == k && slices.Contains(flt.Values, aws.ToString(t.Value))
+				}) {
+					ok = false
+				}
+			}
+			if ok {
+				out.SecurityGroups = append(out.SecurityGroups, g)
+			}
+		}
+	}
 	return out, nil
+}
+
+// ModifyNetworkInterfaceAttribute sets an ENI's security groups.
+func (f *fakeEC2) ModifyNetworkInterfaceAttribute(_ context.Context, in *ec2.ModifyNetworkInterfaceAttributeInput, _ ...func(*ec2.Options)) (*ec2.ModifyNetworkInterfaceAttributeOutput, error) {
+	e, ok := f.enis[aws.ToString(in.NetworkInterfaceId)]
+	if !ok {
+		return nil, notFound("InvalidNetworkInterfaceID.NotFound")
+	}
+	f.modified = append(f.modified, *in)
+	e.Groups = nil
+	for _, g := range in.Groups {
+		e.Groups = append(e.Groups, types.GroupIdentifier{GroupId: aws.String(g)})
+	}
+	return &ec2.ModifyNetworkInterfaceAttributeOutput{}, nil
 }
 
 func (f *fakeEC2) DescribeRouteTables(context.Context, *ec2.DescribeRouteTablesInput, ...func(*ec2.Options)) (*ec2.DescribeRouteTablesOutput, error) {

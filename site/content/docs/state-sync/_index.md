@@ -79,7 +79,8 @@ What the module and templates do with `state_sync`:
 | One more secondary address per slot, tagged `natterjack.io/egress-ip` | The address the gateway translates flows to. Behind a Gateway Load Balancer, of a slot's two secondary addresses the lower is the target address and the higher the egress address. |
 | The Elastic IP's allocation ID in `natterjack.io/egress-eip`, the Elastic IP tagged `natterjack.io/cluster` | The controller associates the Elastic IP with the egress address wherever it is, and its role may associate only this cluster's Elastic IPs. Terraform holds no association that would fight it. |
 | `ec2:DescribeAddresses`, `ec2:AssignPrivateIpAddresses` and `ec2:AssociateAddress` for the controller | Only on ENIs tagged `natterjack.io/egress=true` and `natterjack.io/cluster=<cluster>`, and Elastic IPs tagged with the cluster. |
-| A second security group on each state sync slot (`natterjack-<cluster>-untracked`), admitting all traffic from and to everywhere (`0.0.0.0/0`, and `::/0` with NAT64) | So that EC2 tracks none of the slot's connections: see [Untracked security group](#untracked-security-group). |
+| A security group, `natterjack-<cluster>-untracked`, admitting all traffic from and to everywhere (`0.0.0.0/0`, and `::/0` with NAT64), attached to no slot | The controller adds it to a slot while its gateway holds it, so that EC2 tracks none of its connections: see [Untracked security group](#untracked-security-group). |
+| `ec2:ModifyNetworkInterfaceAttribute` for the controller | To add and remove that group: only on this cluster's egress ENIs, and only this cluster's security groups (the slot group is tagged `natterjack.io/cluster` with `state_sync`). |
 | TCP `state_sync_port` (6087) between the gateway nodes' security groups (`state_sync_security_group_ids`, by default every group in `node_security_group_ids`) | The gateways' sync connections. The slots' security group does not admit it: it listens on the node's own address. Pods that share a node security group (the VPC CNI's default) can reach it too; see Trust. |
 
 The agent's port is the chart's `agent.stateSyncPort` (6087; 0 turns state
@@ -115,7 +116,20 @@ translations, so each connection's next packet finds its public address
 and port; once it says it holds the address
 (`natterjack.io/egress-held` on its agent's pod), the dead slot's routes
 (`Direct`) or its target addresses (behind a Gateway Load Balancer) go to it
-too, about a second later. The order is the one
+too, about a second later. A stand-in takes the dead slot's target address
+in its own data path as soon as it is the taker, before the address moves,
+so it takes the load balancer's traffic the moment EC2 delivers it there.
+Behind a Gateway Load Balancer the path is back later than in `Direct`
+mode: on EKS, 13.9 seconds without UDP replies against 1.1 to 1.3 in
+`Direct` mode, with the target address on the stand-in within 4 to 8
+seconds. How soon AWS's load balancer delivers to a target address that
+moved to another interface is AWS's, and not documented; its target
+failover (`no_rebalance`, the module's) keeps sending existing flows to a
+target that failed its health checks, so they do not wait for it to be
+healthy again. A TCP connection's longest gap is longer than the path's:
+it retransmits on an exponential backoff, so it resumes at its next
+retransmission after the path is back (27.7 seconds for that 13.9).
+The order is the one
 measured on AWS: move the private address, take it on the stand-in, then
 re-associate the Elastic IP (which does not follow its private address on
 its own; about 2 seconds).
@@ -166,9 +180,13 @@ unknown. `EgressAddressMissing` names each case.
 
 ## Untracked security group
 
-A state sync slot must carry a security group that admits all traffic, of
-every protocol, from everywhere, and lets it all out, and nothing else:
-the module and the templates add one (`natterjack-<cluster>-untracked`).
+While its gateway carries it, a state sync slot carries a security group
+that admits all traffic, of every protocol, from everywhere, and lets it
+all out, and nothing else. The module and the templates create one,
+`natterjack-<cluster>-untracked`, tagged `natterjack.io/cluster` and
+`natterjack.io/untracked=true`, and attach it to no slot: the controller
+adds it to a slot only while the slot's gateway holds the interface in its
+gateway namespace, and takes it off otherwise.
 
 **Why.** EC2's security groups track connections per network interface,
 and let in a reply only to a connection that interface saw start. A
@@ -179,29 +197,58 @@ UDP flow survives: any datagram out starts tracking). A group that admits
 all traffic in both directions makes EC2 not track the interface's
 connections at all ([Untracked
 connections](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/security-group-connection-tracking.html#untracked-connections)),
-and the replies reach the stand-in. A slot of a state sync pool without it
-is named in `EgressAddressMissing`; the controller refuses it on a slot of
-a pool without state sync (`Quarantined`), and refuses any other group
-that admits traffic from outside the VPC, as before.
+and the replies reach the stand-in.
 
-**Why it is safe.** The filtering moves from EC2 to the gateway, where it
-always was: a slot's interface lives in the gateway namespace, which no
-other process, host-network pod or kubelet can see or bind to. Its input
-and forward chains drop everything that is not a reply to a flow the
-gateway let out, and no destination translation is ever configured, so
-nothing from the internet reaches a listener or a pod. Before its gateway
-moves it there, a slot attached to a node sits in the node's own
-namespace, where the agent drops everything addressed to any slot's MAC
-(the `natterjack-slots` table), from before any slot is attached.
+**When it is on.** Only while the slot is held: its node is ready, agents
+on other nodes do not see its gateway down, its agent runs, and the agent
+says its gateway namespace holds the slot's interface with its data path
+applied (the `natterjack.io/slot-held` condition on its pod). The
+controller takes it off before it detaches a slot, and as soon as any of
+those stops: a node that dies or reboots is seen down by its peers'
+probes within about two seconds, and its agent's container is not ready
+again until the agent runs, so the group is off long before a rebooted
+host could configure the interface. Taking it off is retried every pass
+if it fails (a Warning `UntrackedGroupFailed`), and never holds failover
+up. A stand-in already carries it, as it is held; a slot coming home gets
+it once its new gateway holds it, before its egress address comes back.
+`natterjack_untracked_group_changes_total` counts the changes.
+
+**Why it is safe.** While the group is on, the slot's interface lives in
+the gateway namespace, which no other process, host-network pod or kubelet
+can see or bind to. Its input and forward chains drop everything that is
+not a reply to a flow the gateway let out, and no destination translation
+is ever configured, so nothing from the internet reaches a listener or a
+pod. While a slot sits in a node's own namespace (just attached, or after
+a reboot, before its gateway takes it), the group is off, and EC2 admits
+only replies, as for any slot. The agent also drops, in the node's own
+namespace, everything addressed to any slot's MAC (the `natterjack-slots`
+table, applied first on every pass, from every pool's slot list and the
+node's own assignment); it matches unicast frames only, so a broadcast or
+multicast frame on the slot's subnet still reaches the host, which in a
+VPC only the subnet's own hosts can send. After a takeover, an off-path
+host that guesses a connection's four addresses and ports can send
+packets the stand-in's connection tracking accepts as that connection's:
+at most disrupting it, as it could have with the gateway that died.
+
+**Other refusals.** A state sync slot in a VPC without the group is named
+in `EgressAddressMissing` (its TCP connections end with its gateway). A
+slot of a pool without state sync never needs it: the controller takes it
+off and names the slot in `EgressAddressMissing` until it is off, which is
+also what happens to every slot when a pool turns `stateSync` off. Any
+other group admitting traffic from outside the VPC quarantines the slot,
+as before.
 
 **A side benefit.** Untracked flows do not use the instance's connection
 tracking allowance, which a busy gateway can exhaust
 (`conntrack_allowance_exceeded` in the ENA driver's statistics).
 
 **Do not** add any listener on a slot's interface, address or Elastic IP,
-or a destination translation to one, or move a slot's interface out of
-the gateway namespace: with the group untracked, nothing in EC2 stands in
-front of it.
+or a destination translation to one, move a slot's interface out of the
+gateway namespace, or attach the untracked group yourself: while it is
+on, nothing in EC2 stands in front of the slot. Terraform leaves the
+slots' security groups to the controller after creating them
+(`ignore_changes`), and a CloudFormation stack update leaves them as they
+are.
 
 ## Trust
 

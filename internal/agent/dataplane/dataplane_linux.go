@@ -129,6 +129,12 @@ func (d *Dataplane) ownsTable(t int) bool {
 func (d *Dataplane) Apply(want *agent.Desired) (Status, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	// The slot guard first, in a transaction of its own, so nothing that
+	// fails later in the pass leaves a slot unguarded in this namespace:
+	// every slot of every pool, and the one this gateway was given.
+	if err := applySlotGuard(want); err != nil {
+		return Status{}, err
+	}
 	if !want.NodeIP.IsValid() {
 		return Status{}, errors.New("node has no IPv4 address")
 	}
@@ -207,9 +213,6 @@ func (d *Dataplane) Apply(want *agent.Desired) (Status, error) {
 		wgNext = d.cfg.NextWireGuardPort
 	}
 	if err := hostRuleset(c, want, d.cfg.MarkMask, d.cfg, gatewayTunnel, wgNext); err != nil {
-		return st, err
-	}
-	if err := slotGuard(c, want.SlotMACs); err != nil {
 		return st, err
 	}
 	switch {

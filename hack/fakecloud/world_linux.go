@@ -28,7 +28,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -678,14 +677,4 @@ func nodePID(node string) (int, error) {
 		return 0, fmt.Errorf("no running node %s; is the fake in the host's process namespace?", node)
 	}
 	return best, nil
-}
-
-// untracked reports whether one of slot s's groups is untracked.
-func (c *Config) untracked(s *Slot) bool {
-	for _, g := range c.SecurityGroups {
-		if g.Untracked && slices.Contains(s.Groups, g.ID) {
-			return true
-		}
-	}
-	return false
 }

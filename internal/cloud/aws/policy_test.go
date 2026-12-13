@@ -156,6 +156,21 @@ func TestStateSyncPolicyScopesWrites(t *testing.T) {
 	if !slices.Equal(ps[2].Action, []string{"ec2:AssociateAddress"}) || ps[2].Resource != "arn:*:ec2:*:*:elastic-ip/*" || len(eip) != 1 || eip["aws:ResourceTag/"+v1.TagCluster] != "prod" {
 		t.Fatalf("associations must be limited to this cluster's Elastic IPs: %+v", ps[2])
 	}
+	// Security groups are set only on this cluster's egress ENIs, and only
+	// to this cluster's groups.
+	if len(ps) != 5 {
+		t.Fatalf("%d statements; want 5", len(ps))
+	}
+	sg := ps[3].Condition["StringEquals"]
+	if !slices.Equal(ps[3].Action, []string{"ec2:ModifyNetworkInterfaceAttribute"}) || ps[3].Resource != "arn:*:ec2:*:*:network-interface/*" ||
+		sg["aws:ResourceTag/"+v1.TagEgress] != "true" || sg["aws:ResourceTag/"+v1.TagCluster] != "prod" {
+		t.Fatalf("security group changes must be limited to this cluster's egress ENIs: %+v", ps[3])
+	}
+	sg = ps[4].Condition["StringEquals"]
+	if !slices.Equal(ps[4].Action, []string{"ec2:ModifyNetworkInterfaceAttribute"}) || ps[4].Resource != "arn:*:ec2:*:*:security-group/*" ||
+		len(sg) != 1 || sg["aws:ResourceTag/"+v1.TagCluster] != "prod" {
+		t.Fatalf("a slot may be given only this cluster's security groups: %+v", ps[4])
+	}
 	if _, err := StateSyncPolicy(`a"b`); err == nil {
 		t.Fatal("an unsafe cluster name was accepted")
 	}
@@ -282,6 +297,41 @@ func TestCloudFormationGrantsThesePolicies(t *testing.T) {
 		}
 		if !reflect.DeepEqual(got, exp) {
 			t.Errorf("deploy/cloudformation/controller.yaml's policy %d differs from %s:\n%s", i, want.name, docs[i])
+		}
+	}
+}
+
+// The Terraform module's slot ENIs leave their security groups to the
+// controller after creation (ignore_changes): it adds a state sync slot's
+// untracked group while its gateway holds it, and an apply must not take it
+// off, nor show it as drift. Mocked terraform test runs cannot put a
+// change the controller made into state, so the module text is checked.
+func TestTerraformLeavesSlotSecurityGroupsToTheController(t *testing.T) {
+	for file, resource := range map[string]string{"main.tf": `resource "aws_network_interface" "slot" {`, "gwlb.tf": `resource "aws_network_interface" "slot_gwlb" {`} {
+		b, err := os.ReadFile("../../../deploy/terraform/aws/" + file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		src := string(b)
+		i := strings.Index(src, resource)
+		if i < 0 {
+			t.Fatalf("%s: no %s", file, resource)
+		}
+		block := src[i:]
+		if j := strings.Index(block[1:], "\nresource "); j >= 0 {
+			block = block[:j+1]
+		}
+		k := strings.Index(block, "ignore_changes")
+		if k < 0 {
+			t.Fatalf("%s: %s ignores no changes", file, resource)
+		}
+		list := block[k:]
+		list = list[:strings.Index(list, "]")+1]
+		if !strings.Contains(list, "security_groups") {
+			t.Fatalf("%s: %s does not leave its security groups to the controller: %s", file, resource, list)
+		}
+		if !strings.Contains(block, "security_groups    = [aws_security_group.slot.id]") {
+			t.Fatalf("%s: %s is created with more than the slot group", file, resource)
 		}
 	}
 }

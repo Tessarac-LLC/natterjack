@@ -469,12 +469,12 @@ and the slot's group admits nothing from the internet, so a reply comes in
 only for a connection its interface saw start: never, for a taken-over TCP
 connection (UDP starts tracking on any datagram out). What changed:
 
-- **An untracked group on every state sync slot.** Terraform and
-  CloudFormation give state sync slots a second group admitting all
-  traffic from and to `0.0.0.0/0` (and `::/0` with NAT64) and nothing
-  else, the shape EC2 does not track ("Untracked connections" in the EC2
-  user guide). Installs without state sync, and zones not yet in
-  `state_sync_zones`, are unchanged.
+- **An untracked group for state sync slots.** Terraform and
+  CloudFormation create a group admitting all traffic from and to
+  `0.0.0.0/0` (and `::/0` with NAT64) and nothing else, the shape EC2
+  does not track ("Untracked connections" in the EC2 user guide); the
+  controller adds it to a slot only while its gateway holds it (see the
+  security review below). Installs without state sync are unchanged.
 - **The safety check accepts exactly that shape, only with stateSync.**
   The provider reports a group of exactly that shape (`cloud.Slot.Untracked`)
   instead of the "inbound from outside the VPC" problem; the controller
@@ -503,6 +503,51 @@ connection (UDP starts tracking on any datagram out). What changed:
   namespace, the taken-over flows' packets conntrack finds invalid, and
   requires none.
 
+Security review of the untracked group (2026-12-13), and what changed:
+
+- **The group is on a slot only while its gateway holds it.** After a
+  reboot or stop and start, a slot stays attached, the agent's nftables
+  guard is gone with the kernel's state, and an attached untracked group
+  would have let the internet reach whatever the host configured on the
+  interface until the agent ran. So the deployment creates the group
+  (tagged `natterjack.io/cluster`, `natterjack.io/untracked=true`) and
+  attaches it nowhere, and the controller adds it to a state sync slot
+  only while the slot's agent reports `natterjack.io/slot-held` for it,
+  with its node ready, not seen down, and its agent running; it takes it
+  off before detaching the slot and as soon as any of that stops. A
+  reboot is seen by the peers' probes within about two seconds (two
+  nodes, as for route failover), and the agent's container is not ready
+  until it runs again, so the group is off before a host can boot; on a
+  cluster too small for two reporting nodes, the node's NotReady (about 40
+  seconds) is what removes it. A failed removal is retried every pass and
+  never delays failover; it runs after the route and address moves of the
+  pass and before its detaches. The controller's role gets
+  `ec2:ModifyNetworkInterfaceAttribute`, on this cluster's egress ENIs and
+  this cluster's security groups only (the slot group is tagged with the
+  cluster when `state_sync` is on); Terraform ignores changes to the slot
+  ENIs' security groups after creation.
+- **Pools without state sync**: the group is taken off and the slot
+  named in `EgressAddressMissing`, not quarantined, so turning stateSync
+  off does not take a pool's slots out of service.
+- **The MAC guard stays, as defence in depth**, applied first in each
+  pass in its own nftables transaction, and covering the node's own
+  assigned slot as well as every pool's. It matches unicast frames only;
+  broadcast and multicast frames on the slot subnet come only from the
+  subnet's hosts.
+- **Off-path injection after a takeover**: a host that guesses a
+  connection's four-tuple can reach the stand-in's connection tracking
+  entry, as it could the dead gateway's: disruption at most.
+- **Verified in tests**: unsolicited TCP (22, 10250, 6087, 6088, 7000),
+  UDP, ICMP echo and fragmented ICMP to every held slot's Elastic IP from
+  the internet, and to its private, egress and target addresses from the
+  VPC, all go unanswered (kind; not from an IPv6-only instance in the
+  NAT64 run); the fake records any attach or detach of a slot carrying the
+  group, and the runs require none. The EKS reboot step (`hack/eks-e2e.sh`)
+  checks through EC2 that the VPC CNI added no secondary address to a slot
+  across a reboot; it does not look at the interface inside the host, so
+  what amazon-ec2-net-utils does with an attached slot on AL2023 is not
+  measured there.
+
 Known gaps:
 
 - An instance terminated so fast that EC2 detaches its slot before the
@@ -523,8 +568,25 @@ against `test/eks` applied with `state_sync = true`):
    reports.
 3. A Gateway Load Balancer flow whose target address moved, arriving at the
    taker with a committed conntrack entry, is re-encapsulated back to the
-   load balancer like any other (the kind suite's fake load balancer shows
-   it; AWS's has not been tried).
+   load balancer like any other: the kind suite's fake load balancer shows
+   it, and on EKS (b03ca3b, the terminate case) a TCP flow of 5999 messages
+   was answered to the end from one source with no reset. Its path was back
+   later than in `Direct` mode: UDP's longest gap 13.9 s (`Direct`: 1.1 to
+   1.3 s), TCP's 27.7 s, its retransmission backoff after the path came
+   back. The target address was on the stand-in after 4 s (the timeline)
+   to 8 s (the case's own poll), so 6 to 10 s of the gap came after it.
+   Two parts of that are known. Ours: the taker's assignment named the
+   target address only in the pass that moved it, after the move, so GENEVE
+   for it reached a data path without the address until the agent applied
+   that assignment (about a second in kind). The taker now holds it in its
+   assignment from the pass that makes it the taker
+   (`TestTargetFollowsEgress`). AWS's: the module's target failover is
+   `no_rebalance`, under which, per AWS, the load balancer "continues to
+   send existing flows to failed or drained targets", so health checks do
+   not gate the flow; how long the load balancer takes to deliver to an
+   address that moved between interfaces is not documented. The EKS
+   timeline now samples the target's health (describe-target-health) next
+   to where the address is, to tell the two apart in the next run.
 
 ### Open questions, answered by tests before the build depends on them
 

@@ -312,6 +312,33 @@ Resources:
                         "aws:ResourceTag/natterjack.io/cluster": "${ClusterName}"
                       }
                     }
+                  },
+                  {
+                    "Sid": "SetSecurityGroupsOnlyOnThisClustersEgressENIs",
+                    "Effect": "Allow",
+                    "Action": [
+                      "ec2:ModifyNetworkInterfaceAttribute"
+                    ],
+                    "Resource": "arn:${AWS::Partition}:ec2:*:*:network-interface/*",
+                    "Condition": {
+                      "StringEquals": {
+                        "aws:ResourceTag/natterjack.io/egress": "true",
+                        "aws:ResourceTag/natterjack.io/cluster": "${ClusterName}"
+                      }
+                    }
+                  },
+                  {
+                    "Sid": "SetOnlyThisClustersSecurityGroups",
+                    "Effect": "Allow",
+                    "Action": [
+                      "ec2:ModifyNetworkInterfaceAttribute"
+                    ],
+                    "Resource": "arn:${AWS::Partition}:ec2:*:*:security-group/*",
+                    "Condition": {
+                      "StringEquals": {
+                        "aws:ResourceTag/natterjack.io/cluster": "${ClusterName}"
+                      }
+                    }
                   }
                 ]
               }

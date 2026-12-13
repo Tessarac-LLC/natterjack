@@ -26,8 +26,9 @@ creates, for one cluster:
 - `slots_per_subnet` slots (default 2) in each public subnet you give: an ENI
   with an Elastic IP, the source/destination check off, the Natterjack tags,
   and a security group that admits nothing from the internet (with
-  `state_sync`, a second one that admits all traffic, so EC2 does not
-  track the slots' connections: see [State sync](../state-sync/#untracked-security-group));
+  `state_sync`, a second one that admits all traffic, attached to no slot:
+  the controller adds it to a slot only while its gateway holds it; see
+  [State sync](../state-sync/#untracked-security-group));
 - the controller's IAM role, which may attach and detach only this cluster's
   slots, and only on this cluster's instances;
 - in the default route mode, a Gateway Load Balancer and an endpoint in each

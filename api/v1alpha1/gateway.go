@@ -54,6 +54,13 @@ const (
 	// moves routes and target addresses to it only then, so their flows'
 	// first packets find their state.
 	ConditionEgressHeld corev1.PodConditionType = Group + "/egress-held"
+	// ConditionSlotHeld is True, with the slot's ID as its message, while
+	// the agent's gateway holds the slot interface in its gateway
+	// namespace with its data path applied; False otherwise. Only then may
+	// a state sync slot carry its untracked security group (TagUntracked),
+	// which admits all traffic: the gateway namespace's default-drop
+	// chains are what keep that traffic out.
+	ConditionSlotHeld corev1.PodConditionType = Group + "/slot-held"
 	// ConditionStateSyncCSR is the pod condition in which a gateway of a
 	// pool with stateSync publishes a certificate request for its key,
 	// base64 DER, in its message. Only the agent on a node can write it,
@@ -127,6 +134,17 @@ type StateSyncPeer struct {
 	// EgressIPs are the egress addresses the peer holds now: the only ones
 	// whose flows it may send.
 	EgressIPs []string `json:"egressIPs"`
+}
+
+// SlotHeld is the slot the pod's agent says its gateway namespace holds
+// (ConditionSlotHeld), or "".
+func SlotHeld(p *corev1.Pod) string {
+	for _, c := range p.Status.Conditions {
+		if c.Type == ConditionSlotHeld && c.Status == corev1.ConditionTrue {
+			return c.Message
+		}
+	}
+	return ""
 }
 
 // EgressHeld are the egress addresses the pod's agent publishes its data

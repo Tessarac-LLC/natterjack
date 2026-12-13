@@ -90,24 +90,27 @@ resource "aws_vpc_security_group_ingress_rule" "state_sync" {
   tags                         = var.tags
 }
 
-# State sync slots' connections must not be tracked by EC2. Security group
-# connection tracking is per interface: a stand-in's interface never saw a
-# taken-over TCP connection start, so a tracked one drops the server's
-# replies (UDP survives: any outbound datagram starts tracking). A group
-# that admits all traffic from everywhere, and lets it all out, makes EC2
-# track nothing on the interface ("Untracked connections" in the EC2 user
-# guide). The slot stays closed all the same: its interface lives in the
-# gateway namespace, whose input and forward chains drop everything that
-# does not answer a flow the gateway let out, and nothing listens there.
-# Only slots of zones in state_sync_zones carry it; the controller refuses
-# it on a slot of a pool without stateSync.
+# State sync slots' connections must not be tracked by EC2 while a gateway
+# carries them. Security group connection tracking is per interface: a
+# stand-in's interface never saw a taken-over TCP connection start, so a
+# tracked one drops the server's replies (UDP survives: any outbound
+# datagram starts tracking). A group that admits all traffic from
+# everywhere, and lets it all out, makes EC2 track nothing on the interface
+# ("Untracked connections" in the EC2 user guide).
+#
+# The module creates the group and attaches it to nothing. The controller
+# finds it by its tags, adds it to a slot only while the slot's gateway
+# holds the interface in its gateway namespace, whose input and forward
+# chains drop everything that is not a reply to a flow the gateway let out,
+# and takes it off before the slot leaves, or as soon as its node or agent
+# stops reporting. Slot ENIs ignore changes to their security groups.
 resource "aws_security_group" "slot_untracked" {
   count = length(local.sync_slots) > 0 ? 1 : 0
 
   name_prefix = "natterjack-${var.cluster_name}-untracked-"
-  description = "Natterjack state sync slots: all traffic, so EC2 tracks no connection and a stand-in carries a dead gateway TCP flows. The gateway namespace drops what is not a reply."
+  description = "Natterjack state sync slots, while their gateway holds them: all traffic, so EC2 tracks no connection and a stand-in carries a dead gateway TCP flows. The gateway namespace drops what is not a reply."
   vpc_id      = one(local.vpc_ids)
-  tags        = merge(var.tags, { Name = "natterjack-${var.cluster_name}-untracked" })
+  tags        = merge(var.tags, { Name = "natterjack-${var.cluster_name}-untracked", "natterjack.io/cluster" = var.cluster_name, "natterjack.io/untracked" = "true" })
 
   lifecycle {
     create_before_destroy = true

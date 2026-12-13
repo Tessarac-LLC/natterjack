@@ -101,13 +101,20 @@ type Slot struct {
 	UntaggedRoutes []Route
 	// Tags on the slot, used to match it to a pool.
 	Tags map[string]string
-	// Untracked is set when one of the slot's security groups is of the
-	// untracked shape: all traffic in from everywhere, and out (see the EC2
-	// user guide, "Untracked connections"). EC2 then does not track the
-	// slot's connections, which a state sync takeover needs: a tracked
-	// interface drops the replies of a TCP connection it did not see
-	// start. Only a slot of a pool with stateSync may have it.
+	// UntrackedGroup is this cluster's untracked security group in the
+	// slot's VPC (tagged natterjack.io/untracked, of exactly the untracked
+	// shape: all traffic in from everywhere, and out; see the EC2 user
+	// guide, "Untracked connections"), or "" when there is none. EC2 then
+	// does not track the connections of an interface it is on, which a
+	// state sync takeover needs: a tracked interface drops the replies of
+	// a TCP connection it did not see start. The controller adds it to a
+	// state sync slot only while the slot's gateway holds the interface,
+	// and takes it off otherwise (cloud.Untracker).
+	UntrackedGroup string
+	// Untracked reports whether UntrackedGroup is on the slot now, and
+	// Groups are all of the slot's security groups.
 	Untracked bool
+	Groups    []string
 	// Problems are failed safety checks, in plain language. A slot with any
 	// problem is quarantined and never attached.
 	Problems []string
@@ -191,6 +198,14 @@ type LoadBalancer interface {
 	// MoveTargetIP moves a secondary private IP to slotID's interface,
 	// from whichever interface of the subnet holds it.
 	MoveTargetIP(ctx context.Context, ip, slotID string) error
+}
+
+// Untracker is implemented by providers whose slots can carry an
+// untracked security group (Slot.UntrackedGroup).
+type Untracker interface {
+	// SetUntracked adds group to slotID's security groups, or takes it off,
+	// leaving the others as they are.
+	SetUntracked(ctx context.Context, slotID, group string, on bool) error
 }
 
 // EgressMover is implemented by providers whose slots can have egress
