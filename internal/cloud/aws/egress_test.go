@@ -18,6 +18,7 @@ package aws
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -284,23 +285,72 @@ func TestSetUntracked(t *testing.T) {
 		}
 		return out
 	}
-	if err := p.SetUntracked(t.Context(), "eni-a", "sg-untracked", true); err != nil {
+	if err := p.SetUntracked(t.Context(), "eni-a", []string{"sg-untracked"}, true); err != nil {
 		t.Fatal(err)
 	}
 	if got := groups(); !slices.Equal(got, []string{"sg-egress", "sg-untracked"}) {
 		t.Fatalf("groups %v after adding", got)
 	}
-	if err := p.SetUntracked(t.Context(), "eni-a", "sg-untracked", true); err != nil || len(f.modified) != 1 {
+	if err := p.SetUntracked(t.Context(), "eni-a", []string{"sg-untracked"}, true); err != nil || len(f.modified) != 1 {
 		t.Fatalf("adding again: %v, %d calls", err, len(f.modified))
 	}
-	if err := p.SetUntracked(t.Context(), "eni-a", "sg-untracked", false); err != nil {
+	if err := p.SetUntracked(t.Context(), "eni-a", []string{"sg-untracked"}, false); err != nil {
 		t.Fatal(err)
 	}
 	if got := groups(); !slices.Equal(got, []string{"sg-egress"}) {
 		t.Fatalf("groups %v after taking off", got)
 	}
+	// EC2 refusing (an untagged group on the slot fails the policy's
+	// tag condition, say) is an error, the groups unchanged.
+	f.failModify = errors.New("UnauthorizedOperation")
+	if err := p.SetUntracked(t.Context(), "eni-a", []string{"sg-untracked"}, true); err == nil || !strings.Contains(err.Error(), "UnauthorizedOperation") {
+		t.Fatalf("a refused change: %v", err)
+	}
+	if got := groups(); !slices.Equal(got, []string{"sg-egress"}) {
+		t.Fatalf("groups %v after a refused change", got)
+	}
+	f.failModify = nil
 	f.enis["eni-a"].Groups = []types.GroupIdentifier{{GroupId: aws.String("sg-untracked")}}
-	if err := p.SetUntracked(t.Context(), "eni-a", "sg-untracked", false); err == nil {
+	if err := p.SetUntracked(t.Context(), "eni-a", []string{"sg-untracked"}, false); err == nil {
 		t.Fatal("took a slot's only security group off")
+	}
+}
+
+// Every one of the cluster's untracked groups in a VPC is the cluster's
+// (one per CloudFormation slots stack): a slot carrying any of them is
+// untracked and usable; it is given the one tagged for its subnet, or else
+// the lowest ID; taking them off takes every one off.
+func TestSeveralUntrackedGroups(t *testing.T) {
+	all4 := types.IpPermission{IpProtocol: aws.String("-1"), IpRanges: []types.IpRange{{CidrIp: aws.String("0.0.0.0/0")}}}
+	group := func(id string, tags ...types.Tag) types.SecurityGroup {
+		return types.SecurityGroup{
+			GroupId: aws.String(id), VpcId: aws.String("vpc-1"), IpPermissions: []types.IpPermission{all4}, IpPermissionsEgress: []types.IpPermission{all4},
+			Tags: append([]types.Tag{tag(v1.TagCluster, cluster), tag(v1.TagUntracked, "true")}, tags...),
+		}
+	}
+	e := egressENI("10.0.1.30")
+	e.Groups = append(e.Groups, types.GroupIdentifier{GroupId: aws.String("sg-cccc")}, types.GroupIdentifier{GroupId: aws.String("sg-dddd")})
+	f := withEIP(newFake(e), nil)
+	f.sgs["sg-aaaa"] = group("sg-aaaa")
+	f.sgs["sg-cccc"] = group("sg-cccc")
+	f.sgs["sg-dddd"] = group("sg-dddd")
+	s := slots(t, f)["eni-a"]
+	if !s.Untracked || !s.Usable() || !slices.Equal(s.UntrackedOn, []string{"sg-cccc", "sg-dddd"}) {
+		t.Fatalf("untracked %v on %v, problems %v; want both of the cluster's groups counted, and usable", s.Untracked, s.UntrackedOn, s.Problems)
+	}
+	if s.UntrackedGroup != "sg-aaaa" {
+		t.Fatalf("given %q; want the lowest ID, sg-aaaa", s.UntrackedGroup)
+	}
+	// One tagged for the slot's subnet wins.
+	f.sgs["sg-eeee"] = group("sg-eeee", tag(v1.TagSubnet, aws.ToString(e.SubnetId)))
+	if got := slots(t, f)["eni-a"].UntrackedGroup; got != "sg-eeee" {
+		t.Fatalf("given %q; want sg-eeee, tagged for the slot's subnet", got)
+	}
+	if err := newProvider(f).SetUntracked(t.Context(), "eni-a", s.UntrackedOn, false); err != nil {
+		t.Fatal(err)
+	}
+	s = slots(t, f)["eni-a"]
+	if s.Untracked || !slices.Equal(s.Groups, []string{"sg-egress"}) || len(f.modified) != 1 {
+		t.Fatalf("after taking them off: untracked %v, groups %v, %d calls", s.Untracked, s.Groups, len(f.modified))
 	}
 }

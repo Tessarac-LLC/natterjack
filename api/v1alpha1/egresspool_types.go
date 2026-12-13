@@ -97,6 +97,12 @@ const (
 	// the slot's gateway holds the interface in its gateway namespace, and
 	// takes it off otherwise.
 	TagUntracked = Group + "/untracked"
+	// TagSubnet, on an untracked group, names the subnet whose slots it is
+	// for (CloudFormation makes one per slots stack): the controller adds
+	// it, of the cluster's untracked groups in the VPC, to that subnet's
+	// slots, so deleting one zone's stack never finds its group on another
+	// zone's slot. Without it the lowest ID is used.
+	TagSubnet = Group + "/subnet"
 )
 
 // TunnelType selects the encapsulation between source nodes and gateways.

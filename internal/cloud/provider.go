@@ -101,20 +101,30 @@ type Slot struct {
 	UntaggedRoutes []Route
 	// Tags on the slot, used to match it to a pool.
 	Tags map[string]string
-	// UntrackedGroup is this cluster's untracked security group in the
-	// slot's VPC (tagged natterjack.io/untracked, of exactly the untracked
-	// shape: all traffic in from everywhere, and out; see the EC2 user
-	// guide, "Untracked connections"), or "" when there is none. EC2 then
-	// does not track the connections of an interface it is on, which a
-	// state sync takeover needs: a tracked interface drops the replies of
-	// a TCP connection it did not see start. The controller adds it to a
-	// state sync slot only while the slot's gateway holds the interface,
-	// and takes it off otherwise (cloud.Untracker).
+	// UntrackedGroup is the untracked security group the controller adds
+	// to this slot: of this cluster's untracked groups in the slot's VPC
+	// (tagged natterjack.io/cluster and natterjack.io/untracked=true, of
+	// exactly the untracked shape: all traffic in from everywhere, and
+	// out; see the EC2 user guide, "Untracked connections"), the one
+	// tagged natterjack.io/subnet with the slot's subnet, or else the
+	// lowest ID; "" when there is none. EC2 then does not track the
+	// connections of an interface it is on, which a state sync takeover
+	// needs: a tracked interface drops the replies of a TCP connection it
+	// did not see start. The controller adds it to a state sync slot only
+	// while the slot's gateway holds the interface, and takes every one of
+	// the cluster's untracked groups off otherwise (cloud.Untracker).
 	UntrackedGroup string
-	// Untracked reports whether UntrackedGroup is on the slot now, and
-	// Groups are all of the slot's security groups.
-	Untracked bool
-	Groups    []string
+	// UntrackedOn are the cluster's untracked groups on the slot now (any
+	// of them, not only UntrackedGroup), Untracked whether there is one,
+	// and Groups all of the slot's security groups.
+	UntrackedOn []string
+	Untracked   bool
+	Groups      []string
+	// ForeignGroups are the slot's security groups not tagged
+	// natterjack.io/cluster with this cluster's name. The controller may
+	// write a slot's groups only when every one is tagged (its IAM policy),
+	// so with one of them it cannot add or remove the untracked group.
+	ForeignGroups []string
 	// Problems are failed safety checks, in plain language. A slot with any
 	// problem is quarantined and never attached.
 	Problems []string
@@ -203,9 +213,9 @@ type LoadBalancer interface {
 // Untracker is implemented by providers whose slots can carry an
 // untracked security group (Slot.UntrackedGroup).
 type Untracker interface {
-	// SetUntracked adds group to slotID's security groups, or takes it off,
-	// leaving the others as they are.
-	SetUntracked(ctx context.Context, slotID, group string, on bool) error
+	// SetUntracked adds groups to slotID's security groups (on), or takes
+	// every one of them off, leaving the others as they are.
+	SetUntracked(ctx context.Context, slotID string, groups []string, on bool) error
 }
 
 // EgressMover is implemented by providers whose slots can have egress

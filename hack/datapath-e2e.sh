@@ -524,7 +524,7 @@ if v6; then
 	vpc6='"ipv6CIDR": "2001:db8:4e4a::/56",'
 	subnet6a=', "ipv6CIDR": "2001:db8:4e4a:1::/64"'
 	subnet6b=', "ipv6CIDR": "2001:db8:4e4a:2::/64"'
-	groups6=', {"id": "sg-vpc", "inboundFromVPC": true}, {"id": "sg-open6", "inboundIPv6": true}'
+	groups6=', {"id": "sg-vpc", "inboundFromVPC": true, "tags": {"natterjack.io/cluster": "e2e"}}, {"id": "sg-open6", "inboundIPv6": true}'
 	usable='"groups": ["sg-vpc"], "nat64Route": true'
 	open6=",
     {\"id\": \"eni-b9\", \"subnet\": \"subnet-b\", \"privateIP\": \"10.250.2.99\", \"publicIP\": \"198.51.100.29\",
@@ -538,7 +538,7 @@ private="" groups4=""
 if ! v6 && ! lb; then
 	private=',
     {"id": "subnet-a-private", "zone": "zone-a", "cidr": "10.250.11.0/24", "defaultRoute": "eni-a1"}'
-	groups4=', {"id": "sg-routed", "inboundFromVPC": true}'
+	groups4=', {"id": "sg-routed", "inboundFromVPC": true, "tags": {"natterjack.io/cluster": "e2e"}}'
 	usable='"groups": ["sg-routed"]'
 fi
 # Behind the load balancer: a second usable slot in zone a, so a dead
@@ -559,12 +559,15 @@ if lb; then
 	# the gateways no routed sources, and they would drop every flow the
 	# load balancer brings, which reaches them only inside GENEVE.
 	usable='"groups": ["sg-gwlb"]'
-	lbgroups=', {"id": "sg-gwlb", "inboundFromVPC": true}'
+	lbgroups=', {"id": "sg-gwlb", "inboundFromVPC": true, "tags": {"natterjack.io/cluster": "e2e"}}'
 	gwlba=", \"gwlbAddress\": \"$lb_addr_a\"" gwlbb=", \"gwlbAddress\": \"$lb_addr_b\""
 	ta1=10.250.1.20 tb1=10.250.2.20 ta2=10.250.1.21
 	lbcfg="\"loadBalancer\": {\"arn\": \"$lb_arn\", \"targetGroupARN\": \"$tg_arn\",
     \"subnets\": [\"subnet-a\", \"subnet-b\"], \"clients\": [\"subnet-a\"], \"deregistrationDelay\": 20, \"healthCheckPort\": 6088},"
 fi
+# Every slot group is tagged for the cluster, as the Terraform module tags
+# the slot group with state sync: the controller may write a slot's groups
+# only when all of them are the cluster's.
 # With state sync, the cluster's untracked group, tagged as the Terraform
 # module tags it, on no slot: the controller adds it to a slot while its
 # gateway holds it, so the fake VPC does not track its connections and a
@@ -585,7 +588,7 @@ cat >"$work/config.json" <<EOF
     {"id": "subnet-a", "zone": "zone-a", "cidr": "10.250.1.0/24"$subnet6a$gwlba},
     {"id": "subnet-b", "zone": "zone-b", "cidr": "10.250.2.0/24"$subnet6b$gwlbb}$private
   ],
-  "securityGroups": [{"id": "sg-closed"}$groups6$lbgroups$groups4$untracked],
+  "securityGroups": [{"id": "sg-closed", "tags": {"natterjack.io/cluster": "e2e"}}$groups6$lbgroups$groups4$untracked],
   "slots": [
     $(usable_slot eni-a1 subnet-a 10.250.1.10 02:4e:4a:01:00:0a 198.51.100.11 10.250.1.30 "$ta1"),
     {"id": "eni-a9", "subnet": "subnet-a", "privateIP": "10.250.1.99",

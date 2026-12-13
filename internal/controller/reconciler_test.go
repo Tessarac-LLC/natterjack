@@ -168,15 +168,21 @@ func (f *fakeCloud) AssignEgressIP(_ context.Context, ip, slot string) error {
 	return nil
 }
 
-// SetUntracked sets whether the slot carries the untracked group.
-func (f *fakeCloud) SetUntracked(_ context.Context, slot, _ string, on bool) error {
+// SetUntracked adds the groups to the slot, or takes them off.
+func (f *fakeCloud) SetUntracked(_ context.Context, slot string, groups []string, on bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.failUntracked != nil {
 		return f.failUntracked
 	}
 	f.ops = append(f.ops, "untracked "+slot+" "+onOff(on))
-	f.slots[slot].Untracked = on
+	s := f.slots[slot]
+	if on {
+		s.UntrackedOn = slices.Clone(groups)
+	} else {
+		s.UntrackedOn = slices.DeleteFunc(s.UntrackedOn, func(g string) bool { return slices.Contains(groups, g) })
+	}
+	s.Untracked = len(s.UntrackedOn) > 0
 	return nil
 }
 
@@ -319,6 +325,7 @@ func (f *fakeCloud) Attach(_ context.Context, slot, instance string) error {
 	}
 	s := f.slots[slot]
 	s.Instance, s.InstanceInCluster = instance, true
+	f.ops = append(f.ops, "attach "+slot)
 	return nil
 }
 

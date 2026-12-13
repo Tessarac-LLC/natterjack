@@ -97,6 +97,8 @@ type fakeDataplane struct {
 	// healthy is what the load balancer's health check would answer;
 	// healthSet whether the agent ever set it.
 	healthy, healthSet bool
+	// onApply, if set, runs at each Apply, before it returns.
+	onApply func()
 }
 
 func (f *fakeDataplane) SetHealthy(h bool) {
@@ -115,6 +117,9 @@ func (f *fakeDataplane) Apply(want *agent.Desired) (dataplane.Status, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.applied = append(f.applied, *want)
+	if f.onApply != nil {
+		f.onApply()
+	}
 	return f.status, f.fail
 }
 
@@ -722,5 +727,48 @@ func TestRemoteGatewaysAreProbedLessOften(t *testing.T) {
 	d.CrossZone = nil
 	if r := a.targets(s, d, []v1.EgressPool{pool(2000)})[remote]; r.Interval != 2*time.Second || r.Threshold != 3 {
 		t.Fatalf("a 2s pool's remote gateway: %+v; want the pool's 2s and 3 misses", r)
+	}
+}
+
+// A starting agent withdraws a slot-held claim left from before (its node
+// rebooted, say) before it applies anything: until its gateway namespace
+// holds the slot again, the slot's untracked security group must come off.
+func TestStartWithdrawsTheSlotHeldClaim(t *testing.T) {
+	node(t, "gw-h", "10.0.1.71")
+	gw := v1.Gateway{Pool: "web-h", SlotID: "eni-h", MAC: "02:00:00:00:00:0b", PrivateIP: "10.0.9.31", SubnetCIDR: "10.0.9.0/24", PublicIP: "203.0.113.32", Tunnel: v1.TunnelGeneve}
+	p := agentPod(t, "gw-h", &gw)
+	p.Status.Conditions = append(p.Status.Conditions, corev1.PodCondition{Type: v1.ConditionSlotHeld, Status: corev1.ConditionTrue, Reason: "InGatewayNamespace", Message: "eni-h", LastTransitionTime: metav1.NewTime(time.Now().Add(-time.Hour))})
+	if err := k8s.Status().Update(t.Context(), p); err != nil {
+		t.Fatal(err)
+	}
+	marks, err := agent.NewMarks(0x00ff0000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dp := &fakeDataplane{status: dataplane.Status{Serving: true}}
+	var atApply []string
+	dp.onApply = func() {
+		if c := podCondition(t, p.Name, v1.ConditionSlotHeld); c != nil {
+			atApply = append(atApply, string(c.Status)+"/"+c.Reason)
+		}
+	}
+	a := &Agent{
+		Client: k8s, Agents: k8s, AgentSelector: labels.SelectorFromSet(agentLabels),
+		Dataplane: dp, Marks: marks, Prober: agent.NewProber(func(context.Context, uint32, netip.AddrPort) (net.Conn, error) {
+			return nil, errors.New("no tunnel in this test")
+		}, netip.AddrPort{}),
+		Node: "gw-h", Namespace: ns, Pod: p.Name, Excluded: agent.DefaultExcluded,
+		SelfTestURL: "https://checkip.example", SelfTestInterval: time.Hour, SelfTest: make(selfTests).run,
+		Resync: time.Minute, Log: logr.Discard(), StateDir: t.TempDir(),
+	}
+	t.Cleanup(a.Close)
+	if _, err := a.Reconcile(t.Context(), reconcile.Request{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(atApply) == 0 || atApply[0] != "False/AgentStarted" {
+		t.Fatalf("slot-held at the first apply: %v; want the old claim withdrawn first", atApply)
+	}
+	if c := podCondition(t, p.Name, v1.ConditionSlotHeld); c == nil || c.Status != corev1.ConditionTrue || c.LastTransitionTime.Before(&metav1.Time{Time: time.Now().Add(-time.Minute)}) {
+		t.Fatalf("slot-held after serving: %+v; want a fresh True", c)
 	}
 }

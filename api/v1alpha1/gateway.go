@@ -24,6 +24,7 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 // The controller tells an agent it is a gateway through its own pod: the
@@ -136,11 +137,30 @@ type StateSyncPeer struct {
 	EgressIPs []string `json:"egressIPs"`
 }
 
+// AgentContainer is the agent pod's container that runs the agent.
+const AgentContainer = "agent"
+
 // SlotHeld is the slot the pod's agent says its gateway namespace holds
-// (ConditionSlotHeld), or "".
+// (ConditionSlotHeld), or "". A claim made before the agent's container
+// last started is not believed: the node may have rebooted since, and its
+// host namespace, not the gateway's, may hold the interface. The agent
+// says False before anything else when it starts, so its claim is fresh
+// once it is True again; one it could not withdraw (the API server out of
+// reach at boot) is older than the container, and ignored. Both times are
+// the node's own clock.
 func SlotHeld(p *corev1.Pod) string {
+	var started *metav1.Time
+	for i := range p.Status.ContainerStatuses {
+		cs := &p.Status.ContainerStatuses[i]
+		if cs.Name == AgentContainer && cs.State.Running != nil {
+			started = &cs.State.Running.StartedAt
+		}
+	}
+	if started == nil {
+		return ""
+	}
 	for _, c := range p.Status.Conditions {
-		if c.Type == ConditionSlotHeld && c.Status == corev1.ConditionTrue {
+		if c.Type == ConditionSlotHeld && c.Status == corev1.ConditionTrue && !c.LastTransitionTime.Before(started) {
 			return c.Message
 		}
 	}

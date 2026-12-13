@@ -304,6 +304,7 @@ No modules.
 | [aws_caller_identity.gwlb](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/caller_identity) | data source |
 | [aws_ec2_public_ipv4_pool.slot](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/ec2_public_ipv4_pool) | data source |
 | [aws_eip.adopted](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/eip) | data source |
+| [aws_network_interface.existing_slot](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/network_interface) | data source |
 | [aws_network_interfaces.existing_gwlb_slots](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/network_interfaces) | data source |
 | [aws_network_interfaces.existing_slots](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/network_interfaces) | data source |
 | [aws_partition.gwlb](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/partition) | data source |

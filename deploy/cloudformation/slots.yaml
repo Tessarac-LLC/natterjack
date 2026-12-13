@@ -250,6 +250,11 @@ Resources:
           Value: !Ref ClusterName
         - Key: natterjack.io/untracked
           Value: "true"
+        # Each zone's stack makes its own; the controller gives this one to
+        # this subnet's slots, so deleting a zone's stack never finds its
+        # group on another zone's slot.
+        - Key: natterjack.io/subnet
+          Value: !Ref SubnetId
 
   # Direct mode only: behind a Gateway Load Balancer the slots receive routed
   # traffic inside GENEVE from the load balancer instead.

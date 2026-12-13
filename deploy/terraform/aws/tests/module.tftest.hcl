@@ -55,6 +55,43 @@ run "a_direct_install_is_not_warned" {
     target = data.aws_network_interfaces.existing_gwlb_slots
     values = { ids = [] }
   }
+  # An installed module's slot group, and its slot carrying only it.
+  override_resource {
+    target          = aws_security_group.slot
+    values          = { id = "sg-0000000000000000a" }
+    override_during = plan
+  }
+  override_data {
+    target = data.aws_network_interface.existing_slot
+    values = { security_groups = ["sg-0000000000000000a"] }
+  }
+}
+
+# A group added to a slot outside the module and the controller is warned
+# of in every plan: Terraform no longer sets a slot's groups after making
+# it.
+run "a_slot_with_a_foreign_group_is_warned" {
+  command = plan
+
+  override_data {
+    target = data.aws_network_interfaces.existing_slots
+    values = { ids = ["eni-0000000000000000d"] }
+  }
+  override_data {
+    target = data.aws_network_interfaces.existing_gwlb_slots
+    values = { ids = [] }
+  }
+  override_resource {
+    target          = aws_security_group.slot
+    values          = { id = "sg-0000000000000000a" }
+    override_during = plan
+  }
+  override_data {
+    target = data.aws_network_interface.existing_slot
+    values = { security_groups = ["sg-0000000000000000a", "sg-0000000000000ffff"] }
+  }
+
+  expect_failures = [check.slot_security_groups]
 }
 
 run "slots_pass_the_controllers_safety_checks" {

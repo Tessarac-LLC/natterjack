@@ -139,6 +139,9 @@ type Agent struct {
 	mu       sync.Mutex
 	test     selfTest
 	problems string
+	// heldWithdrawn is whether this start's ConditionSlotHeld False was
+	// published (Reconcile).
+	heldWithdrawn bool
 	// down and crossZone are what reportPaths last logged.
 	down      map[netip.Addr]bool
 	crossZone []string
@@ -220,6 +223,17 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 	s, pools, err := a.snapshot(ctx)
 	if err != nil {
 		return reconcile.Result{}, err
+	}
+	// Before anything else, once per start: this agent holds no slot yet.
+	// A True left from before (a node that rebooted, whose host namespace
+	// may hold the interface now) must not keep the slot's untracked
+	// security group on; the controller also ignores a claim older than
+	// this container (v1.SlotHeld).
+	if !a.heldWithdrawn && s.Self != nil {
+		if !a.setCondition(ctx, s.Self, v1.ConditionSlotHeld, false, corev1.ConditionFalse, "AgentStarted", "") {
+			return reconcile.Result{}, fmt.Errorf("withdraw the %s condition at start", v1.ConditionSlotHeld)
+		}
+		a.heldWithdrawn = true
 	}
 	// Publish the key first: gateways of an encrypted pool accept this
 	// node's traffic only once they know it.
@@ -683,9 +697,9 @@ func (a *Agent) gatewayCondition(role *agent.GatewayRole, st dataplane.Status) (
 // setCondition patches one of the agent's pod conditions when it changes.
 // Unless create is set, a condition the pod does not carry is left out, so
 // agents that never served a slot have no gateway condition.
-func (a *Agent) setCondition(ctx context.Context, self *corev1.Pod, typ corev1.PodConditionType, create bool, status corev1.ConditionStatus, reason, msg string) {
+func (a *Agent) setCondition(ctx context.Context, self *corev1.Pod, typ corev1.PodConditionType, create bool, status corev1.ConditionStatus, reason, msg string) bool {
 	if self == nil {
-		return
+		return false
 	}
 	var cur *corev1.PodCondition
 	for i := range self.Status.Conditions {
@@ -694,10 +708,10 @@ func (a *Agent) setCondition(ctx context.Context, self *corev1.Pod, typ corev1.P
 		}
 	}
 	if cur == nil && !create {
-		return
+		return true
 	}
 	if cur != nil && cur.Status == status && cur.Reason == reason && cur.Message == msg {
-		return
+		return true
 	}
 	want := corev1.PodCondition{Type: typ, Status: status, Reason: reason, Message: msg, LastTransitionTime: metav1.Now()}
 	if cur != nil && cur.Status == status {
@@ -713,13 +727,14 @@ func (a *Agent) setCondition(ctx context.Context, self *corev1.Pod, typ corev1.P
 	raw, err := json.Marshal(map[string]any{"status": map[string]any{"conditions": []map[string]any{cond}}})
 	if err != nil {
 		a.Log.Error(err, "encode condition", "condition", typ)
-		return
+		return false
 	}
 	if err := a.Client.Status().Patch(ctx, self, client.RawPatch(types.StrategicMergePatchType, raw)); err != nil {
 		a.Log.Error(err, "report condition", "condition", typ, "status", status, "reason", reason)
-		return
+		return false
 	}
 	a.Log.Info("condition", "condition", typ, "status", status, "reason", reason, "message", msg)
+	return true
 }
 
 // startSelfTest tests the slot now and every interval, until the slot or

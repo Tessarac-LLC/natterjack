@@ -182,11 +182,19 @@ unknown. `EgressAddressMissing` names each case.
 
 While its gateway carries it, a state sync slot carries a security group
 that admits all traffic, of every protocol, from everywhere, and lets it
-all out, and nothing else. The module and the templates create one,
+all out, and nothing else. The module and the templates create it,
 `natterjack-<cluster>-untracked`, tagged `natterjack.io/cluster` and
 `natterjack.io/untracked=true`, and attach it to no slot: the controller
 adds it to a slot only while the slot's gateway holds the interface in its
 gateway namespace, and takes it off otherwise.
+
+Every group of exactly that shape with both tags is the cluster's,
+however many a VPC has. The Terraform module makes one per VPC; each
+CloudFormation slots stack makes its own (so each zone's stack stands,
+and is deleted, alone), tagged `natterjack.io/subnet` with its subnet.
+The controller gives a slot the one tagged for its subnet, or else the
+lowest ID, and takes every one of them off a slot that is not held. A
+slot carrying any of them is not quarantined for it.
 
 **Why.** EC2's security groups track connections per network interface,
 and let in a reply only to a connection that interface saw start. A
@@ -202,16 +210,37 @@ and the replies reach the stand-in.
 **When it is on.** Only while the slot is held: its node is ready, agents
 on other nodes do not see its gateway down, its agent runs, and the agent
 says its gateway namespace holds the slot's interface with its data path
-applied (the `natterjack.io/slot-held` condition on its pod). The
-controller takes it off before it detaches a slot, and as soon as any of
-those stops: a node that dies or reboots is seen down by its peers'
-probes within about two seconds, and its agent's container is not ready
-again until the agent runs, so the group is off long before a rebooted
-host could configure the interface. Taking it off is retried every pass
-if it fails (a Warning `UntrackedGroupFailed`), and never holds failover
-up. A stand-in already carries it, as it is held; a slot coming home gets
-it once its new gateway holds it, before its egress address comes back.
+applied (the `natterjack.io/slot-held` condition on its pod). An agent
+withdraws that claim when it starts, before it applies anything, and the
+controller does not believe a claim made before the agent's container
+last started (a node that rebooted while the API server was out of its
+reach). The controller takes the group off before it detaches a slot, and
+as soon as any of those stops: a node that dies or reboots is seen down
+by its peers' probes within about two seconds, and its agent's container
+is not ready again until the agent runs, so the group is off long before a
+rebooted host could configure the interface. Taking it off is retried
+every pass if it fails (a Warning `UntrackedGroupFailed`). A dead node's
+slot is still detached, as failover must not wait, but no slot carrying
+the group is attached anywhere: it waits, with a Warning
+`AttachWaitsForUntrackedGroup`, until the group is off. A stand-in
+already carries it, as it is held; a slot coming home gets it once its
+new gateway holds it, before its egress address comes back.
 `natterjack_untracked_group_changes_total` counts the changes.
+
+**When the controller cannot take it off in time.** All of the above
+needs a running controller with a leader. While there is none (its pods
+down, or the API server out of reach), nothing takes the group off a slot
+whose node reboots: if the host brings the interface up before the
+gateway takes it, it holds an interface EC2 does not filter, until the
+controller runs again. The same holds while the leader is on the node
+that rebooted, until another replica takes the lease (the chart's
+`leaseDuration`, 6 seconds, and the standby's next pass; the chart's
+anti-affinity keeps replicas on different nodes only where it can). A node
+whose peers cannot see it down (fewer than two other nodes reporting
+probes, or a single zone) is taken off only when Kubernetes marks it not
+ready, about 40 seconds. In each case the agent's host-namespace guard
+(below) still drops traffic to the slot's MAC once the agent runs; before
+it does, the host's own configuration decides.
 
 **Why it is safe.** While the group is on, the slot's interface lives in
 the gateway namespace, which no other process, host-network pod or kubelet
@@ -234,9 +263,32 @@ at most disrupting it, as it could have with the gateway that died.
 in `EgressAddressMissing` (its TCP connections end with its gateway). A
 slot of a pool without state sync never needs it: the controller takes it
 off and names the slot in `EgressAddressMissing` until it is off, which is
-also what happens to every slot when a pool turns `stateSync` off. Any
-other group admitting traffic from outside the VPC quarantines the slot,
-as before.
+also what happens to every slot when a pool turns `stateSync` off. A
+security group on a state sync slot that is not tagged
+`natterjack.io/cluster` for this cluster (one added by hand) keeps the
+controller from writing the slot's groups at all (its policy allows only
+the cluster's groups in the change): it is named in
+`EgressAddressMissing` until it is off, and every plan of the module warns
+of it. Any other group admitting traffic from outside the VPC quarantines
+the slot, as before.
+
+**The controller's permission.** `ec2:ModifyNetworkInterfaceAttribute`,
+on network interfaces tagged `natterjack.io/egress=true` and
+`natterjack.io/cluster`, with security groups tagged
+`natterjack.io/cluster`. The action can change other attributes of those
+interfaces as well (its description, source/destination check, the
+attachment's delete-on-termination); IAM's `ec2:Attribute` condition key
+could limit it to the security groups, but AWS documents the key, not the
+value EC2 sends for this action, and a wrong value would deny every
+change, so the policy does not use it. Per AWS's Service Authorization
+Reference the network interface is the action's only required resource;
+the policy grants no instance or subnet. Whether EC2 also authorizes the
+attached instance or the subnet for this change is not documented; the
+EKS suite exercises it, asserting through EC2 that held slots carry the
+group. The controller reads a
+slot's groups and writes them whole, as EC2 has no call that adds or
+removes one: a change someone else makes in between is undone. Only the
+leader writes them.
 
 **A side benefit.** Untracked flows do not use the instance's connection
 tracking allowance, which a busy gateway can exhaust
@@ -247,8 +299,26 @@ or a destination translation to one, move a slot's interface out of the
 gateway namespace, or attach the untracked group yourself: while it is
 on, nothing in EC2 stands in front of the slot. Terraform leaves the
 slots' security groups to the controller after creating them
-(`ignore_changes`), and a CloudFormation stack update leaves them as they
-are.
+(`ignore_changes`, which Terraform cannot make depend on `state_sync`,
+so it holds for every install); a check in every plan and apply warns
+when a slot carries a group the module did not give it. A CloudFormation
+stack update leaves them as they are.
+
+**Turning state sync off with Terraform.** Set the pools' `stateSync` to
+`Disabled` first, and wait until no slot carries the group (the
+`EgressAddressMissing` condition no longer names one): the controller
+takes it off. Then apply `state_sync = false`, which deletes the group;
+EC2 refuses to delete a group still on an interface. With CloudFormation,
+the same, stack by stack.
+
+**Upgrading from a build before the controller attached it.** Such a build
+attached the group to every state sync slot itself, without the
+`natterjack.io/untracked` tag. Apply the module (or update the stacks)
+first: it tags the group in place, keeping its name and description, and
+leaves the slots' groups to the controller. A controller that meets the
+untagged group on a slot quarantines the slot, as for any group admitting
+the internet; it does not take a group by its name, which anyone who can
+create a group can choose.
 
 ## Trust
 
