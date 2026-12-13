@@ -343,7 +343,7 @@ func TestEgressMissing(t *testing.T) {
 	slots[2].EgressIP = ""
 	slots[3].SecondaryIPs = nil
 	p := runEgress(syncSpec, slots, nodes...)
-	want := []string{"eni-3: no natterjack.io/egress-ip and natterjack.io/egress-eip tags", "eni-4: its egress address 10.0.9.204 is on no slot of the pool"}
+	want := []string{"eni-3: no natterjack.io/egress-ip and natterjack.io/egress-eip tags", "eni-4: its egress address 10.0.9.204 is on no slot of the pool; assigning it back to the slot"}
 	if got := p.EgressMissing["default"]; !slices.Equal(got, want) {
 		t.Fatalf("missing %v, want %v", got, want)
 	}

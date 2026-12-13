@@ -53,6 +53,10 @@ var (
 		Name: "natterjack_egress_moves_total",
 		Help: "Egress addresses moved to another slot, by pool: off a gateway that stopped serving (whose flows the taker carries on, with state sync), or back to their own.",
 	}, []string{"pool"})
+	takeoverWaitsExpired = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "natterjack_takeover_waits_expired_total",
+		Help: "Routes and target addresses of a dead slot that stopped waiting for the taker of its egress address (it stopped serving, or did not hold it within the takeover timeout) and moved without its flows, by pool.",
+	}, []string{"pool"})
 	egressAssociations = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "natterjack_egress_associations_total",
 		Help: "Elastic IPs associated with their slot's egress address where it is, by pool.",
@@ -72,7 +76,7 @@ var (
 )
 
 func init() {
-	metrics.Registry.MustRegister(slotsGauge, gatewaysReady, strayGauge, slotMoves, routeMoves, targetMoves, egressMoves, egressAssociations, cloudErrors, controllerEvictions, controllersOnGateways)
+	metrics.Registry.MustRegister(slotsGauge, gatewaysReady, strayGauge, slotMoves, routeMoves, targetMoves, egressMoves, egressAssociations, takeoverWaitsExpired, cloudErrors, controllerEvictions, controllersOnGateways)
 }
 
 // record publishes the plan's slot table as gauges.

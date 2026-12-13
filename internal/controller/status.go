@@ -185,17 +185,18 @@ func loadBalancerConditions(st *v1.EgressPoolStatus, pool *v1.EgressPool, plan P
 	}
 }
 
-// egressConditions sets a stateSync pool's EgressAddressMissing condition,
-// and removes it from any other pool.
+// egressConditions sets the EgressAddressMissing condition of a pool with
+// stateSync, or of any pool whose slots' egress addresses cannot be placed
+// (on no slot, tags shared between slots), and removes it otherwise.
 func egressConditions(st *v1.EgressPoolStatus, pool *v1.EgressPool, plan Plan) {
-	if !pool.Spec.StateSyncEnabled() {
+	if !pool.Spec.StateSyncEnabled() && len(plan.EgressMissing[pool.Name]) == 0 {
 		meta.RemoveStatusCondition(&st.Conditions, v1.ConditionEgressAddressMissing)
 		return
 	}
 	c := metav1.Condition{Type: v1.ConditionEgressAddressMissing, Status: metav1.ConditionFalse, Reason: "None", Message: "every slot has an egress address", ObservedGeneration: pool.Generation}
 	if ids := plan.EgressMissing[pool.Name]; len(ids) > 0 {
 		c.Status, c.Reason = metav1.ConditionTrue, "NoEgressAddress"
-		c.Message = "slots whose gateway's flows do not survive its death, as their Elastic IP cannot float to another slot: " + strings.Join(ids, "; ")
+		c.Message = "slots whose egress address cannot be used as tagged, so their gateway's flows do not survive its death, or it serves from its primary address: " + strings.Join(ids, "; ")
 	}
 	meta.SetStatusCondition(&st.Conditions, c)
 }

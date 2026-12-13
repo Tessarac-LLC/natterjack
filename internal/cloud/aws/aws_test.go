@@ -62,10 +62,15 @@ type fakeEC2 struct {
 	addresses    map[string]*types.Address
 	associated   []ec2.AssociateAddressInput
 	addressCalls int
+	// addressErr, when set, is what DescribeAddresses returns.
+	addressErr error
 }
 
 func (f *fakeEC2) DescribeAddresses(_ context.Context, in *ec2.DescribeAddressesInput, _ ...func(*ec2.Options)) (*ec2.DescribeAddressesOutput, error) {
 	f.addressCalls++
+	if f.addressErr != nil {
+		return nil, f.addressErr
+	}
 	out := &ec2.DescribeAddressesOutput{}
 	for _, flt := range in.Filters {
 		if aws.ToString(flt.Name) != "allocation-id" {
