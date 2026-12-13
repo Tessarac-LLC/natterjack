@@ -152,6 +152,25 @@ run "bootstrap_route_and_tunnel_rule" {
     condition     = aws_vpc_security_group_ingress_rule.next_tunnel["0/0"].ip_protocol == "udp" && aws_vpc_security_group_ingress_rule.next_tunnel["0/0"].from_port == 6181 && aws_vpc_security_group_ingress_rule.next_tunnel["0/0"].to_port == 6181 && aws_vpc_security_group_ingress_rule.next_tunnel["0/0"].referenced_security_group_id == "sg-0000000000000000a"
     error_message = "The next tunnel rule allows UDP 6181 between nodes only."
   }
+
+  assert {
+    condition     = aws_vpc_security_group_ingress_rule.next_wireguard["0/0"].ip_protocol == "udp" && aws_vpc_security_group_ingress_rule.next_wireguard["0/0"].from_port == 51881 && aws_vpc_security_group_ingress_rule.next_wireguard["0/0"].to_port == 51881 && aws_vpc_security_group_ingress_rule.next_wireguard["0/0"].referenced_security_group_id == "sg-0000000000000000a"
+    error_message = "The next WireGuard rule allows UDP 51881 between nodes only."
+  }
+}
+
+run "no_next_wireguard_rule_when_off" {
+  command = plan
+
+  variables {
+    node_security_group_ids = ["sg-0000000000000000a"]
+    next_wireguard_port     = 0
+  }
+
+  assert {
+    condition     = length(aws_vpc_security_group_ingress_rule.next_wireguard) == 0 && length(aws_vpc_security_group_ingress_rule.wireguard) == 1
+    error_message = "next_wireguard_port 0 opens no second WireGuard port."
+  }
 }
 
 run "no_next_tunnel_rule_when_off" {
@@ -266,6 +285,26 @@ run "next_tunnel_port_must_differ_from_wireguard" {
   }
 
   expect_failures = [var.next_tunnel_port]
+}
+
+run "next_wireguard_port_must_differ_from_wireguard" {
+  command = plan
+
+  variables {
+    next_wireguard_port = 51871
+  }
+
+  expect_failures = [var.next_wireguard_port]
+}
+
+run "next_wireguard_port_must_differ_from_next_tunnel" {
+  command = plan
+
+  variables {
+    next_wireguard_port = 6181
+  }
+
+  expect_failures = [var.next_wireguard_port]
 }
 
 run "bootstrap_routes_only_for_slot_zones" {

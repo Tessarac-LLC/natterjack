@@ -311,11 +311,13 @@ func (d *Dataplane) ensureNextTunnel(mtu int) error {
 	return err
 }
 
-// ListenPorts are the GENEVE ports the node receives on now: each GENEVE
-// device that exists, is up and listens where the configuration says. The
-// agent publishes them; a peer sends to a port only once it is published.
+// ListenPorts are the tunnel ports the node receives on now: each GENEVE
+// device that exists, is up and listens where the configuration says, and,
+// on a gateway of an encrypted pool, its WireGuard port and the next one
+// redirected to it. The agent publishes them; a peer sends to a port only
+// once it is published.
 func (d *Dataplane) ListenPorts() []uint16 {
-	var ports []uint16
+	ports := d.wireGuardListenPorts()
 	for name, port := range map[string]uint16{TunnelLink: d.cfg.TunnelPort, NextTunnelLink: d.cfg.NextTunnelPort} {
 		if port == 0 {
 			continue

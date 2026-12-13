@@ -53,6 +53,7 @@ traffic leaves from.
 | `TunnelPort` | `6081` | The chart's `agent.tunnelPort`. |
 | `NextTunnelPort` | `6181` | The chart's `agent.nextTunnelPort`: a second tunnel port every node also receives on, for the staged move off 6081. `0` opens none. |
 | `WireGuardPort` | `51871` | The chart's `agent.wireguardPort`. |
+| `NextWireGuardPort` | `51881` | The chart's `agent.nextWireguardPort`: a second port gateways of encrypted pools also take WireGuard on, for the staged move off 51871. `0` opens none. |
 | `PermissionsBoundary` | | ARN of a permissions boundary for the role. |
 
 `slots.yaml`:

@@ -72,12 +72,21 @@ refuse "agent.wireguardPort must differ from agent.tunnelPort" "${required[@]}" 
 refuse "agent.nextTunnelPort must differ from agent.tunnelPort" "${required[@]}" --set agent.nextTunnelPort=6081
 refuse "controller.leaderElection needs leaseDuration > renewDeadline > retryPeriod" "${required[@]}" --set controller.leaderElection.renewDeadline=6s
 refuse "agent.nextTunnelPort must differ from agent.tunnelPort" "${required[@]}" --set agent.nextTunnelPort=6086
-refuse "agent.sendNextTunnelPort needs agent.nextTunnelPort" "${required[@]}" --set agent.nextTunnelPort=0 --set agent.sendNextTunnelPort=true
+refuse "agent.sendNextTunnelPort needs agent.nextTunnelPort or agent.nextWireguardPort" "${required[@]}" --set agent.nextTunnelPort=0 --set agent.nextWireguardPort=0 --set agent.sendNextTunnelPort=true
+refuse "agent.nextWireguardPort must differ from" "${required[@]}" --set agent.nextWireguardPort=51871
+refuse "agent.nextWireguardPort must differ from" "${required[@]}" --set agent.nextWireguardPort=6181
+refuse "agent.nextWireguardPort must differ from" "${required[@]}" --set agent.nextWireguardPort=6086
+refuse "/agent/nextWireguardPort" "${required[@]}" --set agent.nextWireguardPort=70000
 # Sending to the next tunnel port reaches the agent, off unless asked for.
 grep -q -- '--send-next-tunnel-port=false' <<<"$(helm template lint "$chart" -n natterjack "${required[@]}")" ||
 	fail "the agent is not told --send-next-tunnel-port=false by default"
 grep -q -- '--send-next-tunnel-port=true' <<<"$(helm template lint "$chart" -n natterjack "${required[@]}" --set agent.sendNextTunnelPort=true)" ||
 	fail "agent.sendNextTunnelPort=true does not reach the agent"
+# The next WireGuard port reaches the agent, and 0 turns it off.
+grep -q -- '--next-wireguard-port=51881' <<<"$(helm template lint "$chart" -n natterjack "${required[@]}")" ||
+	fail "the agent is not told --next-wireguard-port=51881 by default"
+grep -q -- '--next-wireguard-port=0' <<<"$(helm template lint "$chart" -n natterjack "${required[@]}" --set agent.nextWireguardPort=0)" ||
+	fail "agent.nextWireguardPort=0 does not reach the agent"
 refuse "/controller/image/digest" "${required[@]}" --set controller.image.digest=latest
 refuse "/doctor/timeout" "${required[@]}" --set doctor.timeout=60
 refuse "/doctor/image/digest" "${required[@]}" --set doctor.image.digest=latest

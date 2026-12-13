@@ -87,6 +87,7 @@ so both see the same configuration.
 - --next-tunnel-port={{ .Values.agent.nextTunnelPort }}
 - --send-next-tunnel-port={{ .Values.agent.sendNextTunnelPort }}
 - --wireguard-port={{ .Values.agent.wireguardPort }}
+- --next-wireguard-port={{ .Values.agent.nextWireguardPort }}
 - --probe-port={{ .Values.agent.probePort }}
 - --gateway-link={{ .Values.agent.gatewayLink }}
 - --state-dir={{ .Values.agent.stateDir }}

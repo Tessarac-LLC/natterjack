@@ -105,10 +105,11 @@ func WireGuardKey(p *corev1.Pod) string {
 	return ""
 }
 
-// TunnelPorts are the GENEVE ports the pod's agent publishes that its node
-// receives on, or nil when it has published none (agents before the staged
-// tunnel port move, which receive on 6081 only). Entries that are not ports
-// are skipped.
+// TunnelPorts are the tunnel ports the pod's agent publishes that its node
+// receives on: GENEVE ports, and on a gateway of an encrypted pool its
+// WireGuard ports. nil when it has published none (agents before the staged
+// tunnel port moves, which receive on 6081 and 51871 only). Entries that are
+// not ports are skipped.
 func TunnelPorts(p *corev1.Pod) []uint16 {
 	for _, c := range p.Status.Conditions {
 		if c.Type != ConditionTunnelPorts || c.Status != corev1.ConditionTrue {

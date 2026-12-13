@@ -20,6 +20,11 @@
 {{- fail "agent.nextTunnelPort must differ from agent.tunnelPort, agent.wireguardPort and agent.probePort" }}
 {{- end }}
 {{- end }}
-{{- if and .Values.agent.sendNextTunnelPort (eq (int .Values.agent.nextTunnelPort) 0) }}
-{{- fail "agent.sendNextTunnelPort needs agent.nextTunnelPort" }}
+{{- with (int .Values.agent.nextWireguardPort) }}
+{{- if has . (list (int $.Values.agent.tunnelPort) (int $.Values.agent.nextTunnelPort) (int $.Values.agent.wireguardPort) (int $.Values.agent.probePort)) }}
+{{- fail "agent.nextWireguardPort must differ from agent.tunnelPort, agent.nextTunnelPort, agent.wireguardPort and agent.probePort" }}
+{{- end }}
+{{- end }}
+{{- if and .Values.agent.sendNextTunnelPort (eq (int .Values.agent.nextTunnelPort) 0) (eq (int .Values.agent.nextWireguardPort) 0) }}
+{{- fail "agent.sendNextTunnelPort needs agent.nextTunnelPort or agent.nextWireguardPort" }}
 {{- end }}

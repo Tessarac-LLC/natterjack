@@ -284,6 +284,18 @@ func dport(port uint16) []expr.Any {
 	}
 }
 
+// localRedirect sends a packet addressed to this node to port on it, as nft
+// "fib daddr type local redirect to :port" does: a packet passing through
+// to another host keeps its port.
+func localRedirect(port uint16) []expr.Any {
+	return []expr.Any{
+		&expr.Fib{Register: reg1, FlagDADDR: true, ResultADDRTYPE: true},
+		&expr.Cmp{Op: expr.CmpOpEq, Register: reg1, Data: binaryutil.NativeEndian.PutUint32(unix.RTN_LOCAL)},
+		&expr.Immediate{Register: reg1, Data: binaryutil.BigEndian.PutUint16(port)},
+		&expr.Redir{RegisterProtoMin: reg1},
+	}
+}
+
 func tcpSyn() []expr.Any {
 	return append(l4(unix.IPPROTO_TCP),
 		&expr.Payload{DestRegister: reg1, Base: expr.PayloadBaseTransportHeader, Offset: 13, Len: 1},
@@ -352,6 +364,7 @@ func markLookup(m *nftables.Set, mask uint32) []expr.Any {
 // Chain priorities, as nft names them.
 const (
 	prioMangle = -150
+	prioDstNAT = -100
 	prioFilter = 0
 	prioSrcNAT = 100
 
@@ -457,7 +470,17 @@ func hostRuleset(c *nftables.Conn, d *agent.Desired, mask uint32, cfg Config, ga
 	r.rule(pre, ifWireGuard(true), ctOriginal(), verdict(expr.VerdictDrop))
 	r.rule(pre, jump("steer"))
 
-	// Tunnel packets are accepted only from cluster nodes.
+	// A gateway of an encrypted pool also takes WireGuard on the next port,
+	// on the one device: a session lives in the device, so one device keeps
+	// a node's session whichever port it sends to. The ports it publishes
+	// say so (wireGuardListenPorts).
+	if gatewayTunnel == WireGuardLink && cfg.NextWireGuardPort != 0 {
+		dnat := r.base("dstnat", nftables.ChainTypeNAT, nftables.ChainHookPrerouting, prioDstNAT, nil)
+		r.rule(dnat, l4(unix.IPPROTO_UDP), dport(cfg.NextWireGuardPort), localRedirect(cfg.WireGuardPort))
+	}
+
+	// Tunnel packets are accepted only from cluster nodes; the input hook
+	// sees the next WireGuard port already redirected to WireGuardPort.
 	input := r.base("input", nftables.ChainTypeFilter, nftables.ChainHookInput, prioFilter-10, nil)
 	for _, port := range append(cfg.ListenPorts(), cfg.WireGuardPort) {
 		r.rule(input, l4(unix.IPPROTO_UDP), dport(port), addrIn(true, nodes, false), verdict(expr.VerdictDrop))

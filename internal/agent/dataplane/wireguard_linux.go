@@ -130,7 +130,7 @@ func (d *Dataplane) applyWireGuard(want *agent.Desired, underlayMTU int) (map[ui
 		}
 		peer := wgtypes.PeerConfig{
 			PublicKey: pub, ReplaceAllowedIPs: true,
-			Endpoint:   &net.UDPAddr{IP: net.IP(ip.AsSlice()), Port: int(d.cfg.WireGuardPort)},
+			Endpoint:   &net.UDPAddr{IP: net.IP(ip.AsSlice()), Port: int(d.cfg.wireGuardPortFor(want.TunnelPorts[ip]))},
 			AllowedIPs: allowed,
 		}
 		if err := configurePeers(c, name, wgtypes.Config{PrivateKey: &d.key}, []wgtypes.PeerConfig{peer}); err != nil {
@@ -254,4 +254,28 @@ func (d *Dataplane) removeWireGuard(keep map[string]bool) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// wireGuardListenPorts are the ports the gateway's WireGuard device takes
+// traffic on now: its own, while it is up and listens there, and the next
+// port, which the same ruleset that keeps the device redirects to it.
+func (d *Dataplane) wireGuardListenPorts() []uint16 {
+	l, err := netlink.LinkByName(WireGuardLink)
+	if err != nil || l.Attrs().Flags&net.FlagUp == 0 {
+		return nil
+	}
+	c, err := wgctrl.New()
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = c.Close() }()
+	dev, err := c.Device(WireGuardLink)
+	if err != nil || dev.ListenPort != int(d.cfg.WireGuardPort) {
+		return nil
+	}
+	ports := []uint16{d.cfg.WireGuardPort}
+	if d.cfg.NextWireGuardPort != 0 {
+		ports = append(ports, d.cfg.NextWireGuardPort)
+	}
+	return ports
 }
