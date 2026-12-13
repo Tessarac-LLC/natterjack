@@ -177,6 +177,29 @@ to another node. While that slot has no gateway, for instance during its
 repair after a node failure, nodes in the zone that have no agent yet cannot
 reach the internet; running agents steer around it.
 
+**If Terraform also manages those route tables** (an `aws_route_table` of
+your own, or `module.vpc`'s), add `ignore_tags` for the module's two routes
+tags to the provider that manages them:
+
+```hcl
+provider "aws" {
+  ignore_tags {
+    keys = ["natterjack.io/routes", "natterjack.io/routes-nat64"]
+  }
+}
+```
+
+The module tags each table with `aws_ec2_tag` so the controller may repoint
+its route to another slot in about a second when a gateway stops. Without
+`ignore_tags`, the route table's next apply removes those tags, and failover
+then waits for the slot itself to move, tens of seconds. The pool's
+`RouteTablesUntagged` condition and `natterjack doctor` report it if it
+happens; the module's README covers the alternatives. With CloudFormation,
+whose `slots.yaml` does not tag route tables, put
+`natterjack.io/routes=<clusterName>` (and
+`natterjack.io/routes-nat64=<clusterName>` for NAT64) in the `Tags` of the
+`AWS::EC2::RouteTable` in the stack that owns it.
+
 Apply the routes, run `natterjack doctor` again, and delete the NAT gateways
 once traffic has left through the slots for a while. [Cost](../cost/)
 compares what that saves.

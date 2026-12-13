@@ -95,6 +95,36 @@ IPv6 block. Every pool enables NAT64 with the same prefix
 (`spec.nat64: {enabled: true}`). Remove the NAT gateway's `64:ff9b::/96`
 route first.
 
+## Repointing routes on failover
+
+The controller can move a bootstrap or NAT64 route to another slot in about a
+second when the gateway it targets stops, instead of waiting tens of seconds
+for the slot to move to another node. `controller.yaml` allows
+`ec2:ReplaceRoute` only on route tables tagged
+`natterjack.io/routes=<ClusterName>` (default route) or
+`natterjack.io/routes-nat64=<ClusterName>` (NAT64 route), and the controller
+moves no route in any other table. `slots.yaml` does not tag the route
+tables: CloudFormation cannot tag a resource another stack or tool owns.
+
+Add the tags where the route table is defined, in its `Tags`:
+
+```yaml
+  PrivateRouteTableA:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: natterjack.io/routes
+          Value: prod-east # ClusterName
+        - Key: natterjack.io/routes-nat64 # only with a NAT64 route
+          Value: prod-east
+```
+
+Prefer this to `aws ec2 create-tags`: the stack then owns the tag, and its
+updates keep it. If Terraform owns the table, see the Terraform module's README
+on `ignore_tags`. A pool whose slots receive routes from an untagged table
+reports it in its `RouteTablesUntagged` condition.
+
 ## Removing
 
 Delete the pools and wait until no slot is attached (see
