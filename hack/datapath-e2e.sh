@@ -127,7 +127,10 @@ fail() {
 	for n in $(kind get nodes --name "$cluster" 2>/dev/null); do
 		printf -- '--- WireGuard on %s\n' "$n" >&2
 		docker exec "$n" sh -c 'ip -s -d link show type wireguard; ip -4 rule; ip -4 route show table all | grep -E "njw|table [0-9]"
-			[ -e /run/natterjack/netns/gateway ] && nsenter --net=/run/natterjack/netns/gateway ip -s -d link show type wireguard' >&2 || true
+			[ -e /run/natterjack/netns/gateway ] && nsenter --net=/run/natterjack/netns/gateway ip -s -d link show type wireguard
+			echo "probe sockets:"; ss -uanpe "( dport = :6086 )"
+			echo "probe flows:"; conntrack -L -p udp --dport 6086 2>/dev/null
+			echo "drops:"; nstat -asz 2>/dev/null | grep -E "UdpNoPorts|UdpInErrors|IPReversePathFilter|InNoRoutes|InDiscards"' >&2 || true
 	done
 	# Every node's gateway namespace, if it has one: what its addresses,
 	# neighbours, rules and routes were when the check failed.
