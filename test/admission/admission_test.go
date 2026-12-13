@@ -35,6 +35,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	utilrand "k8s.io/apimachinery/pkg/util/rand"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
@@ -314,10 +315,11 @@ func TestAgentChangesOnlyItsOwnPodStatus(t *testing.T) {
 				"add an annotation": func(p *corev1.Pod) {
 					p.Annotations = map[string]string{"natterjack.io/statesync-cert": "forged"}
 				},
-				"add a label": func(p *corev1.Pod) { p.Labels = map[string]string{"natterjack.io/gateway": "true"} },
+				"add a label":     func(p *corev1.Pod) { p.Labels = map[string]string{"natterjack.io/gateway": "true"} },
+				"add a finalizer": func(p *corev1.Pod) { p.Finalizers = []string{"evil.example/block"} },
 			} {
 				err := status(own, change)
-				if err == nil || !strings.Contains(err.Error(), "may not change its pod's labels or annotations") {
+				if err == nil || !strings.Contains(err.Error(), "may not change its pod's labels, annotations, finalizers or owner references") {
 					t.Errorf("%s through its own pod's status: %v; want refused by the policy", name, err)
 				}
 			}
@@ -336,12 +338,36 @@ func TestAgentChangesOnlyItsOwnPodStatus(t *testing.T) {
 				"remove it": func(p *corev1.Pod) { p.Annotations = nil },
 			} {
 				err := status(own, change)
-				if err == nil || !strings.Contains(err.Error(), "may not change its pod's labels or annotations") {
+				if err == nil || !strings.Contains(err.Error(), "may not change its pod's labels, annotations, finalizers or owner references") {
 					t.Errorf("%s: %v; want refused by the policy", name, err)
 				}
 			}
 			if err := status(own, nil); err != nil {
 				t.Fatalf("with an annotation on its pod, an agent may not set a condition: %v", err)
+			}
+			// Owner references: the API server's pod status strategy drops
+			// them from a status update (Kubernetes 1.37), so the policy
+			// sees no change; it would refuse one that got through.
+			err := status(own, func(p *corev1.Pod) {
+				p.OwnerReferences = []metav1.OwnerReference{{APIVersion: "v1", Kind: "ConfigMap", Name: "x", UID: "00000000-0000-0000-0000-000000000001"}}
+			})
+			after := &corev1.Pod{}
+			if gerr := admin.Get(ctx, client.ObjectKeyFromObject(own), after); gerr != nil {
+				t.Fatal(gerr)
+			}
+			if err == nil && len(after.OwnerReferences) > 0 {
+				t.Errorf("an agent gave its own pod an owner through its status: %v", after.OwnerReferences)
+			}
+			// The agent's own write, a strategic merge patch of one
+			// condition, is admitted, with metadata on the pod or none.
+			smp := []byte(`{"status":{"conditions":[{"type":"natterjack.io/test","status":"False","reason":"x","message":"y","lastTransitionTime":"2026-12-13T00:00:00Z"}]}}`)
+			if err := agent.Status().Patch(ctx, own.DeepCopy(), client.RawPatch(types.StrategicMergePatchType, smp)); err != nil {
+				t.Fatalf("the agent's condition patch: %v", err)
+			}
+			bare := pod(t, admin, ns, "", r.fullname+"-agent-")
+			bareAgent := asWith(t, cfg, scheme, "system:serviceaccount:"+ns+":"+r.agentSA, map[string][]string{"authentication.kubernetes.io/pod-name": {bare.Name}})
+			if err := bareAgent.Status().Patch(ctx, bare.DeepCopy(), client.RawPatch(types.StrategicMergePatchType, smp)); err != nil {
+				t.Fatalf("the agent's condition patch on a pod with no labels or annotations: %v", err)
 			}
 		})
 	}

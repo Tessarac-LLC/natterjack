@@ -178,7 +178,7 @@ agent:
   # -- How long a gateway whose egress address is on a stand-in waits for
   # the stand-in to sync it that address's connections before it takes the
   # address back anyway (those connections then end). Peers resync every
-  # minute; 0 waits for ever.
+  # minute. It cannot be 0: a gateway never waits for ever.
   stateSyncWait: 3m
   # -- Link-local /30 between the host and gateway namespaces.
   gatewayLink: 169.254.73.0/30

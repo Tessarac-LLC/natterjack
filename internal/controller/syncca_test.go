@@ -498,3 +498,86 @@ func TestStateSyncCertCappedByItsCAIsKept(t *testing.T) {
 		t.Fatalf("a certificate capped at its CA's end was signed again (%v)", err)
 	}
 }
+
+// Fifth review, F1: a next.shipped-at in the future is not believed: it is
+// recorded again, with a Warning, and the promotion before the signing
+// CA's expiry happens whatever it says.
+func TestStateSyncCAFutureShippedAt(t *testing.T) {
+	h, secret := caScene(t, "cafuture")
+	rec := h.r.Recorder.(*events.FakeRecorder)
+	cert := pendNext(t, h, secret(), "2099-01-01T00:00:00Z")
+	h.reconcile()
+	if got := string(secret().Data[caShippedKey]); got == "2099-01-01T00:00:00Z" {
+		t.Fatal("a next.shipped-at in the future was not recorded again")
+	}
+	if drainEvents(rec, "StateSyncCAShippedAtInvalid") == 0 {
+		t.Fatal("no Warning for a next.shipped-at in the future")
+	}
+	h.now = h.now.Add(caPromoteAfter + time.Minute)
+	h.reconcile()
+	if string(secret().Data[caCertKey]) != string(cert) {
+		t.Fatal("the next CA did not sign after a future next.shipped-at was recorded again")
+	}
+
+}
+
+// Fifth review, F1: in the signing CA's last week, a next.shipped-at in
+// the future does not hold the forced promotion off.
+func TestStateSyncCAFutureShippedAtInTheLastWeek(t *testing.T) {
+	h, secret := caScene(t, "cafuture2")
+	old, err := parseCert(secret().Data[caCertKey])
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := pendNext(t, h, secret(), "2099-01-01T00:00:00Z")
+	h.now = old.NotAfter.Add(-caForceBefore + time.Hour)
+	_, _ = h.r.Reconcile(h.ctx, request)
+	if string(secret().Data[caCertKey]) != string(cert) {
+		t.Fatal("a future next.shipped-at held off the promotion in the signing CA's last week")
+	}
+}
+
+// Fifth review, F2: in the signing CA's last week, a next CA made a moment
+// ago is not promoted on the next pass: it is shipped first, for at least
+// caPromoteAfter.
+func TestStateSyncCAForcedPromotionWaitsForTheBundle(t *testing.T) {
+	h, secret := caScene(t, "calate")
+	old, err := parseCert(secret().Data[caCertKey])
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.now = old.NotAfter.Add(-3 * 24 * time.Hour)
+	h.reconcile() // makes the next CA and ships it
+	s := secret()
+	next := string(s.Data[caNextCertKey])
+	if next == "" {
+		t.Fatal("rotation did not start")
+	}
+	// As if a gateway's write had failed: shipping not recorded.
+	delete(s.Data, caShippedKey)
+	if err := k8s.Update(h.ctx, &s); err != nil {
+		t.Fatal(err)
+	}
+	h.now = h.now.Add(30 * time.Second)
+	_, _ = h.r.Reconcile(h.ctx, request)
+	if string(secret().Data[caCertKey]) == next {
+		t.Fatal("a next CA 30 seconds old signed in the last week, before every gateway could have it")
+	}
+	h.now = h.now.Add(caPromoteAfter)
+	_, _ = h.r.Reconcile(h.ctx, request)
+	if string(secret().Data[caCertKey]) != next {
+		t.Fatal("the next CA did not sign in the last week once old enough")
+	}
+}
+
+// Fifth review, D1: the rotation gauge is 0 on a pass that does not read
+// the CA (no pool syncs any more).
+func TestStateSyncCARotationGaugeResets(t *testing.T) {
+	h := newHarness(t, "cagauge")
+	h.r.CASecret = "cagauge-ca"
+	caRotationPending.Set(42)
+	h.reconcile()
+	if got := testutil.ToFloat64(caRotationPending); got != 0 {
+		t.Fatalf("rotation pending %v s on a pass that read no CA", got)
+	}
+}

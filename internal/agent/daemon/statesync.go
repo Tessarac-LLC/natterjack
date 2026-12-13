@@ -90,7 +90,8 @@ type Syncer struct {
 	// egress address to resync to it before saying it is ready for the
 	// address anyway (ReadyFor): a holder whose sync is broken must not
 	// keep the slot from coming home for ever. The flows the holder carries
-	// for the address then end. Zero never stops waiting.
+	// for the address then end. Zero or less is DefaultStateSyncWait:
+	// waiting for ever is not offered.
 	Wait time.Duration
 
 	key   *ecdsa.PrivateKey
@@ -341,6 +342,10 @@ func (s *Syncer) start(ctx context.Context, d *agent.Desired, key string) (*sync
 
 func (r *syncRun) currentPolicy() statesync.Policy { return *r.policy.Load() }
 
+// DefaultStateSyncWait is Syncer.Wait's default: three of a peer's resync
+// intervals (a minute each).
+const DefaultStateSyncWait = 3 * time.Minute
+
 // ReadyFor reports whether this gateway may take egress over now: the peer
 // holding it has resynced to it since its sync started, so its cache holds
 // that peer's flows of the address. An address no peer holds, or a gateway
@@ -375,7 +380,11 @@ func (s *Syncer) ReadyFor(egress netip.Addr) bool {
 		r.mu.Unlock()
 		return true
 	}
-	if s.Wait <= 0 || time.Since(since) < s.Wait {
+	wait := s.Wait
+	if wait <= 0 {
+		wait = DefaultStateSyncWait
+	}
+	if time.Since(since) < wait {
 		r.mu.Unlock()
 		return false
 	}
@@ -385,7 +394,7 @@ func (s *Syncer) ReadyFor(egress netip.Addr) bool {
 	if first {
 		stateSyncWaitsExpired.Inc()
 		s.Log.Info("stopped waiting for the peer holding this gateway's egress address to sync its flows; the flows it carries for the address end when it comes home",
-			"egress", egress.String(), "holder", holder, "waited", s.Wait.String())
+			"egress", egress.String(), "holder", holder, "waited", wait.String())
 	}
 	return true
 }

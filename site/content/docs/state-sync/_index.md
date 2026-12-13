@@ -129,9 +129,10 @@ passes its self-tests. Its target address comes with it; in `Direct`
 mode the routes the controller moved off the slot (remembered on the
 pool, in `natterjack.io/moved-routes`) come home with it in the same pass.
 Only the agent serving that slot speaks for it.
-The wait is bounded: after `agent.stateSyncWait` (3 minutes) without the
-stand-in's resync, the gateway takes the address back anyway, and the
-connections the stand-in carried for it end
+The wait is bounded: after `agent.stateSyncWait` (3 minutes; it cannot
+be 0, so a gateway never waits for ever) without the stand-in's resync,
+the gateway takes the address back anyway, and the connections the
+stand-in carried for it end
 (`natterjack_agent_statesync_waits_expired_total`).
 
 **Bounded takeover.** A dead slot's routes or target address wait for the
@@ -175,7 +176,8 @@ trusted only to say which connections exist on its own egress addresses:
   bundle to every gateway (a gateway whose certificate request is refused
   still counts: it got the bundle); the old one is trusted until it
   expires. If that never happens, the new CA signs anyway 7 days before
-  the old one expires, with a Warning (`StateSyncCAPromotedEarly`); if
+  the old one expires, once it has been in the bundles for 10 minutes,
+  with a Warning (`StateSyncCAPromotedEarly`); if
   the signing CA becomes unusable while a new one is pending, the new
   one signs at once. It
   signs each gateway a 24-hour certificate for the key its agent publishes,
@@ -279,5 +281,5 @@ expires or the controller stops granting it the address.
 | `natterjack_takeover_waits_expired_total` | A dead slot's routes or target address stopped waiting for its stand-in and moved without its connections. |
 | `natterjack_agent_statesync_waits_expired_total` | A gateway coming home stopped waiting for its stand-in's resync; the stand-in's connections of the address ended. |
 | Event `StateSyncCARotating`, `StateSyncCARotated` on the CA Secret | A new CA was made and goes to every gateway; ten minutes after every gateway has it, it signs. |
-| `natterjack_statesync_ca_rotation_pending_seconds`, Warning `StateSyncCARotationStalled` | A new CA has waited an hour or more to sign: passes keep failing to give every gateway its bundle. |
+| `natterjack_statesync_ca_rotation_pending_seconds`, Warning `StateSyncCARotationStalled` | A new CA has waited an hour or more to sign: passes keep failing to give every gateway its bundle. 0 when none is pending, no pool syncs, or the CA could not be read that pass (the controller's log says why). |
 | Condition `EgressAddressMissing` | Slots whose connections cannot survive their gateway's death, and why. |

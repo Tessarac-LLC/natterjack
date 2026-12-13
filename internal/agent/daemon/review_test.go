@@ -115,3 +115,21 @@ func TestReviewRunningGaugeDropsWhenSyncStops(t *testing.T) {
 		t.Fatalf("running gauge %v after the pool turned state sync off", got)
 	}
 }
+
+// Fifth review, F4: a Wait of 0 is the default, not waiting for ever: a
+// holder that never resyncs does not keep the slot from coming home.
+func TestReviewZeroWaitIsTheDefault(t *testing.T) {
+	egress := netip.MustParseAddr("10.0.9.71")
+	s, _ := lonelySyncer(t, egress)
+	s.Wait = 0
+	s.mu.Lock()
+	r := s.run
+	s.mu.Unlock()
+	r.mu.Lock()
+	r.started = r.started.Add(-DefaultStateSyncWait - time.Second)
+	r.holderSince[egress] = r.started
+	r.mu.Unlock()
+	if !s.ReadyFor(egress) {
+		t.Fatalf("with Wait 0 the gateway still waits after %s for a holder that never resyncs", DefaultStateSyncWait)
+	}
+}

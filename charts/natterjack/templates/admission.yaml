@@ -3,9 +3,12 @@
 # An agent may change the status of its own pod and no other: its
 # ServiceAccount token is bound to its pod, and the API server names that pod
 # in the request. Through pods/status it changes only the status: the API
-# server also takes a pod's labels and annotations from a status update, and
-# those carry what the controller tells the agent (its assignment, its state
-# sync certificate), which no agent may write. It writes only conditions.
+# server also takes a pod's labels, annotations and finalizers from a status
+# update (Kubernetes 1.37 drops owner references; they are checked all the
+# same). The labels and annotations carry what the controller tells the
+# agent (its assignment, its state sync certificate); a finalizer would keep
+# the pod from being deleted. No agent may write any of them: it writes
+# only conditions.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -33,8 +36,10 @@ spec:
       reason: Forbidden
     - expression: >-
         (has(object.metadata.labels) ? object.metadata.labels : {}) == (has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}) &&
-        (has(object.metadata.annotations) ? object.metadata.annotations : {}) == (has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {})
-      message: an agent may not change its pod's labels or annotations
+        (has(object.metadata.annotations) ? object.metadata.annotations : {}) == (has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}) &&
+        (has(object.metadata.finalizers) ? object.metadata.finalizers : []) == (has(oldObject.metadata.finalizers) ? oldObject.metadata.finalizers : []) &&
+        (has(object.metadata.ownerReferences) ? object.metadata.ownerReferences : []) == (has(oldObject.metadata.ownerReferences) ? oldObject.metadata.ownerReferences : [])
+      message: an agent may not change its pod's labels, annotations, finalizers or owner references
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1

@@ -70,7 +70,21 @@ const (
 	// caStalledAfter is how long a next CA may wait to sign before the
 	// controller warns: normally caPromoteAfter and a pass or two.
 	caStalledAfter = time.Hour
+	// caClockSkew is how far in the future a recorded next.shipped-at may
+	// be, for clocks between controller replicas; one further ahead is
+	// not believed (it would hold the promotion off until then).
+	caClockSkew = 5 * time.Minute
 )
+
+// shippedTime reads next.shipped-at: when a pass first gave every gateway
+// the next CA, and whether that is a time to believe.
+func shippedTime(raw []byte, now time.Time) (time.Time, bool) {
+	at, err := time.Parse(time.RFC3339, string(raw))
+	if err != nil || at.After(now.Add(caClockSkew)) {
+		return time.Time{}, false
+	}
+	return at, true
+}
 
 // Keys of the CA Secret.
 const (
@@ -141,12 +155,14 @@ func (r *Reconciler) stateSyncCA(ctx context.Context, now time.Time) (*syncCA, e
 	if nextErr != nil || !now.Before(next.cert.NotAfter) {
 		next = nil
 	}
-	shippedAt, serr := time.Parse(time.RFC3339, string(s.Data[caShippedKey]))
-	shipped := serr == nil
-	if len(s.Data[caShippedKey]) > 0 && serr != nil && next != nil {
-		// Not a time: as if never recorded, and caShipped writes it again.
-		r.Recorder.Eventf(&s, nil, corev1.EventTypeWarning, "StateSyncCAShippedAtInvalid", "RotateCA", "%s in %s is not an RFC 3339 time (%q): it is recorded again once every gateway has the next CA", caShippedKey, key, string(s.Data[caShippedKey]))
+	shippedAt, shipped := shippedTime(s.Data[caShippedKey], now)
+	if len(s.Data[caShippedKey]) > 0 && !shipped && next != nil {
+		// Not a time, or one in the future: as if never recorded, and
+		// caShipped writes it again.
+		r.Recorder.Eventf(&s, nil, corev1.EventTypeWarning, "StateSyncCAShippedAtInvalid", "RotateCA", "%s in %s is not an RFC 3339 time up to now (%q): it is recorded again once every gateway has the next CA", caShippedKey, key, string(s.Data[caShippedKey]))
 	}
+	// The next CA's age: newCA dates a CA a minute back.
+	nextAged := next != nil && !now.Before(next.cert.NotBefore.Add(time.Minute+caPromoteAfter))
 	switch {
 	case ca.cert.Raw == nil && next != nil:
 		// The signing CA cannot be used, but the next one, which gateways
@@ -170,17 +186,6 @@ func (r *Reconciler) stateSyncCA(ctx context.Context, now time.Time) (*syncCA, e
 		if ca, err = parseCA(cert, k); err != nil {
 			return nil, err
 		}
-	case next != nil && !shipped && ca.cert.Raw != nil && now.Add(caForceBefore).After(ca.cert.NotAfter):
-		// The signing CA expires within caForceBefore and the next one has
-		// not been recorded as shipped: it signs now, before every
-		// certificate dies with the old CA. A gateway that did not get the
-		// bundle is refused by its peers until its next pass.
-		s.Data = map[string][]byte{caCertKey: s.Data[caNextCertKey], caKeyKey: s.Data[caNextKeyKey], caPreviousKey: s.Data[caCertKey]}
-		if err := r.Client.Update(ctx, &s); err != nil {
-			return nil, fmt.Errorf("rotate the state sync CA in %s: %w", key, err)
-		}
-		r.Recorder.Eventf(&s, nil, corev1.EventTypeWarning, "StateSyncCAPromotedEarly", "RotateCA", "the next state sync CA signs from now on although no pass recorded every gateway having it: the signing CA expires at %s", ca.cert.NotAfter.UTC().Format(time.RFC3339))
-		ca, next = next, nil
 	case next != nil && shipped && !now.Before(shippedAt.Add(caPromoteAfter)):
 		// Every gateway has had the new CA in its bundle for
 		// caPromoteAfter: it signs now, the old one trusted until it
@@ -190,6 +195,18 @@ func (r *Reconciler) stateSyncCA(ctx context.Context, now time.Time) (*syncCA, e
 			return nil, fmt.Errorf("rotate the state sync CA in %s: %w", key, err)
 		}
 		r.Recorder.Eventf(&s, nil, corev1.EventTypeNormal, "StateSyncCARotated", "RotateCA", "the new state sync CA signs from now on; the previous one is trusted until it expires at %s", ca.cert.NotAfter.UTC().Format(time.RFC3339))
+		ca, next = next, nil
+	case next != nil && nextAged && ca.cert.Raw != nil && now.Add(caForceBefore).After(ca.cert.NotAfter):
+		// The signing CA expires within caForceBefore and the next one,
+		// in the bundles for at least caPromoteAfter, has not signed by the
+		// usual way (whatever next.shipped-at says): it signs now, before
+		// every certificate dies with the old CA. A gateway that did not
+		// get the bundle is refused by its peers until its next pass.
+		s.Data = map[string][]byte{caCertKey: s.Data[caNextCertKey], caKeyKey: s.Data[caNextKeyKey], caPreviousKey: s.Data[caCertKey]}
+		if err := r.Client.Update(ctx, &s); err != nil {
+			return nil, fmt.Errorf("rotate the state sync CA in %s: %w", key, err)
+		}
+		r.Recorder.Eventf(&s, nil, corev1.EventTypeWarning, "StateSyncCAPromotedEarly", "RotateCA", "the next state sync CA signs from now on although no pass has recorded, %s ago, every gateway having it: the signing CA expires at %s", caPromoteAfter, ca.cert.NotAfter.UTC().Format(time.RFC3339))
 		ca, next = next, nil
 	case next == nil && now.Add(caRenewBefore).After(ca.cert.NotAfter):
 		// Near expiry: a new CA is shipped first, in every bundle, and
@@ -384,6 +401,9 @@ func (ca *syncCA) good(have string, spki []byte, node string, now time.Time) boo
 // has published none yet gets the bundle alone; its peers refuse it until
 // it has a certificate.
 func (r *Reconciler) signAgents(ctx context.Context, plan Plan, agents map[string]*corev1.Pod, now time.Time) (*syncCA, error) {
+	// Set again below when the CA is read; 0 when it is not, or nothing
+	// syncs.
+	caRotationPending.Set(0)
 	need := false
 	for _, w := range plan.Agents {
 		if w.Gateway.StateSync != nil {
@@ -441,8 +461,8 @@ func (r *Reconciler) caShipped(ctx context.Context, ca *syncCA, now time.Time) e
 	}
 	// Rotated or promoted meanwhile, or recorded already: nothing to do.
 	next, perr := parseCert(s.Data[caNextCertKey])
-	_, recorded := time.Parse(time.RFC3339, string(s.Data[caShippedKey]))
-	if perr != nil || !bytes.Equal(next.Raw, ca.next.Raw) || recorded == nil {
+	_, recorded := shippedTime(s.Data[caShippedKey], now)
+	if perr != nil || !bytes.Equal(next.Raw, ca.next.Raw) || recorded {
 		return nil //nolint:nilerr // a next CA that is gone or changed is not an error here
 	}
 	s.Data[caShippedKey] = []byte(now.UTC().Format(time.RFC3339))

@@ -442,6 +442,25 @@ Fourth review (2026-12-13), and what changed:
   whose slots carry egress tags, with or without `stateSync`; failover is
   unaffected.
 
+Fifth review (2026-12-13), and what changed:
+
+- **`next.shipped-at` in the future** (more than 5 minutes of clock skew
+  ahead) is not believed: it is recorded again, with a Warning. The forced
+  promotion in the signing CA's last week no longer depends on it at all.
+- **The forced promotion waits for the bundle**: a next CA signs in the
+  last week only once it is 10 minutes old, as in the usual path, unless
+  the signing CA is unusable or expired.
+- **The agent admission policy** also keeps a pod's finalizers and owner
+  references as they were. Kubernetes 1.37 takes finalizers from a
+  `pods/status` update (an agent could have kept its pod from being
+  deleted) and drops owner references; both are checked.
+- **`stateSyncWait` cannot be 0**: the chart's schema refuses it, and the
+  agent takes 0 as the 3-minute default. Waiting for ever on a stand-in
+  that stopped resyncing while it stayed attached would have kept the slot
+  from coming home for good.
+- **`natterjack_statesync_ca_rotation_pending_seconds`** is 0 on any pass
+  that does not read the CA, as its help says.
+
 Known gaps:
 
 - An instance terminated so fast that EC2 detaches its slot before the
