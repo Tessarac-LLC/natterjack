@@ -606,6 +606,26 @@ Seventh review (2026-12-13), and what changed:
   keeps the group's description (no replacement) and tags it in place;
   the controller does not accept an untagged group by name.
 
+The NAT64 EKS run (2026-12-13, 21aa943): TCP survived, but its longest
+gap was 14.3 s against UDP's 3.3 s, and not at the takeover. Both flows
+stalled at the same moment, 39 s after the failure, when the egress
+address came home; UDP was back in 3.3 s, TCP 14.3 s later. The
+controller moved the address home in the pass that also gave the home
+slot its untracked group, and address moves come first in a pass, the
+group last: for a few seconds the address was on an interface EC2 still
+tracked, which dropped the replies of the TCP connection it never saw
+start, and TCP's next retransmission after the group came on was 10 s
+later. (The group had also come off the home slot for 11 s just before,
+as the agents' probes saw the new gateway down while its data path came
+up; it went back on as they saw it up.) The address now comes home only
+once the slot carries the group, the pass after (within a second); a
+slot that cannot get it (none in the VPC, or a group the policy does
+not allow) does not wait (`TestEgressComesHomeOnlyToAnUntrackedSlot`).
+The fake cloud records every address moved to a slot that does not
+carry the group while the cluster has one, and the kind suite fails on
+any (`trackedArrivals`). The EKS suite now reports when each flow's
+longest gap began.
+
 Known gaps:
 
 - An instance terminated so fast that EC2 detaches its slot before the

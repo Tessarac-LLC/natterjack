@@ -138,7 +138,12 @@ its own; about 2 seconds).
 its egress address comes home: its new gateway waits until the stand-in has
 synced it every connection of that address (`StateSyncPending`), then
 reports, with its data path up, that it waits for the address
-(`EgressAway`); it commits those connections and takes the address, and
+(`EgressAway`). The address moves only once the slot carries its
+untracked security group again (the pass after its gateway holds it,
+about a second): on an interface EC2 still tracks, the replies of every
+TCP connection the stand-in carried would be dropped until that
+connection's next retransmission after the group came on. The gateway
+commits those connections and takes the address, and
 keeps it, with the routes or target address that came with it, while it
 passes its self-tests. Its target address comes with it; in `Direct`
 mode the routes the controller moved off the slot (remembered on the
