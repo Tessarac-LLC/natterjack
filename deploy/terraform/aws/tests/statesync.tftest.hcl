@@ -164,3 +164,107 @@ run "without_state_sync_nothing_floats" {
     error_message = "Without state_sync the slots and Elastic IPs are as before: the Elastic IP associated by Terraform on the primary address, and no new tag."
   }
 }
+
+# Turning state_sync on for existing slots, one zone at a time: an empty
+# state_sync_zones changes no slot, and a listed zone's slots get egress
+# addresses while the others keep their Elastic IP on their primary
+# address, held by Terraform, and need no egress address (slots made before
+# state_sync have none: the plan does not refuse them).
+run "one_zone_at_a_time" {
+  command   = apply
+  state_key = "zones"
+
+  variables {
+    slot_subnets = {
+      "us-east-1a" = "subnet-0000000000000000a"
+      "us-east-1b" = "subnet-0000000000000000b"
+    }
+    state_sync_zones = ["us-east-1a"]
+  }
+
+  override_resource {
+    target = aws_network_interface.slot["us-east-1b/0"]
+    values = { private_ip = "10.40.0.10", private_ips = ["10.40.0.10"] }
+  }
+  override_resource {
+    target = aws_network_interface.slot["us-east-1b/1"]
+    values = { private_ip = "10.40.0.11", private_ips = ["10.40.0.11"] }
+  }
+  override_data {
+    target = data.aws_subnet.slot["us-east-1b"]
+    values = { vpc_id = "vpc-0000000000000000a", availability_zone = "us-east-1b", cidr_block = "10.40.16.0/20" }
+  }
+
+  assert {
+    condition     = toset(keys(aws_ec2_tag.slot_egress_ip)) == toset(["us-east-1a/0", "us-east-1a/1"]) && toset(keys(aws_eip_association.slot)) == toset(["us-east-1b/0", "us-east-1b/1"])
+    error_message = "Only the listed zone's slots float their Elastic IP; the others keep Terraform's association on their primary address."
+  }
+
+  assert {
+    condition     = aws_network_interface.slot["us-east-1a/0"].private_ips_count == 1 && aws_network_interface.slot["us-east-1b/0"].private_ips_count == 0
+    error_message = "Only the listed zone's slots ask for an egress address."
+  }
+
+  assert {
+    condition     = output.slots["us-east-1b/0"].egress_ip == null && output.slots["us-east-1a/0"].egress_ip == "10.40.0.99"
+    error_message = "The outputs name egress addresses only where they exist."
+  }
+
+  assert {
+    condition     = length(aws_iam_role_policy.controller_statesync) == 1 && length(aws_vpc_security_group_ingress_rule.state_sync) == 1
+    error_message = "The controller's policy and the sync port are on from the first step."
+  }
+}
+
+run "no_zone_yet_changes_no_slot" {
+  command   = plan
+  state_key = "zones-none"
+
+  variables {
+    state_sync_zones = []
+  }
+
+  override_resource {
+    target = aws_network_interface.slot
+    values = { private_ip = "10.40.0.10", private_ips = ["10.40.0.10"] }
+  }
+
+  assert {
+    condition     = length(terraform_data.slot_egress_ip) == 0 && length(aws_eip_association.slot) == 2 && length(aws_iam_role_policy.controller_statesync) == 1
+    error_message = "With no zone listed every slot is as before, and the controller already has its policy."
+  }
+}
+
+run "zones_must_be_slot_zones" {
+  command = plan
+
+  variables {
+    state_sync_zones = ["us-west-2a"]
+  }
+
+  expect_failures = [var.state_sync_zones]
+}
+
+# The sync port opens only between the gateway nodes' groups when they are
+# named.
+run "sync_port_between_gateway_groups_only" {
+  command   = plan
+  state_key = "sg"
+
+  variables {
+    node_security_group_ids       = ["sg-0000000000000000a", "sg-0000000000000000b"]
+    state_sync_security_group_ids = ["sg-0000000000000000b"]
+  }
+
+  assert {
+    condition = (length(aws_vpc_security_group_ingress_rule.state_sync) == 1
+      && one(values(aws_vpc_security_group_ingress_rule.state_sync)).security_group_id == "sg-0000000000000000b"
+    && one(values(aws_vpc_security_group_ingress_rule.state_sync)).referenced_security_group_id == "sg-0000000000000000b")
+    error_message = "state_sync_port opens only between the gateway nodes' groups."
+  }
+
+  assert {
+    condition     = length(aws_vpc_security_group_ingress_rule.tunnel) == 4
+    error_message = "The tunnels still open between every node group."
+  }
+}

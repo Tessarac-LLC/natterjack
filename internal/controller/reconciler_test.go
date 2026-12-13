@@ -123,8 +123,15 @@ type fakeCloud struct {
 	ops []string
 	// onAssociate, when set, runs at each association.
 	onAssociate func(alloc, ip, slot string)
-	// failMoveEgress fails every egress move.
-	failMoveEgress error
+	// failMoveEgress fails every egress move, failAssignEgress every
+	// assignment of an address no slot holds, and failRoute every route
+	// move.
+	failMoveEgress, failAssignEgress, failRoute error
+	// staleSecondary, when set, is what the next Slots reports as slots'
+	// secondary addresses, once: an eventually consistent read.
+	staleSecondary map[string][]string
+	// onRoute, when set, runs at each route move, before it.
+	onRoute func()
 }
 
 func (f *fakeCloud) MoveEgressIP(_ context.Context, ip, slot string) error {
@@ -137,6 +144,24 @@ func (f *fakeCloud) MoveEgressIP(_ context.Context, ip, slot string) error {
 	for _, s := range f.slots {
 		s.SecondaryIPs = slices.DeleteFunc(s.SecondaryIPs, func(x string) bool { return x == ip })
 	}
+	f.slots[slot].SecondaryIPs = append(f.slots[slot].SecondaryIPs, ip)
+	return nil
+}
+
+// AssignEgressIP assigns an address no slot holds; with failAssignEgress
+// set it fails, as AWS does for an address something else uses.
+func (f *fakeCloud) AssignEgressIP(_ context.Context, ip, slot string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failAssignEgress != nil {
+		return f.failAssignEgress
+	}
+	for _, s := range f.slots {
+		if slices.Contains(s.SecondaryIPs, ip) {
+			return errors.New("PrivateIpAddressInUse")
+		}
+	}
+	f.ops = append(f.ops, "assign "+ip+" "+slot)
 	f.slots[slot].SecondaryIPs = append(f.slots[slot].SecondaryIPs, ip)
 	return nil
 }
@@ -174,8 +199,13 @@ func (f *fakeCloud) Slots(context.Context, cloud.Discovery) ([]cloud.Slot, error
 	}
 	var out []cloud.Slot
 	for _, s := range f.slots {
-		out = append(out, *s)
+		c := *s
+		if st, ok := f.staleSecondary[s.ID]; ok {
+			c.SecondaryIPs = st
+		}
+		out = append(out, c)
 	}
+	f.staleSecondary = nil
 	return out, nil
 }
 
@@ -183,8 +213,14 @@ func (f *fakeCloud) Strays(context.Context, string) ([]cloud.Stray, error) { ret
 
 // ReplaceRoute moves the route from whichever slot carries it to slot.
 func (f *fakeCloud) ReplaceRoute(_ context.Context, table, dest, slot string) error {
+	if f.onRoute != nil {
+		f.onRoute()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.failRoute != nil {
+		return f.failRoute
+	}
 	f.routes = append(f.routes, table+" "+dest+" "+slot)
 	r := cloud.Route{Table: table, Destination: dest}
 	for _, s := range f.slots {

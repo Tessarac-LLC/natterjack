@@ -20,6 +20,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
@@ -103,6 +104,10 @@ type Server struct {
 type serverConn struct {
 	c      net.Conn
 	closed atomic.Bool
+	// expires is when the first certificate of the peer's verified chain
+	// expires: the connection is closed then (Server.closeExpired), as a
+	// handshake would no longer pass.
+	expires time.Time
 }
 
 func (c *serverConn) close(reason string) {
@@ -184,13 +189,13 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 			continue
 		}
 		backoff = 0
-		ip := remoteIP(c)
-		if !s.startHandshake(ip) {
+		hk, ok := s.startHandshake(remoteIP(c))
+		if !ok {
 			refusedPeers.WithLabelValues("limit").Inc()
 			_ = c.Close()
 			continue
 		}
-		wg.Go(func() { s.handle(ctx, c, ip) })
+		wg.Go(func() { s.handle(ctx, c, hk) })
 	}
 }
 
@@ -214,30 +219,37 @@ func (s *Server) handshakeKey(ip netip.Addr) (netip.Addr, bool) {
 	return ip, false
 }
 
+// handshake is the slot a connection's handshake holds: what it is
+// counted under, decided once when it starts, so the same counters are
+// given back at its end however the peer list changed meanwhile.
+type handshake struct {
+	key  netip.Addr
+	peer bool
+}
+
 // startHandshake takes a handshake slot for a connection from ip.
-func (s *Server) startHandshake(ip netip.Addr) bool {
+func (s *Server) startHandshake(ip netip.Addr) (handshake, bool) {
 	key, peer := s.handshakeKey(ip)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.perIP[key] >= s.cfg.MaxHandshakesPerIP || (!peer && s.handshakes >= s.cfg.MaxHandshakes) {
-		return false
+		return handshake{}, false
 	}
 	if !peer {
 		s.handshakes++
 	}
 	s.perIP[key]++
-	return true
+	return handshake{key: key, peer: peer}, true
 }
 
-func (s *Server) endHandshake(ip netip.Addr) {
-	key, peer := s.handshakeKey(ip)
+func (s *Server) endHandshake(h handshake) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !peer {
+	if !h.peer {
 		s.handshakes--
 	}
-	if s.perIP[key]--; s.perIP[key] <= 0 {
-		delete(s.perIP, key)
+	if s.perIP[h.key]--; s.perIP[h.key] <= 0 {
+		delete(s.perIP, h.key)
 	}
 }
 
@@ -255,15 +267,16 @@ func (s *Server) housekeeping(ctx context.Context) {
 			return
 		case now := <-expire.C:
 			s.cfg.Cache.Expire(now)
-		case <-recheck.C:
+		case now := <-recheck.C:
 			for _, node := range s.cfg.Cache.Peers() {
 				s.cfg.Cache.Grant(node, s.cfg.Allow(node))
 			}
+			s.closeExpired(now)
 		}
 	}
 }
 
-func (s *Server) handle(ctx context.Context, raw net.Conn, ip netip.Addr) {
+func (s *Server) handle(ctx context.Context, raw net.Conn, hk handshake) {
 	log := s.cfg.Log.WithValues("peer", raw.RemoteAddr().String())
 	c := tls.Server(raw, s.tls)
 	defer func() { _ = c.Close() }()
@@ -272,15 +285,16 @@ func (s *Server) handle(ctx context.Context, raw net.Conn, ip netip.Addr) {
 	hctx, cancel := context.WithTimeout(ctx, s.cfg.HandshakeTimeout)
 	err := c.HandshakeContext(hctx)
 	cancel()
-	s.endHandshake(ip)
+	s.endHandshake(hk)
 	if err != nil {
 		refusedPeers.WithLabelValues("handshake").Inc()
 		log.V(1).Info("refused a state sync connection", "error", err.Error())
 		return
 	}
-	node, _ := PeerNode(c.ConnectionState().PeerCertificates[0]) // checked by the handshake
+	cs := c.ConnectionState()
+	node, _ := PeerNode(cs.PeerCertificates[0]) // checked by the handshake
 	log = log.WithValues("node", node)
-	sc := &serverConn{c: c}
+	sc := &serverConn{c: c, expires: chainExpiry(cs.VerifiedChains)}
 	s.register(node, sc)
 	defer s.unregister(node, sc)
 	log.V(1).Info("state sync connection accepted")
@@ -302,6 +316,39 @@ func (s *Server) register(node string, sc *serverConn) {
 	s.mu.Unlock()
 	for _, d := range drop {
 		d.close("node-limit")
+	}
+}
+
+// chainExpiry is when the first certificate of the verified chains
+// expires: the leaf, or the CA that signed it.
+func chainExpiry(chains [][]*x509.Certificate) time.Time {
+	var at time.Time
+	for _, chain := range chains {
+		for _, c := range chain {
+			if at.IsZero() || c.NotAfter.Before(at) {
+				at = c.NotAfter
+			}
+		}
+	}
+	return at
+}
+
+// closeExpired closes the connections whose peer certificate, or its CA,
+// has expired since the handshake: an open connection must not outlive
+// the trust it was accepted on.
+func (s *Server) closeExpired(now time.Time) {
+	var drop []*serverConn
+	s.mu.Lock()
+	for _, conns := range s.nodes {
+		for _, c := range conns {
+			if !c.expires.IsZero() && now.After(c.expires) {
+				drop = append(drop, c)
+			}
+		}
+	}
+	s.mu.Unlock()
+	for _, c := range drop {
+		c.close("expired")
 	}
 }
 
@@ -342,6 +389,7 @@ func (s *Server) receive(c net.Conn, node string) error {
 		return errRevoked
 	}
 	checked := time.Now()
+	var resyncFrom time.Time // grants were read at the current resync's start
 	sw := &sweeper{cache: s.cfg.Cache, node: node, gap: s.cfg.MinSweepGap, gen: gen}
 	defer sw.stop()
 	for {
@@ -368,6 +416,18 @@ func (s *Server) receive(c net.Conn, node string) error {
 		}
 		switch f.Type {
 		case FrameResyncStart:
+			// The grants are read again at every resync's start, and the
+			// time taken before they are read: a resync counts for an
+			// address (LastResync) only if it was evaluated against grants
+			// that already had it. Otherwise its records of an address
+			// granted a moment ago would be dropped as not owned while
+			// the resync still counted.
+			from := time.Now()
+			if !s.grant(node) {
+				refusedPeers.WithLabelValues("revoked").Inc()
+				return errRevoked
+			}
+			checked, resyncFrom = from, from
 			gen = s.gens.Add(1)
 			sw.start(gen)
 		case FrameRecords:
@@ -375,15 +435,20 @@ func (s *Server) receive(c net.Conn, node string) error {
 			s.cfg.Cache.Apply(node, gen, s.admit(f.Records), now)
 		case FrameResyncEnd:
 			sw.end(now)
-			s.mu.Lock()
-			s.resynced[node] = now
-			s.mu.Unlock()
+			if !resyncFrom.IsZero() {
+				s.mu.Lock()
+				s.resynced[node] = resyncFrom
+				s.mu.Unlock()
+			}
 		}
 	}
 }
 
-// LastResync is when node's last full resync ended here: from then on, the
-// cache holds every flow node had at its start. Zero when none has.
+// LastResync is, for node's last full resync that ended here, when the
+// grants it was evaluated against were read, at its start: the cache holds
+// every flow node had then, for every address granted to it by that time.
+// A grant made later is not covered: compare with the time of the grant,
+// taken after it is in place. Zero when none has ended.
 func (s *Server) LastResync(node string) time.Time {
 	s.mu.Lock()
 	defer s.mu.Unlock()

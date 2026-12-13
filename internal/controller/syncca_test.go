@@ -165,10 +165,38 @@ func TestStateSyncCertificates(t *testing.T) {
 	oldCA := s.Data[caCertKey]
 	h.now = h.now.Add(caLifetime - caRenewBefore + time.Hour)
 	h.reconcile()
+	// First the new CA ships in every bundle, beside the one that signs,
+	// and nothing is signed by it: a peer that has not applied the new
+	// bundle yet would refuse a certificate from it.
 	if err := k8s.Get(h.ctx, client.ObjectKey{Namespace: ns, Name: "certs-ca"}, &s); err != nil {
 		t.Fatal(err)
 	}
-	if string(s.Data[caCertKey]) == string(oldCA) || string(s.Data[caPreviousKey]) != string(oldCA) {
+	if string(s.Data[caCertKey]) != string(oldCA) || len(s.Data[caNextCertKey]) == 0 {
+		t.Fatal("the new CA signs in the pass it was made, before any gateway trusts it")
+	}
+	pod = h.pod("agent-ct-1")
+	bundle := pod.Annotations[v1.AnnotationStateSyncCA]
+	if n := strings.Count(bundle, "BEGIN CERTIFICATE"); n != 2 || !strings.Contains(bundle, string(s.Data[caNextCertKey])) || !strings.Contains(bundle, string(oldCA)) {
+		t.Fatalf("bundle holds %d CAs before the switch; want the signing CA and the new one", n)
+	}
+	oldCert, err := parseCert(oldCA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := parseLeaf(t, pod.Annotations[v1.AnnotationStateSyncCert]).CheckSignatureFrom(oldCert); err != nil {
+		t.Fatalf("a certificate was signed by the new CA before every gateway trusted it: %v", err)
+	}
+	h.reconcile()
+	if err := parseLeaf(t, h.pod("agent-ct-1").Annotations[v1.AnnotationStateSyncCert]).CheckSignatureFrom(oldCert); err != nil {
+		t.Fatalf("a certificate was signed by the new CA before the promotion delay passed: %v", err)
+	}
+	// Then it signs, the old one trusted until it expires.
+	h.now = h.now.Add(caPromoteAfter)
+	h.reconcile()
+	if err := k8s.Get(h.ctx, client.ObjectKey{Namespace: ns, Name: "certs-ca"}, &s); err != nil {
+		t.Fatal(err)
+	}
+	if string(s.Data[caCertKey]) == string(oldCA) || string(s.Data[caPreviousKey]) != string(oldCA) || len(s.Data[caNextCertKey]) != 0 {
 		t.Fatal("the CA was not rotated, or the old one not kept")
 	}
 	pod = h.pod("agent-ct-1")

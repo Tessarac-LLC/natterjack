@@ -85,6 +85,11 @@ type Slot struct {
 	// EgressAssociation is where that Elastic IP is associated now; zero
 	// when it is not associated, or the slot has no egress address.
 	EgressAssociation Association
+	// EgressUnknown, when set, says why the slot's Elastic IP could not be
+	// read this pass (DescribeAddresses failed): EgressAssociation and
+	// PublicIP are not known, and the controller leaves the association
+	// as it is unless the address itself moves.
+	EgressUnknown string
 	// UntaggedRoutes are the routes that target this slot in route tables
 	// not tagged for this cluster. They never move: their traffic waits for
 	// the slot itself to move. Zone is not set.
@@ -183,6 +188,10 @@ type EgressMover interface {
 	// whichever interface of the subnet holds it. The Elastic IP
 	// associated with it does not follow: AssociateEgressIP moves it.
 	MoveEgressIP(ctx context.Context, ip, slotID string) error
+	// AssignEgressIP assigns a secondary private IP that no slot holds to
+	// slotID's interface. Unlike MoveEgressIP it never takes the address
+	// from another interface: it fails when anything in the subnet uses it.
+	AssignEgressIP(ctx context.Context, ip, slotID string) error
 	// AssociateEgressIP associates the Elastic IP allocationID with ip on
 	// slotID's interface, taking it from wherever it is associated.
 	AssociateEgressIP(ctx context.Context, allocationID, ip, slotID string) error

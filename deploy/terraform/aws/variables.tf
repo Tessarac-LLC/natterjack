@@ -272,6 +272,23 @@ variable "state_sync" {
   default     = false
 }
 
+variable "state_sync_zones" {
+  description = "With state_sync, the zones (keys of slot_subnets) whose slots get an egress address; null for every zone. Turning state_sync on for existing slots replaces them: list one zone at a time (an empty list first turns on the controller's policy and the sync port and changes no slot), replace that zone's slots, then add the next. Slots of the other zones keep their Elastic IP on their primary address, held by Terraform, and their pool's EgressAddressMissing condition names them meanwhile."
+  type        = list(string)
+  default     = null
+
+  validation {
+    condition     = var.state_sync_zones == null || alltrue([for z in(var.state_sync_zones == null ? [] : var.state_sync_zones) : contains(keys(var.slot_subnets), z)])
+    error_message = "state_sync_zones must name keys of slot_subnets."
+  }
+}
+
+variable "state_sync_security_group_ids" {
+  description = "With state_sync, the security groups of the nodes gateways run on (those matching the pool's gatewayNodeSelector); state_sync_port is opened only between them. Null opens it between all of node_security_group_ids. Pods that share a gateway node's security group (the VPC CNI's default) can still reach the port: mutual TLS and the handshake limits are what protect it."
+  type        = list(string)
+  default     = null
+}
+
 variable "state_sync_port" {
   description = "TCP port of the agents' state sync between gateway nodes, the chart's agent.stateSyncPort, opened between node_security_group_ids when state_sync is on."
   type        = number

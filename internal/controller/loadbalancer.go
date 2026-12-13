@@ -43,6 +43,8 @@ type TargetMove struct {
 	IP       string
 	From, To string
 	Reason   string
+	// GaveUp: as RouteMove's.
+	GaveUp bool
 }
 
 // TargetChange registers or deregisters IP targets in a target group.
@@ -193,7 +195,7 @@ func planLoadBalancers(in Input, p *Plan, byInstance map[string]*Node, e egressP
 			to := from
 			reason := ""
 			h := byID[from]
-			pending := false
+			pending, gaveUp := false, false
 			_, follows := e.to[s.ID]
 			follows = follows && pool.Spec.StateSyncEnabled()
 			switch {
@@ -205,9 +207,22 @@ func planLoadBalancers(in Input, p *Plan, byInstance map[string]*Node, e egressP
 				case follow == from:
 				case ok:
 					to, reason = follow, "with the slot's egress address"
+				case e.gaveUp[s.ID] != "":
+					// The taker stopped serving or did not hold the address
+					// in time: as without state sync.
+					if !live(h) {
+						why, _ := l.serving(h)
+						if alt := pick(s.Zone); alt != "" && alt != from {
+							to, reason, gaveUp = alt, joinReason("the gateway holding it is not serving: "+why, "no longer waiting for the taker of its egress address: "+e.gaveUp[s.ID]), true
+						}
+					}
 				default:
 					// Registered meanwhile: it moves within a second.
 					pending = true
+					if p.FollowWaiting == nil {
+						p.FollowWaiting = map[string]bool{}
+					}
+					p.FollowWaiting[s.ID] = true
 				}
 			case live(s) && from != s.ID:
 				to, reason = s.ID, "back on its own slot, whose gateway serves again"
@@ -223,7 +238,7 @@ func planLoadBalancers(in Input, p *Plan, byInstance map[string]*Node, e egressP
 			if to != from {
 				held[from]--
 				held[to]++
-				p.TargetMoves = append(p.TargetMoves, TargetMove{Pool: pool.Name, IP: ip, From: from, To: to, Reason: reason})
+				p.TargetMoves = append(p.TargetMoves, TargetMove{Pool: pool.Name, IP: ip, From: from, To: to, Reason: reason, GaveUp: gaveUp})
 			}
 			final[ip] = to
 			want := live(byID[to]) || follows && (e.home[to] || pending)

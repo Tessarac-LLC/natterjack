@@ -86,6 +86,12 @@ type Syncer struct {
 	Server statesync.ServerConfig
 	// PeerAddr is where a peer listens: its address and Port by default.
 	PeerAddr func(node string, peer agent.SyncPeer) string
+	// Wait bounds how long a gateway waits for the peer holding its own
+	// egress address to resync to it before saying it is ready for the
+	// address anyway (ReadyFor): a holder whose sync is broken must not
+	// keep the slot from coming home for ever. The flows the holder carries
+	// for the address then end. Zero never stops waiting.
+	Wait time.Duration
 
 	key   *ecdsa.PrivateKey
 	csr   string
@@ -195,6 +201,9 @@ type syncRun struct {
 	committed map[netip.Addr]bool
 	// holderSince is when each peer address got its current holder.
 	holderSince map[netip.Addr]time.Time
+	// gaveUp holds the addresses ReadyFor stopped waiting for, so it
+	// counts and logs each once.
+	gaveUp map[netip.Addr]bool
 }
 
 // runKey is what a run is built for: a change restarts it, its cache lost.
@@ -263,7 +272,7 @@ func (s *Syncer) start(ctx context.Context, d *agent.Desired, key string) (*sync
 		}
 		ns = h
 	}
-	r := &syncRun{key: key, ns: ns, started: time.Now(), grants: map[string][]netip.Addr{}, addrs: map[netip.Addr]bool{}, committed: map[netip.Addr]bool{}, holderSince: map[netip.Addr]time.Time{}}
+	r := &syncRun{key: key, ns: ns, started: time.Now(), grants: map[string][]netip.Addr{}, addrs: map[netip.Addr]bool{}, committed: map[netip.Addr]bool{}, holderSince: map[netip.Addr]time.Time{}, gaveUp: map[netip.Addr]bool{}}
 	pol := syncPolicy(d, cfg)
 	r.policy.Store(&pol)
 	r.cache = statesync.NewCache(statesync.CacheConfig{Timeouts: timeouts, Xlat6: xlat6})
@@ -335,7 +344,9 @@ func (r *syncRun) currentPolicy() statesync.Policy { return *r.policy.Load() }
 // ReadyFor reports whether this gateway may take egress over now: the peer
 // holding it has resynced to it since its sync started, so its cache holds
 // that peer's flows of the address. An address no peer holds, or a gateway
-// that does not sync, is ready: there is nothing to wait for.
+// that does not sync, is ready: there is nothing to wait for. After Wait
+// without that resync it is ready anyway, logged and counted: the flows
+// the holder carries for the address then end.
 func (s *Syncer) ReadyFor(egress netip.Addr) bool {
 	s.mu.Lock()
 	r := s.run
@@ -357,8 +368,23 @@ func (s *Syncer) ReadyFor(egress netip.Addr) bool {
 	if t := r.holderSince[egress]; t.After(since) {
 		since = t
 	}
+	if holder == "" || r.server.LastResync(holder).After(since) {
+		r.mu.Unlock()
+		return true
+	}
+	if s.Wait <= 0 || time.Since(since) < s.Wait {
+		r.mu.Unlock()
+		return false
+	}
+	first := !r.gaveUp[egress]
+	r.gaveUp[egress] = true
 	r.mu.Unlock()
-	return holder == "" || r.server.LastResync(holder).After(since)
+	if first {
+		stateSyncWaitsExpired.Inc()
+		s.Log.Info("stopped waiting for the peer holding this gateway's egress address to sync its flows; the flows it carries for the address end when it comes home",
+			"egress", egress.String(), "holder", holder, "waited", s.Wait.String())
+	}
+	return true
 }
 
 // allow returns the egress addresses node may sync for: those the
@@ -404,16 +430,19 @@ func (s *Syncer) Update(d *agent.Desired) {
 		grants[node] = slices.Clone(p.Egress)
 		addrs[p.Addr] = true
 	}
-	now := time.Now()
 	r.mu.Lock()
+	old := r.grants
+	r.grants, r.addrs = grants, addrs
+	// Taken after the new grants are in place, under the lock Allow takes:
+	// a resync whose grants were read later (Server.LastResync) saw them.
+	now := time.Now()
 	for node, ips := range grants {
 		for _, ip := range ips {
-			if !slices.Contains(r.grants[node], ip) {
+			if !slices.Contains(old[node], ip) {
 				r.holderSince[ip] = now
 			}
 		}
 	}
-	r.grants, r.addrs = grants, addrs
 	for a := range r.committed {
 		if !slices.Contains(d.Gateway.Held, a) {
 			delete(r.committed, a)
@@ -465,6 +494,8 @@ func (a *Agent) syncState(ctx context.Context, self *corev1.Pod, d *agent.Desire
 	}
 	if d.Gateway == nil || d.Gateway.StateSync == nil || !st.Serving {
 		a.StateSync.Stop()
+		// Not syncing, and not meant to: the gauge is 1 only while it does.
+		stateSyncRunning.Set(0)
 		return
 	}
 	a.setCondition(ctx, self, v1.ConditionStateSyncCSR, true, corev1.ConditionTrue, "Published", a.StateSync.CSR())

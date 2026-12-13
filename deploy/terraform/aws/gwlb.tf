@@ -32,7 +32,7 @@ resource "aws_network_interface" "slot_gwlb" {
   ipv6_address_count = local.slot_ipv6 ? 1 : null
   # One secondary address: the slot's target address; with state_sync, a
   # second, its egress address (statesync.tf).
-  private_ips_count = var.state_sync ? 2 : 1
+  private_ips_count = contains(local.sync_zones, each.value.zone) ? 2 : 1
   description       = "Natterjack egress slot for ${var.cluster_name}"
   # natterjack.io/route-mode is set with the ENI, in the same call, so a slot
   # of this mode is known as one even if an apply stops before its

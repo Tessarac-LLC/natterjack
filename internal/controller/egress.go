@@ -39,6 +39,14 @@ type EgressMove struct {
 	IP       string
 	From, To string
 	Reason   string
+	// From is empty when the address is on no slot (its interface was
+	// deleted, say): it is assigned back to its own slot, To, without
+	// taking it from anything that uses it now (cloud.EgressMover's
+	// AssignEgressIP). If that fails, To's gateway serves from its primary
+	// address meanwhile, with the Elastic IP there: Fallback is that
+	// association, and Current where the Elastic IP is now.
+	Fallback, Current cloud.Association
+	AllocationID      string
 }
 
 // EgressAssociation associates a slot's Elastic IP with its egress address
@@ -107,6 +115,11 @@ type egressPlan struct {
 	holds map[string]map[string]bool
 	// egressOf is each slot's own egress address.
 	egressOf map[string]string
+	// gaveUp says, by dead slot, why its routes and target address no
+	// longer wait for the taker of its egress address: the taker stopped
+	// serving, or did not say it holds the address within the takeover
+	// timeout. Empty while they may wait.
+	gaveUp map[string]string
 }
 
 // follows reports where the routes and target address of slot s go: the
@@ -152,7 +165,7 @@ func (e egressPlan) held(slot string, ips ...string) bool {
 // after: the order the prototype measured (test/gwlb-proto/RESULTS.md,
 // sections 5 and 6).
 func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
-	out := egressPlan{to: map[string]string{}, taker: map[string]string{}, home: map[string]bool{}, settling: map[string]bool{}, holds: map[string]map[string]bool{}, egressOf: map[string]string{}}
+	out := egressPlan{to: map[string]string{}, taker: map[string]string{}, home: map[string]bool{}, settling: map[string]bool{}, holds: map[string]map[string]bool{}, egressOf: map[string]string{}, gaveUp: map[string]string{}}
 	for _, s := range in.Slots {
 		n := byInstance[s.Instance]
 		if s.Instance == "" || n == nil || n.Agent == nil || n.Agent.Gateway == nil || n.Agent.Gateway.SlotID != s.ID {
@@ -175,12 +188,45 @@ func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
 			draining[w.Gateway.SlotID] = true
 		}
 	}
-	// waiting holds the slots whose gateway reports its own address away.
+	// waiting holds the slots whose gateway reports its own address away:
+	// only the agent of the node the slot is attached to, assigned that
+	// slot, speaks for it. Another node's agent naming it (a stale or
+	// forged report) would bring the address home before the slot's own
+	// gateway has the flows.
 	waiting := map[string]bool{}
-	for i := range in.Nodes {
-		if a := in.Nodes[i].Agent; a != nil && a.EgressAway != "" && in.Nodes[i].Ready {
-			waiting[a.EgressAway] = true
+	for _, s := range in.Slots {
+		if s.Instance == "" {
+			continue
 		}
+		n := byInstance[s.Instance]
+		if n != nil && n.Ready && n.Agent != nil && n.Agent.EgressAway == s.ID && n.Agent.Gateway != nil && n.Agent.Gateway.SlotID == s.ID {
+			waiting[s.ID] = true
+		}
+	}
+	// An egress address or Elastic IP tagged on more than one slot cannot
+	// be placed: each slot would pull it its way, every pass.
+	byEgress, byAlloc := map[string][]string{}, map[string][]string{}
+	for _, s := range in.Slots {
+		if s.EgressIP != "" {
+			byEgress[s.EgressIP] = append(byEgress[s.EgressIP], s.ID)
+		}
+		if s.EgressAllocationID != "" {
+			byAlloc[s.EgressAllocationID] = append(byAlloc[s.EgressAllocationID], s.ID)
+		}
+	}
+	duplicate := func(s cloud.Slot) string {
+		var others []string
+		for _, id := range append(slices.Clone(byEgress[s.EgressIP]), byAlloc[s.EgressAllocationID]...) {
+			if id != s.ID && !slices.Contains(others, id) {
+				others = append(others, id)
+			}
+		}
+		slices.Sort(others)
+		return strings.Join(others, ", ")
+	}
+	timeout := in.TakeoverTimeout
+	if timeout <= 0 {
+		timeout = DefaultTakeoverTimeout
 	}
 	for _, pool := range in.Pools {
 		var slots []cloud.Slot
@@ -196,6 +242,14 @@ func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
 			byID[s.ID] = s
 			for _, ip := range s.SecondaryIPs {
 				holder[ip] = s.ID
+			}
+		}
+		// A move this controller made a moment ago wins over a read that
+		// still shows the address where it was: acting on the stale read
+		// would hand the address straight back.
+		for ip, m := range in.RecentEgress {
+			if _, ok := byID[m.To]; ok && in.Now.Sub(m.At) < RecentEgressFor && holder[ip] != m.To {
+				holder[ip] = m.To
 			}
 		}
 		live := func(s cloud.Slot) bool {
@@ -234,6 +288,10 @@ func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
 		held := map[string]int{}
 		var missing []string
 		var owned []cloud.Slot // slots with a usable egress address, by ID
+		// refused are slots whose egress tags another slot shares: their
+		// addresses stay where they are, nothing is associated, and a
+		// gateway is told its own address only where it holds it.
+		refused := map[string]bool{}
 		for _, s := range slots {
 			if s.EgressIP == "" {
 				if sync {
@@ -241,12 +299,29 @@ func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
 				}
 				continue
 			}
-			if holder[s.EgressIP] == "" {
-				missing = append(missing, s.ID+": its egress address "+s.EgressIP+" is on no slot of the pool")
+			if others := duplicate(s); others != "" {
+				missing = append(missing, s.ID+": its "+v1.TagEgressIP+" or "+v1.TagEgressEIP+" tag names the same address or Elastic IP as slot "+others+"; neither is moved or associated until the tags differ")
+				refused[s.ID] = true
 				continue
+			}
+			if holder[s.EgressIP] == "" {
+				missing = append(missing, s.ID+": its egress address "+s.EgressIP+" is on no slot of the pool; assigning it back to the slot")
+			}
+			if s.EgressUnknown != "" {
+				missing = append(missing, s.ID+": its Elastic IP "+s.EgressAllocationID+" could not be read ("+s.EgressUnknown+"); its association is left as it is")
 			}
 			held[holder[s.EgressIP]]++
 			owned = append(owned, s)
+		}
+		// usableTaker reports whether slot t can take addresses over: as
+		// pick requires.
+		usableTaker := func(t string) bool {
+			s, ok := byID[t]
+			if !ok || !live(s) || !s.Usable() {
+				return false
+			}
+			n := byInstance[s.Instance]
+			return n != nil && n.Agent != nil && n.Agent.Ready
 		}
 		// pick is the live slot of subnet holding the fewest addresses, ties
 		// to the lowest ID, other than not.
@@ -275,6 +350,11 @@ func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
 			to, reason := from, ""
 			h := byID[from]
 			switch {
+			case from == "":
+				// On no slot: its interface was deleted or the address
+				// released. Assigned back to its own slot, if nothing else
+				// took it meanwhile (moveEgress).
+				to, reason = s.ID, "its egress address is on no slot: assigned back to its own slot"
 			case !sync:
 				if from != s.ID {
 					to, reason = s.ID, "back on its own slot (stateSync is off)"
@@ -310,11 +390,28 @@ func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
 			if to != from {
 				held[from]--
 				held[to]++
-				p.EgressMoves = append(p.EgressMoves, EgressMove{Pool: pool.Name, IP: ip, From: from, To: to, Reason: reason})
+				m := EgressMove{Pool: pool.Name, IP: ip, From: from, To: to, Reason: reason}
+				if from == "" {
+					m.AllocationID, m.Current = s.EgressAllocationID, s.EgressAssociation
+					m.Fallback = cloud.Association{Slot: s.ID, PrivateIP: s.PrivateIP}
+				}
+				p.EgressMoves = append(p.EgressMoves, m)
 			}
 			final[ip] = to
 			out.to[s.ID] = to
 			out.egressOf[s.ID] = ip
+			// A dead slot's routes and target address wait for the taker
+			// to hold its address, but not for a taker that stopped
+			// serving, nor longer than the takeover timeout.
+			if sync && to != s.ID && !out.held(to, ip) {
+				since := in.FollowSince[s.ID]
+				switch {
+				case !usableTaker(to):
+					out.gaveUp[s.ID] = "slot " + to + ", which took its egress address, no longer serves"
+				case !since.IsZero() && in.Now.Sub(since) >= timeout:
+					out.gaveUp[s.ID] = "slot " + to + " did not say it holds its egress address within " + timeout.String() + "; its connections end"
+				}
+			}
 			if sync && to == s.ID && from == s.ID && !live(s) && s.Instance != "" {
 				// Pending: self-testing; EgressAway: not yet told the address
 				// is home.
@@ -328,6 +425,10 @@ func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
 			}
 			p.egressAt[ip] = to
 			want := cloud.Association{Slot: to, PrivateIP: ip}
+			if s.EgressUnknown != "" && to == from {
+				// Where the Elastic IP is now is not known this pass.
+				continue
+			}
 			if s.EgressAssociation != want {
 				why := "its egress address is on slot " + to
 				if s.EgressAssociation == (cloud.Association{}) {
@@ -345,6 +446,16 @@ func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
 		}
 		// Each gateway of the pool holds the addresses that end up on its
 		// slot. A gateway whose own address is away says so in its status.
+		// A refused slot's address stays on whichever slot holds it.
+		for _, s := range slots {
+			if h := holder[s.EgressIP]; refused[s.ID] && h != "" && final[s.EgressIP] == "" {
+				final[s.EgressIP] = h
+				if p.egressAt == nil {
+					p.egressAt = map[string]string{}
+				}
+				p.egressAt[s.EgressIP] = h
+			}
+		}
 		for pod, w := range p.Agents {
 			if w.Gateway.Pool != pool.Name {
 				continue
@@ -357,6 +468,11 @@ func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
 			}
 			slices.Sort(ips)
 			w.Gateway.EgressIPs = ips
+			// A gateway whose address cannot be placed serves from its
+			// primary address rather than wait for it.
+			if refused[w.Gateway.SlotID] && final[w.Gateway.EgressIP] != w.Gateway.SlotID {
+				w.Gateway.EgressIP = ""
+			}
 			p.Agents[pod] = w
 		}
 		for i, st := range p.Pools[pool.Name] {
@@ -398,6 +514,7 @@ func planMovedRoutes(in Input, p *Plan, e egressPlan) {
 		zoneOf[s.ID] = s.Zone
 	}
 	p.MovedRoutes = map[string]map[string]string{}
+	p.routeAdds, p.routeReturns = map[string]map[string]string{}, map[string]map[string]string{}
 	for _, pool := range in.Pools {
 		if !pool.Spec.StateSyncEnabled() || pool.Spec.RouteMode == v1.RouteModeGatewayLoadBalancer {
 			// Nothing to remember: AnnotationMovedRoutes is cleared.
@@ -417,6 +534,10 @@ func planMovedRoutes(in Input, p *Plan, e egressPlan) {
 			k := routeKey(m.Table, m.Destination)
 			if _, ok := moved[k]; !ok {
 				moved[k] = m.From
+				if p.routeAdds[pool.Name] == nil {
+					p.routeAdds[pool.Name] = map[string]string{}
+				}
+				p.routeAdds[pool.Name][k] = m.From
 			}
 		}
 		// Routes whose slot comes home go with it.
@@ -431,6 +552,10 @@ func planMovedRoutes(in Input, p *Plan, e egressPlan) {
 			case homeHeld(e, owner) && zoneOf[owner] == routeHome(home[k], zoneOf[cur]):
 				table, dest, _ := strings.Cut(k, " ")
 				back = append(back, RouteMove{Table: table, Destination: dest, From: cur, To: owner, Reason: "back with its slot's egress address, whose gateway is up again"})
+				if p.routeReturns[pool.Name] == nil {
+					p.routeReturns[pool.Name] = map[string]string{}
+				}
+				p.routeReturns[pool.Name][k] = owner
 				delete(moved, k)
 			}
 		}
@@ -446,6 +571,52 @@ func planMovedRoutes(in Input, p *Plan, e egressPlan) {
 func homeHeld(e egressPlan, slot string) bool {
 	to, ok := e.follows(slot)
 	return ok && to == slot && e.held(slot, e.egressOf[slot])
+}
+
+// movedRoutesBefore is what each pool's AnnotationMovedRoutes must hold
+// before this pass's route moves run: the routes about to move with a dead
+// slot's address are recorded already, and those about to go home are
+// still remembered. A controller that dies between a move and the write
+// then forgets nothing.
+func (p *Plan) movedRoutesBefore() map[string]map[string]string {
+	out := map[string]map[string]string{}
+	for pool, m := range p.MovedRoutes {
+		c := maps.Clone(m)
+		if len(p.routeReturns[pool]) > 0 {
+			if c == nil {
+				c = map[string]string{}
+			}
+			maps.Copy(c, p.routeReturns[pool])
+		}
+		out[pool] = c
+	}
+	return out
+}
+
+// movedRoutesAfter is what each pool's AnnotationMovedRoutes holds once
+// the route moves ran, failed holding the routes ("<table> <destination>")
+// whose ReplaceRoute failed: a route that did not go home is still
+// remembered, and one that did not move with its slot's address is not.
+func (p *Plan) movedRoutesAfter(failed map[string]bool) map[string]map[string]string {
+	out := map[string]map[string]string{}
+	for pool, m := range p.MovedRoutes {
+		c := maps.Clone(m)
+		for k, owner := range p.routeReturns[pool] {
+			if failed[k] {
+				if c == nil {
+					c = map[string]string{}
+				}
+				c[k] = owner
+			}
+		}
+		for k := range p.routeAdds[pool] {
+			if failed[k] {
+				delete(c, k)
+			}
+		}
+		out[pool] = c
+	}
+	return out
 }
 
 // routeHome is a route's home zone, or the zone of the slot it is on when
@@ -473,7 +644,12 @@ func (r *Reconciler) moveEgress(ctx context.Context, plan Plan, pools map[string
 		return failed, []error{errors.New("this cloud provider cannot move egress addresses")}
 	}
 	for _, m := range plan.EgressMoves {
-		if err := mover.MoveEgressIP(ctx, m.IP, m.To); err != nil {
+		move := mover.MoveEgressIP
+		if m.From == "" {
+			// On no slot: assigned back, never taken from what uses it.
+			move = mover.AssignEgressIP
+		}
+		if err := move(ctx, m.IP, m.To); err != nil {
 			failed[m.IP] = true
 			errs = append(errs, r.cloudError("move egress address "+m.IP+" to "+m.To, err))
 			r.event(pools, plan, m.From, corev1.EventTypeWarning, "EgressMoveFailed", "MoveEgress", "moving egress address %s from slot %s to %s: %v", m.IP, m.From, m.To, err)
@@ -486,17 +662,27 @@ func (r *Reconciler) moveEgress(ctx context.Context, plan Plan, pools map[string
 }
 
 // keepUnmoved gives each address whose move failed back to the gateway that
-// holds it, so no gateway is told it holds an address it does not.
+// holds it, so no gateway is told it holds an address it does not. An
+// address that could not be assigned back from no slot is held by none:
+// its own gateway serves from its slot's primary address meanwhile, with
+// the Elastic IP associated there, rather than wait for it.
 func (p *Plan) keepUnmoved(failed map[string]bool) {
 	if len(failed) == 0 {
 		return
 	}
 	from := map[string]string{}
+	reclaim := map[string]EgressMove{}
 	for _, m := range p.EgressMoves {
-		if failed[m.IP] {
-			from[m.IP] = m.From
-			p.egressAt[m.IP] = m.From
+		if !failed[m.IP] {
+			continue
 		}
+		if m.From == "" {
+			reclaim[m.IP] = m
+			delete(p.egressAt, m.IP)
+			continue
+		}
+		from[m.IP] = m.From
+		p.egressAt[m.IP] = m.From
 	}
 	for pod, w := range p.Agents {
 		ips := slices.DeleteFunc(slices.Clone(w.Gateway.EgressIPs), func(ip string) bool { return failed[ip] })
@@ -507,7 +693,24 @@ func (p *Plan) keepUnmoved(failed map[string]bool) {
 		}
 		slices.Sort(ips)
 		w.Gateway.EgressIPs = ips
+		if m, ok := reclaim[w.Gateway.EgressIP]; ok && m.To == w.Gateway.SlotID {
+			w.Gateway.EgressIP = ""
+		}
 		p.Agents[pod] = w
+	}
+	for _, ip := range slices.Sorted(maps.Keys(reclaim)) {
+		m := reclaim[ip]
+		if m.Current != m.Fallback && m.Fallback.PrivateIP != "" {
+			p.EgressAssociations = append(p.EgressAssociations, EgressAssociation{
+				Pool: m.Pool, AllocationID: m.AllocationID, IP: m.Fallback.PrivateIP, Slot: m.To, Owner: m.To,
+				Reason: "its egress address " + ip + " could not be assigned back: on the slot's primary address meanwhile",
+			})
+		}
+		if p.EgressMissing == nil {
+			p.EgressMissing = map[string][]string{}
+		}
+		p.EgressMissing[m.Pool] = append(p.EgressMissing[m.Pool], m.To+": its egress address "+ip+" could not be assigned back (see the EgressMoveFailed event); its gateway serves from the slot's primary address, with the Elastic IP there")
+		slices.Sort(p.EgressMissing[m.Pool])
 	}
 	p.syncPeers()
 }
@@ -535,6 +738,18 @@ func (p *Plan) syncPeers() {
 	held := map[string][]string{}
 	for ip, slot := range p.egressAt {
 		held[slot] = append(held[slot], ip)
+	}
+	// A slot that still holds addresses after this pass stays a peer even
+	// with no gateway assigned (its node died, and the move of its
+	// addresses failed or found no taker): its peers keep its flows, which
+	// a later takeover commits, rather than drop them within a second.
+	for _, slot := range slices.Sorted(maps.Keys(held)) {
+		if slices.ContainsFunc(members, func(m member) bool { return m.slot == slot }) {
+			continue
+		}
+		if q, ok := p.holders[slot]; ok {
+			members = append(members, member{gatewayNode: q.gatewayNode, pool: q.pool, slot: slot})
+		}
 	}
 	for pod, w := range p.Agents {
 		if w.Gateway.StateSync == nil {
@@ -589,9 +804,9 @@ func (r *Reconciler) associateEgress(ctx context.Context, plan Plan, pools map[s
 
 // rememberMovedRoutes writes each pool's AnnotationMovedRoutes when it
 // changes.
-func (r *Reconciler) rememberMovedRoutes(ctx context.Context, plan Plan, pools map[string]*v1.EgressPool) []error {
+func (r *Reconciler) rememberMovedRoutes(ctx context.Context, all map[string]map[string]string, pools map[string]*v1.EgressPool) []error {
 	var errs []error
-	for name, moved := range plan.MovedRoutes {
+	for name, moved := range all {
 		p := pools[name]
 		if p == nil {
 			continue

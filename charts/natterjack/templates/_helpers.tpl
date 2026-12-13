@@ -90,6 +90,7 @@ so both see the same configuration.
 - --next-wireguard-port={{ .Values.agent.nextWireguardPort }}
 - --probe-port={{ .Values.agent.probePort }}
 - --state-sync-port={{ .Values.agent.stateSyncPort }}
+- --state-sync-wait={{ .Values.agent.stateSyncWait }}
 - --gateway-link={{ .Values.agent.gatewayLink }}
 - --state-dir={{ .Values.agent.stateDir }}
 - --mss={{ .Values.agent.mss }}

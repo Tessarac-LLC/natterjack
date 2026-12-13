@@ -132,10 +132,10 @@ func (p *Provider) Slots(ctx context.Context, d cloud.Discovery) ([]cloud.Slot, 
 	if err != nil {
 		return nil, err
 	}
-	eips, err := p.egressEIPs(ctx, enis)
-	if err != nil {
-		return nil, err
-	}
+	// The Elastic IPs matter only to slots with egress tags: failing to
+	// read them must not stop discovery of every slot, nor quarantine the
+	// slots that have them. Those are marked unknown instead (egressUnknown).
+	eips, eipErr := p.egressEIPs(ctx, enis)
 
 	slots := make([]cloud.Slot, 0, len(enis))
 	for i := range enis {
@@ -171,7 +171,7 @@ func (p *Provider) Slots(ctx context.Context, d cloud.Discovery) ([]cloud.Slot, 
 			s.Instance = aws.ToString(e.Attachment.InstanceId)
 			s.InstanceInCluster = inCluster[s.Instance]
 		}
-		egress := egressProblems(&s, eips)
+		egress := egressProblems(&s, eips, eipErr)
 		s.Problems = append(problems(e, ins.wide, igw, cidrs, s.EgressIP != ""), egress...)
 		slots = append(slots, s)
 	}
@@ -262,8 +262,10 @@ func (p *Provider) egressEIPs(ctx context.Context, enis []types.NetworkInterface
 // egressProblems fills in s's egress address and Elastic IP from its tags
 // and returns what keeps them from being used. A slot whose egress tags
 // are wrong is quarantined: its gateway could translate to no public
-// address of its own.
-func egressProblems(s *cloud.Slot, eips map[string]egressEIP) []string {
+// address of its own. When the Elastic IPs could not be read (eipErr), a
+// slot with good tags is not quarantined: its Elastic IP is unknown this
+// pass (cloud.Slot.EgressUnknown).
+func egressProblems(s *cloud.Slot, eips map[string]egressEIP, eipErr error) []string {
 	ip, hasIP := s.Tags[v1.TagEgressIP]
 	alloc, hasAlloc := s.Tags[v1.TagEgressEIP]
 	if !hasIP && !hasAlloc {
@@ -279,6 +281,10 @@ func egressProblems(s *cloud.Slot, eips map[string]egressEIP) []string {
 	}
 	s.EgressIP = a.String()
 	s.EgressAllocationID = alloc
+	if eipErr != nil {
+		s.EgressUnknown = eipErr.Error()
+		return nil
+	}
 	eip, ok := eips[alloc]
 	if !ok || eip.publicIP == "" {
 		return []string{fmt.Sprintf("Elastic IP %s, named in tag %s, does not exist", alloc, v1.TagEgressEIP)}

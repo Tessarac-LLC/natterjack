@@ -40,6 +40,11 @@ controller:
   replicas: 2
   # -- How often the controller re-reads the cloud when nothing changes.
   resync: 30s
+  # -- With `stateSync: Enabled`, how long a dead slot's routes and target
+  # address wait for the gateway that took its egress address to say it
+  # holds it, with the flows committed, before they move to another serving
+  # slot without those flows. It normally takes seconds.
+  takeoverTimeout: 30s
   leaderElection:
     # -- How long a dead leader's lease keeps the standby replica waiting.
     # Route-table traffic waits for it when the leader's node dies with a
@@ -170,6 +175,11 @@ agent:
   # it listens on the node's own address). 0 turns state sync off on every
   # node.
   stateSyncPort: 6087
+  # -- How long a gateway whose egress address is on a stand-in waits for
+  # the stand-in to sync it that address's connections before it takes the
+  # address back anyway (those connections then end). Peers resync every
+  # minute; 0 waits for ever.
+  stateSyncWait: 3m
   # -- Link-local /30 between the host and gateway namespaces.
   gatewayLink: 169.254.73.0/30
   # -- TCP MSS ceiling for flows leaving a slot. NAT64 flows get 20 less,

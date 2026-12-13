@@ -48,7 +48,7 @@ var (
 	})
 	refusedPeers = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "natterjack_agent_statesync_refused_connections_total",
-		Help: "Connections the receiver refused or closed, by reason: handshake (bad certificate, unknown CA, a node not allowed, a handshake past its deadline), revoked (the node stopped being allowed), protocol (a malformed frame), limit (too many handshakes at once, from everyone or one address), node-limit (an older connection of a node that opened more than its share, closed for the newer one).",
+		Help: "Connections the receiver refused or closed, by reason: handshake (bad certificate, unknown CA, a node not allowed, a handshake past its deadline), revoked (the node stopped being allowed), protocol (a malformed frame), limit (too many handshakes at once, from everyone or one address), node-limit (an older connection of a node that opened more than its share, closed for the newer one), expired (an open connection whose peer certificate, or its CA, expired since its handshake).",
 	}, []string{"reason"})
 	receivedRecords = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "natterjack_agent_statesync_received_records_total",

@@ -32,6 +32,9 @@ type RouteMove struct {
 	Destination string
 	From, To    string
 	Reason      string
+	// GaveUp marks a route that stopped waiting for the taker of its
+	// slot's egress address (DefaultTakeoverTimeout): its flows end.
+	GaveUp bool
 }
 
 // minReporters is how many other nodes' agents must see a gateway down
@@ -183,6 +186,7 @@ func planRoutes(in Input, p *Plan, byInstance map[string]*Node, e egressPlan) {
 			}
 			var to *cloud.Slot
 			reason := why
+			giveUp := false
 			switch {
 			case ok && s.Zone == home:
 				continue
@@ -199,15 +203,28 @@ func planRoutes(in Input, p *Plan, byInstance map[string]*Node, e egressPlan) {
 					// Its egress address went to t: the route follows once
 					// t's gateway holds it, with the dead gateway's flows
 					// committed, and waits where it is until then.
-					if _, ok := e.follows(s.ID); !ok {
+					_, ok := e.follows(s.ID)
+					gaveUp := e.gaveUp[s.ID]
+					switch {
+					case !ok && gaveUp == "":
+						if p.FollowWaiting == nil {
+							p.FollowWaiting = map[string]bool{}
+						}
+						p.FollowWaiting[s.ID] = true
 						if p.RequeueAfter == 0 || p.RequeueAfter > time.Second {
 							p.RequeueAfter = time.Second
 						}
 						continue
-					}
-					for i := range candidates {
-						if candidates[i].slot.ID == t {
-							to = &candidates[i].slot
+					case !ok:
+						// Waited long enough, or the taker is gone: the
+						// route goes where it would without state sync.
+						reason = joinReason(why, "no longer waiting for the taker of its egress address: "+gaveUp)
+						giveUp = true
+					default:
+						for i := range candidates {
+							if candidates[i].slot.ID == t {
+								to = &candidates[i].slot
+							}
 						}
 					}
 				}
@@ -221,7 +238,7 @@ func planRoutes(in Input, p *Plan, byInstance map[string]*Node, e egressPlan) {
 					continue
 				}
 			}
-			p.Routes = append(p.Routes, RouteMove{Table: r.Table, Destination: r.Destination, From: s.ID, To: to.ID, Reason: reason})
+			p.Routes = append(p.Routes, RouteMove{Table: r.Table, Destination: r.Destination, From: s.ID, To: to.ID, Reason: reason, GaveUp: giveUp})
 			load[s.ID]--
 			load[to.ID]++
 		}

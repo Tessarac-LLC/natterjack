@@ -24,6 +24,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	"github.com/aws/smithy-go"
 
 	v1 "github.com/Tessarac-LLC/natterjack/api/v1alpha1"
 	"github.com/Tessarac-LLC/natterjack/internal/cloud"
@@ -159,5 +160,52 @@ func TestMoveAndAssociateEgressIP(t *testing.T) {
 	}
 	if err := p.AssociateEgressIP(context.Background(), "eipalloc-gone", "10.0.1.30", "eni-b"); err == nil {
 		t.Fatal("associating an allocation that does not exist succeeded")
+	}
+}
+
+// Review C6: a failed DescribeAddresses does not fail discovery. Slots
+// without egress tags are unaffected, and a slot with good egress tags is
+// neither quarantined nor dropped: its Elastic IP is marked unknown.
+func TestDescribeAddressesFailureMarksOnlyEgressSlotsUnknown(t *testing.T) {
+	f := withEIP(newFake(egressENI("10.0.1.30"), goodENI("eni-b", "us-east-2a")), nil)
+	f.addressErr = &smithy.GenericAPIError{Code: "RequestLimitExceeded", Message: "throttled"}
+	got, err := newProvider(f).Slots(context.Background(), cloud.Discovery{ClusterName: "prod"})
+	if err != nil {
+		t.Fatalf("one failed DescribeAddresses failed discovery of every slot: %v", err)
+	}
+	by := map[string]cloud.Slot{}
+	for _, s := range got {
+		by[s.ID] = s
+	}
+	a, b := by["eni-a"], by["eni-b"]
+	if !a.Usable() || a.EgressIP != "10.0.1.30" || a.EgressAllocationID != "eipalloc-a" || !strings.Contains(a.EgressUnknown, "RequestLimitExceeded") {
+		t.Fatalf("egress slot: problems %v egress %q alloc %q unknown %q", a.Problems, a.EgressIP, a.EgressAllocationID, a.EgressUnknown)
+	}
+	if !b.Usable() || b.EgressUnknown != "" || b.PublicIP != "203.0.113.10" {
+		t.Fatalf("slot without egress tags: %+v", b)
+	}
+}
+
+// Review C1: giving a slot back an egress address no slot holds never
+// takes the address from another interface: AWS refuses it if anything
+// uses it now.
+func TestAssignEgressIPNeverReassigns(t *testing.T) {
+	a, other := egressENI("10.0.1.30"), goodENI("eni-b", "us-east-2a")
+	a.PrivateIpAddresses = a.PrivateIpAddresses[:1] // the egress address is gone from eni-a
+	other.PrivateIpAddresses = append(other.PrivateIpAddresses, types.NetworkInterfacePrivateIpAddress{PrivateIpAddress: aws.String("10.0.1.30"), Primary: aws.Bool(false)})
+	f := withEIP(newFake(a, other), nil)
+	p := newProvider(f)
+	if err := p.AssignEgressIP(context.Background(), "10.0.1.30", "eni-a"); err == nil {
+		t.Fatal("an address another interface uses was taken from it")
+	}
+	if len(f.assigned) != 0 {
+		t.Fatalf("assigned %+v", f.assigned)
+	}
+	other.PrivateIpAddresses = other.PrivateIpAddresses[:len(other.PrivateIpAddresses)-1]
+	if err := p.AssignEgressIP(context.Background(), "10.0.1.30", "eni-a"); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.assigned) != 1 || aws.ToBool(f.assigned[0].AllowReassignment) {
+		t.Fatalf("assigned %+v; want one call without reassignment", f.assigned)
 	}
 }

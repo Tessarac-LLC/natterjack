@@ -14,7 +14,7 @@ output "slots" {
       # The slot's own Gateway Load Balancer target address; null in Direct mode.
       target_ip = local.gwlb ? terraform_data.slot_target_ip[k].output : null
       # The slot's own egress address; null without state_sync.
-      egress_ip = var.state_sync ? terraform_data.slot_egress_ip[k].output : null
+      egress_ip = contains(keys(local.sync_slots), k) ? terraform_data.slot_egress_ip[k].output : null
     }
   }
 }

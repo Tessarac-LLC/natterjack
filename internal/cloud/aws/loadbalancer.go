@@ -254,6 +254,21 @@ func (p *Provider) MoveEgressIP(ctx context.Context, ip, slotID string) error {
 	return nil
 }
 
+// AssignEgressIP implements cloud.EgressMover: no reassignment, so an
+// address another interface of the subnet now uses is refused
+// (PrivateIpAddressInUse), never taken from it.
+func (p *Provider) AssignEgressIP(ctx context.Context, ip, slotID string) error {
+	_, err := p.ec2.AssignPrivateIpAddresses(ctx, &ec2.AssignPrivateIpAddressesInput{
+		NetworkInterfaceId: aws.String(slotID),
+		PrivateIpAddresses: []string{ip},
+		AllowReassignment:  aws.Bool(false),
+	})
+	if err != nil {
+		return fmt.Errorf("assign %s to %s: %w", ip, slotID, err)
+	}
+	return nil
+}
+
 // AssociateEgressIP implements cloud.EgressMover.
 func (p *Provider) AssociateEgressIP(ctx context.Context, allocationID, ip, slotID string) error {
 	_, err := p.ec2.AssociateAddress(ctx, &ec2.AssociateAddressInput{

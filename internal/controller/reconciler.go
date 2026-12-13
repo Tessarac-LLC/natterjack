@@ -101,6 +101,10 @@ type Reconciler struct {
 	// reads through Client.
 	CASecret string
 	CAReader client.Reader
+	// TakeoverTimeout is how long a dead slot's routes and target address
+	// wait for the taker of its egress address to hold it
+	// (DefaultTakeoverTimeout when zero).
+	TakeoverTimeout time.Duration
 
 	mu    sync.Mutex
 	avoid map[string]avoided
@@ -119,6 +123,11 @@ type Reconciler struct {
 	// agents remembers, per node, the slot its agent last served and since
 	// when it has had no running agent.
 	agents map[string]agentSeen
+	// recentEgress are the egress addresses this replica moved within
+	// RecentEgressFor, and followSince when each dead slot's routes or
+	// target address started waiting for a taker (Input).
+	recentEgress map[string]RecentEgress
+	followSince  map[string]time.Time
 }
 
 type agentSeen struct {
@@ -228,7 +237,36 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 	for i := range nodes {
 		nodes[i].Controller = onNode[nodes[i].Name]
 	}
-	in := Input{Slots: slots, Nodes: nodes, Now: now, Avoid: r.avoided(now), AgentGrace: AgentRestartGrace}
+	// A slot whose Elastic IP could not be read keeps the public address
+	// its pool last reported, so its gateway's assignment and self-test
+	// do not change for a failed read.
+	lastPublic := map[string]string{}
+	for i := range pools.Items {
+		for _, st := range pools.Items[i].Status.Slots {
+			if st.PublicIP != "" {
+				lastPublic[st.ID] = st.PublicIP
+			}
+		}
+	}
+	for i := range slots {
+		if slots[i].EgressUnknown != "" && slots[i].PublicIP == "" {
+			slots[i].PublicIP = lastPublic[slots[i].ID]
+		}
+	}
+	avoid := r.avoided(now)
+	r.mu.Lock()
+	recent := map[string]RecentEgress{}
+	for ip, m := range r.recentEgress {
+		if now.Sub(m.At) < RecentEgressFor {
+			recent[ip] = m
+		}
+	}
+	r.recentEgress = recent
+	in := Input{
+		Slots: slots, Nodes: nodes, Now: now, Avoid: avoid, AgentGrace: AgentRestartGrace,
+		RecentEgress: maps.Clone(recent), FollowSince: maps.Clone(r.followSince), TakeoverTimeout: r.TakeoverTimeout,
+	}
+	r.mu.Unlock()
 	var errs []error
 	// A pool on its way out, or out of the GatewayLoadBalancer mode, has its
 	// targets deregistered first: the load balancer must not keep sending
@@ -259,18 +297,42 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 	in.LoadBalancers, in.TargetGroupsGone, errs = lbs, gone, append(errs, lbErrs...)
 	plan := Compute(in)
 
+	r.mu.Lock()
+	since := map[string]time.Time{}
+	for slot := range plan.FollowWaiting {
+		since[slot] = r.followSince[slot]
+		if since[slot].IsZero() {
+			since[slot] = now
+		}
+	}
+	r.followSince = since
+	r.mu.Unlock()
+
 	changed := false
+	// The routes about to move with a dead slot's egress address are
+	// recorded before they move, and those going home forgotten only once
+	// they are home: a pass that dies or fails in between loses none.
+	// Recording failing does not hold the moves up: a route left on a dead
+	// gateway is an outage, one not brought home later only a detour.
+	errs = append(errs, r.rememberMovedRoutes(ctx, plan.movedRoutesBefore(), poolsByName)...)
+	failedRoutes := map[string]bool{}
 	// Route moves first: they repair route-table traffic in about a second,
 	// where moving the slot itself takes tens of seconds.
 	for _, m := range plan.Routes {
 		if err := r.Provider.ReplaceRoute(ctx, m.Table, m.Destination, m.To); err != nil {
+			failedRoutes[routeKey(m.Table, m.Destination)] = true
 			errs = append(errs, r.cloudError("repoint route "+m.Destination+" in "+m.Table, err))
 			r.event(poolsByName, plan, m.From, corev1.EventTypeWarning, "RouteMoveFailed", "ReplaceRoute", "moving route %s in %s from slot %s to %s: %v", m.Destination, m.Table, m.From, m.To, err)
 			continue
 		}
 		changed = true
 		routeMoves.WithLabelValues(poolOf(plan, m.From)).Inc()
-		r.event(poolsByName, plan, m.From, corev1.EventTypeNormal, "RouteMoved", "ReplaceRoute", "moved route %s in %s from slot %s to %s: %s", m.Destination, m.Table, m.From, m.To, m.Reason)
+		kind := corev1.EventTypeNormal
+		if m.GaveUp {
+			kind = corev1.EventTypeWarning
+			takeoverWaitsExpired.WithLabelValues(poolOf(plan, m.From)).Inc()
+		}
+		r.event(poolsByName, plan, m.From, kind, "RouteMoved", "ReplaceRoute", "moved route %s in %s from slot %s to %s: %s", m.Destination, m.Table, m.From, m.To, m.Reason)
 	}
 	// Target address moves with them, for the same reason; then target
 	// registration.
@@ -283,7 +345,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 			}
 			changed = true
 			targetMoves.WithLabelValues(m.Pool).Inc()
-			r.event(poolsByName, plan, m.From, corev1.EventTypeNormal, "TargetMoved", "MoveTarget", "moved target address %s from slot %s to %s: %s", m.IP, m.From, m.To, m.Reason)
+			kind := corev1.EventTypeNormal
+			if m.GaveUp {
+				kind = corev1.EventTypeWarning
+				takeoverWaitsExpired.WithLabelValues(m.Pool).Inc()
+			}
+			r.event(poolsByName, plan, m.From, kind, "TargetMoved", "MoveTarget", "moved target address %s from slot %s to %s: %s", m.IP, m.From, m.To, m.Reason)
 		}
 		for _, c := range plan.TargetChanges {
 			var err error
@@ -312,6 +379,16 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 	// gateways are told; their Elastic IPs follow once they are.
 	unmoved, egressErrs := r.moveEgress(ctx, plan, poolsByName)
 	plan.keepUnmoved(unmoved)
+	r.mu.Lock()
+	for _, m := range plan.EgressMoves {
+		if !unmoved[m.IP] {
+			if r.recentEgress == nil {
+				r.recentEgress = map[string]RecentEgress{}
+			}
+			r.recentEgress[m.IP] = RecentEgress{To: m.To, At: now}
+		}
+	}
+	r.mu.Unlock()
 	if len(plan.EgressMoves) > len(unmoved) {
 		changed = true
 	}
@@ -369,7 +446,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 		changed = true
 	}
 	errs = append(errs, failedAssoc...)
-	errs = append(errs, r.rememberMovedRoutes(ctx, plan, poolsByName)...)
+	errs = append(errs, r.rememberMovedRoutes(ctx, plan.movedRoutesAfter(failedRoutes), poolsByName)...)
 
 	zones := nodeZones(nodes)
 	for _, pool := range poolsByName {

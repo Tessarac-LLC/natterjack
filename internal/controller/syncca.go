@@ -52,6 +52,14 @@ const (
 	// certRenewBefore is how long before it expires it is signed again.
 	certLifetime    = 24 * time.Hour
 	certRenewBefore = 8 * time.Hour
+	// caPromoteAfter is how long a new CA is only trusted, shipped in every
+	// gateway's bundle beside the one that signs, before it signs. Agents
+	// apply their pod's bundle on the watch event its write causes, in
+	// seconds; this leaves room for an agent restarting (AgentRestartGrace)
+	// and for passes that fail, so no gateway is handed a certificate its
+	// peers cannot verify yet. The old CA stays good for caRenewBefore,
+	// far longer.
+	caPromoteAfter = 10 * time.Minute
 )
 
 // Keys of the CA Secret.
@@ -59,6 +67,11 @@ const (
 	caCertKey     = "ca.crt"
 	caKeyKey      = "ca.key"
 	caPreviousKey = "previous.crt"
+	// The CA that takes over next, trusted but not signing yet, and when
+	// it may start signing (RFC 3339).
+	caNextCertKey = "next.crt"
+	caNextKeyKey  = "next.key"
+	caPromoteKey  = "next.promote-after"
 )
 
 // syncCA is the state sync CA: its certificate and key, and the bundle
@@ -98,35 +111,69 @@ func (r *Reconciler) stateSyncCA(ctx context.Context, now time.Time) (*syncCA, e
 		return nil, fmt.Errorf("read the state sync CA secret %s: %w", key, err)
 	}
 	ca, err := parseCA(s.Data[caCertKey], s.Data[caKeyKey])
+	if err == nil && !now.Before(ca.cert.NotAfter) {
+		err = fmt.Errorf("it expired at %s", ca.cert.NotAfter.UTC().Format(time.RFC3339))
+	}
 	if err != nil {
-		// A CA that cannot be used is replaced, as one near expiry is:
-		// every gateway's certificate is signed again this pass, and peers
-		// trust the new CA as soon as their bundle has it.
+		// A CA that cannot be used (or expired: the controller was away
+		// through its renewal window) is replaced at once: every gateway's
+		// certificate is signed again this pass, and peers trust the new
+		// CA as soon as their bundle has it.
 		r.Recorder.Eventf(&s, nil, corev1.EventTypeWarning, "StateSyncCAReplaced", "ReplaceCA", "the state sync CA in %s cannot be used (%v); replacing it", key, err)
 		ca = &syncCA{cert: &x509.Certificate{}}
 	}
-	if now.Add(caRenewBefore).After(ca.cert.NotAfter) {
+	next, nextErr := parseCA(s.Data[caNextCertKey], s.Data[caNextKeyKey])
+	promote, perr := time.Parse(time.RFC3339, string(s.Data[caPromoteKey]))
+	if nextErr != nil || perr != nil {
+		next = nil
+	}
+	switch {
+	case ca.cert.Raw == nil:
+		// Nothing usable signs: the replacement signs at once, as there is
+		// no trusted CA whose certificates it would cut off.
 		cert, k, err := newCA(now)
 		if err != nil {
 			return nil, err
 		}
-		data := map[string][]byte{caCertKey: cert, caKeyKey: k}
-		if ca.cert.Raw != nil {
-			data[caPreviousKey] = s.Data[caCertKey]
-		}
-		s.Data = data
-		// Optimistic: a conflict means another replica rotated it first.
+		s.Data = map[string][]byte{caCertKey: cert, caKeyKey: k}
 		if err := r.Client.Update(ctx, &s); err != nil {
-			return nil, fmt.Errorf("rotate the state sync CA in %s: %w", key, err)
-		}
-		if ca.cert.Raw != nil {
-			r.Recorder.Eventf(&s, nil, corev1.EventTypeNormal, "StateSyncCARotated", "RotateCA", "rotated the state sync CA; the previous one is trusted until it expires at %s", ca.cert.NotAfter.UTC().Format(time.RFC3339))
+			return nil, fmt.Errorf("replace the state sync CA in %s: %w", key, err)
 		}
 		if ca, err = parseCA(cert, k); err != nil {
 			return nil, err
 		}
+	case next != nil && !now.Before(promote):
+		// Every gateway has had the new CA in its bundle for
+		// caPromoteAfter: it signs now, the old one trusted until it
+		// expires.
+		s.Data = map[string][]byte{caCertKey: s.Data[caNextCertKey], caKeyKey: s.Data[caNextKeyKey], caPreviousKey: s.Data[caCertKey]}
+		if err := r.Client.Update(ctx, &s); err != nil {
+			return nil, fmt.Errorf("rotate the state sync CA in %s: %w", key, err)
+		}
+		r.Recorder.Eventf(&s, nil, corev1.EventTypeNormal, "StateSyncCARotated", "RotateCA", "the new state sync CA signs from now on; the previous one is trusted until it expires at %s", ca.cert.NotAfter.UTC().Format(time.RFC3339))
+		ca, next = next, nil
+	case next == nil && now.Add(caRenewBefore).After(ca.cert.NotAfter):
+		// Near expiry: a new CA is shipped first, in every bundle, and
+		// signs only once every gateway trusts it (caPromoteAfter).
+		cert, k, err := newCA(now)
+		if err != nil {
+			return nil, err
+		}
+		s.Data[caNextCertKey], s.Data[caNextKeyKey] = cert, k
+		s.Data[caPromoteKey] = []byte(now.Add(caPromoteAfter).UTC().Format(time.RFC3339))
+		// Optimistic: a conflict means another replica started it first.
+		if err := r.Client.Update(ctx, &s); err != nil {
+			return nil, fmt.Errorf("start rotating the state sync CA in %s: %w", key, err)
+		}
+		r.Recorder.Eventf(&s, nil, corev1.EventTypeNormal, "StateSyncCARotating", "RotateCA", "made a new state sync CA; gateways trust it now, and it signs from %s", now.Add(caPromoteAfter).UTC().Format(time.RFC3339))
+		if next, err = parseCA(cert, k); err != nil {
+			return nil, err
+		}
 	}
 	bundle := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.cert.Raw}))
+	if next != nil {
+		bundle += string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: next.cert.Raw}))
+	}
 	if prev, err := parseCert(s.Data[caPreviousKey]); err == nil && now.Before(prev.NotAfter) {
 		bundle += string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: prev.Raw}))
 	}
