@@ -287,6 +287,21 @@ run "next_tunnel_port_must_differ_from_wireguard" {
   expect_failures = [var.next_tunnel_port]
 }
 
+run "both_next_ports_off" {
+  command = plan
+
+  variables {
+    node_security_group_ids = ["sg-0000000000000000a"]
+    next_tunnel_port        = 0
+    next_wireguard_port     = 0
+  }
+
+  assert {
+    condition     = length(aws_vpc_security_group_ingress_rule.next_tunnel) == 0 && length(aws_vpc_security_group_ingress_rule.next_wireguard) == 0
+    error_message = "With both next ports 0, no next-port rule is opened."
+  }
+}
+
 run "next_wireguard_port_must_differ_from_wireguard" {
   command = plan
 

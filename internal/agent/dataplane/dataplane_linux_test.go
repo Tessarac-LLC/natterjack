@@ -844,8 +844,32 @@ func TestTunnel(t *testing.T) {
 			want.Gateway.WireGuard = true
 			want.Gateway.Peers = map[netip.Addr]string{source: keyOf("source")}
 		}
+		if wgNext {
+			// A flow to the next port from before its redirect: netfilter
+			// would never translate it, so the first apply removes it.
+			early, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IP(node.AsSlice()), Port: int(cfg.NextWireGuardPort)})
+			must(t, err)
+			_, _ = early.Write([]byte("early"))
+			_ = early.Close()
+		}
 		st, err := dp.Apply(want)
 		must(t, err)
+		if wgNext {
+			flows, err := netlink.ConntrackTableList(netlink.ConntrackTable, netlink.FAMILY_V4)
+			must(t, err)
+			for _, f := range flows {
+				if (unredirected{cfg.NextWireGuardPort}).MatchConntrackFlow(f) {
+					t.Fatalf("a flow to the next WireGuard port from before its redirect survived the apply: %s", f)
+				}
+			}
+			// A restarted agent finds the WireGuard device up, but publishes
+			// the next port only once it has applied the redirect itself.
+			again, err := New(cfg, testr.New(t))
+			must(t, err)
+			if got := again.ListenPorts(); slices.Contains(got, cfg.NextWireGuardPort) {
+				t.Fatalf("an agent that has not applied yet publishes ports %v, with the next WireGuard port", got)
+			}
+		}
 		if !st.Serving {
 			t.Fatalf("not serving: %s", st.Reason)
 		}
@@ -1064,9 +1088,17 @@ func TestTunnel(t *testing.T) {
 			if err != nil || hs.IsZero() {
 				t.Errorf("no WireGuard handshake with the gateway (%v)", err)
 			}
-			// ...to the gateway's port this node was told to use.
+			// ...to the gateway's port this node was told to use, kept alive
+			// there so the gateway never answers from its own port.
 			if got, err := wireGuardEndpointPort(dp.wireGuardName(firstMark)); err != nil || got != int(wantWireGuardPort) {
 				t.Errorf("WireGuard sends to the gateway on port %d (%v); want %d", got, err, wantWireGuardPort)
+			}
+			wantKeepalive := time.Duration(0)
+			if wgNext {
+				wantKeepalive = nextPortKeepalive
+			}
+			if got, err := wireGuardKeepalive(dp.wireGuardName(firstMark)); err != nil || got != wantKeepalive {
+				t.Errorf("WireGuard keepalive to the gateway is %s (%v); want %s", got, err, wantKeepalive)
 			}
 			// Every reconcile applies the data path again; that must not
 			// end the session, or flows wait on a new handshake.
@@ -1232,6 +1264,23 @@ func wireGuardEndpointPort(name string) (int, error) {
 		return 0, fmt.Errorf("%s has %d peers, or no endpoint", name, len(dev.Peers))
 	}
 	return dev.Peers[0].Endpoint.Port, nil
+}
+
+// wireGuardKeepalive is the persistent keepalive of device name's one peer.
+func wireGuardKeepalive(name string) (time.Duration, error) {
+	c, err := wgctrl.New()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = c.Close() }()
+	dev, err := c.Device(name)
+	if err != nil {
+		return 0, err
+	}
+	if len(dev.Peers) != 1 {
+		return 0, fmt.Errorf("%s has %d peers", name, len(dev.Peers))
+	}
+	return dev.Peers[0].PersistentKeepaliveInterval, nil
 }
 
 func wireGuardHandshake(name string) (time.Time, error) {

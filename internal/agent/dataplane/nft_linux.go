@@ -376,7 +376,10 @@ const (
 // hostRuleset is the host namespace table: steering, the tunnel's source
 // translation and MSS clamp, and the tunnel's sender check. gatewayTunnel is
 // the device a serving gateway takes traffic from, nj0 or njwg, or empty.
-func hostRuleset(c *nftables.Conn, d *agent.Desired, mask uint32, cfg Config, gatewayTunnel string) error {
+//
+// wgNext, when not 0, is the port the gateway also takes WireGuard on,
+// redirected to cfg.WireGuardPort.
+func hostRuleset(c *nftables.Conn, d *agent.Desired, mask uint32, cfg Config, gatewayTunnel string, wgNext uint16) error {
 	r := replaceTable(c, mask)
 	nodes, err := r.addrSet("nodes", d.Nodes)
 	if err != nil {
@@ -474,9 +477,9 @@ func hostRuleset(c *nftables.Conn, d *agent.Desired, mask uint32, cfg Config, ga
 	// on the one device: a session lives in the device, so one device keeps
 	// a node's session whichever port it sends to. The ports it publishes
 	// say so (wireGuardListenPorts).
-	if gatewayTunnel == WireGuardLink && cfg.NextWireGuardPort != 0 {
+	if wgNext != 0 {
 		dnat := r.base("dstnat", nftables.ChainTypeNAT, nftables.ChainHookPrerouting, prioDstNAT, nil)
-		r.rule(dnat, l4(unix.IPPROTO_UDP), dport(cfg.NextWireGuardPort), localRedirect(cfg.WireGuardPort))
+		r.rule(dnat, l4(unix.IPPROTO_UDP), dport(wgNext), localRedirect(cfg.WireGuardPort))
 	}
 
 	// Tunnel packets are accepted only from cluster nodes; the input hook

@@ -198,7 +198,7 @@ variable "next_wireguard_port" {
   default     = 51881
 
   validation {
-    condition     = var.next_wireguard_port >= 0 && var.next_wireguard_port <= 65535 && floor(var.next_wireguard_port) == var.next_wireguard_port && !contains([var.tunnel_port, var.next_tunnel_port, var.wireguard_port], var.next_wireguard_port)
+    condition     = var.next_wireguard_port == 0 || (var.next_wireguard_port >= 1 && var.next_wireguard_port <= 65535 && floor(var.next_wireguard_port) == var.next_wireguard_port && !contains([var.tunnel_port, var.next_tunnel_port, var.wireguard_port], var.next_wireguard_port))
     error_message = "next_wireguard_port must be 0 or a port number different from tunnel_port, next_tunnel_port and wireguard_port."
   }
 }

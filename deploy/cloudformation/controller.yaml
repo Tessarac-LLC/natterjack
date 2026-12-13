@@ -61,6 +61,23 @@ Conditions:
     - !Not [!Equals [!Ref NextWireGuardPort, "0"]]
   HasBoundary: !Not [!Equals [!Ref PermissionsBoundary, ""]]
 
+Rules:
+  NextWireGuardPortDiffers:
+    RuleCondition: !Not [!Equals [!Ref NextWireGuardPort, "0"]]
+    Assertions:
+      - Assert: !And
+          - !Not [!Equals [!Ref NextWireGuardPort, !Ref WireGuardPort]]
+          - !Not [!Equals [!Ref NextWireGuardPort, !Ref TunnelPort]]
+          - !Not [!Equals [!Ref NextWireGuardPort, !Ref NextTunnelPort]]
+        AssertDescription: NextWireGuardPort must differ from WireGuardPort, TunnelPort and NextTunnelPort.
+  NextTunnelPortDiffers:
+    RuleCondition: !Not [!Equals [!Ref NextTunnelPort, "0"]]
+    Assertions:
+      - Assert: !And
+          - !Not [!Equals [!Ref NextTunnelPort, !Ref TunnelPort]]
+          - !Not [!Equals [!Ref NextTunnelPort, !Ref WireGuardPort]]
+        AssertDescription: NextTunnelPort must differ from TunnelPort and WireGuardPort.
+
 Resources:
   ControllerRole:
     Type: AWS::IAM::Role
