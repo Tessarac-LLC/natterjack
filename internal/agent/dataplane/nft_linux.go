@@ -368,9 +368,7 @@ const (
 	prioFilter = 0
 	prioSrcNAT = 100
 
-	// routedMark marks, in the gateway namespace only, flows a VPC route
-	// table sent to the slot.
-	routedMark = 0x1
+	routedMark = RoutedMark
 )
 
 // hostRuleset is the host namespace table: steering, the tunnel's source

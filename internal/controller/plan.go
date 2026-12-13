@@ -195,6 +195,14 @@ type Plan struct {
 	// MovedRoutes is, by pool, what AnnotationMovedRoutes should hold: nil
 	// or empty clears it.
 	MovedRoutes map[string]map[string]string
+	// gateways describes each agent pod in Agents, for syncPeers.
+	gateways map[string]gatewayNode
+}
+
+// gatewayNode is where an agent pod runs, for its peers.
+type gatewayNode struct {
+	node, zone string
+	addr       netip.Addr
 }
 
 // UntaggedRoute is a route to a slot in a route table the controller may not
@@ -209,6 +217,9 @@ type UntaggedRoute struct {
 type AgentWant struct {
 	Gateway      v1.Gateway
 	DrainStarted time.Time // zero unless draining
+	// SyncCert and SyncCA are the state sync certificate and CA bundle
+	// (AnnotationStateSyncCert, AnnotationStateSyncCA); empty for none.
+	SyncCert, SyncCA string
 }
 
 // Compute plans one reconcile.
@@ -260,6 +271,31 @@ func Compute(in Input) Plan {
 	planRoutes(in, &p, byInstance, e)
 	planMovedRoutes(in, &p, e)
 	planLoadBalancers(in, &p, byInstance, e)
+	zoneOf := map[string]string{}
+	for _, s := range in.Slots {
+		zoneOf[s.ID] = s.Zone
+	}
+	p.gateways = map[string]gatewayNode{}
+	for i := range in.Nodes {
+		n := &in.Nodes[i]
+		if n.Agent == nil {
+			continue
+		}
+		if w, ok := p.Agents[n.Agent.Pod]; ok {
+			p.gateways[n.Agent.Pod] = gatewayNode{node: n.Name, zone: zoneOf[w.Gateway.SlotID], addr: n.Addr}
+		}
+	}
+	syncs := map[string]bool{}
+	for _, pool := range in.Pools {
+		syncs[pool.Name] = pool.Spec.StateSyncEnabled()
+	}
+	for pod, w := range p.Agents {
+		if syncs[w.Gateway.Pool] {
+			w.Gateway.StateSync = &v1.GatewayStateSync{}
+			p.Agents[pod] = w
+		}
+	}
+	p.syncPeers()
 	return p
 }
 

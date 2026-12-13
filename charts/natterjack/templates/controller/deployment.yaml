@@ -45,6 +45,7 @@ spec:
             - --metrics-bind-address=:{{ .Values.controller.ports.metrics }}
             - --health-probe-bind-address=:{{ .Values.controller.ports.health }}
             - --resync={{ .Values.controller.resync }}
+            - --state-sync-ca-secret={{ include "natterjack.fullname" . }}-statesync-ca
             - --leader-lease-duration={{ .Values.controller.leaderElection.leaseDuration }}
             - --leader-renew-deadline={{ .Values.controller.leaderElection.renewDeadline }}
             - --leader-retry-period={{ .Values.controller.leaderElection.retryPeriod }}

@@ -163,6 +163,13 @@ agent:
   nextWireguardPort: 51881
   # -- UDP port gateways answer probes on, inside their namespace.
   probePort: 6086
+  # -- TCP port gateways of pools with `stateSync: Enabled` exchange their
+  # connection state on, gateway to gateway, over mutual TLS with
+  # certificates the controller signs. Node security groups must allow it
+  # between nodes; the slots' security groups must not (they never see it:
+  # it listens on the node's own address). 0 turns state sync off on every
+  # node.
+  stateSyncPort: 6087
   # -- Link-local /30 between the host and gateway namespaces.
   gatewayLink: 169.254.73.0/30
   # -- TCP MSS ceiling for flows leaving a slot. NAT64 flows get 20 less,

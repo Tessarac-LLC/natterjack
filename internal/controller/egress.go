@@ -406,6 +406,32 @@ func (p *Plan) keepUnmoved(failed map[string]bool) {
 		w.Gateway.EgressIPs = ips
 		p.Agents[pod] = w
 	}
+	p.syncPeers()
+}
+
+// syncPeers lists, for each gateway of a pool with stateSync, the other
+// gateways of its pool and zone, with the egress addresses each holds: who
+// it streams its flows to, and whose flows, for which addresses, it keeps.
+// A gateway whose node has no known IPv4 address cannot be reached, and is
+// left out.
+func (p *Plan) syncPeers() {
+	for pod, w := range p.Agents {
+		if w.Gateway.StateSync == nil {
+			continue
+		}
+		me := p.gateways[pod]
+		peers := []v1.StateSyncPeer{}
+		for other, o := range p.Agents {
+			g := p.gateways[other]
+			if other == pod || o.Gateway.Pool != w.Gateway.Pool || g.zone != me.zone || !g.addr.Is4() {
+				continue
+			}
+			peers = append(peers, v1.StateSyncPeer{Node: g.node, Address: g.addr.String(), EgressIPs: append([]string{}, o.Gateway.EgressIPs...)})
+		}
+		slices.SortFunc(peers, func(a, b v1.StateSyncPeer) int { return strings.Compare(a.Node, b.Node) })
+		w.Gateway.StateSync = &v1.GatewayStateSync{Peers: peers}
+		p.Agents[pod] = w
+	}
 }
 
 // associateEgress associates each Elastic IP with its egress address where

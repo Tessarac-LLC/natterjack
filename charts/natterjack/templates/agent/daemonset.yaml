@@ -89,6 +89,13 @@ spec:
             - name: health
               containerPort: {{ .Values.agent.ports.health }}
               protocol: TCP
+            {{- if .Values.agent.stateSyncPort }}
+            # Listened on only by gateways of pools with stateSync, on the
+            # node's own address.
+            - name: statesync
+              containerPort: {{ .Values.agent.stateSyncPort }}
+              protocol: TCP
+            {{- end }}
           livenessProbe:
             httpGet:
               path: /healthz

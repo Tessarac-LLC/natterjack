@@ -17,6 +17,7 @@ limitations under the License.
 package v1alpha1
 
 import (
+	"encoding/base64"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -34,6 +35,20 @@ const (
 	// AnnotationDrainStarted is set, as an RFC 3339 time, when the gateway
 	// must stop taking new flows because its slot is about to move.
 	AnnotationDrainStarted = Group + "/drain-started"
+	// AnnotationStateSyncCert holds the certificate the controller signed
+	// for a gateway of a pool with stateSync, base64 DER: for the key the
+	// agent published in ConditionStateSyncCSR, naming the pod's node and
+	// nothing else.
+	AnnotationStateSyncCert = Group + "/statesync-cert"
+	// AnnotationStateSyncCA holds the CA certificates, PEM, that peers'
+	// certificates must chain to: the current CA and, while a rotation
+	// settles, the one before it.
+	AnnotationStateSyncCA = Group + "/statesync-ca"
+	// ConditionStateSyncCSR is the pod condition in which a gateway of a
+	// pool with stateSync publishes a certificate request for its key,
+	// base64 DER, in its message. Only the agent on a node can write it,
+	// and the controller signs it for that node alone.
+	ConditionStateSyncCSR corev1.PodConditionType = Group + "/statesync-csr"
 )
 
 // Gateway is the slot an agent serves as a gateway.
@@ -80,6 +95,43 @@ type Gateway struct {
 	// on. A gateway whose own EgressIP is not among them is waiting for it
 	// to come home, and serves nothing meanwhile.
 	EgressIPs []string `json:"egressIPs,omitempty"`
+	// StateSync is set when the pool syncs connection state (spec.stateSync
+	// Enabled): the gateways this one exchanges flows with.
+	StateSync *GatewayStateSync `json:"stateSync,omitempty"`
+}
+
+// GatewayStateSync is who a gateway syncs connection state with.
+type GatewayStateSync struct {
+	// Peers are the other gateways of the pool in the slot's zone: each
+	// sends its flows to every other, and takes over their egress
+	// addresses when they die.
+	Peers []StateSyncPeer `json:"peers"`
+}
+
+// StateSyncPeer is one gateway a gateway syncs with.
+type StateSyncPeer struct {
+	// Node is the peer's node: the only name its certificate may carry.
+	Node string `json:"node"`
+	// Address is the IPv4 address the peer's agent listens on for sync.
+	Address string `json:"address"`
+	// EgressIPs are the egress addresses the peer holds now: the only ones
+	// whose flows it may send.
+	EgressIPs []string `json:"egressIPs"`
+}
+
+// StateSyncCSR is the certificate request the pod's agent publishes, or
+// nil when it has published none.
+func StateSyncCSR(p *corev1.Pod) []byte {
+	for _, c := range p.Status.Conditions {
+		if c.Type == ConditionStateSyncCSR && c.Status == corev1.ConditionTrue {
+			b, err := base64.StdEncoding.DecodeString(c.Message)
+			if err != nil {
+				return nil
+			}
+			return b
+		}
+	}
+	return nil
 }
 
 // GatewayLoadBalancer is what a gateway needs to serve a Gateway Load

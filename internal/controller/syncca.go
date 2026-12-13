@@ -1,0 +1,309 @@
+/*
+Copyright 2026 Tessarac, LLC.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"bytes"
+	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"math/big"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	v1 "github.com/Tessarac-LLC/natterjack/api/v1alpha1"
+)
+
+// The state sync CA signs each gateway a short-lived certificate for its
+// node, which its peers require (design 2026-12-12, section 2, Design 4).
+const (
+	// caLifetime is how long a CA is valid; caRenewBefore is how long
+	// before it expires a new one takes over, the old one trusted until it
+	// expires, so no peer's certificate stops verifying mid-rotation.
+	caLifetime    = 365 * 24 * time.Hour
+	caRenewBefore = 30 * 24 * time.Hour
+	// certLifetime is how long a gateway's certificate is valid;
+	// certRenewBefore is how long before it expires it is signed again.
+	certLifetime    = 24 * time.Hour
+	certRenewBefore = 8 * time.Hour
+)
+
+// Keys of the CA Secret.
+const (
+	caCertKey     = "ca.crt"
+	caKeyKey      = "ca.key"
+	caPreviousKey = "previous.crt"
+)
+
+// syncCA is the state sync CA: its certificate and key, and the bundle
+// peers trust (it and, while a rotation settles, the one before).
+type syncCA struct {
+	cert   *x509.Certificate
+	key    crypto.Signer
+	bundle string
+}
+
+// stateSyncCA reads the CA from its Secret, creating it the first time and
+// rotating it when it nears expiry.
+func (r *Reconciler) stateSyncCA(ctx context.Context, now time.Time) (*syncCA, error) {
+	reader := r.CAReader
+	if reader == nil {
+		reader = r.Client
+	}
+	key := client.ObjectKey{Namespace: r.Namespace, Name: r.CASecret}
+	var s corev1.Secret
+	err := reader.Get(ctx, key, &s)
+	switch {
+	case apierrors.IsNotFound(err):
+		cert, k, err := newCA(now)
+		if err != nil {
+			return nil, err
+		}
+		s = corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: r.Namespace, Name: r.CASecret, Labels: map[string]string{"app.kubernetes.io/name": "natterjack", "app.kubernetes.io/component": "statesync-ca"}},
+			Type:       corev1.SecretTypeOpaque,
+			Data:       map[string][]byte{caCertKey: cert, caKeyKey: k},
+		}
+		if err := r.Client.Create(ctx, &s); err != nil {
+			return nil, fmt.Errorf("create the state sync CA secret %s: %w", key, err)
+		}
+		r.Recorder.Eventf(&s, nil, corev1.EventTypeNormal, "StateSyncCACreated", "CreateCA", "created the state sync CA, valid until %s", now.Add(caLifetime).UTC().Format(time.RFC3339))
+	case err != nil:
+		return nil, fmt.Errorf("read the state sync CA secret %s: %w", key, err)
+	}
+	ca, err := parseCA(s.Data[caCertKey], s.Data[caKeyKey])
+	if err != nil {
+		return nil, fmt.Errorf("state sync CA secret %s: %w", key, err)
+	}
+	if now.Add(caRenewBefore).After(ca.cert.NotAfter) {
+		cert, k, err := newCA(now)
+		if err != nil {
+			return nil, err
+		}
+		s.Data = map[string][]byte{caCertKey: cert, caKeyKey: k, caPreviousKey: s.Data[caCertKey]}
+		// Optimistic: a conflict means another replica rotated it first.
+		if err := r.Client.Update(ctx, &s); err != nil {
+			return nil, fmt.Errorf("rotate the state sync CA in %s: %w", key, err)
+		}
+		r.Recorder.Eventf(&s, nil, corev1.EventTypeNormal, "StateSyncCARotated", "RotateCA", "rotated the state sync CA; the previous one is trusted until it expires at %s", ca.cert.NotAfter.UTC().Format(time.RFC3339))
+		if ca, err = parseCA(cert, k); err != nil {
+			return nil, err
+		}
+	}
+	bundle := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.cert.Raw}))
+	if prev, err := parseCert(s.Data[caPreviousKey]); err == nil && now.Before(prev.NotAfter) {
+		bundle += string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: prev.Raw}))
+	}
+	ca.bundle = bundle
+	return ca, nil
+}
+
+func randomSerial() (*big.Int, error) {
+	n, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 127))
+	if err != nil {
+		return nil, fmt.Errorf("serial number: %w", err)
+	}
+	return n, nil
+}
+
+// newCA makes a CA certificate and key, PEM.
+func newCA(now time.Time) (cert, key []byte, err error) {
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, nil, fmt.Errorf("generate the state sync CA key: %w", err)
+	}
+	serial, err := randomSerial()
+	if err != nil {
+		return nil, nil, err
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          serial,
+		Subject:               pkix.Name{CommonName: "natterjack state sync CA"},
+		NotBefore:             now.Add(-time.Minute),
+		NotAfter:              now.Add(caLifetime),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		// It signs only leaves.
+		MaxPathLenZero: true,
+		KeyUsage:       x509.KeyUsageCertSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, k.Public(), k)
+	if err != nil {
+		return nil, nil, fmt.Errorf("sign the state sync CA: %w", err)
+	}
+	kder, err := x509.MarshalECPrivateKey(k)
+	if err != nil {
+		return nil, nil, fmt.Errorf("encode the state sync CA key: %w", err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kder}), nil
+}
+
+func parseCert(p []byte) (*x509.Certificate, error) {
+	b, _ := pem.Decode(p)
+	if b == nil || b.Type != "CERTIFICATE" {
+		return nil, errors.New("no PEM certificate")
+	}
+	c, err := x509.ParseCertificate(b.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("parse certificate: %w", err)
+	}
+	return c, nil
+}
+
+func parseCA(certPEM, keyPEM []byte) (*syncCA, error) {
+	cert, err := parseCert(certPEM)
+	if err != nil {
+		return nil, fmt.Errorf("CA certificate: %w", err)
+	}
+	b, _ := pem.Decode(keyPEM)
+	if b == nil {
+		return nil, errors.New("CA key: no PEM key")
+	}
+	k, err := x509.ParseECPrivateKey(b.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("CA key: %w", err)
+	}
+	if !k.PublicKey.Equal(cert.PublicKey) {
+		return nil, errors.New("the CA key does not match its certificate")
+	}
+	if !cert.IsCA {
+		return nil, errors.New("the CA certificate is not a CA")
+	}
+	return &syncCA{cert: cert, key: k}, nil
+}
+
+// certFor returns the certificate a gateway on node should carry, base64
+// DER: have, when it is still good (issued by this CA for this node and for
+// the key in csr, and not near expiry), or a new one for csr. A request
+// that is not signed by its own key, or not for an ECDSA or Ed25519 key, is
+// refused.
+func (ca *syncCA) certFor(have string, csr []byte, node string, now time.Time) (string, error) {
+	req, err := x509.ParseCertificateRequest(csr)
+	if err != nil {
+		return "", fmt.Errorf("certificate request: %w", err)
+	}
+	if err := req.CheckSignature(); err != nil {
+		return "", fmt.Errorf("certificate request signature: %w", err)
+	}
+	switch k := req.PublicKey.(type) {
+	case *ecdsa.PublicKey:
+		if k.Curve != elliptic.P256() && k.Curve != elliptic.P384() {
+			return "", errors.New("certificate request for an ECDSA key on a curve other than P-256 or P-384")
+		}
+	default:
+		return "", fmt.Errorf("certificate request for a %T key; want ECDSA", req.PublicKey)
+	}
+	if ca.good(have, req.RawSubjectPublicKeyInfo, node, now) {
+		return have, nil
+	}
+	serial, err := randomSerial()
+	if err != nil {
+		return "", err
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: node},
+		DNSNames:     []string{node},
+		NotBefore:    now.Add(-time.Minute),
+		NotAfter:     minTime(now.Add(certLifetime), ca.cert.NotAfter),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.cert, req.PublicKey, ca.key)
+	if err != nil {
+		return "", fmt.Errorf("sign the certificate for node %s: %w", node, err)
+	}
+	return base64.StdEncoding.EncodeToString(der), nil
+}
+
+func minTime(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
+}
+
+// good reports whether have is a certificate this CA issued for node and
+// the key spki, with more than certRenewBefore left.
+func (ca *syncCA) good(have string, spki []byte, node string, now time.Time) bool {
+	der, err := base64.StdEncoding.DecodeString(have)
+	if err != nil || len(der) == 0 {
+		return false
+	}
+	c, err := x509.ParseCertificate(der)
+	if err != nil {
+		return false
+	}
+	return c.CheckSignatureFrom(ca.cert) == nil && bytes.Equal(c.RawSubjectPublicKeyInfo, spki) &&
+		len(c.DNSNames) == 1 && c.DNSNames[0] == node && len(c.IPAddresses)+len(c.EmailAddresses)+len(c.URIs) == 0 &&
+		now.Add(certRenewBefore).Before(c.NotAfter)
+}
+
+// signAgents gives every gateway of a pool with stateSync its certificate
+// and the CA bundle, from the request its agent published. A gateway that
+// has published none yet gets the bundle alone; its peers refuse it until
+// it has a certificate.
+func (r *Reconciler) signAgents(ctx context.Context, plan Plan, agents map[string]*corev1.Pod, now time.Time) error {
+	need := false
+	for _, w := range plan.Agents {
+		if w.Gateway.StateSync != nil {
+			need = true
+		}
+	}
+	if !need || r.CASecret == "" {
+		return nil
+	}
+	ca, caErr := r.stateSyncCA(ctx, now)
+	var errs []error
+	if caErr != nil {
+		errs = append(errs, caErr)
+	}
+	for name, w := range plan.Agents {
+		pod := agents[name]
+		if w.Gateway.StateSync == nil || pod == nil {
+			continue
+		}
+		// What the pod has stays when nothing better can be made: a CA
+		// that cannot be read this pass must not cut the gateways off.
+		w.SyncCert, w.SyncCA = pod.Annotations[v1.AnnotationStateSyncCert], pod.Annotations[v1.AnnotationStateSyncCA]
+		if ca != nil {
+			w.SyncCA = ca.bundle
+			if csr := v1.StateSyncCSR(pod); csr != nil {
+				cert, err := ca.certFor(w.SyncCert, csr, pod.Spec.NodeName, now)
+				if err != nil {
+					errs = append(errs, fmt.Errorf("state sync certificate for agent pod %s: %w", name, err))
+				} else {
+					w.SyncCert = cert
+				}
+			}
+		}
+		plan.Agents[name] = w
+	}
+	return errors.Join(errs...)
+}

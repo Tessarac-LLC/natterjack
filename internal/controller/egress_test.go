@@ -474,3 +474,46 @@ func (h *harness) pool2(name string) v1.EgressPoolStatus {
 	_ = k8s.Get(h.ctx, client.ObjectKey{Name: name}, p)
 	return p.Status
 }
+
+// Each gateway of a state sync pool lists the other gateways of its pool
+// and zone, with the addresses each holds after this pass's moves; a pool
+// without state sync lists none.
+func TestSyncPeers(t *testing.T) {
+	slots, nodes := egressCluster()
+	sees(nodes, byName(nodes, "gw1").Addr, "w5", "w6")
+	p := runEgress(syncSpec, slots, nodes...)
+	peers := func(pod string) []string {
+		t.Helper()
+		ss := p.Agents[pod].Gateway.StateSync
+		if ss == nil {
+			t.Fatalf("%s has no state sync", pod)
+		}
+		var out []string
+		for _, x := range ss.Peers {
+			out = append(out, x.Node+"@"+x.Address+"="+strings.Join(x.EgressIPs, ","))
+		}
+		return out
+	}
+	// gw1 is seen down but its node is ready: it keeps its assignment,
+	// now holding nothing; gw2 holds both subnet-a addresses.
+	if got, want := peers("agent-gw2"), []string{"gw1@10.0.0.1=", "gw4@10.0.0.4=10.0.9.204"}; !slices.Equal(got, want) {
+		t.Fatalf("gw2's peers %v, want %v", got, want)
+	}
+	if got, want := peers("agent-gw4"), []string{"gw1@10.0.0.1=", "gw2@10.0.0.2=10.0.1.201,10.0.1.202"}; !slices.Equal(got, want) {
+		t.Fatalf("gw4's peers %v, want %v", got, want)
+	}
+	if got := peers("agent-gw3"); len(got) != 0 {
+		t.Fatalf("gw3, alone in zone b, has peers %v", got)
+	}
+	spec := syncSpec
+	spec.StateSync = v1.StateSyncDisabled
+	if q := runEgress(spec, slots, nodes...); q.Agents["agent-gw2"].Gateway.StateSync != nil {
+		t.Fatal("a pool without state sync has peers")
+	}
+	// A move that fails gives the address back to its holder, in the peers'
+	// lists too.
+	p.keepUnmoved(map[string]bool{"10.0.1.201": true})
+	if got, want := peers("agent-gw4"), []string{"gw1@10.0.0.1=10.0.1.201", "gw2@10.0.0.2=10.0.1.202"}; !slices.Equal(got, want) {
+		t.Fatalf("after a failed move gw4's peers %v, want %v", got, want)
+	}
+}

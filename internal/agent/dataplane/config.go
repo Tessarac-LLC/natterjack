@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"math/bits"
 	"net/netip"
+	"path/filepath"
 	"slices"
 	"time"
 )
@@ -59,6 +60,15 @@ const (
 	// has, one per encrypted gateway, followed by the gateway's mark index.
 	WireGuardPrefix = "njw-"
 )
+
+// RoutedMark marks, in the gateway namespace only, the connections of flows
+// a VPC route table sent to the slot: their replies leave by the slot. A
+// flow synced to another gateway must keep it (state sync's MarkMask).
+const RoutedMark = 0x1
+
+// GatewayNSPath is where the gateway network namespace is pinned under the
+// state directory.
+func GatewayNSPath(stateDir string) string { return filepath.Join(stateDir, "netns", "gateway") }
 
 // geneveMaxMTU is the kernel's limit for a GENEVE device.
 const geneveMaxMTU = 65465

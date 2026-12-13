@@ -786,3 +786,42 @@ func TestGatewayRoleEgressAddresses(t *testing.T) {
 		t.Error("an address both a target and an egress address accepted")
 	}
 }
+
+// State sync peers must be IPv4 addresses, named once, and hold only
+// addresses of the slot's subnet.
+func TestGatewayRoleStateSyncPeers(t *testing.T) {
+	base := v1.Gateway{Pool: "p", SlotID: "eni-1", MAC: "02:00:00:00:00:01", PrivateIP: "10.0.9.20", SubnetCIDR: "10.0.9.0/24", PublicIP: "203.0.113.9"}
+	role := func(peers ...v1.StateSyncPeer) (*GatewayRole, error) {
+		g := base
+		g.StateSync = &v1.GatewayStateSync{Peers: peers}
+		raw, err := json.Marshal(g)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{v1.LabelGateway: "true"}, Annotations: map[string]string{v1.AnnotationGateway: string(raw)}}}
+		return gatewayRole(p)
+	}
+	r, err := role(v1.StateSyncPeer{Node: "gw-2", Address: "10.0.1.2", EgressIPs: []string{"10.0.9.31", "10.0.9.30", "10.0.9.31"}}, v1.StateSyncPeer{Node: "gw-3", Address: "10.0.1.3", EgressIPs: []string{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := r.StateSync.Peers["gw-2"]
+	if p.Addr != netip.MustParseAddr("10.0.1.2") || !slices.Equal(p.Egress, []netip.Addr{netip.MustParseAddr("10.0.9.30"), netip.MustParseAddr("10.0.9.31")}) || len(r.StateSync.Peers) != 2 {
+		t.Fatalf("peers %+v", r.StateSync.Peers)
+	}
+	if r, err := role(); err != nil || r.StateSync == nil || len(r.StateSync.Peers) != 0 {
+		t.Fatalf("no peers: %+v %v", r, err)
+	}
+	for name, bad := range map[string][]v1.StateSyncPeer{
+		"an IPv6 address":           {{Node: "gw-2", Address: "2001:db8::2"}},
+		"no address":                {{Node: "gw-2"}},
+		"no name":                   {{Address: "10.0.1.2"}},
+		"twice":                     {{Node: "gw-2", Address: "10.0.1.2"}, {Node: "gw-2", Address: "10.0.1.3"}},
+		"an egress outside":         {{Node: "gw-2", Address: "10.0.1.2", EgressIPs: []string{"10.0.8.30"}}},
+		"an egress that is no addr": {{Node: "gw-2", Address: "10.0.1.2", EgressIPs: []string{"x"}}},
+	} {
+		if _, err := role(bad...); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}

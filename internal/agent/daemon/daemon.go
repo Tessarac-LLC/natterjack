@@ -39,6 +39,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -125,6 +126,13 @@ type Agent struct {
 	// this pod, or until InheritUntil, so a restart does not move the slot.
 	Inherited    string
 	InheritUntil time.Time
+	// StateSync syncs connection state with the other gateways of the pool
+	// when the pool asks for it (spec.stateSync); nil turns it off on this
+	// node.
+	StateSync *Syncer
+	// Recorder records events on the agent's pod, such as a takeover's
+	// result; nil records none.
+	Recorder events.EventRecorder
 
 	wake     chan event.GenericEvent
 	ready    atomic.Bool
@@ -148,6 +156,8 @@ type Agent struct {
 	rememberedKeys map[string]remembered[string]
 	// rememberedPorts does the same for the tunnel ports agents publish.
 	rememberedPorts map[string]remembered[[]uint16]
+	// logged is what logOnce last logged, by key.
+	logged map[string]string
 }
 
 // selfTest is the self-test of the slot being served.
@@ -244,6 +254,7 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 	gatewaysDown.Set(float64(len(s.Down)))
 	a.reportPaths(s.Down, d.CrossZone)
 
+	a.syncCredentials(s.Self, &d)
 	st, err := a.Dataplane.Apply(&d)
 	if err != nil {
 		applyFailures.Inc()
@@ -280,6 +291,7 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 	}
 	a.Prober.Update(a.targets(s, &d, pools))
 	a.serve(d.Gateway, st)
+	a.syncState(ctx, s.Self, &d, st)
 
 	status, reason, msg := a.gatewayCondition(d.Gateway, st)
 	// A Gateway Load Balancer sends new flows to this gateway while it says
@@ -365,10 +377,14 @@ func (a *Agent) saveRole(self *corev1.Pod, d *agent.Desired) {
 	a.savedRole, a.roleSaved = role, true
 }
 
-// Close stops probing and self-testing. The kernel state stays, the probe
-// responder with it: traffic keeps flowing while the agent restarts.
+// Close stops probing, self-testing and state sync. The kernel state stays,
+// the probe responder with it: traffic keeps flowing while the agent
+// restarts.
 func (a *Agent) Close() {
 	a.Prober.Stop()
+	if a.StateSync != nil {
+		a.StateSync.Stop()
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.stopSelfTest()

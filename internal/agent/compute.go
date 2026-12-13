@@ -396,14 +396,52 @@ func gatewayRole(p *corev1.Pod) (*GatewayRole, error) {
 			}
 		}
 	}
+	sync, err := stateSync(g, subnet)
+	if err != nil {
+		return nil, err
+	}
 	// Every supported cloud puts the subnet router at the first host
 	// address.
 	router := subnet.Masked().Addr().Next()
 	return &GatewayRole{
 		Pool: g.Pool, SlotID: g.SlotID, MAC: strings.ToLower(g.MAC), Address: netip.PrefixFrom(priv, subnet.Bits()),
 		Router: router, Router6: router6, Public: pub, Routed: routed, Draining: p.Annotations[v1.AnnotationDrainStarted] != "",
-		WireGuard: g.Tunnel == v1.TunnelWireGuard, LoadBalancer: lb, Egress: egress, Held: held,
+		WireGuard: g.Tunnel == v1.TunnelWireGuard, LoadBalancer: lb, Egress: egress, Held: held, StateSync: sync,
 	}, nil
+}
+
+// stateSync reads the assignment's state sync peers. A peer's egress
+// addresses are of the same subnet, as every gateway of a zone's pool
+// shares the slot subnet: one outside it is refused with the role, since a
+// peer could otherwise be trusted with an address it can never hold.
+func stateSync(g v1.Gateway, subnet netip.Prefix) (*StateSync, error) {
+	in := g.StateSync
+	if in == nil {
+		return nil, nil
+	}
+	out := &StateSync{Peers: map[string]SyncPeer{}}
+	for _, p := range in.Peers {
+		addr, err := netip.ParseAddr(p.Address)
+		if err != nil || !addr.Is4() || p.Node == "" {
+			return nil, fmt.Errorf("gateway assignment for %s has an invalid state sync peer %q at %q", g.SlotID, p.Node, p.Address)
+		}
+		if _, dup := out.Peers[p.Node]; dup {
+			return nil, fmt.Errorf("gateway assignment for %s names state sync peer %q twice", g.SlotID, p.Node)
+		}
+		peer := SyncPeer{Addr: addr}
+		for _, s := range p.EgressIPs {
+			a, err := netip.ParseAddr(s)
+			if err != nil || !a.Is4() || !subnet.Contains(a) {
+				return nil, fmt.Errorf("gateway assignment for %s gives state sync peer %q an invalid egress address %q", g.SlotID, p.Node, s)
+			}
+			if !slices.Contains(peer.Egress, a) {
+				peer.Egress = append(peer.Egress, a)
+			}
+		}
+		slices.SortFunc(peer.Egress, netip.Addr.Compare)
+		out.Peers[p.Node] = peer
+	}
+	return out, nil
 }
 
 // egressAddrs reads the assignment's egress addresses: each must be another

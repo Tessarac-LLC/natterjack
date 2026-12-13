@@ -95,6 +95,12 @@ type Reconciler struct {
 	Resync time.Duration
 	Health *Health
 	Now    func() time.Time
+	// CASecret names the Secret, in Namespace, holding the state sync CA,
+	// which signs the certificates of the gateways of pools with
+	// stateSync. Empty signs nothing. CAReader reads it, uncached; nil
+	// reads through Client.
+	CASecret string
+	CAReader client.Reader
 
 	mu    sync.Mutex
 	avoid map[string]avoided
@@ -310,6 +316,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 		changed = true
 	}
 	errs = append(errs, egressErrs...)
+	if err := r.signAgents(ctx, plan, agents, now); err != nil {
+		errs = append(errs, err)
+	}
 	for _, d := range plan.Detaches {
 		if a := agentOn(nodes, d.Node); a != "" {
 			if err := r.setAgent(ctx, agents[a], nil); err != nil {
@@ -711,9 +720,15 @@ func (r *Reconciler) setAgent(ctx context.Context, pod *corev1.Pod, want *AgentW
 		if !want.DrainStarted.IsZero() {
 			annWant[v1.AnnotationDrainStarted] = want.DrainStarted.UTC().Format(time.RFC3339)
 		}
+		if want.SyncCert != "" {
+			annWant[v1.AnnotationStateSyncCert] = want.SyncCert
+		}
+		if want.SyncCA != "" {
+			annWant[v1.AnnotationStateSyncCA] = want.SyncCA
+		}
 	}
 	labelsPatch := diff(pod.Labels, labelsWant, v1.LabelGateway, v1.LabelPool)
-	annPatch := diff(pod.Annotations, annWant, v1.AnnotationGateway, v1.AnnotationDrainStarted)
+	annPatch := diff(pod.Annotations, annWant, v1.AnnotationGateway, v1.AnnotationDrainStarted, v1.AnnotationStateSyncCert, v1.AnnotationStateSyncCA)
 	if len(labelsPatch) == 0 && len(annPatch) == 0 {
 		return nil
 	}

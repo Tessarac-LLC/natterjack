@@ -100,6 +100,7 @@ func run() error {
 		sysctlDir          = flag.String("sysctl-dir", def.SysctlDir, "where the kernel's network settings are written: /proc/sys, or, in an unprivileged container, a directory holding the host's /proc/sys/net at net")
 		hostMounts         = flag.Bool("host-mounts", def.HostMounts, "the agent pins the gateway namespace and mounts the BPF filesystem itself (a privileged container with shared state and BPF directories); false leaves both to --prepare")
 		prepare            = flag.Bool("prepare", false, "mount the BPF filesystem and pin the gateway namespace, then exit: the agent pod's privileged init container")
+		syncPort           = flag.Uint("state-sync-port", daemon.DefaultStateSyncPort, "TCP port gateways of pools with stateSync exchange connection state on, over mutual TLS; 0 turns state sync off on this node")
 		selfTestURL        = flag.String("self-test-url", "https://checkip.amazonaws.com", "URL that answers with the caller's public IPv4 address")
 		selfTestEvery      = flag.Duration("self-test-interval", 30*time.Second, "how often a gateway tests its slot")
 		resync             = flag.Duration("resync", 30*time.Second, "how often the data path is re-applied when nothing changes")
@@ -134,8 +135,8 @@ func run() error {
 	if cfg.Link, err = netip.ParsePrefix(*link); err != nil {
 		return fmt.Errorf("--gateway-link: %w", err)
 	}
-	if *tunnelPort > 65535 || *nextTunnelPort > 65535 || *wgPort > 65535 || *nextWGPort > 65535 || *probePort > 65535 || *mss > 65535 {
-		return errors.New("--tunnel-port, --next-tunnel-port, --wireguard-port, --next-wireguard-port, --probe-port and --mss must fit in 16 bits")
+	if *tunnelPort > 65535 || *nextTunnelPort > 65535 || *wgPort > 65535 || *nextWGPort > 65535 || *probePort > 65535 || *mss > 65535 || *syncPort > 65535 {
+		return errors.New("--tunnel-port, --next-tunnel-port, --wireguard-port, --next-wireguard-port, --probe-port, --state-sync-port and --mss must fit in 16 bits")
 	}
 	cfg.MarkMask, cfg.TableBase, cfg.RulePriority, cfg.StateDir = uint32(mask), *tableBase, *rulePriority, *stateDir
 	cfg.TunnelPort, cfg.WireGuardPort, cfg.ProbePort, cfg.MSS = uint16(*tunnelPort), uint16(*wgPort), uint16(*probePort), uint16(*mss)
@@ -278,6 +279,12 @@ func run() error {
 		StateDir:         cfg.StateDir,
 		Inherited:        inherited,
 		InheritUntil:     time.Now().Add(inheritFor),
+		Recorder:         mgr.GetEventRecorder("natterjack-agent"),
+	}
+	if *syncPort != 0 {
+		if a.StateSync, err = daemon.NewSyncer(*nodeName, uint16(*syncPort), cfg, log.WithName("statesync")); err != nil {
+			return err //nolint:wrapcheck // already wrapped
+		}
 	}
 	if err := a.SetupWithManager(mgr, agents); err != nil {
 		return err //nolint:wrapcheck // already wrapped

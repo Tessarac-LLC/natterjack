@@ -51,6 +51,10 @@ var (
 		Name: "natterjack_agent_steering_mode",
 		Help: "1 for how this node steers pod traffic: nftables, or ebpf for the fast path on its uplinks.",
 	}, []string{"mode"})
+	stateSyncRunning = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "natterjack_agent_statesync_running",
+		Help: "1 while this gateway syncs connection state with its peers (its pool has stateSync Enabled), 0 when it should and cannot.",
+	})
 	divertedPackets atomic.Uint64
 	divertedTotal   = prometheus.NewCounterFunc(prometheus.CounterOpts{
 		Name: "natterjack_agent_ebpf_diverted_packets_total",
@@ -65,6 +69,7 @@ var (
 
 func init() {
 	metrics.Registry.MustRegister(gatewaysDown, gatewayServing, problemCount, applyFailures, selfTestFailuresTotal, steeringMode, divertedTotal,
+		stateSyncRunning,
 		nat64Collector{}, gwlbCollector{})
 }
 

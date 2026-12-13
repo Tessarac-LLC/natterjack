@@ -134,6 +134,25 @@ type GatewayRole struct {
 	// LoadBalancer is set when the pool's route tables send to a Gateway
 	// Load Balancer, which encapsulates the routed flows to this gateway.
 	LoadBalancer *LoadBalancer
+	// StateSync is set when the pool syncs connection state: the gateways
+	// this one exchanges flows with.
+	StateSync *StateSync
+}
+
+// StateSync is who a gateway syncs connection state with.
+type StateSync struct {
+	// Peers are the other gateways of the pool in the slot's zone, by node
+	// name.
+	Peers map[string]SyncPeer
+}
+
+// SyncPeer is one gateway a gateway syncs with.
+type SyncPeer struct {
+	// Addr is the IPv4 address its agent listens on.
+	Addr netip.Addr
+	// Egress are the egress addresses it holds, sorted: the only ones whose
+	// flows it may send.
+	Egress []netip.Addr
 }
 
 // EgressAway reports whether the slot has an egress address that is on

@@ -39,7 +39,7 @@ type GatewayNS struct {
 	ns   netns.NsHandle
 }
 
-func nsPath(stateDir string) string { return filepath.Join(stateDir, "netns", "gateway") }
+func nsPath(stateDir string) string { return GatewayNSPath(stateDir) }
 
 // pinned reports whether a namespace is pinned at p.
 func pinned(p string) (bool, error) {

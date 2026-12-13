@@ -271,6 +271,11 @@
           "minimum": 1,
           "maximum": 65535
         },
+        "stateSyncPort": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535
+        },
         "gatewayLink": {
           "type": "string",
           "pattern": "^169\\.254\\.[0-9]{1,3}\\.[0-9]{1,3}/30$"

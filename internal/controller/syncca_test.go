@@ -1,0 +1,212 @@
+/*
+Copyright 2026 Tessarac, LLC.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	v1 "github.com/Tessarac-LLC/natterjack/api/v1alpha1"
+	"github.com/Tessarac-LLC/natterjack/internal/cloud"
+)
+
+func csrFor(t *testing.T, node string) (*ecdsa.PrivateKey, string) {
+	t.Helper()
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: pkix.Name{CommonName: node}, DNSNames: []string{node}}, k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k, base64.StdEncoding.EncodeToString(der)
+}
+
+// failingReader fails every read, as an API server that cannot be reached.
+type failingReader struct{ client.Reader }
+
+func (failingReader) Get(context.Context, client.ObjectKey, client.Object, ...client.GetOption) error {
+	return errors.New("connection refused")
+}
+
+// The controller makes the state sync CA the first time a pool needs it and
+// signs each gateway a short-lived certificate for its own node and key,
+// whatever names the request asks for; it signs again only for a new key or
+// near expiry; it rotates the CA before it expires, trusting the old one
+// until then; and a CA it cannot read leaves every certificate in place.
+func TestStateSyncCertificates(t *testing.T) {
+	h := newHarness(t, "certs")
+	h.r.CASecret = "certs-ca"
+	t.Cleanup(func() {
+		_ = k8s.Delete(context.Background(), &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "certs-ca"}})
+	})
+	h.create(&v1.EgressPool{ObjectMeta: metav1.ObjectMeta{Name: "certs"}, Spec: v1.EgressPoolSpec{StateSync: v1.StateSyncEnabled}})
+	h.node("ct-1", "us-east-2a")
+	h.agent("certs", "ct-1")
+	h.cloud.slots["eni-1"] = &cloud.Slot{ID: "eni-1", Zone: "us-east-2a", PublicIP: "203.0.113.1", MAC: "02:00:00:00:00:01", PrivateIP: "10.0.0.5", SubnetCIDR: "10.0.0.0/24", Tags: map[string]string{}}
+	h.reconcile()
+	pod := h.pod("agent-ct-1")
+	if pod.Annotations[v1.AnnotationStateSyncCA] == "" || pod.Annotations[v1.AnnotationStateSyncCert] != "" {
+		t.Fatalf("before any request: CA %q cert %q; want the bundle alone", pod.Annotations[v1.AnnotationStateSyncCA], pod.Annotations[v1.AnnotationStateSyncCert])
+	}
+	var g v1.Gateway
+	if err := jsonUnmarshal(pod.Annotations[v1.AnnotationGateway], &g); err != nil || g.StateSync == nil {
+		t.Fatalf("assignment %+v (%v); want state sync on", g, err)
+	}
+	// The agent asks, for a key, naming another node too: the certificate
+	// names its own node and nothing else.
+	key, csr := csrFor(t, "someone-else")
+	publish := func(csr string) {
+		t.Helper()
+		p := h.pod("agent-ct-1")
+		p.Status.Conditions = slices.DeleteFunc(p.Status.Conditions, func(c corev1.PodCondition) bool { return c.Type == v1.ConditionStateSyncCSR })
+		p.Status.Conditions = append(p.Status.Conditions, corev1.PodCondition{Type: v1.ConditionStateSyncCSR, Status: corev1.ConditionTrue, Message: csr})
+		if err := k8s.Status().Update(h.ctx, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish(csr)
+	h.reconcile()
+	pod = h.pod("agent-ct-1")
+	leaf := parseLeaf(t, pod.Annotations[v1.AnnotationStateSyncCert])
+	if len(leaf.DNSNames) != 1 || leaf.DNSNames[0] != "ct-1" || len(leaf.IPAddresses) != 0 || !key.PublicKey.Equal(leaf.PublicKey) {
+		t.Fatalf("certificate names %v %v for key %v", leaf.DNSNames, leaf.IPAddresses, leaf.PublicKey)
+	}
+	if life := leaf.NotAfter.Sub(leaf.NotBefore); life > certLifetime+2*time.Minute {
+		t.Fatalf("certificate lives %s; want about %s", life, certLifetime)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM([]byte(pod.Annotations[v1.AnnotationStateSyncCA])) {
+		t.Fatal("no CA in the bundle")
+	}
+	if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, DNSName: "ct-1", KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth}}); err != nil {
+		t.Fatalf("the certificate does not verify against the bundle: %v", err)
+	}
+	// Kept while good.
+	first := pod.Annotations[v1.AnnotationStateSyncCert]
+	h.reconcile()
+	if h.pod("agent-ct-1").Annotations[v1.AnnotationStateSyncCert] != first {
+		t.Fatal("a good certificate was signed again")
+	}
+	// Near its expiry: signed again.
+	h.now = h.now.Add(certLifetime - certRenewBefore + time.Minute)
+	h.reconcile()
+	if h.pod("agent-ct-1").Annotations[v1.AnnotationStateSyncCert] == first {
+		t.Fatal("a certificate near its expiry was not renewed")
+	}
+	// A new key (the agent restarted): a certificate for it.
+	key2, csr2 := csrFor(t, "ct-1")
+	publish(csr2)
+	h.reconcile()
+	if !key2.PublicKey.Equal(parseLeaf(t, h.pod("agent-ct-1").Annotations[v1.AnnotationStateSyncCert]).PublicKey) {
+		t.Fatal("no certificate for the agent's new key")
+	}
+	// A request not signed by its key, or for another kind of key, is
+	// refused and the certificate stays.
+	before := h.pod("agent-ct-1").Annotations[v1.AnnotationStateSyncCert]
+	raw, _ := base64.StdEncoding.DecodeString(csr2)
+	raw[len(raw)-3] ^= 0xff
+	publish(base64.StdEncoding.EncodeToString(raw))
+	if _, err := h.r.Reconcile(h.ctx, request); err == nil || !strings.Contains(err.Error(), "certificate request") {
+		t.Fatalf("a forged request: %v", err)
+	}
+	_, edKey, _ := ed25519.GenerateKey(rand.Reader)
+	edCSR, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{DNSNames: []string{"ct-1"}}, edKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publish(base64.StdEncoding.EncodeToString(edCSR))
+	if _, err := h.r.Reconcile(h.ctx, request); err == nil || !strings.Contains(err.Error(), "want ECDSA") {
+		t.Fatalf("an Ed25519 request: %v", err)
+	}
+	if h.pod("agent-ct-1").Annotations[v1.AnnotationStateSyncCert] != before {
+		t.Fatal("a refused request changed the certificate")
+	}
+	publish(csr2)
+	h.reconcile()
+
+	// The CA nears its expiry: a new one, the old one still trusted.
+	var s corev1.Secret
+	if err := k8s.Get(h.ctx, client.ObjectKey{Namespace: ns, Name: "certs-ca"}, &s); err != nil {
+		t.Fatal(err)
+	}
+	oldCA := s.Data[caCertKey]
+	h.now = h.now.Add(caLifetime - caRenewBefore + time.Hour)
+	h.reconcile()
+	if err := k8s.Get(h.ctx, client.ObjectKey{Namespace: ns, Name: "certs-ca"}, &s); err != nil {
+		t.Fatal(err)
+	}
+	if string(s.Data[caCertKey]) == string(oldCA) || string(s.Data[caPreviousKey]) != string(oldCA) {
+		t.Fatal("the CA was not rotated, or the old one not kept")
+	}
+	pod = h.pod("agent-ct-1")
+	if n := strings.Count(pod.Annotations[v1.AnnotationStateSyncCA], "BEGIN CERTIFICATE"); n != 2 {
+		t.Fatalf("bundle holds %d CAs mid-rotation; want 2", n)
+	}
+	newCA, _ := pem.Decode(s.Data[caCertKey])
+	caCert, err := x509.ParseCertificate(newCA.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := parseLeaf(t, pod.Annotations[v1.AnnotationStateSyncCert]).CheckSignatureFrom(caCert); err != nil {
+		t.Fatalf("the certificate was not signed again by the new CA: %v", err)
+	}
+
+	// The CA cannot be read: everything stays.
+	have := h.pod("agent-ct-1").Annotations
+	h.r.CAReader = failingReader{}
+	if _, err := h.r.Reconcile(h.ctx, request); err == nil || !strings.Contains(err.Error(), "state sync CA") {
+		t.Fatalf("an unreadable CA: %v", err)
+	}
+	now := h.pod("agent-ct-1").Annotations
+	if now[v1.AnnotationStateSyncCert] != have[v1.AnnotationStateSyncCert] || now[v1.AnnotationStateSyncCA] != have[v1.AnnotationStateSyncCA] {
+		t.Fatal("an unreadable CA removed the gateway's certificate or bundle")
+	}
+}
+
+func parseLeaf(t *testing.T, b64 string) *x509.Certificate {
+	t.Helper()
+	der, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		t.Fatalf("certificate annotation %q: %v", b64, err)
+	}
+	c, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func jsonUnmarshal(s string, v any) error { return json.Unmarshal([]byte(s), v) }
