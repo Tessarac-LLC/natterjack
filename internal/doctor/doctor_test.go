@@ -93,7 +93,9 @@ func healthy() map[string]client.Object {
 	objs := map[string]client.Object{
 		"deployment": &appsv1.Deployment{
 			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "nj-controller", Labels: componentLabels("nj", "controller")},
-			Spec:       appsv1.DeploymentSpec{Replicas: ptr.To[int32](2)},
+			Spec: appsv1.DeploymentSpec{Replicas: ptr.To[int32](2), Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "controller", Args: []string{"--cluster-name=prod", "--controller-selector=app.kubernetes.io/name=natterjack-controller"}}},
+			}}},
 		},
 		"daemonset": &appsv1.DaemonSet{
 			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "nj-agent", Labels: componentLabels("nj", "agent")},
@@ -339,5 +341,70 @@ func TestPrintNoGo(t *testing.T) {
 	want := "[FAIL]  pool default  get credentials: refresh retry quota exceeded (as system:serviceaccount:a:b)\n[WARN]  gateways      slow\n\nNO-GO: 1 problem(s) must be fixed before traffic moves; 1 warning(s).\n"
 	if err != nil || buf.String() != want {
 		t.Fatalf("got %q, want %q", buf.String(), want)
+	}
+}
+
+// A controller from a chart before evictions has no eviction policy and
+// needs none: the doctor must not fail an older install for it.
+func TestOlderChartNeedsNoEvictionPolicy(t *testing.T) {
+	objs := healthy()
+	delete(objs, "vap-controller-evictions")
+	delete(objs, "binding-controller-evictions")
+	d := objs["deployment"].(*appsv1.Deployment)
+	d.Spec.Template.Spec.Containers[0].Args = []string{"--cluster-name=prod"}
+	r := runDoctor(t, objs, "35")
+	if got := messages(r, Fail); got != "" {
+		t.Fatalf("an older chart's controller, which never evicts, failed:\n%s", got)
+	}
+	if !strings.Contains(messages(r, OK), "controller policy nj-controller-agent-pods enforced") {
+		t.Fatalf("the older chart's other controller policy was not checked: %+v", r.Findings)
+	}
+}
+
+// The controller is given its selector in any form Go's flag package
+// accepts, and the doctor must see every one.
+func TestFlagValue(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--controller-selector=app=x"}, "app=x"},
+		{[]string{"-controller-selector=app=x"}, "app=x"},
+		{[]string{"--controller-selector", "app=x"}, "app=x"},
+		{[]string{"-controller-selector", "app=x", "--other=1"}, "app=x"},
+		{[]string{"--controller-selector="}, ""},
+		{[]string{"--controller-selectors=app=x"}, ""},
+		{[]string{"--other", "--controller-selector"}, ""},
+		{nil, ""},
+	} {
+		if got := flagValue(tc.args, "controller-selector"); got != tc.want {
+			t.Errorf("%q: %q; want %q", tc.args, got, tc.want)
+		}
+	}
+}
+
+// A selector given in the space-separated form still requires the eviction
+// policy.
+func TestEvictionPolicyRequiredWhateverTheFlagForm(t *testing.T) {
+	objs := healthy()
+	delete(objs, "vap-controller-evictions")
+	d := objs["deployment"].(*appsv1.Deployment)
+	d.Spec.Template.Spec.Containers[0].Args = []string{"--cluster-name=prod", "--controller-selector", "app.kubernetes.io/name=natterjack-controller"}
+	r := runDoctor(t, objs, "35")
+	if got := messages(r, Fail); !strings.Contains(got, "*-controller-evictions is missing") {
+		t.Fatalf("a missing eviction policy was not failed: %s", got)
+	}
+}
+
+// A selector given in the container's command, not its args, counts too.
+func TestEvictionPolicyRequiredWithTheSelectorInTheCommand(t *testing.T) {
+	objs := healthy()
+	delete(objs, "vap-controller-evictions")
+	d := objs["deployment"].(*appsv1.Deployment)
+	d.Spec.Template.Spec.Containers[0].Command = []string{"/controller", "--controller-selector=app=x"}
+	d.Spec.Template.Spec.Containers[0].Args = []string{"--cluster-name=prod"}
+	r := runDoctor(t, objs, "35")
+	if got := messages(r, Fail); !strings.Contains(got, "*-controller-evictions is missing") {
+		t.Fatalf("a missing eviction policy was not failed: %s", got)
 	}
 }

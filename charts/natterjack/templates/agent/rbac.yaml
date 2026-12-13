@@ -39,7 +39,7 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: {{ include "natterjack.agent.serviceAccount" . }}
-    namespace: {{ .Release.Namespace }}
+    namespace: {{ .Release.Namespace | quote }}
 ---
 # In the release namespace: report its data path and gateway conditions on
 # its own pod (the admission policy enforces "own"), and watch its DaemonSet
@@ -49,7 +49,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: {{ $name }}
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- $labels | nindent 4 }}
 rules:
@@ -64,7 +64,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: {{ $name }}
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- $labels | nindent 4 }}
 roleRef:
@@ -74,5 +74,5 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: {{ include "natterjack.agent.serviceAccount" . }}
-    namespace: {{ .Release.Namespace }}
+    namespace: {{ .Release.Namespace | quote }}
 {{- end }}

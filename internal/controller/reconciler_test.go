@@ -32,17 +32,23 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -101,6 +107,8 @@ type fakeCloud struct {
 	full map[string]bool
 	// routes records each ReplaceRoute as "table destination slot".
 	routes []string
+	// failAttach, when set, fails every attach.
+	failAttach error
 }
 
 var providerID = regexp.MustCompile(`^aws:///([a-z0-9-]+)/(i-[a-z0-9-]+)$`)
@@ -147,6 +155,9 @@ func (f *fakeCloud) Attach(_ context.Context, slot, instance string) error {
 	defer f.mu.Unlock()
 	if f.full[instance] {
 		return fmt.Errorf("attach %s to %s: %w: AttachmentLimitExceeded", slot, instance, cloud.ErrNoFreeDeviceIndex)
+	}
+	if f.failAttach != nil {
+		return f.failAttach
 	}
 	s := f.slots[slot]
 	s.Instance, s.InstanceInCluster = instance, true
@@ -448,8 +459,8 @@ func TestSlotAvoidsTheControllersNode(t *testing.T) {
 	}
 }
 
-// controllerPod creates a running controller pod on node, ready or not.
-func (h *harness) controllerPod(prefix, name, node string, ready bool) {
+// controllerPod creates a running, ready controller pod on node.
+func (h *harness) controllerPod(prefix, name, node string) {
 	h.t.Helper()
 	p := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: map[string]string{"app": "controller-" + prefix}},
@@ -457,11 +468,7 @@ func (h *harness) controllerPod(prefix, name, node string, ready bool) {
 	}
 	h.create(p)
 	p.Status.Phase = corev1.PodRunning
-	status := corev1.ConditionFalse
-	if ready {
-		status = corev1.ConditionTrue
-	}
-	p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: status}}
+	p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
 	if err := k8s.Status().Update(h.ctx, p); err != nil {
 		h.t.Fatal(err)
 	}
@@ -489,9 +496,12 @@ func TestControllerOnAGatewayIsEvicted(t *testing.T) {
 	h.create(&v1.EgressPool{ObjectMeta: metav1.ObjectMeta{Name: "lifecycle"}})
 	h.node("evict-a", "us-east-2a")
 	h.node("evict-b", "us-east-2a")
+	// A free node, which the evicted replica can be rescheduled to.
+	h.node("evict-c", "us-east-2b")
 	h.agent("evict", "evict-a")
 	h.agent("evict", "evict-b")
-	h.controllerPod("evict", "ctl-safe", "evict-b", true)
+	h.agent("evict", "evict-c")
+	h.controllerPod("evict", "ctl-safe", "evict-b")
 	h.cloud.slots["eni-1"] = &cloud.Slot{ID: "eni-1", Zone: "us-east-2a", PublicIP: "203.0.113.1", MAC: "02:00:00:00:00:01", PrivateIP: "10.0.0.5", SubnetCIDR: "10.0.0.0/24", Tags: map[string]string{}}
 	h.reconcile()
 	if got := h.cloud.instanceOf("eni-1"); got != "i-evict-a" {
@@ -500,7 +510,7 @@ func TestControllerOnAGatewayIsEvicted(t *testing.T) {
 
 	// A replica lands on the gateway node later. With the other replica not
 	// ready, it stays: evicting it would leave no controller.
-	h.controllerPod("evict", "ctl-late", "evict-a", true)
+	h.controllerPod("evict", "ctl-late", "evict-a")
 	safe := h.pod("ctl-safe")
 	safe.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}}
 	if err := k8s.Status().Update(h.ctx, safe); err != nil {
@@ -524,6 +534,361 @@ func TestControllerOnAGatewayIsEvicted(t *testing.T) {
 	}
 	if !h.exists("ctl-safe") {
 		t.Fatal("evicted the replica on the node without a gateway")
+	}
+}
+
+// TestControllerEvictionRefusedIsReportedAndSpaced checks a refused
+// eviction: a Warning event names it, and the next attempt waits, doubling
+// while it keeps being needed. With no disruption controller in the test
+// API server, a PodDisruptionBudget refuses every eviction.
+func TestControllerEvictionRefusedIsReportedAndSpaced(t *testing.T) {
+	h := newHarness(t, "refuse")
+	rec := events.NewFakeRecorder(100)
+	h.r.Recorder = rec
+	h.r.ControllerSelector = labels.SelectorFromSet(labels.Set{"app": "controller-refuse"})
+	h.create(&v1.EgressPool{ObjectMeta: metav1.ObjectMeta{Name: "lifecycle"}})
+	for _, n := range []string{"refuse-a", "refuse-b", "refuse-c"} {
+		h.node(n, "us-east-2a")
+		h.agent("refuse", n)
+	}
+	h.cloud.slots["eni-1"] = &cloud.Slot{ID: "eni-1", Zone: "us-east-2a", PublicIP: "203.0.113.1", MAC: "02:00:00:00:00:01", PrivateIP: "10.0.0.5", SubnetCIDR: "10.0.0.0/24", Tags: map[string]string{}}
+	h.reconcile()
+	gw := strings.TrimPrefix(h.cloud.instanceOf("eni-1"), "i-")
+	if gw == "" {
+		t.Fatal("no slot attached")
+	}
+	safe := "refuse-b"
+	if gw == safe {
+		safe = "refuse-a"
+	}
+	h.controllerPod("refuse", "refuse-ctl-safe", safe)
+	h.controllerPod("refuse", "refuse-ctl-late", gw)
+	pdb := &policyv1.PodDisruptionBudget{
+		ObjectMeta: metav1.ObjectMeta{Name: "controller", Namespace: ns},
+		Spec: policyv1.PodDisruptionBudgetSpec{
+			MinAvailable: ptr.To(intstr.FromInt32(2)),
+			Selector:     &metav1.LabelSelector{MatchLabels: map[string]string{"app": "controller-refuse"}},
+		},
+	}
+	h.create(pdb)
+	// The status the disruption controller, absent here, would compute:
+	// without it the API server does not answer the eviction.
+	pdb.Status = policyv1.PodDisruptionBudgetStatus{ObservedGeneration: pdb.Generation, CurrentHealthy: 2, DesiredHealthy: 2, ExpectedPods: 2}
+	if err := k8s.Status().Update(h.ctx, pdb); err != nil {
+		t.Fatal(err)
+	}
+	refused := func() int {
+		n := 0
+		for {
+			select {
+			case e := <-rec.Events:
+				if strings.Contains(e, "ControllerMoveRefused") {
+					n++
+				}
+				continue
+			default:
+			}
+			return n
+		}
+	}
+	refused()
+	for _, step := range []struct {
+		advance time.Duration
+		want    int
+	}{
+		{0, 1},                // the first attempt is refused and reported
+		{30 * time.Second, 0}, // within the minute: no attempt
+		{30 * time.Second, 1}, // a minute on: refused again
+		{time.Minute, 0},      // the wait doubled to two minutes
+		{time.Minute, 1},      // two minutes on: refused again
+	} {
+		h.now = h.now.Add(step.advance)
+		h.reconcile()
+		if got := refused(); got != step.want {
+			t.Fatalf("after %s more: %d refusals reported; want %d", step.advance, got, step.want)
+		}
+	}
+	if !h.exists("refuse-ctl-late") {
+		t.Fatal("the PodDisruptionBudget did not hold the replica")
+	}
+}
+
+// An eviction the API server does not answer (a disruption budget whose
+// status is not computed yet) must not hold the reconcile: it gives up after
+// evictTimeout and reports the refusal.
+func TestControllerEvictionThatHangsIsBounded(t *testing.T) {
+	was := evictTimeout
+	evictTimeout = 2 * time.Second
+	t.Cleanup(func() { evictTimeout = was })
+	h := newHarness(t, "hang")
+	rec := events.NewFakeRecorder(100)
+	h.r.Recorder = rec
+	h.r.ControllerSelector = labels.SelectorFromSet(labels.Set{"app": "controller-hang"})
+	h.create(&v1.EgressPool{ObjectMeta: metav1.ObjectMeta{Name: "lifecycle"}})
+	for _, n := range []string{"hang-a", "hang-b", "hang-c"} {
+		h.node(n, "us-east-2a")
+		h.agent("hang", n)
+	}
+	h.cloud.slots["eni-1"] = &cloud.Slot{ID: "eni-1", Zone: "us-east-2a", PublicIP: "203.0.113.1", MAC: "02:00:00:00:00:01", PrivateIP: "10.0.0.5", SubnetCIDR: "10.0.0.0/24", Tags: map[string]string{}}
+	h.reconcile()
+	gw := strings.TrimPrefix(h.cloud.instanceOf("eni-1"), "i-")
+	safe := "hang-b"
+	if gw == safe {
+		safe = "hang-a"
+	}
+	h.controllerPod("hang", "hang-ctl-safe", safe)
+	h.controllerPod("hang", "hang-ctl-late", gw)
+	h.create(&policyv1.PodDisruptionBudget{
+		ObjectMeta: metav1.ObjectMeta{Name: "controller-hang", Namespace: ns},
+		Spec: policyv1.PodDisruptionBudgetSpec{
+			MinAvailable: ptr.To(intstr.FromInt32(1)),
+			Selector:     &metav1.LabelSelector{MatchLabels: map[string]string{"app": "controller-hang"}},
+		},
+	})
+	start := time.Now()
+	h.reconcile()
+	if took := time.Since(start); took > 8*time.Second {
+		t.Fatalf("the reconcile took %s with an unanswered eviction; want it bounded near %s", took, evictTimeout)
+	}
+	found := false
+	for len(rec.Events) > 0 {
+		if strings.Contains(<-rec.Events, "ControllerMoveRefused") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("the unanswered eviction was not reported")
+	}
+}
+
+// Pending and terminating replicas are not running where they are listed.
+func TestControllerPodsAreRunningOnly(t *testing.T) {
+	h := newHarness(t, "phase")
+	h.r.ControllerSelector = labels.SelectorFromSet(labels.Set{"app": "controller-phase"})
+	h.controllerPod("phase", "ctl-running", "phase-a")
+	pending := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "ctl-pending", Namespace: ns, Labels: map[string]string{"app": "controller-phase"}},
+		Spec:       corev1.PodSpec{NodeName: "phase-b", Containers: []corev1.Container{{Name: "controller", Image: "controller"}}},
+	}
+	h.create(pending)
+	h.controllerPod("phase", "ctl-leaving", "phase-c")
+	leaving := h.pod("ctl-leaving")
+	leaving.Finalizers = []string{"natterjack.io/test"}
+	if err := k8s.Update(h.ctx, leaving); err != nil {
+		t.Fatal(err)
+	}
+	if err := k8s.Delete(h.ctx, leaving); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		p := h.pod("ctl-leaving")
+		p.Finalizers = nil
+		_ = k8s.Update(context.Background(), p)
+	})
+	pods, err := h.r.controllerPods(h.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pods) != 1 || pods[0].Name != "ctl-running" {
+		t.Fatalf("controller pods %+v; want ctl-running alone", pods)
+	}
+}
+
+// evictionScene builds three nodes in one zone, each with an agent: a slot
+// placed on one (the gateway), a ready controller replica on another (the
+// safe one), and the third free. It returns the gateway node.
+func evictionScene(t *testing.T, h *harness, prefix string) (gw string) {
+	t.Helper()
+	h.r.ControllerSelector = labels.SelectorFromSet(labels.Set{"app": "controller-" + prefix})
+	h.create(&v1.EgressPool{ObjectMeta: metav1.ObjectMeta{Name: "lifecycle"}})
+	nodes := []string{prefix + "-a", prefix + "-b", prefix + "-c"}
+	for _, n := range nodes {
+		h.node(n, "us-east-2a")
+		h.agent(prefix, n)
+	}
+	h.cloud.slots["eni-1"] = &cloud.Slot{ID: "eni-1", Zone: "us-east-2a", PublicIP: "203.0.113.1", MAC: "02:00:00:00:00:01", PrivateIP: "10.0.0.5", SubnetCIDR: "10.0.0.0/24", Tags: map[string]string{}}
+	h.reconcile()
+	gw = strings.TrimPrefix(h.cloud.instanceOf("eni-1"), "i-")
+	if gw == "" {
+		t.Fatal("no slot attached")
+	}
+	safe := nodes[0]
+	if safe == gw {
+		safe = nodes[1]
+	}
+	h.controllerPod(prefix, prefix+"-ctl-safe", safe)
+	return gw
+}
+
+// drainEvents drains the recorder and counts the events whose text has reason.
+func drainEvents(rec *events.FakeRecorder, reason string) int {
+	n := 0
+	for {
+		select {
+		case e := <-rec.Events:
+			if strings.Contains(e, reason) {
+				n++
+			}
+		default:
+			return n
+		}
+	}
+}
+
+// Replacements that keep landing on a gateway node are evicted after waits
+// that double, so a replica is not killed every minute: the second eviction
+// comes a minute after the first, the third two minutes after the second.
+func TestControllerChurnBacksOff(t *testing.T) {
+	h := newHarness(t, "churn")
+	gw := evictionScene(t, h, "churn")
+	land := func(name string) {
+		// The replacement is pending a moment, then lands on the gateway again.
+		h.now = h.now.Add(10 * time.Second)
+		h.reconcile()
+		h.controllerPod("churn", name, gw)
+	}
+	h.controllerPod("churn", "churn-ctl-1", gw)
+	h.reconcile()
+	if h.exists("churn-ctl-1") {
+		t.Fatal("the first replica on the gateway node was not evicted")
+	}
+	land("churn-ctl-2")
+	h.now = h.now.Add(50 * time.Second)
+	h.reconcile()
+	if h.exists("churn-ctl-2") {
+		t.Fatal("the second replica was not evicted a minute after the first")
+	}
+	land("churn-ctl-3")
+	h.now = h.now.Add(time.Minute)
+	h.reconcile()
+	if !h.exists("churn-ctl-3") {
+		t.Fatal("the third replica was evicted a minute after the second; want the wait doubled to two")
+	}
+	h.now = h.now.Add(time.Minute)
+	h.reconcile()
+	if h.exists("churn-ctl-3") {
+		t.Fatal("the third replica was not evicted after the doubled wait")
+	}
+}
+
+// A reconcile that keeps failing elsewhere (here every attach) still moves a
+// replica off a gateway node.
+func TestControllerMovedDespiteOtherErrors(t *testing.T) {
+	h := newHarness(t, "errs")
+	gw := evictionScene(t, h, "errs")
+	h.controllerPod("errs", "errs-ctl-late", gw)
+	h.cloud.failAttach = errors.New("attach refused")
+	h.cloud.slots["eni-2"] = &cloud.Slot{ID: "eni-2", Zone: "us-east-2a", PublicIP: "203.0.113.2", MAC: "02:00:00:00:00:02", PrivateIP: "10.0.0.6", SubnetCIDR: "10.0.0.0/24", Tags: map[string]string{}}
+	if _, err := h.r.Reconcile(h.ctx, request); err == nil {
+		t.Fatal("want the attach failure returned")
+	}
+	if h.exists("errs-ctl-late") {
+		t.Fatal("a failing attach kept the replica on the gateway node")
+	}
+}
+
+// Failing to list the controller's pods never holds up the rest.
+func TestControllerPodListFailureIsNotFatal(t *testing.T) {
+	h := newHarness(t, "listfail")
+	h.r.ControllerSelector = labels.SelectorFromSet(labels.Set{"app": "controller-listfail"})
+	wc, err := client.NewWithWatch(restConfig, client.Options{Scheme: testScheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.r.Client = interceptor.NewClient(wc, interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			o := &client.ListOptions{}
+			for _, opt := range opts {
+				opt.ApplyToList(o)
+			}
+			if o.LabelSelector != nil && o.LabelSelector.String() == "app=controller-listfail" {
+				return errors.New("list refused")
+			}
+			return c.List(ctx, list, opts...)
+		},
+	})
+	h.create(&v1.EgressPool{ObjectMeta: metav1.ObjectMeta{Name: "lifecycle"}})
+	h.node("listfail-a", "us-east-2a")
+	h.agent("listfail", "listfail-a")
+	h.cloud.slots["eni-1"] = &cloud.Slot{ID: "eni-1", Zone: "us-east-2a", PublicIP: "203.0.113.1", MAC: "02:00:00:00:00:01", PrivateIP: "10.0.0.5", SubnetCIDR: "10.0.0.0/24", Tags: map[string]string{}}
+	h.reconcile()
+	if got := h.cloud.instanceOf("eni-1"); got != "i-listfail-a" {
+		t.Fatalf("slot on %q; want it attached though the controller's pods could not be listed", got)
+	}
+}
+
+// A replica that cannot be moved is reported once, not every pass, and the
+// gauge shows it.
+func TestControllerStuckOnGatewayIsReported(t *testing.T) {
+	h := newHarness(t, "stuck")
+	rec := events.NewFakeRecorder(100)
+	h.r.Recorder = rec
+	gw := evictionScene(t, h, "stuck")
+	p := h.pod("stuck-ctl-safe")
+	p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}}
+	if err := k8s.Status().Update(h.ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	h.controllerPod("stuck", "stuck-ctl-late", gw)
+	drainEvents(rec, "")
+	h.reconcile()
+	h.now = h.now.Add(time.Minute)
+	h.reconcile()
+	if got := drainEvents(rec, "ControllerOnGateway"); got != 1 {
+		t.Fatalf("%d ControllerOnGateway events over two passes; want 1", got)
+	}
+	if got := testutil.ToFloat64(controllersOnGateways); got != 1 {
+		t.Fatalf("natterjack_controller_on_gateway is %v; want 1", got)
+	}
+	if !h.exists("stuck-ctl-late") {
+		t.Fatal("evicted with no other replica ready")
+	}
+	// Once no replica is on a gateway node, the gauge says so.
+	if err := k8s.Delete(h.ctx, h.pod("stuck-ctl-late"), client.GracePeriodSeconds(0)); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile()
+	if got := testutil.ToFloat64(controllersOnGateways); got != 0 {
+		t.Fatalf("natterjack_controller_on_gateway is %v with no replica on a gateway; want 0", got)
+	}
+}
+
+// Refusals are told apart: the budget is expected, a denial is a fault.
+func TestEvictionRefusal(t *testing.T) {
+	gr := schema.GroupResource{Resource: "pods"}
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{apierrors.NewTooManyRequests("budget", 1), "budget"},
+		{apierrors.NewForbidden(gr, "x", errors.New("policy")), "denied"},
+		{apierrors.NewInvalid(schema.GroupKind{Kind: "Eviction"}, "x", nil), "denied"},
+		{context.DeadlineExceeded, "error"},
+	} {
+		if got := evictionRefusal(tc.err); got != tc.want {
+			t.Errorf("%v: %s; want %s", tc.err, got, tc.want)
+		}
+	}
+}
+
+// Agent pods and the controller's own start a reconcile; others do not.
+func TestWatchedPods(t *testing.T) {
+	r := &Reconciler{Namespace: ns, AgentSelector: labels.SelectorFromSet(labels.Set{"app": "agent"}), ControllerSelector: labels.SelectorFromSet(labels.Set{"app": "controller"})}
+	pod := func(namespace, app string) *corev1.Pod {
+		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Labels: map[string]string{"app": app}}}
+	}
+	for _, tc := range []struct {
+		pod  *corev1.Pod
+		want bool
+	}{
+		{pod(ns, "agent"), true},
+		{pod(ns, "controller"), true},
+		{pod(ns, "web"), false},
+		{pod("elsewhere", "controller"), false},
+	} {
+		if got := r.watched(tc.pod); got != tc.want {
+			t.Errorf("%s/%s: %v; want %v", tc.pod.Namespace, tc.pod.Labels["app"], got, tc.want)
+		}
 	}
 }
 
@@ -552,7 +917,7 @@ func TestManagerCacheSeesTheControllersPods(t *testing.T) {
 	h.r.ControllerSelector = labels.SelectorFromSet(labels.Set{"app": "controller-cache"})
 	h.node("cache-a", "us-east-2a")
 	h.agent("cache", "cache-a")
-	h.controllerPod("cache", "ctl-cache", "cache-a", true)
+	h.controllerPod("cache", "ctl-cache", "cache-a")
 
 	deadline := time.Now().Add(10 * time.Second)
 	for {
