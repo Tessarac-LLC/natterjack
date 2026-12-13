@@ -202,9 +202,10 @@ func planLoadBalancers(in Input, p *Plan, byInstance map[string]*Node, e egressP
 				// the flows committed; until then it stays where it is.
 				follow, ok := e.follows(s.ID)
 				switch {
-				case ok && follow != from:
+				case follow == from:
+				case ok:
 					to, reason = follow, "with the slot's egress address"
-				case !ok:
+				default:
 					// Registered meanwhile: it moves within a second.
 					pending = true
 				}
@@ -225,7 +226,7 @@ func planLoadBalancers(in Input, p *Plan, byInstance map[string]*Node, e egressP
 				p.TargetMoves = append(p.TargetMoves, TargetMove{Pool: pool.Name, IP: ip, From: from, To: to, Reason: reason})
 			}
 			final[ip] = to
-			want := live(byID[to]) || follows && (e.home[to] || e.settling[to] || pending)
+			want := live(byID[to]) || follows && (e.home[to] || pending)
 			if !known {
 				continue
 			}
@@ -236,6 +237,12 @@ func planLoadBalancers(in Input, p *Plan, byInstance map[string]*Node, e egressP
 			// gateway does not is left to finish.
 			health, listed := state.Registered[ip]
 			inService := listed && cloud.TargetInService(health)
+			// A target that came home with its egress address stays
+			// registered while its gateway, holding the flows, passes its
+			// self-tests; a new one is not registered before it serves.
+			if follows && e.settling[to] && inService {
+				want = true
+			}
 			switch {
 			case want && !inService:
 				register = append(register, ip)

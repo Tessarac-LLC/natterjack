@@ -243,8 +243,17 @@ they rest on:
   the address (`natterjack.io/egress-held`), a pass later: a packet of a
   synced flow that reached the taker before its commit would be translated
   anew, from the taker's own address, and a TCP server would reset it (the
-  kind run showed one such UDP packet). The target address stays
-  registered meanwhile; coming home works the same way.
+  kind run showed one such UDP packet). The condition names the assignment
+  it was said of (a hash of it), so what an agent said under an older one
+  never counts. The target address stays registered meanwhile; coming home
+  works the same way. Availability comes first: a gateway whose sync cannot
+  run (no certificate yet, its port taken) still takes the address and says
+  it holds it, and one coming home with no sync running does not wait for
+  a resync; their flows end, as without state sync, and
+  `natterjack_agent_statesync_running` says so.
+- **A taker** is a live slot of the subnet that passes its safety checks
+  (as a route target must) and whose agent runs: one restarting could not
+  say it holds the address, and the routes would wait on it.
 - **Peers are a pool's gateways in one slot subnet**, not one zone: only
   they can take each other's addresses, and an agent refuses a peer address
   outside its subnet. A gateway whose agent restarts stays a peer, holding
@@ -260,6 +269,13 @@ they rest on:
   `spec.nodeName`, whatever the request names, and writes it and the CA
   bundle as pod annotations. The CA is a P-256 key in a Secret, rotated 30
   days before its year ends.
+
+Known gaps:
+
+- An instance terminated so fast that EC2 detaches its slot before the
+  agents' probes or Kubernetes call its node down leaves the slot on no
+  node with its own address: no takeover, and its flows end, as without
+  state sync.
 
 Assumptions only AWS can settle, for the EKS suite:
 

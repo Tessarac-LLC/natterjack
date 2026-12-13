@@ -88,6 +88,15 @@ func associationsOf(p Plan) []string {
 
 func held(p Plan, pod string) []string { return p.Agents[pod].Gateway.EgressIPs }
 
+// holds makes n's agent say its data path holds ips under the assignment
+// written on its pod.
+func holds(n *Node, ips ...string) {
+	if n.Agent.GatewayRaw == "" {
+		n.Agent.GatewayRaw = `{"slotID":"` + n.Name + `"}`
+	}
+	n.Agent.Held, n.Agent.HeldFor = ips, v1.AssignmentHash(n.Agent.GatewayRaw)
+}
+
 // In the steady state nothing moves, every gateway holds its own address,
 // and the assignment names it.
 func TestEgressSteadyState(t *testing.T) {
@@ -153,7 +162,7 @@ func TestDeadGatewaysEgressMovesWithItsRoutes(t *testing.T) {
 	if got := movesOf(p); len(got) != 0 {
 		t.Fatalf("route moves %v before the taker said it holds the address", got)
 	}
-	byName(nodes, "gw2").Agent.Held = []string{"10.0.1.201", "10.0.1.202"}
+	holds(byName(nodes, "gw2"), "10.0.1.201", "10.0.1.202")
 	p = runEgress(syncSpec, slots, nodes...)
 	if got := movesOf(p); !slices.Equal(got, []string{"rtb-1 0.0.0.0/0 eni-1->eni-2", "rtb-1 64:ff9b::/96 eni-1->eni-2"}) {
 		t.Fatalf("route moves %v; want both with the address", got)
@@ -297,7 +306,8 @@ func TestEgressAndItsRoutesComeHome(t *testing.T) {
 	// home; rtb-2's stays; the vanished one is forgotten.
 	slots[0].SecondaryIPs, slots[1].SecondaryIPs = []string{"10.0.1.201"}, []string{"10.0.1.202"}
 	slots[0].EgressAssociation = cloud.Association{Slot: "eni-1", PrivateIP: "10.0.1.201"}
-	w5.Agent.EgressAway, w5.Agent.Pending, w5.Agent.Held = "", true, []string{"10.0.1.201"}
+	w5.Agent.EgressAway, w5.Agent.Pending = "", true
+	holds(w5, "10.0.1.201")
 	pools[0].MovedRoutes = p.MovedRoutes["default"]
 	p = Compute(Input{Pools: pools, Slots: slots, Nodes: nodes, Now: t0})
 	if got := movesOf(p); !slices.Equal(got, []string{"rtb-1 0.0.0.0/0 eni-2->eni-1"}) {
@@ -371,7 +381,7 @@ func TestTargetFollowsEgress(t *testing.T) {
 		}
 	}
 	slots[0].SecondaryIPs, slots[1].SecondaryIPs = []string{"10.0.1.101"}, []string{"10.0.1.102", "10.0.1.201", "10.0.1.202"}
-	byName(nodes, "gw2").Agent.Held = []string{"10.0.1.201", "10.0.1.202"}
+	holds(byName(nodes, "gw2"), "10.0.1.201", "10.0.1.202")
 	p = Compute(Input{Pools: pool(spec), Slots: slots, Nodes: nodes, Now: t0, LoadBalancers: map[string]cloud.LoadBalancerState{tg: st}})
 	if got := movesOfTargets(p); !slices.Equal(got, []string{"10.0.1.101 eni-1->eni-2"}) || !strings.Contains(p.TargetMoves[0].Reason, "egress address") {
 		t.Fatalf("target moves %v (%+v)", got, p.TargetMoves)
@@ -398,7 +408,8 @@ func TestTargetFollowsEgress(t *testing.T) {
 	}
 	slots[0].SecondaryIPs = []string{"10.0.1.201"}
 	slots[1].SecondaryIPs = []string{"10.0.1.101", "10.0.1.102", "10.0.1.202"}
-	w5.Agent.EgressAway, w5.Agent.Pending, w5.Agent.Held = "", true, []string{"10.0.1.201"}
+	w5.Agent.EgressAway, w5.Agent.Pending = "", true
+	holds(w5, "10.0.1.201")
 	p = Compute(Input{Pools: pool(spec), Slots: slots, Nodes: nodes, Now: t0, LoadBalancers: map[string]cloud.LoadBalancerState{tg: st}})
 	if got := movesOfTargets(p); !slices.Equal(got, []string{"10.0.1.101 eni-2->eni-1"}) {
 		t.Fatalf("target moves home %v", got)
@@ -504,7 +515,7 @@ func TestReconcilerMovesEgressInOrder(t *testing.T) {
 	}
 	// The taker's agent says it holds both: the route follows.
 	tp := h.pod(taker)
-	tp.Status.Conditions = append(tp.Status.Conditions, corev1.PodCondition{Type: v1.ConditionEgressHeld, Status: corev1.ConditionTrue, Reason: "Held", Message: "10.0.0.51,10.0.0.61"})
+	tp.Status.Conditions = append(tp.Status.Conditions, corev1.PodCondition{Type: v1.ConditionEgressHeld, Status: corev1.ConditionTrue, Reason: v1.EgressHeldReason(tp.Annotations[v1.AnnotationGateway]), Message: "10.0.0.51,10.0.0.61"})
 	if err := k8s.Status().Update(h.ctx, tp); err != nil {
 		t.Fatal(err)
 	}
@@ -667,5 +678,81 @@ func TestEgressStaysWithAGatewayComingUp(t *testing.T) {
 	p = runEgress(syncSpec, slots, nodes...)
 	if got := egressMovesOf(p); !slices.Equal(got, []string{"10.0.1.202 eni-1->eni-2"}) {
 		t.Fatalf("moves %v; want only the taken-over address to leave the slot on no node, back to its own live slot", got)
+	}
+}
+
+// What an agent said it held under an older assignment is not held now:
+// the route waits for it to say so of the one that gives it the address.
+func TestStaleHeldIsNotHeld(t *testing.T) {
+	slots, nodes := egressCluster()
+	sees(nodes, byName(nodes, "gw1").Addr, "w5", "w6")
+	gw2 := byName(nodes, "gw2")
+	holds(gw2, "10.0.1.201", "10.0.1.202")
+	gw2.Agent.GatewayRaw = `{"slotID":"eni-2","egressIPs":["10.0.1.202"]}` // rewritten since
+	p := runEgress(syncSpec, slots, nodes...)
+	if got := movesOf(p); len(got) != 0 {
+		t.Fatalf("route moves %v on a held condition from an older assignment", got)
+	}
+}
+
+// A taker is a slot whose agent runs and that passes its safety checks: one
+// whose agent restarts, or one in Warn mode with a problem, is not chosen
+// while another live slot is.
+func TestTakerIsALiveUsableSlotWithItsAgent(t *testing.T) {
+	slots, nodes := egressCluster()
+	s5 := attached(slot("eni-5", "a"), "i-w5")
+	s5.SubnetID, s5.EgressIP, s5.EgressAllocationID = "subnet-a", "10.0.1.205", "eipalloc-eni-5"
+	s5.SecondaryIPs = []string{"10.0.1.205"}
+	s5.EgressAssociation = cloud.Association{Slot: "eni-5", PrivateIP: "10.0.1.205"}
+	slots = append(slots, s5)
+	nodes[4] = serving(nodes[4], s5)
+	// eni-2 would win (lower ID, same load); its agent restarts.
+	gw2 := byName(nodes, "gw2")
+	gw2.Agent, gw2.AgentGone, gw2.LastServed = nil, t0.Add(-5*time.Second), "eni-2"
+	sees(nodes, byName(nodes, "gw1").Addr, "w5", "w6")
+	p := Compute(Input{Pools: pool(syncSpec), Slots: slots, Nodes: nodes, Now: t0, AgentGrace: time.Minute})
+	if got := egressMovesOf(p); !slices.Equal(got, []string{"10.0.1.201 eni-1->eni-5"}) {
+		t.Fatalf("moves %v; want the taker with a running agent", got)
+	}
+	// In Warn mode a slot with a problem serves, but is no taker.
+	slots, nodes = egressCluster()
+	slots = append(slots, s5)
+	nodes[4] = serving(nodes[4], s5)
+	slots[1].Problems = []string{"the ENI has no security group"}
+	spec := syncSpec
+	spec.SafetyChecks = v1.SafetyChecksWarn
+	sees(nodes, byName(nodes, "gw1").Addr, "w5", "w6")
+	p = runEgress(spec, slots, nodes...)
+	if got := egressMovesOf(p); !slices.Equal(got, []string{"10.0.1.201 eni-1->eni-5"}) {
+		t.Fatalf("moves %v; want the usable taker", got)
+	}
+}
+
+// Behind a load balancer with state sync, a target whose gateway is gone
+// and whose egress address has nowhere to go is deregistered, as without
+// state sync; only one waiting for its taker stays registered.
+func TestLoadBalancerTargetWithNoTakerIsDeregistered(t *testing.T) {
+	slots, nodes := egressCluster()
+	for i, ip := range []string{"10.0.1.101", "10.0.1.102", "10.0.2.103", "10.0.9.104"} {
+		slots[i].TargetIP = ip
+		slots[i].SecondaryIPs = append(slots[i].SecondaryIPs, ip)
+		slots[i].Routes, slots[i].RouteTarget = nil, false
+	}
+	spec := lbSpec
+	spec.StateSync = v1.StateSyncEnabled
+	st := cloud.LoadBalancerState{Registered: map[string]string{"10.0.1.101": "healthy", "10.0.1.102": "healthy", "10.0.2.103": "healthy", "10.0.9.104": "healthy"}, Sources: map[string][]string{"a": {"10.0.1.5"}, "b": {"10.0.2.5"}}}
+	byName(nodes, "gw3").Ready = false // zone b's only gateway
+	p := Compute(Input{Pools: pool(spec), Slots: slots, Nodes: nodes, Now: t0, LoadBalancers: map[string]cloud.LoadBalancerState{tg: st}})
+	dereg := false
+	for _, c := range p.TargetChanges {
+		if !c.Register && slices.Contains(c.IPs, "10.0.2.103") {
+			dereg = true
+		}
+		if c.Register && slices.Contains(c.IPs, "10.0.2.103") {
+			t.Fatalf("a target with no gateway is registered: %+v", c)
+		}
+	}
+	if !dereg {
+		t.Fatalf("changes %+v; want 10.0.2.103 deregistered", p.TargetChanges)
 	}
 }

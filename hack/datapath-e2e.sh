@@ -613,13 +613,14 @@ caches() {
 	n="$(agent_metric "$1" natterjack_agent_statesync_cached_flows | awk '{print $2}')"
 	[[ -n "$n" ]] && ((${n%.*} >= $2))
 }
-# took_over ADDRESS: a gateway recorded committing ADDRESS's flows, and
-# created some.
+# took_over ADDRESS N: gateways recorded committing ADDRESS's flows, and
+# creating some, at least N times (the takeover, and the coming home).
 took_over() {
-	local evs
+	local evs n
 	evs="$(kubectl -n "$ns" get events -o jsonpath='{range .items[?(@.reason=="StateSyncTakeover")]}{.message}{"\n"}{end}')"
-	grep -E "egress address $1: [1-9][0-9]* flows created" <<<"$evs" ||
-		fail "no gateway recorded committing $1's flows: $evs"
+	n="$(grep -cE "egress address $1: [1-9][0-9]* flows created" <<<"$evs" || true)"
+	((n >= $2)) || fail "gateways recorded committing $1's flows $n times, not $2: $evs"
+	grep -E "egress address $1:" <<<"$evs"
 }
 # start_streams NS TARGET SECONDS PUBLIC: a TCP connection and a UDP flow
 # from the VPC instance in namespace NS to the internet host's stream port
@@ -658,7 +659,7 @@ streams_survived() {
 	for p in tcp udp; do
 		r="$(cat "$work/out/stream-$p.json")"
 		jq -e --arg pub "$1:" --argjson end $((($2 - 3) * 1000)) \
-			'(.sources | length) == 1 and (.sources[0] | startswith($pub)) and .lastMs >= $end and .maxGapMs < 45000 and (.proto == "udp" or .err == null)' <<<"$r" >/dev/null ||
+			'(.sources | length) == 1 and (.sources[0] | startswith($pub)) and .lastMs >= $end and .maxGapMs < 15000 and (.proto == "udp" or .err == null)' <<<"$r" >/dev/null ||
 			fail "the $p flow did not survive its gateway's death: $r"
 		echo "$p: one source, $(jq -r '.sources[0]' <<<"$r"), $(jq -r '.received' <<<"$r") of $(jq -r '.sent' <<<"$r") answered, longest gap $(jq -r '.maxGapMs' <<<"$r") ms"
 	done
@@ -668,7 +669,7 @@ streams_broke() {
 	local p r
 	for p in tcp udp; do
 		r="$(cat "$work/out/stream-$p.json")"
-		jq -e --argjson end $((($1 - 3) * 1000)) '(.sources | length) > 1 or .lastMs < $end or .err != null' <<<"$r" >/dev/null ||
+		jq -e --argjson end $((($1 - 3) * 1000)) '(.sources | length) > 1 or .lastMs < $end or (.proto == "tcp" and .err != null)' <<<"$r" >/dev/null ||
 			fail "the $p flow survived its gateway's death without state sync: $r"
 		echo "$p broke, as it does without state sync: $r"
 	done
@@ -926,14 +927,18 @@ lb_checks() {
 		eventually 120 "$gw syncs" sync_running "$gw"
 		eventually 60 "$gw2 syncs" sync_running "$gw2"
 	fi
-	start_streams vpc-subnet-a 203.0.113.1:7000 90 198.51.100.11
+	# With state sync the flows run until eni-a1 is home again, on another
+	# node, so that coming home is proven with them open too.
+	local secs=90
+	if synced; then secs=240; fi
+	start_streams vpc-subnet-a 203.0.113.1:7000 "$secs" 198.51.100.11
 	if synced; then
 		eventually 90 "$gw2 caches the flows of eni-a1's egress address" caches "$gw2" 2
 	fi
 	sleep 5
 
-	# Without warning: the node serving eni-a1 stops.
-	docker stop "$gw" >/dev/null
+	# Without warning: the node serving eni-a1 dies.
+	docker kill "$gw" >/dev/null
 	start=$(date +%s)
 	moved() { [[ "$(holder 10.250.1.20)" == eni-a2 ]]; }
 	eventually 60 "eni-a1's target address moves to eni-a2" moved
@@ -951,24 +956,27 @@ lb_checks() {
 	fi
 	eventually 60 "new load-balanced flows work again, all through eni-a2" all_ok
 	ok=$(($(date +%s) - start))
-	echo "eni-a1's node stopped; its target address moved to eni-a2 and new flows worked again after ${ok}s"
-	eventually 150 "the long flows finish" streams_done
-	if synced; then
-		streams_survived 198.51.100.11 90
-		took_over 10.250.1.30
-	else
-		streams_broke 90
-	fi
+	echo "eni-a1's node died; its target address moved to eni-a2 and new flows worked again after ${ok}s"
 	home() { [[ "$(holder 10.250.1.20)" == eni-a1 ]] && slot_is eni-a1 Active; }
 	if synced; then
-		# With state sync the slot comes back on another node of zone a,
-		# whose gateway waits for its egress address with its data path up.
+		# The slot comes back on another node of zone a, whose gateway gets
+		# the flows from eni-a2, then its egress and target addresses, while
+		# the flows still run.
 		elsewhere() { [[ -n "$(slot eni-a1 node)" && "$(slot eni-a1 node)" != "$gw" ]]; }
-		eventually 240 "eni-a1 moves to another node" elsewhere
+		eventually 180 "eni-a1 moves to another node" elsewhere
 		home() { [[ "$(holder 10.250.1.20)" == eni-a1 && "$(holder 10.250.1.30)" == eni-a1 && "$(associated eipalloc-eni-a1)" == eni-a1 ]] && slot_is eni-a1 Active; }
+		eventually 180 "eni-a1 serves again and its target and egress addresses come home" home
+		streams_done && fail "the flows ended before eni-a1 came home: lengthen them"
+		eventually $((secs + 60)) "the long flows finish" streams_done
+		streams_survived 198.51.100.11 "$secs"
+		took_over 10.250.1.30 2
+		docker start "$gw" >/dev/null
+	else
+		eventually $((secs + 60)) "the long flows finish" streams_done
+		streams_broke "$secs"
+		docker start "$gw" >/dev/null
+		eventually 300 "eni-a1 serves again and its target address comes home" home
 	fi
-	docker start "$gw" >/dev/null
-	eventually 300 "eni-a1 serves again and its target address comes home" home
 	eventually 60 "eni-a1's target address healthy again" healthy 10.250.1.20
 	echo "eni-a1 serves on $(slot eni-a1 node) with its target address again"
 }
@@ -1003,7 +1011,8 @@ state_sync_checks() {
 	gw="$(slot "$x" node)" gw2="$(slot "$y" node)"
 	eventually 120 "$gw syncs" sync_running "$gw"
 	eventually 60 "$gw2 syncs" sync_running "$gw2"
-	start_streams "$inst" "$(at 203.0.113.1):7000" 90 "${public[$x]}"
+	# The flows run until the slot is home again, on another node.
+	start_streams "$inst" "$(at 203.0.113.1):7000" 240 "${public[$x]}"
 	eventually 90 "$gw2 caches the flows of $x's egress address" caches "$gw2" 2
 	sleep 5
 
@@ -1015,18 +1024,20 @@ state_sync_checks() {
 	echo "$x's node died; its egress address, Elastic IP and route were on $y after $(($(date +%s) - start))s"
 	# New flows leave from the stand-in's own address, while it stands in.
 	eventually 30 "new routed flows leave through $y" routed_from "${public[$y]}"
-	eventually 150 "the long flows finish" streams_done
-	streams_survived "${public[$x]}" 90
-	took_over "${egress[$x]}"
 
 	# Kubernetes notices the dead node and the slot moves to another node
-	# of zone a, whose gateway waits for the egress address with its data
-	# path up (EgressAway), gets it, commits the stand-in's flows of it and
-	# serves; the route comes home with it.
+	# of zone a, whose gateway gets the stand-in's flows (StateSyncPending),
+	# then waits for the egress address with its data path up (EgressAway),
+	# gets it, commits those flows and serves; the route comes home with it.
+	# The flows run throughout.
 	elsewhere() { [[ -n "$(slot "$x" node)" && "$(slot "$x" node)" != "$gw" ]]; }
-	eventually 240 "$x moves to another node" elsewhere
+	eventually 180 "$x moves to another node" elsewhere
 	home() { [[ "$(holder "${egress[$x]}")" == "$x" && "$(associated "eipalloc-$x")" == "$x" ]] && slot_is "$x" Active && route_on "$x"; }
-	eventually 240 "$x serves again, with its egress address, Elastic IP and route" home
+	eventually 180 "$x serves again, with its egress address, Elastic IP and route" home
+	streams_done && fail "the flows ended before $x came home: lengthen them"
+	eventually 300 "the long flows finish" streams_done
+	streams_survived "${public[$x]}" 240
+	took_over "${egress[$x]}" 2
 	docker start "$gw" >/dev/null
 	eventually 60 "the instance leaves from $x's Elastic IP again" routed_from "${public[$x]}"
 	[[ -z "$(kubectl get egresspool default -o jsonpath='{.metadata.annotations.natterjack\.io/moved-routes}')" ]] ||

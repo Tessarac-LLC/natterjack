@@ -152,6 +152,10 @@ apply to the sync port; the node security groups do.
   carries a dead slot's routes it translates new connections to its own
   address; when the routes go home with the slot's address, those
   connections end (the connections from before the failure go on).
+- **When the sync cannot run** on a gateway (no certificate yet, its port
+  taken: `natterjack_agent_statesync_running` is 0), it still takes over
+  and comes home, so traffic keeps flowing; the flows it carries end, as
+  without state sync.
 - **A gateway drained on purpose** keeps its addresses for the drain window
   and moves with its slot, as before: its connections finish or end with
   the window.

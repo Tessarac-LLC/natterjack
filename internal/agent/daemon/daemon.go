@@ -307,7 +307,11 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 		for i, h := range g.Held {
 			held[i] = h.String()
 		}
-		a.setCondition(ctx, s.Self, v1.ConditionEgressHeld, true, corev1.ConditionTrue, "Held", strings.Join(held, ","))
+		raw := ""
+		if s.Self != nil {
+			raw = s.Self.Annotations[v1.AnnotationGateway]
+		}
+		a.setCondition(ctx, s.Self, v1.ConditionEgressHeld, true, corev1.ConditionTrue, v1.EgressHeldReason(raw), strings.Join(held, ","))
 	}
 
 	status, reason, msg := a.gatewayCondition(d.Gateway, st)

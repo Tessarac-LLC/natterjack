@@ -159,6 +159,11 @@ func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
 			continue
 		}
 		out.holds[s.ID] = map[string]bool{}
+		// Only what the agent says of the assignment it was last given:
+		// an address it held under an older one is not held now.
+		if n.Agent.HeldFor != v1.AssignmentHash(n.Agent.GatewayRaw) {
+			continue
+		}
 		for _, ip := range n.Agent.Held {
 			out.holds[s.ID][ip] = true
 		}
@@ -248,7 +253,14 @@ func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
 		pick := func(subnet, not string) string {
 			best := ""
 			for _, s := range slots {
-				if s.SubnetID != subnet || s.ID == not || !live(s) {
+				// A taker must be live, pass its safety checks (as a route
+				// target must) and have its agent running: one restarting
+				// cannot say it holds the address, and the routes would
+				// wait on it.
+				if s.SubnetID != subnet || s.ID == not || !live(s) || !s.Usable() {
+					continue
+				}
+				if n := byInstance[s.Instance]; n == nil || n.Agent == nil || !n.Agent.Ready {
 					continue
 				}
 				if best == "" || held[s.ID] < held[best] || held[s.ID] == held[best] && s.ID < best {
@@ -414,8 +426,8 @@ func planMovedRoutes(in Input, p *Plan, e egressPlan) {
 			switch {
 			case !ok:
 				delete(moved, k) // the route is gone
-			case cur == owner:
-				delete(moved, k)
+			case cur == owner, zoneOf[owner] == "":
+				delete(moved, k) // home, or its slot is gone
 			case homeHeld(e, owner) && zoneOf[owner] == routeHome(home[k], zoneOf[cur]):
 				table, dest, _ := strings.Cut(k, " ")
 				back = append(back, RouteMove{Table: table, Destination: dest, From: cur, To: owner, Reason: "back with its slot's egress address, whose gateway is up again"})

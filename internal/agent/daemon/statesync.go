@@ -193,6 +193,8 @@ type syncRun struct {
 	// committed are the held addresses whose cached flows were written to
 	// conntrack; an address that leaves and comes back is committed again.
 	committed map[netip.Addr]bool
+	// holderSince is when each peer address got its current holder.
+	holderSince map[netip.Addr]time.Time
 }
 
 // runKey is what a run is built for: a change restarts it, its cache lost.
@@ -261,7 +263,7 @@ func (s *Syncer) start(ctx context.Context, d *agent.Desired, key string) (*sync
 		}
 		ns = h
 	}
-	r := &syncRun{key: key, ns: ns, started: time.Now(), grants: map[string][]netip.Addr{}, addrs: map[netip.Addr]bool{}, committed: map[netip.Addr]bool{}}
+	r := &syncRun{key: key, ns: ns, started: time.Now(), grants: map[string][]netip.Addr{}, addrs: map[netip.Addr]bool{}, committed: map[netip.Addr]bool{}, holderSince: map[netip.Addr]time.Time{}}
 	pol := syncPolicy(d, cfg)
 	r.policy.Store(&pol)
 	r.cache = statesync.NewCache(statesync.CacheConfig{Timeouts: timeouts, Xlat6: xlat6})
@@ -348,8 +350,15 @@ func (s *Syncer) ReadyFor(egress netip.Addr) bool {
 			holder = node
 		}
 	}
+	// A resync counts only if it ended after this sync started and after
+	// the holder took the address: one from before holds none of its flows
+	// of it.
+	since := r.started
+	if t := r.holderSince[egress]; t.After(since) {
+		since = t
+	}
 	r.mu.Unlock()
-	return holder == "" || !r.server.LastResync(holder).Before(r.started)
+	return holder == "" || r.server.LastResync(holder).After(since)
 }
 
 // allow returns the egress addresses node may sync for: those the
@@ -395,7 +404,15 @@ func (s *Syncer) Update(d *agent.Desired) {
 		grants[node] = slices.Clone(p.Egress)
 		addrs[p.Addr] = true
 	}
+	now := time.Now()
 	r.mu.Lock()
+	for node, ips := range grants {
+		for _, ip := range ips {
+			if !slices.Contains(r.grants[node], ip) {
+				r.holderSince[ip] = now
+			}
+		}
+	}
 	r.grants, r.addrs = grants, addrs
 	for a := range r.committed {
 		if !slices.Contains(d.Gateway.Held, a) {

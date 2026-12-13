@@ -79,8 +79,10 @@ type Agent struct {
 	// controller writes it again.
 	Serves string
 	// Held are the egress addresses the agent's data path holds
-	// (ConditionEgressHeld).
-	Held []string
+	// (ConditionEgressHeld), and HeldFor the assignment it said that of
+	// (AssignmentHash); GatewayRaw is the assignment written on its pod.
+	Held                []string
+	HeldFor, GatewayRaw string
 	// EgressAway is the slot whose gateway this agent runs with its data
 	// path up while the slot's egress address is on another slot
 	// (ReasonEgressAway), or "".

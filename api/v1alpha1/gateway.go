@@ -18,6 +18,7 @@ package v1alpha1
 
 import (
 	"encoding/base64"
+	"hash/fnv"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -46,10 +47,12 @@ const (
 	AnnotationStateSyncCA = Group + "/statesync-ca"
 	// ConditionEgressHeld is the pod condition in which a gateway publishes
 	// the egress addresses its data path holds, comma-separated, in its
-	// message: each taken over from a dead gateway only once that gateway's
-	// flows of it were committed. The controller moves routes and target
-	// addresses to it only then, so their flows' first packets find their
-	// state.
+	// message, and in its reason the assignment it applied
+	// (EgressHeldReason). An address taken over from a dead gateway is held
+	// only after the agent tried to commit that gateway's flows of it: when
+	// state sync runs, they are in its conntrack first. The controller
+	// moves routes and target addresses to it only then, so their flows'
+	// first packets find their state.
 	ConditionEgressHeld corev1.PodConditionType = Group + "/egress-held"
 	// ConditionStateSyncCSR is the pod condition in which a gateway of a
 	// pool with stateSync publishes a certificate request for its key,
@@ -127,8 +130,9 @@ type StateSyncPeer struct {
 }
 
 // EgressHeld are the egress addresses the pod's agent publishes its data
-// path holds; nil when it has published none.
-func EgressHeld(p *corev1.Pod) []string {
+// path holds, and the AssignmentHash of the assignment it applied; nil and
+// "" when it has published none.
+func EgressHeld(p *corev1.Pod) ([]string, string) {
 	for _, c := range p.Status.Conditions {
 		if c.Type != ConditionEgressHeld || c.Status != corev1.ConditionTrue {
 			continue
@@ -139,9 +143,25 @@ func EgressHeld(p *corev1.Pod) []string {
 				out = append(out, f)
 			}
 		}
-		return out
+		return out, strings.TrimPrefix(c.Reason, egressHeldReason)
 	}
-	return nil
+	return nil, ""
+}
+
+// egressHeldReason starts the reason of ConditionEgressHeld; the
+// AssignmentHash of the assignment applied follows it.
+const egressHeldReason = "Applied"
+
+// EgressHeldReason is the reason an agent publishes with the egress
+// addresses it holds under the assignment raw (AnnotationGateway).
+func EgressHeldReason(raw string) string { return egressHeldReason + AssignmentHash(raw) }
+
+// AssignmentHash names an assignment (AnnotationGateway's value), so that
+// what an agent says of one is never taken for another.
+func AssignmentHash(raw string) string {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(raw))
+	return strconv.FormatUint(h.Sum64(), 16)
 }
 
 // StateSyncCSR is the certificate request the pod's agent publishes, or
