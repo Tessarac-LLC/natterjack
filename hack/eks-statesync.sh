@@ -290,6 +290,23 @@ untracked() {
 	return 1
 }
 tracked() { ! untracked "$1"; }
+# untracked_ids: the IDs of this cluster's untracked groups, one per line.
+untracked_ids() {
+	aws ec2 describe-security-groups \
+		--filters "Name=tag:natterjack.io/cluster,Values=$cluster" "Name=tag:natterjack.io/untracked,Values=true" \
+		--query 'SecurityGroups[].GroupId' --output text | tr '\t' '\n'
+}
+# attach_watch SLOT FILE: as fast as EC2 answers, SLOT's attachment and its
+# security groups, from one call each sample, so each line shows them as
+# they were at one moment: "time status instance groups". Until killed.
+attach_watch() {
+	set +e
+	while :; do
+		# shellcheck disable=SC2016 # JMESPath literals, not shell
+		printf '%s %s\n' "$(date -u +%H:%M:%S)" "$(aws ec2 describe-network-interfaces --network-interface-ids "$1" \
+			--query 'NetworkInterfaces[0].[Attachment.Status || `none`, Attachment.InstanceId || `none`, join(`,`, Groups[].GroupId)]' --output text 2>/dev/null | tr '\t' ' ')" >>"$2"
+	done
+}
 all_untracked() {
 	local s
 	for s in $(slot_ids); do untracked "$s" || return 1; done
@@ -819,6 +836,14 @@ run_case() {
 	) &
 	mv=$!
 	bg+=("$mv")
+	# Where the slot is attached and what groups it carries, sampled
+	# together, until it is home: the controller must never attach it
+	# carrying the untracked group.
+	aw_file="$OUT/statesync-attach-$c.txt"
+	: >"$aw_file"
+	attach_watch "$victim" "$aw_file" &
+	aw=$!
+	bg+=("$aw")
 	if $synced; then
 		eventually 60 "$victim's untracked group comes off while its node is dead (EC2)" tracked "$victim"
 		record "$c: $victim's untracked group off after $(t)"
@@ -863,6 +888,21 @@ run_case() {
 		[[ "$home_node" == "$victim_node" ]] || unheld="untracked=yes slot=[^@]*@($victim_node)?\$"
 		bad="$(awk -v d="$died" '$1 >= d' "$tl" | grep -E "$unheld" || true)"
 		[[ -z "$bad" ]] || fail "$c: $victim carried the untracked group while on no gateway or its dead node: $bad (see $tl)"
+		# Attached to its new node without the group: the first sample on
+		# that instance, and every sample still attaching, carry none of the
+		# cluster's untracked groups; it comes on only once the gateway holds
+		# the slot.
+		kill "$aw" 2>/dev/null || true
+		local ugs first_new on_new
+		ugs="$(untracked_ids | paste -sd'|' -)"
+		[[ -n "$ugs" ]] || fail "$c: found none of the cluster's untracked groups (EC2)"
+		first_new="$(awk -v dead="$victim_instance" '$3 != "none" && $3 != dead' "$aw_file" | head -n 1)"
+		[[ -n "$first_new" ]] || fail "$c: $aw_file never shows $victim attached to another instance"
+		! grep -qE "($ugs)" <<<"$first_new" || fail "$c: $victim was attached to its new node carrying the untracked group: $first_new (see $aw_file)"
+		bad="$(awk -v dead="$victim_instance" '$3 != "none" && $3 != dead && $2 == "attaching"' "$aw_file" | grep -E "($ugs)" || true)"
+		[[ -z "$bad" ]] || fail "$c: $victim carried the untracked group while attaching: $bad (see $aw_file)"
+		on_new="$(awk -v dead="$victim_instance" '$3 != "none" && $3 != dead' "$aw_file" | grep -E "($ugs)" | head -n 1 || true)"
+		record "$c: $victim attached to its new instance at ${first_new%% *} without the untracked group; the group on at ${on_new%% *} (samples in statesync-attach-$c.txt)"
 		record "$c: $victim home on $home_node, with $eg, $victim_pub and its $($lb && echo "target address" || echo route), after $(t)"
 		gw_conntrack "$home_node" >"$OUT/statesync-conntrack-$c-home.txt" 2>&1 || true
 		record "$c: the home gateway's connection tracking in statesync-conntrack-$c-home.txt; flows so far:"
@@ -891,6 +931,7 @@ run_case() {
 		eventually $((secs + 120)) "the flows finish" flows_done
 		kill "$wd" 2>/dev/null || true
 		fetch_flows "$c"
+		kill "$aw" 2>/dev/null || true
 		broke "$c" "$secs"
 		! grep -q "egress-on=$taker " "$tl" || fail "$c: $eg moved to $taker with stateSync Disabled"
 		record "$c: $eg never left $victim"
