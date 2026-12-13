@@ -89,3 +89,8 @@ output "receivers" {
   description = "The bench's receivers: instance ID and public IPv4 address."
   value       = [for r in aws_instance.receiver : { id = r.id, public_ip = r.public_ip }]
 }
+
+output "bench_gateways" {
+  description = "The bench's gateway node count, which hack/eks-bench.sh waits for."
+  value       = var.bench_gateways
+}

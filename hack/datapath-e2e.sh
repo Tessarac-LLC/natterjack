@@ -49,7 +49,9 @@
 # the failover included, then runs through WireGuard, and the run also
 # proves that steered flows cross the source node's WireGuard device.
 #
-# Usage: [MESH=istio|ambient|linkerd] [IPFAMILY=ipv4|ipv6] [TUNNEL=geneve|wireguard] hack/datapath-e2e.sh [kindnet|cilium|calico] [kindest/node image]
+# Usage: [MESH=istio|ambient|linkerd] [IPFAMILY=ipv4|ipv6] [TUNNEL=geneve|wireguard] [RESTART_LOOPS=n] hack/datapath-e2e.sh [kindnet|cilium|calico] [kindest/node image]
+# RESTART_LOOPS repeats the agent-restart step n times (1 by default), to
+# catch a rare failure there in one run.
 set -euo pipefail
 
 cni="${1:-kindnet}"
@@ -57,6 +59,11 @@ node_image="${2:-kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a2
 mesh="${MESH:-}"
 family="${IPFAMILY:-ipv4}"
 tunnel="${TUNNEL:-geneve}"
+loops="${RESTART_LOOPS:-1}"
+if [[ ! "$loops" =~ ^[1-9][0-9]*$ ]]; then
+	echo "RESTART_LOOPS must be a whole number from 1, not '$loops'" >&2
+	exit 2
+fi
 case "$tunnel" in geneve | wireguard) ;; *)
 	echo "unknown tunnel $tunnel; want geneve or wireguard" >&2
 	exit 2
@@ -110,6 +117,11 @@ trap cleanup EXIT
 step() { printf '\n== %s\n' "$*"; }
 fail() {
 	printf 'FAIL: %s\n' "$*" >&2
+	# Inside an agent-restart round, whatever failed, its evidence first.
+	if [[ -n "${in_restart:-}" ]]; then
+		in_restart=""
+		restart_diag
+	fi
 	kubectl get egresspools -o yaml >&2 || true
 	kubectl -n "$ns" get pods -o wide >&2 || true
 	# The controller's decisions: slots attached, routes moved and why.
@@ -766,7 +778,7 @@ restart_flows() {
 # every agent, the replaced ones included.
 restart_diag() {
 	local n p
-	for n in "$pod_a" "$gw_a"; do
+	for n in "$pod_a" "$gw_a" "$pod_b" "$gw_b"; do
 		printf -- '--- flows on %s before the restart\n%s\n--- and now\n' "$n" "$(cat "$work/flows-before-$n" 2>/dev/null)" >&2
 		restart_flows "$n" >&2 || true
 	done
@@ -788,15 +800,19 @@ restart_diag() {
 }
 # Every reset the internet host sends, for the diagnostics.
 docker exec -d "$cloud" ip netns exec internet tcpdump -nn -U -i eth0 -w /fakecloud/resets.pcap 'tcp[tcpflags] & tcp-rst != 0'
-# RESTART_LOOPS repeats the step, to catch a rare failure in one run.
-for ((round = 1; round <= ${RESTART_LOOPS:-1}; round++)); do
+for ((round = 1; round <= loops; round++)); do
 	echo "agent restart, round $round"
-	for n in "$pod_a" "$gw_a"; do restart_flows "$n" >"$work/flows-before-$n" 2>&1 || true; done
+	in_restart=1
+	# This round's flows replace the last round's, so a failure before they
+	# are recorded shows none rather than the last round's.
+	rm -f "$work"/flows-before-*
 	# Follow every agent's log through the restart: a replaced pod's log is
 	# gone with the pod.
 	rm -f "$work"/agent-log-*
+	followers=()
 	for p in $(kubectl -n "$ns" get pods -l app.kubernetes.io/component=agent -o jsonpath='{.items[*].metadata.name}'); do
 		kubectl -n "$ns" logs -f "$p" >"$work/agent-log-$p" 2>&1 &
+		followers+=($!)
 	done
 	# Every agent restarts, as in an upgrade. The gateways' kernel state stays,
 	# so the slots stay where they are, connections through them live on, and
@@ -809,12 +825,17 @@ for ((round = 1; round <= ${RESTART_LOOPS:-1}; round++)); do
 			>"$work/stream-$1.out" 2>"$work/stream-$1.err"
 	}
 	lines() { wc -l <"$work/stream-$1.out" | tr -d ' '; }
+	# Last round's output would pass the start check before the new stream
+	# truncates it.
+	rm -f "$work"/stream-steered-*
 	stream steered-a &
 	stream_a=$!
 	stream steered-b &
 	stream_b=$!
 	eventually 30 "steered-a's stream started" test -s "$work/stream-steered-a.out"
 	eventually 30 "steered-b's stream started" test -s "$work/stream-steered-b.out"
+	# The streams' own flows, now that they exist, in both zones.
+	for n in "$pod_a" "$gw_a" "$pod_b" "$gw_b"; do restart_flows "$n" >"$work/flows-before-$n" 2>&1 || true; done
 	old_agents="$(kubectl -n "$ns" get pods -l app.kubernetes.io/component=agent -o jsonpath='{.items[*].metadata.uid}')"
 	kubectl -n "$ns" rollout restart "ds/$ds" >/dev/null
 	kubectl -n "$ns" rollout status "ds/$ds" --timeout=600s >/dev/null &
@@ -841,13 +862,14 @@ for ((round = 1; round <= ${RESTART_LOOPS:-1}; round++)); do
 		before="$(lines "$p")"
 		sleep 3
 		pid=stream_${p#steered-}
-		kill -0 "${!pid}" 2>/dev/null || { restart_diag; fail "$p's connection through its gateway ended in the restart: $(tail -n 2 "$work/stream-$p.out") $(cat "$work/stream-$p.err")"; }
-		(($(lines "$p") > before)) || { restart_diag; fail "$p's connection through its gateway stalled after the restart"; }
+		kill -0 "${!pid}" 2>/dev/null || { fail "$p's connection through its gateway ended in the restart: $(tail -n 2 "$work/stream-$p.out") $(cat "$work/stream-$p.err")"; }
+		(($(lines "$p") > before)) || { fail "$p's connection through its gateway stalled after the restart"; }
 	done
-	grep -aqv '^198\.51\.100\.11 ' "$work/stream-steered-a.out" && { restart_diag; fail "steered-a's connection changed address: $(grep -av '^198\.51\.100\.11 ' "$work/stream-steered-a.out" | head -n 1)"; }
-	grep -aqv '^198\.51\.100\.21 ' "$work/stream-steered-b.out" && { restart_diag; fail "steered-b's connection changed address: $(grep -av '^198\.51\.100\.21 ' "$work/stream-steered-b.out" | head -n 1)"; }
-	kill "$stream_a" "$stream_b" 2>/dev/null || true
-	wait "$stream_a" "$stream_b" 2>/dev/null || true
+	grep -aqv '^198\.51\.100\.11 ' "$work/stream-steered-a.out" && { fail "steered-a's connection changed address: $(grep -av '^198\.51\.100\.11 ' "$work/stream-steered-a.out" | head -n 1)"; }
+	grep -aqv '^198\.51\.100\.21 ' "$work/stream-steered-b.out" && { fail "steered-b's connection changed address: $(grep -av '^198\.51\.100\.21 ' "$work/stream-steered-b.out" | head -n 1)"; }
+	kill "$stream_a" "$stream_b" "${followers[@]}" 2>/dev/null || true
+	wait "$stream_a" "$stream_b" "${followers[@]}" 2>/dev/null || true
+	in_restart=""
 	echo "every agent restarted; slots stayed put through $checks checks, and both connections lived on ($(lines steered-a) and $(lines steered-b) lines)"
 done
 

@@ -237,7 +237,6 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 	problemCount.Set(float64(len(problems)))
 	gatewaysDown.Set(float64(len(s.Down)))
 	a.reportPaths(s.Down, d.CrossZone)
-	a.reportRings(&d)
 
 	st, err := a.Dataplane.Apply(&d)
 	if err != nil {
@@ -246,6 +245,8 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 		a.setCondition(ctx, s.Self, v1.ConditionGatewayReady, d.Gateway != nil, corev1.ConditionFalse, "ApplyFailed", err.Error())
 		return reconcile.Result{}, fmt.Errorf("apply data path: %w", err)
 	}
+	// Once applied: until then, new flows still follow the last rings.
+	a.reportRings(&d)
 	a.ready.Store(true)
 	a.saveRole(s.Self, &d)
 	for _, m := range []dataplane.Mode{dataplane.ModeNFTables, dataplane.ModeEBPF} {
