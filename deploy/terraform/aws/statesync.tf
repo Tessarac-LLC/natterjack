@@ -108,7 +108,7 @@ resource "aws_security_group" "slot_untracked" {
   count = length(local.sync_slots) > 0 ? 1 : 0
 
   name_prefix = "natterjack-${var.cluster_name}-untracked-"
-  description = "Natterjack state sync slots, while their gateway holds them: all traffic, so EC2 tracks no connection and a stand-in carries a dead gateway TCP flows. The gateway namespace drops what is not a reply."
+  description = "Natterjack state sync slots: all traffic, so EC2 tracks no connection and a stand-in carries a dead gateway TCP flows. The gateway namespace drops what is not a reply."
   vpc_id      = one(local.vpc_ids)
   tags        = merge(var.tags, { Name = "natterjack-${var.cluster_name}-untracked", "natterjack.io/cluster" = var.cluster_name, "natterjack.io/untracked" = "true" })
 

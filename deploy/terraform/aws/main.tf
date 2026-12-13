@@ -461,3 +461,22 @@ check "route_mode_matches_existing_slots" {
     : "route_mode is \"direct\", but this cluster has Gateway Load Balancer slots (${join(", ", sort(data.aws_network_interfaces.existing_gwlb_slots.ids))}). This change replaces them with Direct slots and removes the load balancer; EgressPools that still say routeMode: GatewayLoadBalancer stop carrying routed egress. To switch, apply and then set every pool's spec from the egress_pool_route output at once.")
   }
 }
+
+# The slots' security groups. Terraform sets them when it makes a slot and
+# leaves them after (ignore_changes above): with state_sync the controller
+# adds and removes the untracked group, and ignore_changes cannot depend on
+# a variable. So that a change made outside both still shows, every plan
+# and apply warns when a slot of this cluster carries a group that is
+# neither the slot group nor, with state_sync, the untracked group.
+data "aws_network_interface" "existing_slot" {
+  for_each = toset(data.aws_network_interfaces.existing_slots.ids)
+  id       = each.value
+}
+
+check "slot_security_groups" {
+  assert {
+    condition = alltrue([for id, e in data.aws_network_interface.existing_slot :
+    length(setsubtract(e.security_groups, concat([aws_security_group.slot.id], aws_security_group.slot_untracked[*].id))) == 0])
+    error_message = "These slots carry security groups this module did not give them: ${join("; ", [for id, e in data.aws_network_interface.existing_slot : "${id}: ${join(", ", sort(setsubtract(e.security_groups, concat([aws_security_group.slot.id], aws_security_group.slot_untracked[*].id))))}" if length(setsubtract(e.security_groups, concat([aws_security_group.slot.id], aws_security_group.slot_untracked[*].id))) > 0])}. Terraform does not change a slot's groups after making it (the controller adds and removes the untracked group). A group admitting traffic from outside the VPC quarantines the slot; with state_sync, one the controller does not know blocks it from setting the slot's groups. Remove them: aws ec2 modify-network-interface-attribute --network-interface-id <slot> --groups <the slot group, and the untracked group if the controller put it there>."
+  }
+}
