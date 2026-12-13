@@ -101,6 +101,69 @@ spec:
   policyName: {{ $fullname }}-controller-agent-pods
   validationActions: [Deny]
 ---
+# The controller patches an EgressPool only for a Gateway Load Balancer pool's
+# finalizer and target group annotation (RBAC cannot narrow a patch to its
+# metadata): it may change only natterjack.io/ annotations and finalizers,
+# never the spec or labels a user sets. Status is a subresource, outside this
+# policy.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $fullname }}-controller-pools
+  labels:
+    {{- include "natterjack.componentLabels" (dict "root" . "component" "controller") | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [natterjack.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [egresspools]
+  matchConditions:
+    - name: is-controller
+      expression: >-
+        request.userInfo.username == "system:serviceaccount:{{ .Release.Namespace }}:{{ include "natterjack.controller.serviceAccount" . }}"
+  variables:
+    - name: oldLabels
+      expression: "oldObject != null && has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}"
+    - name: newLabels
+      expression: "object != null && has(object.metadata.labels) ? object.metadata.labels : {}"
+    - name: oldAnnotations
+      expression: "oldObject != null && has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}"
+    - name: newAnnotations
+      expression: "object != null && has(object.metadata.annotations) ? object.metadata.annotations : {}"
+    - name: oldFinalizers
+      expression: "oldObject != null && has(oldObject.metadata.finalizers) ? oldObject.metadata.finalizers : []"
+    - name: newFinalizers
+      expression: "object != null && has(object.metadata.finalizers) ? object.metadata.finalizers : []"
+  validations:
+    - expression: request.operation == "UPDATE"
+      message: the controller never creates or deletes pools
+      reason: Forbidden
+    - expression: >-
+        (has(object.spec) ? object.spec : {}) == (has(oldObject.spec) ? oldObject.spec : {}) &&
+        variables.newLabels == variables.oldLabels
+      message: the controller may not change a pool's spec or labels
+      reason: Forbidden
+    - expression: >-
+        variables.oldAnnotations.all(k, k.startsWith("natterjack.io/") || (k in variables.newAnnotations && variables.newAnnotations[k] == variables.oldAnnotations[k])) &&
+        variables.newAnnotations.all(k, k.startsWith("natterjack.io/") || k in variables.oldAnnotations) &&
+        variables.oldFinalizers.all(f, f.startsWith("natterjack.io/") || f in variables.newFinalizers) &&
+        variables.newFinalizers.all(f, f.startsWith("natterjack.io/") || f in variables.oldFinalizers)
+      message: the controller may only change a pool's natterjack.io/ annotations and finalizers
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $fullname }}-controller-pools
+  labels:
+    {{- include "natterjack.componentLabels" (dict "root" . "component" "controller") | nindent 4 }}
+spec:
+  policyName: {{ $fullname }}-controller-pools
+  validationActions: [Deny]
+---
 # The controller may evict only its own replicas: it moves one off a gateway
 # node, so a gateway and the leader cannot die together. Kubernetes runs no
 # pod DELETE policy for an eviction, so this policy is the only limit on it.

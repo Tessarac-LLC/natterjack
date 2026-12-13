@@ -55,6 +55,7 @@ Each line is `[ok]`, `[WARN]` or `[FAIL]`, the check, and what was found:
 [ok]    agents             data path applied on all 6 nodes
 [ok]    admission          agent policy natterjack-agent-own-pod enforced
 [ok]    admission          controller policy natterjack-controller-agent-pods enforced
+[ok]    admission          controller policy natterjack-controller-pools enforced
 [ok]    admission          controller policy natterjack-controller-evictions enforced
 [FAIL]  pool default       the controller cannot read the cloud: discover slots: ... (the controller authenticates as system:serviceaccount:natterjack:natterjack-controller; the cloud role must trust that subject and carry the Natterjack policy)
 

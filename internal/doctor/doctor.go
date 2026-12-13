@@ -405,7 +405,7 @@ func (r *run) agents(ctx context.Context) {
 // admission policies, each of which must be installed and enforced.
 var admissionPolicies = map[string][]string{
 	"agent":      {"-agent-own-pod"},
-	"controller": {"-controller-agent-pods", evictionPolicy},
+	"controller": {"-controller-agent-pods", poolPolicy, evictionPolicy},
 }
 
 // flagValue is the value args give flag name, in any form Go's flag package
@@ -430,6 +430,10 @@ func flagValue(args []string, name string) string {
 
 // evictionPolicy confines the controller's evictions to its own replicas.
 const evictionPolicy = "-controller-evictions"
+
+// poolPolicy confines the controller's pool patches to natterjack.io/
+// annotations and finalizers.
+const poolPolicy = "-controller-pools"
 
 func (r *run) admission(ctx context.Context) {
 	var policies admissionv1.ValidatingAdmissionPolicyList
