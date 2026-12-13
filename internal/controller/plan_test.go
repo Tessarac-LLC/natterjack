@@ -482,3 +482,29 @@ func TestUnclaimedSlotIsDetached(t *testing.T) {
 		t.Fatalf("agents %+v", p.Agents)
 	}
 }
+
+// Each pool learns which routes to its own slots sit in route tables not
+// tagged for this cluster, sorted, and nothing of other pools' slots or of
+// slots no route targets.
+func TestUntaggedRoutesPerPool(t *testing.T) {
+	mine := slot("eni-1", "a")
+	mine.RouteTarget = true
+	mine.UntaggedRoutes = []cloud.Route{{Table: "rtb-2", Destination: "64:ff9b::/96"}, {Table: "rtb-1", Destination: "0.0.0.0/0"}}
+	tagged := slot("eni-2", "a")
+	tagged.RouteTarget, tagged.Routes = true, []cloud.Route{{Table: "rtb-3", Destination: "0.0.0.0/0"}}
+	theirs := slot("eni-3", "a")
+	theirs.Tags[v1.TagPool] = "partners"
+	theirs.UntaggedRoutes = []cloud.Route{{Table: "rtb-9", Destination: "0.0.0.0/0"}}
+	quiet := slot("eni-4", "a")
+	p := run([]Pool{
+		{Name: "default"},
+		{Name: "partners", Spec: v1.EgressPoolSpec{Discovery: v1.Discovery{ExtraTags: map[string]string{v1.TagPool: "partners"}}}},
+	}, []cloud.Slot{mine, tagged, theirs, quiet})
+	want := []UntaggedRoute{{Table: "rtb-1", Destination: "0.0.0.0/0", Slot: "eni-1"}, {Table: "rtb-2", Destination: "64:ff9b::/96", Slot: "eni-1"}}
+	if got := p.UntaggedRoutes["default"]; !slices.Equal(got, want) {
+		t.Fatalf("default pool: %v; want %v", got, want)
+	}
+	if got := p.UntaggedRoutes["partners"]; !slices.Equal(got, []UntaggedRoute{{Table: "rtb-9", Destination: "0.0.0.0/0", Slot: "eni-3"}}) {
+		t.Fatalf("partners pool: %v", got)
+	}
+}

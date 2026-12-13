@@ -394,6 +394,40 @@ func TestRoutesInTablesTaggedForThisCluster(t *testing.T) {
 	}
 }
 
+// A route to a slot in a table not tagged for this cluster is reported, so
+// the controller can say that it will not move: a tag Terraform or a person
+// stripped must not disable failover silently. Untagged tables that route
+// to no slot are none of its business.
+func TestUntaggedRoutesToASlotAreReported(t *testing.T) {
+	f := newFake(goodENI("eni-a", "us-east-2a"))
+	for i, id := range []string{"rtb-public", "rtb-private", "rtb-main"} {
+		f.tables[i].RouteTableId = aws.String(id)
+	}
+	// Another untagged table, routing to an interface that is not a slot.
+	f.tables = append(f.tables, types.RouteTable{
+		RouteTableId: aws.String("rtb-other"), VpcId: aws.String("vpc-1"),
+		Routes: []types.Route{{DestinationCidrBlock: aws.String("192.0.2.0/24"), NetworkInterfaceId: aws.String("eni-not-a-slot")}},
+	})
+	untagged := []cloud.Route{{Table: "rtb-private", Destination: "0.0.0.0/0"}}
+
+	// The tag stripped, or never there.
+	if s := slots(t, f)["eni-a"]; !slices.Equal(s.UntaggedRoutes, untagged) || len(s.Routes) != 0 {
+		t.Fatalf("untagged table: untagged %v, routes %v; want untagged %v and nothing to move", s.UntaggedRoutes, s.Routes, untagged)
+	}
+	// Tagged for another cluster is not tagged for this one.
+	f.tables[1].Tags = []types.Tag{{Key: aws.String(v1.TagRoutes), Value: aws.String("someone-else")}}
+	if s := slots(t, f)["eni-a"]; !slices.Equal(s.UntaggedRoutes, untagged) {
+		t.Fatalf("another cluster's table: untagged %v; want %v", s.UntaggedRoutes, untagged)
+	}
+	// Either of this cluster's tags makes every route in the table its own.
+	for _, key := range []string{v1.TagRoutes, v1.TagRoutesNAT64} {
+		f.tables[1].Tags = []types.Tag{{Key: aws.String("Name"), Value: aws.String("private")}, {Key: aws.String(key), Value: aws.String(cluster)}}
+		if s := slots(t, f)["eni-a"]; len(s.UntaggedRoutes) != 0 || len(s.Routes) != 1 {
+			t.Fatalf("tagged %s: untagged %v, routes %v; want one route to move and none untagged", key, s.UntaggedRoutes, s.Routes)
+		}
+	}
+}
+
 func TestReplaceRoute(t *testing.T) {
 	f := newFake(goodENI("eni-a", "us-east-2a"))
 	p := newProvider(f)

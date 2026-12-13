@@ -293,7 +293,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 
 	zones := nodeZones(nodes)
 	for _, pool := range poolsByName {
-		if err := r.updateStatus(ctx, pool, plan.Pools[pool.Name], zones); err != nil {
+		if err := r.updateStatus(ctx, pool, plan.Pools[pool.Name], plan.UntaggedRoutes[pool.Name], zones); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -677,9 +677,10 @@ func diff(have, want map[string]string, keys ...string) map[string]any {
 	return out
 }
 
-func (r *Reconciler) updateStatus(ctx context.Context, pool *v1.EgressPool, slots []v1.SlotStatus, zones []string) error {
-	st := Status(pool.Generation, slots, zones, pool.Status.Conditions)
+func (r *Reconciler) updateStatus(ctx context.Context, pool *v1.EgressPool, slots []v1.SlotStatus, untagged []UntaggedRoute, zones []string) error {
+	st := Status(pool.Generation, slots, zones, untagged, pool.Status.Conditions)
 	r.transitions(pool, slots)
+	r.untaggedTransition(pool, st)
 	if equality.Semantic.DeepEqual(ignoreTimes(pool.Status), ignoreTimes(st)) {
 		return nil
 	}
@@ -747,6 +748,33 @@ func (r *Reconciler) transitions(pool *v1.EgressPool, slots []v1.SlotStatus) {
 		}
 		r.Recorder.Eventf(pool, nil, kind, "Slot"+string(s.State), "Reconcile", "%s", note)
 	}
+}
+
+// untaggedTransition warns when route tables that send traffic to the
+// pool's slots lose this cluster's routes tag, or the set of them changes:
+// failover for those routes has stopped, which is otherwise silent.
+func (r *Reconciler) untaggedTransition(pool *v1.EgressPool, st v1.EgressPoolStatus) {
+	now := meta.FindStatusCondition(st.Conditions, v1.ConditionRouteTablesUntagged)
+	if now == nil || now.Status != metav1.ConditionTrue {
+		return
+	}
+	if was := meta.FindStatusCondition(pool.Status.Conditions, v1.ConditionRouteTablesUntagged); was != nil && was.Status == metav1.ConditionTrue && was.Message == now.Message {
+		return
+	}
+	r.Recorder.Eventf(pool, nil, corev1.EventTypeWarning, v1.ConditionRouteTablesUntagged, "Discover", "%s", capNote(now.Message))
+}
+
+// noteLimit is the most an event's note may hold (events.k8s.io/v1); the
+// condition keeps the whole message.
+const noteLimit = 1024
+
+// capNote shortens s to fit an event's note.
+func capNote(s string) string {
+	const more = "; see the pool's RouteTablesUntagged condition for the rest"
+	if len(s) <= noteLimit {
+		return s
+	}
+	return s[:noteLimit-len(more)] + more
 }
 
 func (r *Reconciler) event(pools map[string]*v1.EgressPool, plan Plan, slot, kind, reason, action, format string, args ...any) {
