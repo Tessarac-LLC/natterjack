@@ -385,6 +385,10 @@ EOF
 }
 http() { kubectl -n e2e exec "$1" -- curl -gfsS --max-time "${3:-5}" "http://$(url_host "$1")/$2"; }
 kubectl create namespace e2e >/dev/null
+# A new namespace has no default service account until the controller
+# manager makes one, and a pod created before then is refused.
+sa_ready() { kubectl -n e2e get serviceaccount default >/dev/null 2>&1; }
+eventually 60 "namespace e2e has its default service account" sa_ready
 host_pod probe-a "$src_a"
 kubectl -n e2e wait pod/probe-a --for=condition=Ready --timeout=300s >/dev/null || fail "a pod could not start from the run's ECR"
 # The target answers (checked on itself), so a failure from the node is the

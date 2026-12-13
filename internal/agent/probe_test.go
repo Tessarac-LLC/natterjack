@@ -86,6 +86,31 @@ func TestProberDetectsAndRecovers(t *testing.T) {
 	}
 }
 
+// Probing a down gateway at another rate keeps it down; probing it by
+// another path starts it again as up.
+func TestProberKeepsAVerdictAcrossARateChange(t *testing.T) {
+	_, deadAddr := responder(t) // never serving
+	dial := func(ctx context.Context, _ uint32, _ netip.AddrPort) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "udp4", deadAddr.String())
+	}
+	p := NewProber(dial, netip.MustParseAddrPort("169.254.73.2:6086"))
+	defer p.Stop()
+	g := netip.MustParseAddr("10.0.1.11")
+	p.Update(map[netip.Addr]ProbeTarget{g: {Mark: 1, Interval: 10 * time.Millisecond, Threshold: 2}})
+	waitFor(t, "the gateway to be down", func() bool { return p.Down()[g] })
+
+	// Slower, same path: still down at once, not after the slower threshold.
+	p.Update(map[netip.Addr]ProbeTarget{g: {Mark: 1, Interval: time.Second, Threshold: 2}})
+	if !p.Down()[g] {
+		t.Fatal("a rate change brought a down gateway back up")
+	}
+	// Another path: up until its own probes say otherwise.
+	p.Update(map[netip.Addr]ProbeTarget{g: {Mark: 2, Interval: time.Second, Threshold: 2}})
+	if p.Down()[g] {
+		t.Fatal("a gateway reached by another path kept the old path's verdict")
+	}
+}
+
 // echoer answers probes like a gateway, in user space.
 type echoer struct {
 	conn    net.PacketConn
