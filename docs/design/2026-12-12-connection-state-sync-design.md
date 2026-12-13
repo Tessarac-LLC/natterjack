@@ -382,6 +382,40 @@ Second review (2026-12-13), and what changed:
   stops syncing because its pool turned state sync off or it stopped
   serving (it stayed 1).
 
+Third review (2026-12-13), and what changed:
+
+- **Turning a zone off.** `aws_eip_association.slot` depends on the egress
+  tags, so a zone leaving `state_sync_zones` loses its tags before
+  Terraform associates the Elastic IP with the primary address (measured:
+  without the dependency Terraform ran the two in parallel). A controller
+  pass in the moment between can still read the slot with no tags and its
+  Elastic IP on the egress address, and quarantine it for a pass: the docs
+  say to replace the zone's slots when turning it off, as when turning it
+  on.
+- **A dead holder is listed down** to its peers (`StateSyncPeer.Down`), so
+  a gateway coming home does not wait `stateSyncWait` for a resync that
+  cannot come.
+- **Giving up is kept**: a dead slot whose routes or target address gave
+  up waiting keeps its clock until they have moved, so a failed move is
+  retried every pass, not after another timeout.
+- **A taker's agent restarting within the restart grace**, or its
+  container not ready for a moment, is still a taker; the takeover timeout
+  bounds the wait.
+- **A refused Elastic IP read** (`UnauthorizedOperation`, `AccessDenied`)
+  makes the controller not ready, with its identity, while the slots
+  degrade as for any failed read.
+- **A slot refused for shared tags** whose address another slot holds gets
+  its own Elastic IP on its primary address, unless that Elastic IP is the
+  shared one.
+- **CA promotion** counts from the first pass that gave every gateway the
+  bundle with the next CA (`next.shipped-at`), not from when the next CA
+  was made; a signing CA that becomes unusable gives way to a pending next
+  one, which gateways may already trust, rather than to a fresh one.
+- **`AssignEgressIP`** treats any error as a refusal. Measured on AWS
+  (us-east-1): an address another interface holds is refused with
+  `InvalidParameterValue`, "[ip] assigned, but move is not allowed.", and
+  stays where it is.
+
 Known gaps:
 
 - An instance terminated so fast that EC2 detaches its slot before the

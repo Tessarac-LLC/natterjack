@@ -63,8 +63,14 @@ spec:
 >    their primary address, and `EgressAddressMissing` names them.
 > 3. Repeat for each zone, then drop `state_sync_zones` (null: every zone).
 >
-> Turning it off goes the same way, removing zones. With CloudFormation,
-> each zone is its own slots stack: change one stack at a time.
+> Turning it off goes the same way: remove one zone from
+> `state_sync_zones` and replace that zone's slots in the same apply. The
+> module removes a slot's egress tags before it associates the Elastic IP
+> with the primary address, but without a replacement a controller pass
+> that reads the slot in the second between can quarantine it for a pass
+> (its Elastic IP is still on the egress address), which moves its
+> gateway. With CloudFormation, each zone is its own slots stack: change
+> one stack at a time.
 
 What the module and templates do with `state_sync`:
 
@@ -128,17 +134,27 @@ connections the stand-in carried for it end
 **Bounded takeover.** A dead slot's routes or target address wait for the
 stand-in to say it holds the address at most `controller.takeoverTimeout`
 (30 seconds; it normally takes a few), and not at all once the stand-in
-stops serving: then they move as they would without state sync, and the
-dead gateway's connections end (`natterjack_takeover_waits_expired_total`,
-a Warning `RouteMoved` or `TargetMoved` event).
+stops serving or fails its safety checks (an agent restarting within its
+60-second grace is waited for): then they move as they would without
+state sync, retried every pass until they have, and the dead gateway's
+connections end (`natterjack_takeover_waits_expired_total`, a Warning
+`RouteMoved` or `TargetMoved` event). A gateway coming home does not wait
+for the resync of a stand-in that has itself died: the controller lists
+it to its peers as down, and what it synced before it died is all there
+is.
 
 **Addresses that cannot be placed.** An egress address that is on no slot
 (the interface holding it was deleted) is assigned back to its own slot,
 never taken from anything that uses it now; if AWS refuses, the slot's
 gateway serves from its primary address with the Elastic IP there until
 it can. An egress address or Elastic IP tagged on two slots is neither
-moved nor associated. A failed read of the Elastic IPs leaves them where
-they are for that pass. `EgressAddressMissing` names each case. Its target address comes with it; in `Direct` mode
+moved nor associated; a slot whose address the other slot holds serves
+from its primary address, with its own Elastic IP there unless the two
+slots name the same one. A failed read of the Elastic IPs leaves them
+where they are for that pass; one refused for lack of permission (the
+controller's role is missing its state sync policy) also makes the
+controller not ready, with the identity it uses, as a refused discovery
+does. `EgressAddressMissing` names each case. Its target address comes with it; in `Direct` mode
 the routes the controller moved off the slot (remembered on the pool, in
 `natterjack.io/moved-routes`) come home with it in the same pass.
 
@@ -151,8 +167,10 @@ trusted only to say which connections exist on its own egress addresses:
 - **Mutual TLS 1.3.** The controller keeps a small CA in a Secret
   (`<release>-statesync-ca`), creates it the first time a pool needs it, and
   rotates it 30 days before it expires: the new CA first goes into every
-  gateway's bundle, and signs only 10 minutes later, once every gateway
-  trusts it; the old one is trusted until it expires. It
+  gateway's bundle, and signs only 10 minutes after a pass has given that
+  bundle to every gateway; the old one is trusted until it expires. If
+  the signing CA becomes unusable while a new one is pending, the new
+  one signs at once. It
   signs each gateway a 24-hour certificate for the key its agent publishes,
   naming the gateway's node and nothing else, whatever the request asks.
   The agent's key never leaves its memory. A gateway takes sync only from a
@@ -243,11 +261,11 @@ expires or the controller stops granting it the address.
 | --- | --- |
 | Event `EgressMoved`, `ElasticIPAssociated` on the pool | A dead gateway's egress address and Elastic IP moved to a stand-in, or came home. |
 | Event `StateSyncTakeover` on the stand-in's agent pod | How many connections it created, found already there, replaced, refused or lost to a conflict or failure. A warning when any conflicted or failed. |
-| `natterjack_agent_statesync_running` | 1 while a gateway syncs. 0 on a gateway that should and cannot: its log says why (no certificate yet, the port taken). |
+| `natterjack_agent_statesync_running` | 1 while a gateway syncs. 0 otherwise: on a node that serves no slot, on a gateway whose pool does not sync, and on a gateway that should and cannot (its log says why: no certificate yet, the port taken). Alert on 0 only where a pool with `stateSync: Enabled` has a gateway. |
 | `natterjack_agent_statesync_cached_flows` | Peers' connections held for a takeover. |
 | `natterjack_agent_statesync_refused_connections_total` | Sync connections refused or closed, by reason (`handshake` for a certificate the gateway does not trust, `expired` for one that expired while connected). |
 | `natterjack_egress_moves_total`, `natterjack_egress_associations_total` | The controller's moves and associations, by pool. |
 | `natterjack_takeover_waits_expired_total` | A dead slot's routes or target address stopped waiting for its stand-in and moved without its connections. |
 | `natterjack_agent_statesync_waits_expired_total` | A gateway coming home stopped waiting for its stand-in's resync; the stand-in's connections of the address ended. |
-| Event `StateSyncCARotating`, `StateSyncCARotated` on the CA Secret | A new CA was shipped to every gateway; ten minutes later it signs. |
+| Event `StateSyncCARotating`, `StateSyncCARotated` on the CA Secret | A new CA was made and goes to every gateway; ten minutes after every gateway has it, it signs. |
 | Condition `EgressAddressMissing` | Slots whose connections cannot survive their gateway's death, and why. |
