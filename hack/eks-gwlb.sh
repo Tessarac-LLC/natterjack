@@ -19,12 +19,23 @@
 # Results go to $OUT/gwlb.txt. The cluster must already exist; destroy it
 # afterwards.
 #
-# Usage: OUT=dir TF_VAR_run_id=... TF_VAR_api_allowed_cidrs=... hack/eks-gwlb.sh
+# On a failure it writes what the gateways saw to $OUT/gwlb-diag.txt (see
+# diagnose), then removes the pool and the release. With KEEP_ON_FAIL=1 it
+# removes nothing: it keeps the kubeconfig in $OUT/kubeconfig and exits 1
+# with the pool, the agents and the debug pods still running, for live
+# debugging; destroying the cluster stays the caller's job either way.
+#
+# Usage: OUT=dir TF_VAR_run_id=... TF_VAR_api_allowed_cidrs=... [KEEP_ON_FAIL=1] hack/eks-gwlb.sh
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 tf="$root/test/eks"
 : "${OUT:?OUT is required: where results are written}"
 : "${TF_VAR_run_id:?TF_VAR_run_id is required, as when test/eks was applied}"
+keep_on_fail="${KEEP_ON_FAIL:-0}"
+[[ "$keep_on_fail" == 0 || "$keep_on_fail" == 1 ]] || {
+	echo "KEEP_ON_FAIL must be 0 or 1, not $keep_on_fail" >&2
+	exit 2
+}
 mkdir -p "$OUT"
 ns=natterjack
 release=natterjack
@@ -32,13 +43,35 @@ work="$(mktemp -d)"
 export KUBECONFIG="$work/kubeconfig"
 trap 'rm -rf "$work"' EXIT
 netshoot=docker.io/nicolaka/netshoot:v0.16@sha256:b09d9b21381f47a79b3cbcb30da25266dc17186ea00ae65e99fdc51396f48e70
+# Set once the chart is installed: only then is there anything to diagnose
+# or remove.
+installed=false
+failing=false
 
 step() { printf '\n== %s (%s)\n' "$*" "$(date -u +%H:%M:%S)"; }
 fail() {
 	printf 'FAIL: %s\n' "$*" >&2
+	# A failure inside the diagnosis or the cleanup ends here: it must not
+	# start them again.
+	if $failing; then exit 1; fi
+	failing=true
 	kubectl get egresspools -o yaml >&2 || true
 	kubectl -n "$ns" get pods -o wide >&2 || true
-	kubectl get events -A --field-selector involvedObject.kind=EgressPool >&2 || true
+	kubectl get events -A --field-selector involvedObject.kind=EgressPool --sort-by=.metadata.creationTimestamp >&2 || true
+	if $installed; then
+		diagnose 2>&1 | tee "$OUT/gwlb-diag.txt" >&2 || true
+		echo "diagnosis: $OUT/gwlb-diag.txt" >&2
+	fi
+	if [[ "$keep_on_fail" == 1 ]]; then
+		cp "$KUBECONFIG" "$OUT/kubeconfig" 2>/dev/null || true
+		echo "KEEP_ON_FAIL=1: nothing removed; KUBECONFIG=$OUT/kubeconfig" >&2
+		exit 1
+	fi
+	if $installed; then
+		kubectl -n e2e delete pod -l natterjack-e2e/debug --wait=false >/dev/null 2>&1 || true
+		kubectl delete egresspool default --timeout=300s >/dev/null 2>&1 || true
+		helm uninstall "$release" -n "$ns" --wait --timeout 300s >/dev/null 2>&1 || true
+	fi
 	exit 1
 }
 eventually() {
@@ -72,6 +105,194 @@ targets() { jq -r '.slots.value[].target_ip' <<<"$outputs"; }
 # target_of SLOT_ENI: the slot's own target address.
 target_of() { jq -r --arg id "$1" '.slots.value[] | select(.network_interface_id == $id) | .target_ip' <<<"$outputs"; }
 
+# --- Diagnosis on failure ----------------------------------------------------
+#
+# debug_pod NODE: the name of a privileged pod on NODE's host network and
+# process namespaces, with the agent's state directory (where the gateway
+# namespace is pinned) mounted, created on first use. It runs the test image
+# (netshoot: ip, tc, nft, conntrack, tcpdump, curl) and stays until the
+# failure cleanup, or, with KEEP_ON_FAIL=1, for live debugging.
+debug_pod() {
+	local pod="debug-${1%%.*}"
+	if ! kubectl -n e2e get pod "$pod" >/dev/null 2>&1; then
+		kubectl -n e2e apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: $pod, labels: {natterjack-e2e/debug: "true"}}
+spec:
+  nodeName: $1
+  hostNetwork: true
+  hostPID: true
+  terminationGracePeriodSeconds: 0
+  tolerations: [{operator: Exists}]
+  containers:
+    - name: c
+      image: $test_image
+      command: [sleep, infinity]
+      securityContext: {privileged: true}
+      volumeMounts: [{name: state, mountPath: /run/natterjack, mountPropagation: HostToContainer}]
+  volumes: [{name: state, hostPath: {path: /run/natterjack}}]
+EOF
+	fi
+	kubectl -n e2e wait pod "$pod" --for=condition=Ready --timeout=120s >/dev/null 2>&1 || {
+		echo "(debug pod $pod on $1 did not start)" >&2
+		return 1
+	}
+	echo "$pod"
+}
+# on_node NODE SCRIPT: runs SCRIPT as root on NODE's host network.
+on_node() {
+	local pod
+	pod="$(debug_pod "$1")" || return 1
+	kubectl -n e2e exec -i "$pod" -- sh -s <<<"$2"
+}
+# in_gateway NODE SCRIPT: runs SCRIPT in NODE's gateway namespace.
+in_gateway() {
+	local pod
+	pod="$(debug_pod "$1")" || return 1
+	kubectl -n e2e exec -i "$pod" -- nsenter --net=/run/natterjack/netns/gateway sh -s <<<"$2"
+}
+# metrics_token: a token that may read the agents' metrics.
+metrics_token() {
+	kubectl -n e2e create serviceaccount e2e-metrics --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+	kubectl create clusterrole e2e-metrics --verb=get --non-resource-url=/metrics --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+	kubectl create clusterrolebinding e2e-metrics --clusterrole=e2e-metrics --serviceaccount=e2e:e2e-metrics --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+	kubectl -n e2e create token e2e-metrics --duration=30m
+}
+# gwlb_counters NODE TOKEN: the agent's Gateway Load Balancer counters on
+# NODE: packets decapsulated, encapsulated and stale, and drops by reason
+# (source, malformed, options, failed).
+gwlb_counters() {
+	on_node "$1" "curl -fsSk --max-time 5 -H 'Authorization: Bearer $2' https://127.0.0.1:9751/metrics | grep '^natterjack_agent_gwlb'" 2>&1 || echo "(no counters from $1)"
+}
+
+# What the gateways saw, to tell the candidate failures apart without
+# another run:
+#   - GENEVE never reaches a gateway: no packets on egress0 in the capture,
+#     decapsulated stays flat (the load balancer, its endpoint or the route
+#     tables; compare the routes and the load balancer's interfaces below);
+#   - GENEVE arrives but is refused: dropped{reason="source"} grows, and the
+#     capture's outer source is missing from lb_sources and the assignment's
+#     sources (compare with the load balancer's interfaces below);
+#   - decapsulated, but nothing leaves to the outside host: the gateway's
+#     rules, routes or reverse-path check (the nft sets, the rules and routes,
+#     IPReversePathFilter and conntrack);
+#   - the request leaves and its reply comes back, but encapsulated stays flat
+#     or the client never gets it: the return path (the flow's conntrack mark
+#     and the capture's outgoing GENEVE);
+#   - only the first flows fail: a target address that had just moved (the
+#     pool's TargetMoved events, the retries below, and which interface EC2
+#     says holds each target address).
+# shellcheck disable=SC2016 # JMESPath literals, not shell expansions
+diagnose() {
+	local token n s pod subnets gws=() srcs=() ok i port got
+	echo "=== diagnosis ($(date -u +%H:%M:%S))"
+	kubectl create namespace e2e --dry-run=client -o yaml | kubectl apply -f - >/dev/null || true
+	for s in $(kubectl get egresspool default -o jsonpath='{range .status.slots[*]}{.node}{"\n"}{end}' 2>/dev/null | sort -u); do
+		[[ -n "$s" ]] && gws+=("$s")
+	done
+	srcs=("${src[@]}")
+	echo "gateway nodes: ${gws[*]:-none}; source nodes: ${srcs[*]}"
+
+	echo "--- the gateways' assignments (natterjack.io/gateway on each agent pod)"
+	kubectl -n "$ns" get pods -l app.kubernetes.io/component=agent \
+		-o jsonpath='{range .items[*]}{.spec.nodeName}{" "}{.metadata.annotations.natterjack\.io/gateway}{"\n"}{end}' || true
+	echo "--- the agents' gateway conditions"
+	kubectl -n "$ns" get pods -l app.kubernetes.io/component=agent \
+		-o jsonpath='{range .items[*]}{.spec.nodeName}{" "}{range .status.conditions[?(@.type=="natterjack.io/gateway-ready")]}{.status}{" "}{.reason}{" "}{.message}{end}{"\n"}{end}' || true
+
+	echo "--- target health"
+	aws elbv2 describe-target-health --target-group-arn "$tg" \
+		--query 'TargetHealthDescriptions[].[Target.Id,Target.AvailabilityZone,TargetHealth.State,TargetHealth.Reason,TargetHealth.Description]' --output text || true
+	# The slot subnets, which are the load balancer's and its endpoints'.
+	subnets="$(aws ec2 describe-network-interfaces --filters "Name=tag:natterjack.io/cluster,Values=$cluster" \
+		--query 'join(`","`,NetworkInterfaces[].SubnetId)' --output text 2>/dev/null)" || subnets=""
+	echo "--- the load balancer's network interfaces in the slot subnets $subnets (its GENEVE sources)"
+	aws ec2 describe-network-interfaces --filters Name=interface-type,Values=gateway_load_balancer "Name=subnet-id,Values=$subnets" \
+		--query 'NetworkInterfaces[].[NetworkInterfaceId,AvailabilityZone,SubnetId,PrivateIpAddress,join(`","`,PrivateIpAddresses[].PrivateIpAddress),join(`","`,Ipv6Addresses[].Ipv6Address),Description]' --output text || true
+	echo "--- the load balancer's endpoints"
+	aws ec2 describe-network-interfaces --filters Name=interface-type,Values=gateway_load_balancer_endpoint "Name=subnet-id,Values=$subnets" \
+		--query 'NetworkInterfaces[].[NetworkInterfaceId,AvailabilityZone,SubnetId,PrivateIpAddress,join(`","`,Ipv6Addresses[].Ipv6Address),Description]' --output text || true
+	echo "--- which slot interface holds each target address (EC2)"
+	aws ec2 describe-network-interfaces --filters Name=tag-key,Values=natterjack.io/target-ip "Name=tag:natterjack.io/cluster,Values=$cluster" \
+		--query 'NetworkInterfaces[].[NetworkInterfaceId,AvailabilityZone,Status,Attachment.InstanceId,PrivateIpAddress,join(`","`,PrivateIpAddresses[?Primary==`false`].PrivateIpAddress),join(`","`,Ipv6Addresses[].Ipv6Address),Association.PublicIp]' --output text || true
+	echo "--- the private route tables' default routes"
+	aws ec2 describe-route-tables --filters "Name=tag:Name,Values=$cluster-private-*" \
+		--query 'RouteTables[].[Tags[?Key==`Name`]|[0].Value,join(`" "`,Routes[].join(`">"`,[DestinationCidrBlock||DestinationIpv6CidrBlock||DestinationPrefixListId,GatewayId||VpcEndpointId||NetworkInterfaceId||EgressOnlyInternetGatewayId||`"?"`,State]))]' --output text || true
+
+	echo "--- agent logs (last 5 minutes) on the gateway and source nodes, and the controller's"
+	for n in "${gws[@]}" "${srcs[@]}"; do
+		pod="$(kubectl -n "$ns" get pods -l app.kubernetes.io/component=agent --field-selector "spec.nodeName=$n" -o name 2>/dev/null | head -1)"
+		[[ -n "$pod" ]] || continue
+		echo "----- $pod on $n"
+		kubectl -n "$ns" logs "$pod" --since=5m || true
+	done
+	for pod in $(kubectl -n "$ns" get pods -l app.kubernetes.io/component=controller -o name 2>/dev/null); do
+		echo "----- $pod"
+		kubectl -n "$ns" logs "$pod" --since=5m || true
+	done
+
+	token="$(metrics_token 2>/dev/null)" || token=""
+	for n in "${gws[@]}"; do
+		echo "--- gateway $n"
+		echo "counters:"
+		gwlb_counters "$n" "$token"
+		in_gateway "$n" "
+			echo addresses:; ip -br addr
+			echo slot:; ip -d link show egress0 | head -2
+			echo 'tc ingress:'; tc filter show dev egress0 ingress
+			echo 'tc egress:'; tc filter show dev egress0 egress
+			echo rules:; ip rule; ip -6 rule
+			echo routes:; ip route show table all | grep -v '^local\\|^broadcast'; ip -6 route show table all | grep -v '^local\\|^multicast\\|^anycast'
+			echo nftables:; nft list ruleset
+			echo 'conntrack to the outside host:'; conntrack -L -f ipv4 -d $outside_ip 2>/dev/null | head -40
+			echo 'conntrack from the outside host:'; conntrack -L -f ipv4 -s $outside_ip 2>/dev/null | head -20
+			echo 'conntrack, load balancer (6081, 6088):'; conntrack -L -f ipv4 2>/dev/null | grep -E 'dport=(6081|6088) ' | head -20
+			echo 'drops:'; nstat -asz 2>/dev/null | grep -E 'IPReversePathFilter|InNoRoutes|InDiscards|InAddrErrors|UdpNoPorts|UdpInErrors|OutDiscards|FragFails'
+			echo neighbours:; ip neigh show dev egress0" 2>&1 || true
+	done
+	for n in "${srcs[@]}"; do
+		echo "--- source $n"
+		on_node "$n" "ip -4 route get $outside_ip; ip rule; nft list tables; conntrack -L -f ipv4 -d $outside_ip 2>/dev/null | tail -20" 2>&1 || true
+	done
+
+	# Live: more routed flows from each zone's source node, with every
+	# gateway capturing its slot and its counters read before and after.
+	# Flows that now work point at a transient; flows that still fail, at
+	# the stage the counters and the capture stop at.
+	declare -F from >/dev/null || return 0
+	kubectl -n e2e get pod node-0 >/dev/null 2>&1 || return 0
+	for n in "${gws[@]}"; do
+		echo "--- counters before the retries, $n"
+		gwlb_counters "$n" "$token"
+		pod="$(debug_pod "$n")" || continue
+		# Stopped after the retries, or by itself after 240 s or 400 packets.
+		kubectl -n e2e exec "$pod" -- sh -c "rm -f /tmp/cap.txt; nsenter --net=/run/natterjack/netns/gateway timeout 240 tcpdump -l -nn -e -c 400 -i egress0 'udp port 6081 or host $outside_ip' >/tmp/cap.txt 2>&1 &" >/dev/null 2>&1 || true
+	done
+	sleep 3
+	for i in "${!zones[@]}"; do
+		ok=0
+		for port in $(seq 42901 42910); do
+			if got="$(from "$i" "$port" 5 2>&1)"; then
+				ok=$((ok + 1))
+				echo "retry ${zones[$i]} port $port: ok, from $got"
+			else
+				echo "retry ${zones[$i]} port $port: FAILED ($got)"
+			fi
+		done
+		echo "retries from ${zones[$i]}: $ok of 10 routed flows succeeded"
+	done
+	sleep 2
+	for n in "${gws[@]}"; do
+		echo "--- counters after the retries, $n"
+		gwlb_counters "$n" "$token"
+		echo "--- capture on $n's slot (GENEVE and the outside host)"
+		pod="$(debug_pod "$n")" || continue
+		kubectl -n e2e exec "$pod" -- sh -c 'pkill -INT tcpdump; sleep 1; cat /tmp/cap.txt' 2>&1 | tail -n 120 || true
+	done
+	echo "=== end of diagnosis ($(date -u +%H:%M:%S))"
+}
+
 step "cluster $cluster in $region"
 aws eks update-kubeconfig --name "$cluster" --kubeconfig "$KUBECONFIG" >/dev/null
 nodes_ready() { (($(kubectl get nodes --no-headers | grep -cw Ready) >= 8)); }
@@ -100,6 +321,7 @@ VERSION="$version" REGISTRY="$registry" OUT="$work/dist" "$root/hack/release.sh"
 step "install"
 helm upgrade --install "$release" "oci://$registry/charts/natterjack" --version "${version#v}" -n "$ns" --create-namespace \
 	--set clusterName="$cluster" --set controller.aws.region="$region" >/dev/null
+installed=true
 kubectl -n "$ns" rollout status deploy/natterjack-controller --timeout=300s >/dev/null || fail "controller did not roll out"
 kubectl -n "$ns" rollout status ds/natterjack-agent --timeout=600s >/dev/null || fail "agents did not become ready"
 nat64_spec=""
