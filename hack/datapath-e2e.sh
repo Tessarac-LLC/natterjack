@@ -65,10 +65,14 @@
 # the flows it had synced, and that they all come home once the slot
 # serves again. With IPFAMILY=ipv6 the flows are NAT64, from the subnet's
 # instance through its NAT64 route. The fake VPC tracks connections per
-# slot as EC2's security groups do, and a state sync slot carries an
-# untracked group, as the Terraform module gives it: with SLOT_SG=tracked
-# it carries none, and the TCP flow must break (the stand-in's interface
-# never saw it start), which the run then fails on.
+# slot as EC2's security groups do. The cluster has an untracked group, as
+# the Terraform module creates it, attached to no slot: the controller adds
+# it to a slot only while its gateway holds it, and takes it off when the
+# slot's node dies; no slot is attached or detached with it, and
+# unsolicited traffic to the slots' addresses, from the internet and the
+# VPC, is all dropped. With SLOT_SG=tracked there is no such group, and the
+# TCP flow must break (the stand-in's interface never saw it start), which
+# the run then fails on.
 #
 # Usage: [MESH=istio|ambient|linkerd] [IPFAMILY=ipv4|ipv6] [TUNNEL=geneve|wireguard] [ROUTE_MODE=direct|gatewayLoadBalancer] [STATE_SYNC=true|false] [RESTART_LOOPS=n] hack/datapath-e2e.sh [kindnet|cilium|calico] [kindest/node image]
 # RESTART_LOOPS repeats the agent-restart step n times (1 by default), to
@@ -561,14 +565,14 @@ if lb; then
 	lbcfg="\"loadBalancer\": {\"arn\": \"$lb_arn\", \"targetGroupARN\": \"$tg_arn\",
     \"subnets\": [\"subnet-a\", \"subnet-b\"], \"clients\": [\"subnet-a\"], \"deregistrationDelay\": 20, \"healthCheckPort\": 6088},"
 fi
-# With state sync, every usable slot carries the untracked group too, so
-# the fake VPC does not track its connections, as the Terraform module's
-# state sync slots: a stand-in then gets the replies of a TCP connection
-# it did not see start. SLOT_SG=tracked leaves it off.
+# With state sync, the cluster's untracked group, tagged as the Terraform
+# module tags it, on no slot: the controller adds it to a slot while its
+# gateway holds it, so the fake VPC does not track its connections and a
+# stand-in gets the replies of a TCP connection it did not see start.
+# SLOT_SG=tracked leaves it out.
 untracked=""
 if synced && [[ "$slot_sg" == untracked ]]; then
-	usable="${usable/\"groups\": [\"/\"groups\": [\"sg-untracked\", \"}"
-	untracked=', {"id": "sg-untracked", "untracked": true}'
+	untracked=', {"id": "sg-untracked", "untracked": true, "tags": {"natterjack.io/cluster": "e2e", "natterjack.io/untracked": "true"}}'
 fi
 if lb || synced; then
 	lbslot=",
@@ -631,6 +635,54 @@ caches() {
 	local n
 	n="$(agent_metric "$1" natterjack_agent_statesync_cached_flows | awk '{print $2}')"
 	[[ -n "$n" ]] && ((${n%.*} >= $2))
+}
+# untracked_on SLOT: the slot carries the untracked group now.
+untracked_on() { fake_state | jq -e --arg s "$1" '(.groups[$s] // []) | index("sg-untracked") != null' >/dev/null; }
+tracked_on() { ! untracked_on "$1"; }
+# no_untracked_moves: no slot was attached to or detached from a node while
+# it carried the untracked group.
+no_untracked_moves() {
+	local m
+	m="$(fake_state | jq -r '(.untrackedMoves // []) | join(", ")')"
+	[[ -z "$m" ]] || fail "slots moved while they carried the untracked group: $m"
+	echo "no slot was attached or detached while it carried the untracked group"
+}
+# probe_closed NS ADDRESS PORTS: unsolicited TCP connections to PORTS, UDP
+# datagrams, an ICMP echo and a fragmented one, from namespace NS of the
+# fake cloud to ADDRESS, all go unanswered: the slot's gateway namespace
+# drops them.
+probe_closed() {
+	local r
+	r="$(docker exec "$cloud" ip netns exec "$1" /fakecloud/fakecloud probe -target "$2" -tcp "$3" -udp 53,123,6086,7000 -wait 2s)" ||
+		fail "probe of $2 from $1 failed: $r"
+	[[ "$r" == "none answered" ]] || fail "unsolicited traffic from $1 to $2 was answered: $r"
+	if docker exec "$cloud" ip netns exec "$1" ping -c 2 -W 1 "$2" >/dev/null 2>&1; then
+		fail "$2 answered an ICMP echo from $1"
+	fi
+	if docker exec "$cloud" ip netns exec "$1" ping -c 2 -W 1 -s 3000 "$2" >/dev/null 2>&1; then
+		fail "$2 answered a fragmented ICMP echo from $1"
+	fi
+	echo "$2 from $1: TCP $3, UDP, ICMP and fragments all dropped"
+}
+# probe_slots INSTANCE: the held, untracked slots' Elastic IPs from the
+# internet, and their private, egress and target addresses from the VPC
+# instance in namespace INSTANCE, take nothing unsolicited. The health
+# check port of a target address is left out from the VPC: the load
+# balancer's checks come from there, by design.
+probe_slots() {
+	local eip a
+	for eip in 198.51.100.11 198.51.100.12 198.51.100.21; do
+		probe_closed internet "$eip" 22,10250,6087,6088,7000
+	done
+	# The NAT64 run's instance has no IPv4 address to probe from.
+	v6 && return 0
+	for a in 10.250.1.10 10.250.1.12 10.250.1.30 10.250.1.32; do
+		probe_closed "$1" "$a" 22,10250,6087,6088,7000
+	done
+	if lb; then
+		probe_closed "$1" 10.250.1.20 22,10250,6087,7000
+		probe_closed "$1" 10.250.1.21 22,10250,6087,7000
+	fi
 }
 # watch_invalid: counts, in every worker's gateway namespace, the packets
 # of the internet host's flows that conntrack finds invalid (count only, no
@@ -982,6 +1034,12 @@ lb_checks() {
 		done
 		eventually 120 "$gw syncs" sync_running "$gw"
 		eventually 60 "$gw2 syncs" sync_running "$gw2"
+		if [[ "$slot_sg" == untracked ]]; then
+			for s in eni-a1 eni-a2 eni-b1; do
+				eventually 60 "$s carries the untracked group while its gateway holds it" untracked_on "$s"
+			done
+			probe_slots vpc-subnet-a
+		fi
 	fi
 	# With state sync the flows run until eni-a1 is home again, on another
 	# node, so that coming home is proven with them open too.
@@ -1010,6 +1068,9 @@ lb_checks() {
 		# new flows through either target address leave from either.
 		eventually 60 "eni-a1's egress address moves with its target address" holder_is 10.250.1.30 eni-a2
 		eventually 30 "its Elastic IP follows" associated_is eipalloc-eni-a1 eni-a2
+		if [[ "$slot_sg" == untracked ]]; then
+			eventually 30 "eni-a1's untracked group comes off once its node is dead" tracked_on eni-a1
+		fi
 	fi
 	eventually 60 "new load-balanced flows work again, all through eni-a2" all_ok
 	ok=$(($(date +%s) - start))
@@ -1028,6 +1089,10 @@ lb_checks() {
 		streams_survived 198.51.100.11 "$secs"
 		took_over 10.250.1.30 2
 		no_invalid "$gw2" "$(slot eni-a1 node)"
+		if [[ "$slot_sg" == untracked ]]; then
+			eventually 30 "eni-a1 carries the untracked group again, held on its new node" untracked_on eni-a1
+			no_untracked_moves
+		fi
 		docker start "$gw" >/dev/null
 	else
 		eventually $((secs + 60)) "the long flows finish" streams_done
@@ -1069,6 +1134,12 @@ state_sync_checks() {
 	gw="$(slot "$x" node)" gw2="$(slot "$y" node)"
 	eventually 120 "$gw syncs" sync_running "$gw"
 	eventually 60 "$gw2 syncs" sync_running "$gw2"
+	if [[ "$slot_sg" == untracked ]]; then
+		for s in "$x" "$y" eni-b1; do
+			eventually 60 "$s carries the untracked group while its gateway holds it" untracked_on "$s"
+		done
+		probe_slots "$inst"
+	fi
 	# The flows run until the slot is home again, on another node.
 	start_streams "$inst" "$(at 203.0.113.1):7000" 240 "${public[$x]}"
 	eventually 90 "$gw2 caches the flows of $x's egress address" caches "$gw2" 2
@@ -1081,6 +1152,10 @@ state_sync_checks() {
 	eventually 30 "its Elastic IP follows" associated_is "eipalloc-$x" "$y"
 	eventually 30 "the route goes with it, not across zones" route_on "$y"
 	echo "$x's node died; its egress address, Elastic IP and route were on $y after $(($(date +%s) - start))s"
+	if [[ "$slot_sg" == untracked ]]; then
+		eventually 30 "$x's untracked group comes off once its node is dead" tracked_on "$x"
+		echo "$x's untracked group came off $(($(date +%s) - start))s after its node died"
+	fi
 	# New flows leave from the stand-in's own address, while it stands in.
 	eventually 30 "new routed flows leave through $y" routed_from "${public[$y]}"
 
@@ -1098,6 +1173,10 @@ state_sync_checks() {
 	streams_survived "${public[$x]}" 240
 	took_over "${egress[$x]}" 2
 	no_invalid "$gw2" "$(slot "$x" node)"
+	if [[ "$slot_sg" == untracked ]]; then
+		eventually 30 "$x carries the untracked group again, held on its new node" untracked_on "$x"
+		no_untracked_moves
+	fi
 	docker start "$gw" >/dev/null
 	eventually 60 "the instance leaves from $x's Elastic IP again" routed_from "${public[$x]}"
 	[[ -z "$(kubectl get egresspool default -o jsonpath='{.metadata.annotations.natterjack\.io/moved-routes}')" ]] ||

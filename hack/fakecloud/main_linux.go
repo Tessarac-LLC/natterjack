@@ -37,6 +37,14 @@ import (
 func main() {
 	// "fakecloud stream ...", run in a VPC instance's namespace: the
 	// stream test's client.
+	// "fakecloud probe ...": unsolicited traffic to a slot's addresses,
+	// which must all be dropped.
+	if len(os.Args) > 1 && os.Args[1] == "probe" {
+		if err := runProbe(os.Args[2:], os.Stdout); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "stream" {
 		if err := runStream(os.Args[2:], os.Stdout); err != nil {
 			log.Fatal(err)

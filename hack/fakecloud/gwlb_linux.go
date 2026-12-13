@@ -293,6 +293,23 @@ func (w *World) MoveAddress(ip string, s *Slot) error {
 	return nil
 }
 
+// SetGroups implements Links: the addresses slot s holds take everything
+// while one of its groups is untracked, and only replies to their own
+// flows otherwise. Adding the group keeps what was tracked; taking it off
+// does too (EC2 keeps tracking connections it tracked).
+func (w *World) SetGroups(s *Slot, ips []string) error {
+	op := "delete"
+	if w.cfg.untracked(s) {
+		op = "add"
+	}
+	for _, ip := range ips {
+		if out, err := exec.Command("nft", op, "element", "ip", "fakecloud", "untracked", "{", ip, "}").CombinedOutput(); err != nil && (op == "add" || !strings.Contains(string(out), "No such file")) { //nolint:gosec,noctx // the fake's own command
+			return fmt.Errorf("security groups of %s on %s: %w: %s", ip, s.ID, err, out)
+		}
+	}
+	return nil
+}
+
 // egressAddress reports whether ip is a slot's egress address.
 func (w *World) egressAddress(ip string) bool {
 	for _, s := range w.cfg.Slots {

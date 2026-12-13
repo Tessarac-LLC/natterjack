@@ -83,6 +83,13 @@ func (l *recordLinks) SetEgress(ip string, live bool) error {
 	return nil
 }
 
+func (l *recordLinks) SetGroups(s *Slot, ips []string) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.calls = append(l.calls, "groups "+s.ID+" "+strings.Join(s.Groups, ",")+" "+strings.Join(ips, ","))
+	return nil
+}
+
 func (l *recordLinks) got() []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -104,7 +111,7 @@ func testConfig() Config {
 			{ID: "subnet-b", Zone: "zone-b", CIDR: "10.250.2.0/24"},
 			{ID: "subnet-private", Zone: "zone-a", CIDR: "10.250.3.0/24", NoInternet: true},
 		},
-		SecurityGroups: []SecurityGroup{{ID: "sg-closed"}, {ID: "sg-open", Inbound: true}, {ID: "sg-routed", InboundFromVPC: true}, {ID: "sg-untracked", Untracked: true}},
+		SecurityGroups: []SecurityGroup{{ID: "sg-closed"}, {ID: "sg-open", Inbound: true}, {ID: "sg-routed", InboundFromVPC: true}, {ID: "sg-untracked", Untracked: true, Tags: map[string]string{"natterjack.io/cluster": "e2e", "natterjack.io/untracked": "true"}}},
 		Slots: []Slot{
 			{ID: "eni-a1", Subnet: "subnet-a", PrivateIP: "10.250.1.10", PublicIP: "198.51.100.10", MAC: "02:4e:4a:01:00:0a", Groups: []string{"sg-closed"}, Tags: slotTags("e2e")},
 			{ID: "eni-b1", Subnet: "subnet-b", PrivateIP: "10.250.2.10", PublicIP: "198.51.100.20", MAC: "02:4e:4a:02:00:0a", Groups: []string{"sg-closed", "sg-routed", "sg-untracked"}, Tags: slotTags("e2e"), RouteTarget: true},
@@ -159,6 +166,26 @@ func TestProviderAgainstFake(t *testing.T) {
 	// The untracked group reads as the untracked shape, and no problem.
 	if !got["eni-b1"].Untracked || !got["eni-b1"].Usable() || got["eni-a1"].Untracked {
 		t.Fatalf("untracked: eni-b1 %v (problems %v), eni-a1 %v", got["eni-b1"].Untracked, got["eni-b1"].Problems, got["eni-a1"].Untracked)
+	}
+	if got["eni-a1"].UntrackedGroup != "sg-untracked" {
+		t.Fatalf("eni-a1's untracked group %q; want the tagged sg-untracked", got["eni-a1"].UntrackedGroup)
+	}
+	// The controller adds the group to a held slot and takes it off: the
+	// fake applies the slot's groups to the addresses it holds.
+	if err := p.SetUntracked(ctx, "eni-a1", "sg-untracked", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.SetUntracked(ctx, "eni-a1", "sg-untracked", false); err != nil {
+		t.Fatal(err)
+	}
+	var groups []string
+	for _, c := range links.got() {
+		if strings.HasPrefix(c, "groups eni-a1") {
+			groups = append(groups, c)
+		}
+	}
+	if want := []string{"groups eni-a1 sg-closed,sg-untracked 10.250.1.10", "groups eni-a1 sg-closed 10.250.1.10"}; !slices.Equal(groups, want) {
+		t.Fatalf("group changes %v, want %v", groups, want)
 	}
 	if len(got) != 3 {
 		t.Fatalf("slots %v, want eni-a1, eni-b1 and eni-bad", slices.Sorted(maps.Keys(got)))
@@ -225,7 +252,7 @@ func TestProviderAgainstFake(t *testing.T) {
 	if a := bySlot(slots)["eni-a1"]; a.Instance != "i-0000000000000003" || a.InstanceInCluster {
 		t.Errorf("on an instance outside the cluster eni-a1 = %+v", a)
 	}
-	want := []string{"attach eni-a1 worker", "detach eni-a1", "attach eni-a1 stranger"}
+	want := []string{"groups eni-a1 sg-closed,sg-untracked 10.250.1.10", "groups eni-a1 sg-closed 10.250.1.10", "attach eni-a1 worker", "detach eni-a1", "attach eni-a1 stranger"}
 	if !slices.Equal(links.got(), want) {
 		t.Errorf("links calls %q, want %q", links.got(), want)
 	}

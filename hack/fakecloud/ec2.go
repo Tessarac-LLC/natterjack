@@ -96,6 +96,9 @@ type SecurityGroup struct {
 	InboundIPv6    bool   `json:"inboundIPv6,omitempty"`
 	InboundFromVPC bool   `json:"inboundFromVPC,omitempty"`
 	Untracked      bool   `json:"untracked,omitempty"`
+	// Tags on the group: the controller finds a cluster's untracked group
+	// by natterjack.io/cluster and natterjack.io/untracked=true.
+	Tags map[string]string `json:"tags,omitempty"`
 }
 
 // Slot is an ENI. Its fields default to a slot that passes every safety check.
@@ -159,6 +162,10 @@ type Links interface {
 	// its Elastic IP: only while the Elastic IP is associated with it on
 	// the interface that holds it.
 	SetEgress(ip string, live bool) error
+	// SetGroups applies slot s's security groups, as they are now, to the
+	// addresses it holds (ips): an untracked group admits everything to
+	// them; without one, only replies to flows they started.
+	SetGroups(s *Slot, ips []string) error
 }
 
 // attachment is a slot's current attachment.
@@ -183,6 +190,9 @@ type EC2 struct {
 	links Links
 	// DetachDelay is how long a detach stays in the detaching state.
 	DetachDelay time.Duration
+
+	// untrackedMoves are State.UntrackedMoves.
+	untrackedMoves []string
 
 	mu       sync.Mutex
 	attached map[string]*attachment // slot ID -> attachment
@@ -406,6 +416,8 @@ func (f *EC2) handle(action string, form map[string][]string) (any, error) {
 		return f.detach(q)
 	case "ReplaceRoute":
 		return f.replaceRoute(q)
+	case "ModifyNetworkInterfaceAttribute":
+		return f.modifyInterface(q)
 	case "AssignPrivateIpAddresses":
 		return f.assignPrivateIPs(q)
 	case "DescribeAddresses":
@@ -760,14 +772,34 @@ func (f *EC2) describeGroups(q query) (any, error) {
 		VPC    string    `xml:"vpcId"`
 		Perms  []permXML `xml:"ipPermissions>item"`
 		Egress []permXML `xml:"ipPermissionsEgress>item"`
+		Tags   []tagXML  `xml:"tagSet>item"`
 	}
 	var out []sgXML
-	for _, id := range q.list("GroupId") {
+	ids := q.list("GroupId")
+	// By tag filter: every group whose tags match each filter.
+	if flt := q.filters(); len(flt) > 0 {
+		for _, g := range f.cfg.SecurityGroups {
+			ok := true
+			for name, values := range flt {
+				k, isTag := strings.CutPrefix(name, "tag:")
+				if !isTag || !slices.Contains(values, g.Tags[k]) {
+					ok = false
+				}
+			}
+			if ok {
+				ids = append(ids, g.ID)
+			}
+		}
+	}
+	for _, id := range ids {
 		i := slices.IndexFunc(f.cfg.SecurityGroups, func(g SecurityGroup) bool { return g.ID == id })
 		if i < 0 {
 			return nil, notFound("InvalidGroup.NotFound", id)
 		}
 		g := sgXML{ID: id, VPC: f.cfg.VPC}
+		for _, k := range slices.Sorted(maps.Keys(f.cfg.SecurityGroups[i].Tags)) {
+			g.Tags = append(g.Tags, tagXML{k, f.cfg.SecurityGroups[i].Tags[k]})
+		}
 		if f.cfg.SecurityGroups[i].Inbound {
 			g.Perms = append(g.Perms, permXML{Protocol: "tcp", Ranges: []rangeXML{{"0.0.0.0/0"}}})
 		}
@@ -1068,6 +1100,7 @@ func (f *EC2) attach(q query) (any, error) {
 			}
 		}
 	}
+	f.noteUntracked(s, "attached")
 	if err := f.links.Attach(s, in); err != nil {
 		return nil, &apiError{http.StatusInternalServerError, "InternalError", err.Error()}
 	}
@@ -1095,6 +1128,7 @@ func (f *EC2) detach(q query) (any, error) {
 	}
 	a := f.attached[slotID]
 	if a.Status != "detaching" {
+		f.noteUntracked(f.slot(slotID), "detached")
 		a.Status = "detaching"
 		time.AfterFunc(f.DetachDelay, func() { f.finishDetach(slotID, a) })
 	}
@@ -1140,10 +1174,19 @@ type State struct {
 	// route, and each subnet's NAT64 route, targets now, by subnet.
 	Defaults map[string]string `json:"defaults,omitempty"`
 	NAT64    map[string]string `json:"nat64,omitempty"`
+	// Groups are each slot's security groups now, by slot.
+	Groups map[string][]string `json:"groups,omitempty"`
+	// UntrackedMoves lists each attach or detach of a slot that carried an
+	// untracked group then, as "<slot> attached|detached": a slot must
+	// never leave or reach a node with it.
+	UntrackedMoves []string `json:"untrackedMoves,omitempty"`
 }
 
 func (f *EC2) state() State {
-	st := State{Attached: f.attached, Calls: f.calls, Targets: f.targetStates(), Secondary: f.secondary, LoadBalancerDrops: f.lbDrops, Associations: f.associated, Defaults: map[string]string{}, NAT64: map[string]string{}}
+	st := State{Attached: f.attached, Calls: f.calls, Targets: f.targetStates(), Secondary: f.secondary, LoadBalancerDrops: f.lbDrops, Associations: f.associated, Defaults: map[string]string{}, NAT64: map[string]string{}, Groups: map[string][]string{}, UntrackedMoves: f.untrackedMoves}
+	for _, s := range f.cfg.Slots {
+		st.Groups[s.ID] = slices.Clone(s.Groups)
+	}
 	for _, sn := range f.cfg.Subnets {
 		if t := f.defaultTarget(sn.ID); t != "" {
 			st.Defaults[sn.ID] = t
@@ -1174,4 +1217,58 @@ func (f *EC2) admin(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+// modifyInterface sets an interface's security groups, as
+// ModifyNetworkInterfaceAttribute with SecurityGroupId.N does, and applies
+// them to the addresses it holds.
+func (f *EC2) modifyInterface(q query) (any, error) {
+	s := f.slot(q.get("NetworkInterfaceId"))
+	if s == nil {
+		return nil, notFound("InvalidNetworkInterfaceID.NotFound", q.get("NetworkInterfaceId"))
+	}
+	groups := q.list("SecurityGroupId")
+	if len(groups) == 0 {
+		return nil, invalid("only security groups can be modified here")
+	}
+	for _, g := range groups {
+		if !slices.ContainsFunc(f.cfg.SecurityGroups, func(sg SecurityGroup) bool { return sg.ID == g }) {
+			return nil, notFound("InvalidGroup.NotFound", g)
+		}
+	}
+	s.Groups = slices.Clone(groups)
+	ips := []string{s.PrivateIP}
+	for ip, holder := range f.secondary {
+		if holder == s.ID {
+			ips = append(ips, ip)
+		}
+	}
+	slices.Sort(ips)
+	if err := f.links.SetGroups(s, ips); err != nil {
+		return nil, &apiError{http.StatusInternalServerError, "InternalError", err.Error()}
+	}
+	return struct {
+		XMLName   xml.Name `xml:"ModifyNetworkInterfaceAttributeResponse"`
+		Xmlns     string   `xml:"xmlns,attr"`
+		RequestID string   `xml:"requestId"`
+		Return    bool     `xml:"return"`
+	}{Xmlns: xmlns, RequestID: f.requestID(), Return: true}, nil
+}
+
+// noteUntracked records an attach or detach of slot s while it carries an
+// untracked group (State.UntrackedMoves).
+func (f *EC2) noteUntracked(s *Slot, what string) {
+	if s != nil && f.cfg.untracked(s) {
+		f.untrackedMoves = append(f.untrackedMoves, s.ID+" "+what)
+	}
+}
+
+// untracked reports whether one of slot s's groups is untracked.
+func (c *Config) untracked(s *Slot) bool {
+	for _, g := range c.SecurityGroups {
+		if g.Untracked && slices.Contains(s.Groups, g.ID) {
+			return true
+		}
+	}
+	return false
 }
