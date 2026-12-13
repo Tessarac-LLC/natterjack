@@ -97,6 +97,9 @@ func NewWorld(ctx context.Context, cfg *Config) (*World, error) {
 	if err := w.ipv6(ctx); err != nil {
 		return nil, err
 	}
+	if err := w.privateSubnets(ctx); err != nil {
+		return nil, err
+	}
 	// The VPC delivers each egress address to the slot holding it.
 	for _, s := range cfg.Slots {
 		if s.EgressIP != "" {
@@ -341,7 +344,9 @@ func (w *World) nat(ctx context.Context) error {
 		}
 	}
 	for i, sn := range w.cfg.Subnets {
-		if sn.NoInternet {
+		// A private subnet reaches the internet only through the slot its
+		// route table names (privateSubnets).
+		if sn.NoInternet || sn.DefaultRoute != "" {
 			fmt.Fprintf(&b, "    iifname %q oifname %q drop\n", bridgeName(i), internetLink)
 		}
 	}

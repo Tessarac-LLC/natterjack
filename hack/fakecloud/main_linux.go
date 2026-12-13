@@ -35,6 +35,14 @@ import (
 )
 
 func main() {
+	// "fakecloud stream ...", run in a VPC instance's namespace: the
+	// stream test's client.
+	if len(os.Args) > 1 && os.Args[1] == "stream" {
+		if err := runStream(os.Args[2:], os.Stdout); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	var (
 		configPath  = flag.String("config", "/fakecloud/config.json", "the fake VPC")
 		listen      = flag.String("listen", ":4566", "address of the EC2 API")
@@ -85,6 +93,11 @@ func run(configPath, listen, out string, detachDelay time.Duration) error {
 	if err != nil {
 		return err
 	}
+	streamTCP, streamUDP, err := world.listenStream(ctx)
+	if err != nil {
+		return err
+	}
+	serveStream(ctx, streamTCP, streamUDP)
 	errs := make(chan error, 3)
 	whoamiSrv := &http.Server{Handler: http.HandlerFunc(whoami), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
@@ -109,6 +122,27 @@ func run(configPath, listen, out string, detachDelay time.Duration) error {
 	}
 	log.Printf("fake cloud ready: EC2 on %s, internet host %s", listen, internetHost)
 	return <-errs
+}
+
+// listenStream opens the internet host's stream sockets (stream.go).
+func (w *World) listenStream(ctx context.Context) (net.Listener, net.PacketConn, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := netns.Set(w.inet); err != nil {
+		return nil, nil, fmt.Errorf("enter internet namespace: %w", err)
+	}
+	var lc net.ListenConfig
+	addr := fmt.Sprintf("%s:%d", internetHost, streamPort)
+	tcp, err1 := lc.Listen(ctx, "tcp4", addr)
+	udp, err2 := lc.ListenPacket(ctx, "udp4", addr)
+	if err := netns.Set(w.world); err != nil {
+		runtime.LockOSThread()
+		return nil, nil, fmt.Errorf("leave internet namespace: %w", err)
+	}
+	if err := errors.Join(err1, err2); err != nil {
+		return nil, nil, fmt.Errorf("listen for streams on the internet host: %w", err)
+	}
+	return tcp, udp, nil
 }
 
 // listenInternet opens the internet host's HTTPS and HTTP sockets in its

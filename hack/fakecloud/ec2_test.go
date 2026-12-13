@@ -62,6 +62,13 @@ func (l *recordLinks) RepointNAT64(subnet string, s *Slot) error {
 	return nil
 }
 
+func (l *recordLinks) RepointDefault(subnet string, s *Slot) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.calls = append(l.calls, "default "+subnet+" "+s.ID)
+	return nil
+}
+
 func (l *recordLinks) MoveAddress(ip string, s *Slot) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()

@@ -34,6 +34,15 @@ func (c *Config) validateEgress() error {
 			seen[s.TargetIP] = s.ID
 		}
 	}
+	slots := map[string]bool{}
+	for _, s := range c.Slots {
+		slots[s.ID] = true
+	}
+	for _, sn := range c.Subnets {
+		if sn.DefaultRoute != "" && !slots[sn.DefaultRoute] {
+			return fmt.Errorf("subnet %s: its default route names slot %q, which does not exist", sn.ID, sn.DefaultRoute)
+		}
+	}
 	for _, s := range c.Slots {
 		if s.EgressIP == "" && s.EgressEIP == "" {
 			continue

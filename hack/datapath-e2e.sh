@@ -53,7 +53,20 @@
 # Load Balancer instead, and lb_checks replaces the traffic, restart and
 # failover steps.
 #
-# Usage: [MESH=istio|ambient|linkerd] [IPFAMILY=ipv4|ipv6] [TUNNEL=geneve|wireguard] [ROUTE_MODE=direct|gatewayLoadBalancer] [RESTART_LOOPS=n] hack/datapath-e2e.sh [kindnet|cilium|calico] [kindest/node image]
+# An instance in a private subnet of zone a (IPv4, Direct mode) or behind
+# the load balancer keeps a TCP connection and a UDP flow open to the
+# internet host while zone a's gateway dies without warning. Without state
+# sync they break: their next packets leave from another public address.
+# With STATE_SYNC=true the pool has stateSync Enabled and every slot an
+# egress address; zone a gets a second slot, and state_sync_checks (Direct)
+# or lb_checks prove that both flows keep their public address and port
+# and go on, that the dead slot's egress address, Elastic IP and route (or
+# target address) moved to the other gateway of the zone, which committed
+# the flows it had synced, and that they all come home once the slot
+# serves again. With IPFAMILY=ipv6 the flows are NAT64, from the subnet's
+# instance through its NAT64 route.
+#
+# Usage: [MESH=istio|ambient|linkerd] [IPFAMILY=ipv4|ipv6] [TUNNEL=geneve|wireguard] [ROUTE_MODE=direct|gatewayLoadBalancer] [STATE_SYNC=true|false] [RESTART_LOOPS=n] hack/datapath-e2e.sh [kindnet|cilium|calico] [kindest/node image]
 # RESTART_LOOPS repeats the agent-restart step n times (1 by default), to
 # catch a rare failure there in one run.
 set -euo pipefail
@@ -81,6 +94,13 @@ case "$send_next" in true | false) ;; *)
 	exit 2
 	;;
 esac
+state_sync="${STATE_SYNC:-false}"
+case "$state_sync" in true | false) ;; *)
+	echo "STATE_SYNC must be true or false, not $state_sync" >&2
+	exit 2
+	;;
+esac
+synced() { [[ "$state_sync" == true ]]; }
 # ROUTE_MODE=gatewayLoadBalancer runs the pool behind the fake Gateway Load
 # Balancer instead of the route-table checks: see lb_checks.
 route_mode="${ROUTE_MODE:-direct}"
@@ -123,6 +143,7 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 suffix=""
 if v6; then suffix=-v6; fi
 if wg; then suffix="$suffix-wg"; fi
+if synced; then suffix="$suffix-sync"; fi
 cluster="nj-dp-$cni${mesh:+-$mesh}$suffix-$$"
 cloud="$cluster-cloud"
 ns=natterjack
@@ -230,6 +251,20 @@ fail() {
 		echo >&2
 		docker logs "$cloud" 2>&1 | grep -E "load balancer" | tail -n 20 >&2 || true
 		docker exec "$cloud" sh -c 'ip -br addr | grep njbr; ip neigh show nud permanent' >&2 || true
+	fi
+	if ! v6 && ! lb && [[ -n "${cloud_ip:-}" ]]; then
+		# Where the private subnet's routed flows stop: the fake VPC's route
+		# for them, and on each gateway what its rules admit and its flows.
+		printf -- '--- private subnet routing in the fake VPC\n' >&2
+		docker exec "$cloud" sh -c 'ip rule; ip route show table all | grep -E "table 40[0-9]"; ip neigh show nud permanent; ip netns exec vpc-subnet-a-private ip -br addr; ip netns exec vpc-subnet-a-private ip route
+			ip netns exec vpc-subnet-a-private curl -sS --max-time 3 http://203.0.113.1/ 2>&1; nstat -asz 2>/dev/null | grep -E "IPReversePathFilter|InNoRoutes|InDiscards|ForwDatagrams"' >&2 || true
+		for n in $(kind get nodes --name "$cluster" 2>/dev/null); do
+			docker exec "$n" test -e /run/natterjack/netns/gateway 2>/dev/null || continue
+			printf -- '--- routed flows on %s\n' "$n" >&2
+			docker exec "$n" nsenter --net=/run/natterjack/netns/gateway sh -c \
+				'nft list set ip natterjack routed; nft list chain ip natterjack forward; nft list chain ip natterjack postrouting; ip rule; conntrack -L -f ipv4 2>/dev/null | grep -E "10.250.11|7000"
+				nstat -asz 2>/dev/null | grep -E "IPReversePathFilter|InNoRoutes|InDiscards|ForwDatagrams"' >&2 || true
+		done
 	fi
 	printf -- '--- fake cloud\n' >&2
 	docker logs --tail=60 "$cloud" >&2 || true
@@ -445,6 +480,27 @@ step "fake cloud"
 lb_arn="arn:aws:elasticloadbalancing:us-east-1:111122223333:loadbalancer/gwy/natterjack/0123456789abcdef"
 tg_arn="arn:aws:elasticloadbalancing:us-east-1:111122223333:targetgroup/natterjack/0123456789abcdef"
 tags='"tags": {"natterjack.io/egress": "true", "natterjack.io/cluster": "e2e", "node.k8s.amazonaws.com/no_manage": "true"}'
+# usable_slot ID SUBNET PRIVATE MAC PUBLIC EGRESS TARGET: a usable slot's
+# JSON. Its Elastic IP is PUBLIC, on its primary address, or with
+# STATE_SYNC on its egress address EGRESS (tagged, as the Terraform module
+# tags it). TARGET, behind the load balancer, is its target address.
+usable_slot() {
+	local id="$1" subnet="$2" priv="$3" mac="$4" public="$5" egress="$6" target="$7" t addr
+	t='"natterjack.io/egress": "true", "natterjack.io/cluster": "e2e", "node.k8s.amazonaws.com/no_manage": "true"'
+	addr="\"publicIP\": \"$public\""
+	if synced; then
+		t="$t, \"natterjack.io/egress-ip\": \"$egress\", \"natterjack.io/egress-eip\": \"eipalloc-$id\""
+		addr="\"egressIP\": \"$egress\", \"egressEIP\": \"$public\""
+	fi
+	if [[ -n "$target" ]]; then
+		t="$t, \"natterjack.io/target-ip\": \"$target\""
+		addr="$addr, \"targetIP\": \"$target\""
+	fi
+	# A route table holds one NAT64 route: zone a's second slot has none.
+	local groups="$usable"
+	if [[ "$id" == eni-a2 ]]; then groups="${usable/, \"nat64Route\": true/}"; fi
+	printf '{"id": "%s", "subnet": "%s", "privateIP": "%s", "mac": "%s", %s, %s, "tags": {%s}}' "$id" "$subnet" "$priv" "$mac" "$addr" "$groups" "$t"
+}
 # IPv6: the VPC has an IPv6 block, each subnet a /64 of it, and each
 # subnet's route table sends 64:ff9b::/96 to its zone's usable slot, whose
 # security group admits the VPC's blocks, as a NAT64 route needs. A slot
@@ -460,10 +516,23 @@ if v6; then
     {\"id\": \"eni-b9\", \"subnet\": \"subnet-b\", \"privateIP\": \"10.250.2.99\", \"publicIP\": \"198.51.100.29\",
      \"mac\": \"02:4e:4a:02:00:63\", \"groups\": [\"sg-open6\"], $tags}"
 fi
+# IPv4 in Direct mode: a private subnet of zone a, whose route table sends
+# 0.0.0.0/0 to eni-a1 as the Terraform module's bootstrap route does, and
+# whose instance keeps flows open across a gateway's death. The slots'
+# security group admits the VPC, as a route's traffic needs.
+private="" groups4=""
+if ! v6 && ! lb; then
+	private=',
+    {"id": "subnet-a-private", "zone": "zone-a", "cidr": "10.250.11.0/24", "defaultRoute": "eni-a1"}'
+	groups4=', {"id": "sg-routed", "inboundFromVPC": true}'
+	usable='"groups": ["sg-routed"]'
+fi
 # Behind the load balancer: a second usable slot in zone a, so a dead
 # gateway's target address has somewhere to go, and every usable slot with
-# a target address, as the Terraform module creates it.
-lbslot="" lbcfg="" a1="" b1="" lbgroups="" gwlba="" gwlbb=""
+# a target address, as the Terraform module creates it. With state sync, a
+# Direct pool has the second zone-a slot too, for the dead slot's egress
+# address to go to.
+lbslot="" lbcfg="" lbgroups="" gwlba="" gwlbb="" ta1="" tb1="" ta2=""
 # The fake load balancer's own address in each of its subnets (host 5,
 # which the fake uses): where it sends GENEVE and health checks from, as its
 # network interface there would, and what the fake EC2 reports as that
@@ -478,32 +547,28 @@ if lb; then
 	usable='"groups": ["sg-gwlb"]'
 	lbgroups=', {"id": "sg-gwlb", "inboundFromVPC": true}'
 	gwlba=", \"gwlbAddress\": \"$lb_addr_a\"" gwlbb=", \"gwlbAddress\": \"$lb_addr_b\""
-	target() { printf '"targetIP": "%s", "tags": {"natterjack.io/egress": "true", "natterjack.io/cluster": "e2e", "node.k8s.amazonaws.com/no_manage": "true", "natterjack.io/target-ip": "%s"}' "$1" "$1"; }
-	a1="$(target 10.250.1.20)" b1="$(target 10.250.2.20)"
-	lbslot=",
-    {\"id\": \"eni-a2\", \"subnet\": \"subnet-a\", \"privateIP\": \"10.250.1.12\", \"publicIP\": \"198.51.100.12\",
-     \"mac\": \"02:4e:4a:01:00:0c\", $usable, $(target 10.250.1.21)}"
+	ta1=10.250.1.20 tb1=10.250.2.20 ta2=10.250.1.21
 	lbcfg="\"loadBalancer\": {\"arn\": \"$lb_arn\", \"targetGroupARN\": \"$tg_arn\",
     \"subnets\": [\"subnet-a\", \"subnet-b\"], \"clients\": [\"subnet-a\"], \"deregistrationDelay\": 20, \"healthCheckPort\": 6088},"
+fi
+if lb || synced; then
+	lbslot=",
+    $(usable_slot eni-a2 subnet-a 10.250.1.12 02:4e:4a:01:00:0c 198.51.100.12 10.250.1.32 "$ta2")"
 fi
 cat >"$work/config.json" <<EOF
 {
   "cluster": "e2e", "vpc": "vpc-fake", "nodePublicIP": "198.51.100.200", $vpc6 $lbcfg
   "subnets": [
     {"id": "subnet-a", "zone": "zone-a", "cidr": "10.250.1.0/24"$subnet6a$gwlba},
-    {"id": "subnet-b", "zone": "zone-b", "cidr": "10.250.2.0/24"$subnet6b$gwlbb}
+    {"id": "subnet-b", "zone": "zone-b", "cidr": "10.250.2.0/24"$subnet6b$gwlbb}$private
   ],
-  "securityGroups": [{"id": "sg-closed"}$groups6$lbgroups],
+  "securityGroups": [{"id": "sg-closed"}$groups6$lbgroups$groups4],
   "slots": [
-    {"id": "eni-a1", "subnet": "subnet-a", "privateIP": "10.250.1.10", "publicIP": "198.51.100.11",
-     "mac": "02:4e:4a:01:00:0a", $usable,
-     ${a1:-$tags}},
+    $(usable_slot eni-a1 subnet-a 10.250.1.10 02:4e:4a:01:00:0a 198.51.100.11 10.250.1.30 "$ta1"),
     {"id": "eni-a9", "subnet": "subnet-a", "privateIP": "10.250.1.99",
      "mac": "02:4e:4a:01:00:63", "groups": ["sg-closed"], "sourceDestCheck": true,
      $tags},
-    {"id": "eni-b1", "subnet": "subnet-b", "privateIP": "10.250.2.10", "publicIP": "198.51.100.21",
-     "mac": "02:4e:4a:02:00:0a", $usable,
-     ${b1:-$tags}}$open6$lbslot
+    $(usable_slot eni-b1 subnet-b 10.250.2.10 02:4e:4a:02:00:0a 198.51.100.21 10.250.2.30 "$tb1")$open6$lbslot
   ],
   "instances": [
 $(for i in "${!workers[@]}"; do
@@ -514,13 +579,14 @@ done)
   ]
 }
 EOF
+jq . "$work/config.json" >/dev/null || fail "the fake cloud's configuration is not JSON: $(cat "$work/config.json")"
 arch="$(docker version --format '{{.Server.Arch}}')"
 (cd "$root" && CGO_ENABLED=0 GOOS=linux GOARCH="$arch" GOWORK=off go build -o "$work/fakecloud" ./hack/fakecloud)
 mkdir -p "$work/out"
 # Privileged in the host's process namespace: it moves interfaces into the
 # kind nodes' network namespaces, as EC2 moves an ENI to an instance.
-packages="nftables iproute2 tcpdump ethtool"
-if v6 || lb; then packages="$packages curl"; fi
+# curl: the VPC instances' requests.
+packages="nftables iproute2 tcpdump ethtool curl"
 docker run -d --name "$cloud" --privileged --pid=host --network kind \
 	-v "$work:/fakecloud" "$alpine" \
 	sh -c "apk add -q --no-progress $packages >/dev/null && exec /fakecloud/fakecloud" >/dev/null
@@ -533,6 +599,80 @@ whoami_from() { docker exec "$1" curl -fsS --max-time 5 http://203.0.113.1/; }
 # The fake's admin API is asked from a node: the kind network is not
 # routable from the host on every platform (Docker Desktop on macOS).
 fake_state() { docker exec "$cluster-control-plane" curl -fsS --max-time 5 "http://$cloud_ip:4566/_fake/state"; }
+# holder IP: the slot holding secondary address IP; associated ALLOC: the
+# slot its Elastic IP is associated on.
+holder() { fake_state | jq -r --arg ip "$1" '.secondary[$ip] // ""'; }
+holder_is() { [[ "$(holder "$1")" == "$2" ]]; }
+associated() { fake_state | jq -r --arg a "$1" '.associations[$a].slot // ""'; }
+associated_is() { [[ "$(associated "$1")" == "$2" ]]; }
+# sync_running NODE: the gateway on NODE syncs with its peers. caches NODE
+# N: it holds at least N of its peers' flows.
+sync_running() { [[ "$(agent_metric "$1" natterjack_agent_statesync_running | awk '{print $2}')" == 1 ]]; }
+caches() {
+	local n
+	n="$(agent_metric "$1" natterjack_agent_statesync_cached_flows | awk '{print $2}')"
+	[[ -n "$n" ]] && ((${n%.*} >= $2))
+}
+# took_over ADDRESS: a gateway recorded committing ADDRESS's flows, and
+# created some.
+took_over() {
+	local evs
+	evs="$(kubectl -n "$ns" get events -o jsonpath='{range .items[?(@.reason=="StateSyncTakeover")]}{.message}{"\n"}{end}')"
+	grep -E "egress address $1: [1-9][0-9]* flows created" <<<"$evs" ||
+		fail "no gateway recorded committing $1's flows: $evs"
+}
+# start_streams NS TARGET SECONDS PUBLIC: a TCP connection and a UDP flow
+# from the VPC instance in namespace NS to the internet host's stream port
+# at TARGET, for SECONDS, in the background, each through the gateway that
+# leaves from PUBLIC: a flow the load balancer gives another gateway is
+# ended and opened again, from another port. Each ends in
+# $work/out/stream-{tcp,udp}.json: what the internet host saw it come
+# from, how many answers came back, the longest gap between two, when the
+# last came, and any error.
+start_streams() {
+	rm -f "$work/out/stream-"*
+	local p first
+	for p in tcp udp; do
+		for _ in $(seq 20); do
+			rm -f "$work/out/stream-$p.first"
+			docker exec -d "$cloud" sh -c "ip netns exec $1 /fakecloud/fakecloud stream -proto $p -target '$2' -duration ${3}s -first /fakecloud/out/stream-$p.first >/fakecloud/out/stream-$p.part 2>&1; mv /fakecloud/out/stream-$p.part /fakecloud/out/stream-$p.json"
+			for _ in $(seq 50); do
+				[[ -s "$work/out/stream-$p.first" ]] && break
+				sleep 0.2
+			done
+			first="$(cat "$work/out/stream-$p.first" 2>/dev/null || true)"
+			[[ "$first" == "$4:"* ]] && break
+			docker exec "$cloud" pkill -f "stream -proto $p " >/dev/null 2>&1 || true
+			sleep 0.5
+			first=""
+		done
+		[[ -n "$first" ]] || fail "no $p flow from $1 left from $4 in 20 tries"
+		echo "$p flow from $1 leaves from $first"
+	done
+}
+streams_done() { [[ -s "$work/out/stream-tcp.json" && -s "$work/out/stream-udp.json" ]]; }
+# streams_survived PUBLIC SECONDS: both flows kept one source, on PUBLIC,
+# and were answered until their end, with no gap of 45 seconds or more.
+streams_survived() {
+	local p r
+	for p in tcp udp; do
+		r="$(cat "$work/out/stream-$p.json")"
+		jq -e --arg pub "$1:" --argjson end $((($2 - 3) * 1000)) \
+			'(.sources | length) == 1 and (.sources[0] | startswith($pub)) and .lastMs >= $end and .maxGapMs < 45000 and (.proto == "udp" or .err == null)' <<<"$r" >/dev/null ||
+			fail "the $p flow did not survive its gateway's death: $r"
+		echo "$p: one source, $(jq -r '.sources[0]' <<<"$r"), $(jq -r '.received' <<<"$r") of $(jq -r '.sent' <<<"$r") answered, longest gap $(jq -r '.maxGapMs' <<<"$r") ms"
+	done
+}
+# streams_broke SECONDS: both flows lost their source or their answers.
+streams_broke() {
+	local p r
+	for p in tcp udp; do
+		r="$(cat "$work/out/stream-$p.json")"
+		jq -e --argjson end $((($1 - 3) * 1000)) '(.sources | length) > 1 or .lastMs < $end or .err != null' <<<"$r" >/dev/null ||
+			fail "the $p flow survived its gateway's death without state sync: $r"
+		echo "$p broke, as it does without state sync: $r"
+	done
+}
 [[ "$(whoami_from "$(node worker)")" == 198.51.100.200 ]] || fail "a node does not reach the fake internet through the fake NAT"
 # at IPV4: where a client dials an IPv4 internet address: the address
 # itself, or on IPv6 its NAT64 address, as DNS64 synthesizes it.
@@ -634,6 +774,8 @@ if wg; then encrypt="tunnel: WireGuard"; fi
 balanced=""
 if lb; then balanced="routeMode: GatewayLoadBalancer
   gatewayLoadBalancer: {targetGroupARN: \"$tg_arn\"}"; fi
+sync=""
+if synced; then sync="stateSync: Enabled"; fi
 kubectl apply -f - <<EOF >/dev/null
 apiVersion: natterjack.io/v1alpha1
 kind: EgressPool
@@ -643,6 +785,7 @@ spec:
   $nat64
   $encrypt
   $balanced
+  $sync
 EOF
 if v6; then
 	prefix="$(kubectl get egresspool default -o jsonpath='{.spec.nat64.prefix}')"
@@ -680,9 +823,9 @@ gw_ready() {
 	[[ "$(kubectl -n "$ns" get pods -l app.kubernetes.io/component=agent --field-selector spec.nodeName="$1" \
 		-o jsonpath='{.items[0].status.conditions[?(@.type=="natterjack.io/gateway-ready")].status}')" == True ]]
 }
-# The agents' metrics, for NAT64's checks and the load balancer's failure
-# dump.
-if v6 || lb; then
+# The agents' metrics, for NAT64's checks, the load balancer's failure dump
+# and state sync.
+if v6 || lb || synced; then
 	kubectl create serviceaccount -n "$ns" e2e-metrics >/dev/null
 	kubectl create clusterrole e2e-metrics --verb=get --non-resource-url=/metrics >/dev/null
 	kubectl create clusterrolebinding e2e-metrics --clusterrole=e2e-metrics --serviceaccount="${ns}:e2e-metrics" >/dev/null
@@ -772,9 +915,24 @@ lb_checks() {
 	[[ "$(drops)" == 0 ]] || fail "the load balancer dropped $(drops) replies: a gateway re-encapsulated one wrong"
 	echo "twenty load-balanced flows left through both zone-a gateways; no reply dropped"
 
+	# A TCP connection and a UDP flow through eni-a1's gateway stay open
+	# across its death with state sync, and break without.
+	local gw start ok gw2
+	gw="$(slot eni-a1 node)" gw2="$(slot eni-a2 node)"
+	if synced; then
+		for s in eni-a1 eni-a2 eni-b1; do
+			eventually 60 "$s's Elastic IP associated on its egress address" associated_is "eipalloc-$s" "$s"
+		done
+		eventually 120 "$gw syncs" sync_running "$gw"
+		eventually 60 "$gw2 syncs" sync_running "$gw2"
+	fi
+	start_streams vpc-subnet-a 203.0.113.1:7000 90 198.51.100.11
+	if synced; then
+		eventually 90 "$gw2 caches the flows of eni-a1's egress address" caches "$gw2" 2
+	fi
+	sleep 5
+
 	# Without warning: the node serving eni-a1 stops.
-	local gw start ok
-	gw="$(slot eni-a1 node)"
 	docker stop "$gw" >/dev/null
 	start=$(date +%s)
 	moved() { [[ "$(holder 10.250.1.20)" == eni-a2 ]]; }
@@ -785,18 +943,104 @@ lb_checks() {
 			[[ "$(lb_from "$p")" == 198.51.100.12 ]] || return 1
 		done
 	}
+	if synced; then
+		# Its egress address and Elastic IP go with its target address, and
+		# new flows through either target address leave from either.
+		eventually 60 "eni-a1's egress address moves with its target address" holder_is 10.250.1.30 eni-a2
+		eventually 30 "its Elastic IP follows" associated_is eipalloc-eni-a1 eni-a2
+	fi
 	eventually 60 "new load-balanced flows work again, all through eni-a2" all_ok
 	ok=$(($(date +%s) - start))
 	echo "eni-a1's node stopped; its target address moved to eni-a2 and new flows worked again after ${ok}s"
-	docker start "$gw" >/dev/null
+	eventually 150 "the long flows finish" streams_done
+	if synced; then
+		streams_survived 198.51.100.11 90
+		took_over 10.250.1.30
+	else
+		streams_broke 90
+	fi
 	home() { [[ "$(holder 10.250.1.20)" == eni-a1 ]] && slot_is eni-a1 Active; }
+	if synced; then
+		# With state sync the slot comes back on another node of zone a,
+		# whose gateway waits for its egress address with its data path up.
+		elsewhere() { [[ -n "$(slot eni-a1 node)" && "$(slot eni-a1 node)" != "$gw" ]]; }
+		eventually 240 "eni-a1 moves to another node" elsewhere
+		home() { [[ "$(holder 10.250.1.20)" == eni-a1 && "$(holder 10.250.1.30)" == eni-a1 && "$(associated eipalloc-eni-a1)" == eni-a1 ]] && slot_is eni-a1 Active; }
+	fi
+	docker start "$gw" >/dev/null
 	eventually 300 "eni-a1 serves again and its target address comes home" home
 	eventually 60 "eni-a1's target address healthy again" healthy 10.250.1.20
 	echo "eni-a1 serves on $(slot eni-a1 node) with its target address again"
 }
 
+# state_sync_checks proves state sync in Direct mode: zone a's two gateways
+# sync over mutual TLS; a TCP connection and a UDP flow from the instance
+# behind eni-a1's route (IPv4, or NAT64 on an IPv6 cluster) keep their
+# public address and port and go on when eni-a1's gateway dies without
+# warning, because eni-a1's egress address, its Elastic IP and the route
+# move to eni-a2, whose gateway commits the flows it synced first; and the
+# address, the Elastic IP and the route come home once eni-a1 serves again.
+# shellcheck disable=SC2329 # its checks run through eventually
+state_sync_checks() {
+	step "state sync"
+	local inst table gw gw2 start s x y
+	inst=vpc-subnet-a-private table=defaults
+	if v6; then inst=vpc-subnet-a table=nat64; fi
+	route() { fake_state | jq -r --arg s "${inst#vpc-}" ".${table}[\$s] // \"\""; }
+	route_on() { [[ "$(route)" == "$1" ]]; }
+	routed_from() { [[ "$(docker exec "$cloud" ip netns exec "$inst" curl -fsS -g --max-time 5 "http://$(at 203.0.113.1)/")" == "$1" ]]; }
+	eventually 180 "eni-a2 active" slot_is eni-a2 Active
+	for s in eni-a1 eni-a2 eni-b1; do
+		eventually 60 "$s's Elastic IP associated on its egress address, as the Terraform module leaves it to the controller" associated_is "eipalloc-$s" "$s"
+	done
+	# The route starts on eni-a1, or on eni-a2 when the controller moved it
+	# there while eni-a1's gateway was still coming up: x is the slot it is
+	# on, y the other.
+	declare -A egress=([eni-a1]=10.250.1.30 [eni-a2]=10.250.1.32) public=([eni-a1]=198.51.100.11 [eni-a2]=198.51.100.12)
+	x="$(route)"
+	case "$x" in eni-a1) y=eni-a2 ;; eni-a2) y=eni-a1 ;; *) fail "the instance's route is on \"$x\", not a zone-a slot" ;; esac
+	eventually 60 "the instance behind $x's route leaves from its Elastic IP" routed_from "${public[$x]}"
+	gw="$(slot "$x" node)" gw2="$(slot "$y" node)"
+	eventually 120 "$gw syncs" sync_running "$gw"
+	eventually 60 "$gw2 syncs" sync_running "$gw2"
+	start_streams "$inst" "$(at 203.0.113.1):7000" 90 "${public[$x]}"
+	eventually 90 "$gw2 caches the flows of $x's egress address" caches "$gw2" 2
+	sleep 5
+
+	start=$(date +%s)
+	docker kill "$gw" >/dev/null
+	eventually 60 "$x's egress address moves to $y" holder_is "${egress[$x]}" "$y"
+	eventually 30 "its Elastic IP follows" associated_is "eipalloc-$x" "$y"
+	eventually 30 "the route goes with it, not across zones" route_on "$y"
+	echo "$x's node died; its egress address, Elastic IP and route were on $y after $(($(date +%s) - start))s"
+	# New flows leave from the stand-in's own address, while it stands in.
+	eventually 30 "new routed flows leave through $y" routed_from "${public[$y]}"
+	eventually 150 "the long flows finish" streams_done
+	streams_survived "${public[$x]}" 90
+	took_over "${egress[$x]}"
+
+	# Kubernetes notices the dead node and the slot moves to another node
+	# of zone a, whose gateway waits for the egress address with its data
+	# path up (EgressAway), gets it, commits the stand-in's flows of it and
+	# serves; the route comes home with it.
+	elsewhere() { [[ -n "$(slot "$x" node)" && "$(slot "$x" node)" != "$gw" ]]; }
+	eventually 240 "$x moves to another node" elsewhere
+	home() { [[ "$(holder "${egress[$x]}")" == "$x" && "$(associated "eipalloc-$x")" == "$x" ]] && slot_is "$x" Active && route_on "$x"; }
+	eventually 240 "$x serves again, with its egress address, Elastic IP and route" home
+	docker start "$gw" >/dev/null
+	eventually 60 "the instance leaves from $x's Elastic IP again" routed_from "${public[$x]}"
+	[[ -z "$(kubectl get egresspool default -o jsonpath='{.metadata.annotations.natterjack\.io/moved-routes}')" ]] ||
+		fail "the pool still remembers moved routes once they are home"
+	echo "$x serves on $(slot "$x" node) with its egress address, Elastic IP and route home"
+}
+
 if lb; then
 	lb_checks
+	uninstall
+	exit 0
+fi
+if synced; then
+	state_sync_checks
 	uninstall
 	exit 0
 fi
@@ -1081,6 +1325,15 @@ step "failover"
 # (200ms x 5) new flows from zone-a take zone-b's gateway; the slot then
 # moves to another zone-a node once Kubernetes marks the dead node not
 # ready, and flows come back to zone-a's Elastic IP.
+if ! v6; then
+	# Without state sync, a routed instance's open flows break with their
+	# gateway: their next packets leave from zone b's address.
+	routed4() { docker exec "$cloud" ip netns exec vpc-subnet-a-private curl -fsS --max-time 5 http://203.0.113.1/; }
+	routed4_is() { [[ "$(routed4)" == "$1" ]]; }
+	eventually 60 "the instance behind eni-a1's route leaves from its Elastic IP" routed4_is 198.51.100.11
+	start_streams vpc-subnet-a-private 203.0.113.1:7000 60 198.51.100.11
+	sleep 5
+fi
 start=$(date +%s)
 docker kill "$gw_a" >/dev/null
 eventually 30 "steered-a falls back to zone-b's gateway" from_is steered-a 203.0.113.9 198.51.100.21
@@ -1097,6 +1350,10 @@ if v6; then
 	routed=$(($(date +%s) - start))
 	((routed <= 15)) || fail "routed NAT64 took ${routed}s to leave the dead gateway"
 	echo "routed NAT64 from subnet-a moved to zone-b's slot after ${routed}s"
+fi
+if ! v6; then
+	eventually 90 "the long flows finish" streams_done
+	streams_broke 60
 fi
 moved() { [[ "$(slot eni-a1 state)" == Active && "$(slot eni-a1 node)" != "$gw_a" ]]; }
 eventually 240 "eni-a1 moves off the dead node" moved
