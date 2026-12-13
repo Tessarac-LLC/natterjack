@@ -420,8 +420,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 	// delay, and before any slot is detached, so a slot never leaves its
 	// gateway namespace with it. A failure is retried next pass; it does
 	// not hold up a detach (a dead node's slot must move), and the planner
-	// attaches no slot that carries it (planner.run).
-	errs = append(errs, r.setUntracked(ctx, plan, false, poolsByName)...)
+	// attaches no slot that carries it (planner.run). Nor does it fail the
+	// pass: a failed pass is retried on controller-runtime's backoff,
+	// which would replace the plan's own requeues (an agent's grace, a
+	// drain's deadline) and make every timed failover late while one
+	// slot's group is stuck. Its Warning and metric report it, and the
+	// pass comes back within untrackedRetry.
+	untrackedErrs := r.setUntracked(ctx, plan, false, poolsByName)
 	if len(plan.UntrackedChanges) > 0 {
 		// A slot whose group came off may be attached next pass.
 		changed = true
@@ -485,7 +490,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 	}
 
 	// Last, a held slot gets its untracked security group.
-	errs = append(errs, r.setUntracked(ctx, plan, true, poolsByName)...)
+	untrackedErrs = append(untrackedErrs, r.setUntracked(ctx, plan, true, poolsByName)...)
 	associated, failedAssoc := r.associateEgress(ctx, plan, poolsByName, unmoved)
 	if associated {
 		changed = true
@@ -511,8 +516,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 		r.evictMisplaced(ctx, controllers, nodes, now)
 	}
 
+	for _, err := range untrackedErrs {
+		log.Error(err, "untracked security group change failed; retried")
+	}
 	if len(errs) > 0 {
-		return reconcile.Result{}, errors.Join(errs...)
+		return reconcile.Result{}, errors.Join(append(errs, untrackedErrs...)...)
 	}
 	after := r.Resync
 	if plan.RequeueAfter > 0 && plan.RequeueAfter < after {
@@ -521,6 +529,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 	if changed {
 		// Observe the attachments the cloud just made.
 		after = min(after, 5*time.Second)
+	}
+	if len(untrackedErrs) > 0 {
+		after = min(after, untrackedRetry)
 	}
 	log.V(1).Info("reconciled", "slots", len(slots), "attaches", len(plan.Attaches), "detaches", len(plan.Detaches), "requeueAfter", after)
 	return reconcile.Result{RequeueAfter: after}, nil
@@ -825,6 +836,10 @@ func nodeZones(nodes []Node) []string {
 	}
 	return slices.Sorted(maps.Keys(z))
 }
+
+// untrackedRetry is how soon a pass whose untracked security group change
+// failed comes back to retry it, unless the plan wants it sooner.
+const untrackedRetry = 10 * time.Second
 
 // setAgent writes the desired assignment on an agent pod, or clears it when
 // want is nil. It patches only when something differs.

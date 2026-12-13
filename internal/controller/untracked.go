@@ -86,15 +86,19 @@ func planUntracked(in Input, p *Plan, byInstance map[string]*Node) {
 		default:
 			want, why = slotHeld(s, l, byInstance)
 		}
-		if sync[pool] && len(s.ForeignGroups) > 0 {
+		if len(s.ForeignGroups) > 0 && pool != "" && (sync[pool] || s.Untracked) {
 			// The controller's policy lets it write a slot's groups only
-			// when every one is the cluster's: the change below fails
-			// until these come off, so say why.
+			// when every one is the cluster's: any change would fail, every
+			// pass, until these are tagged or off, so none is tried; the
+			// condition says why. (A slot of a pool without state sync
+			// that does not carry the group needs no change, and its own
+			// group may be untagged.)
 			if p.EgressMissing == nil {
 				p.EgressMissing = map[string][]string{}
 			}
 			p.EgressMissing[pool] = append(p.EgressMissing[pool], s.ID+": it carries security groups not tagged "+v1.TagCluster+" for this cluster ("+strings.Join(s.ForeignGroups, ", ")+"), so the controller cannot add or remove its untracked group: tag the slot's own group "+v1.TagCluster+" with this cluster's name (a stack or module built without state sync leaves it untagged), and take any other off the slot")
 			slices.Sort(p.EgressMissing[pool])
+			continue
 		}
 		c := UntrackedChange{Pool: pool, Slot: s.ID, Reason: why}
 		switch {
@@ -138,9 +142,9 @@ func slotHeld(s cloud.Slot, l liveness, byInstance map[string]*Node) (bool, stri
 }
 
 // setUntracked applies the plan's untracked security group changes, on or
-// off. A failure is reported (an event and the returned errors, which
-// retry the pass) and never stops what follows: failover must not wait on
-// it.
+// off. A failure is reported (a Warning, the metric, and the returned
+// errors, which the pass logs and retries without failing) and never
+// stops what follows: failover must not wait on it.
 func (r *Reconciler) setUntracked(ctx context.Context, plan Plan, on bool, poolsByName map[string]*v1.EgressPool) []error {
 	var changes []UntrackedChange
 	for _, c := range plan.UntrackedChanges {
