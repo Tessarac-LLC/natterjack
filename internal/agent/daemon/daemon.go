@@ -551,8 +551,10 @@ func (a *Agent) targets(s *agent.Snapshot, d *agent.Desired, pools []v1.EgressPo
 		// between zones are charged both ways; two misses then call it down,
 		// so that this node's view, which route-table failover needs from a
 		// second zone, still comes within about two seconds.
-		if z := zoneOfIP[ip]; home != "" && z != "" && z != home && !slices.Contains(d.CrossZone, pool) {
-			t.Interval = max(t.Interval, remoteProbeInterval)
+		// A pool that already probes once a second or slower keeps its own
+		// interval and threshold.
+		if z := zoneOfIP[ip]; home != "" && z != "" && z != home && !slices.Contains(d.CrossZone, pool) && t.Interval < remoteProbeInterval {
+			t.Interval = remoteProbeInterval
 			t.Threshold = min(t.Threshold, remoteProbeThreshold)
 		}
 		out[ip] = t

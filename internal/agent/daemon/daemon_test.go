@@ -700,7 +700,7 @@ func TestRemoteGatewaysAreProbedLessOften(t *testing.T) {
 	}
 	// A pool probing every 2s is not slowed further.
 	d.CrossZone = nil
-	if r := a.targets(s, d, []v1.EgressPool{pool(2000)})[remote]; r.Interval != 2*time.Second {
-		t.Fatalf("a 2s pool's remote gateway is probed every %s; want 2s", r.Interval)
+	if r := a.targets(s, d, []v1.EgressPool{pool(2000)})[remote]; r.Interval != 2*time.Second || r.Threshold != 3 {
+		t.Fatalf("a 2s pool's remote gateway: %+v; want the pool's 2s and 3 misses", r)
 	}
 }

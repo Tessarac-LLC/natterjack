@@ -106,10 +106,11 @@ func (p *Prober) Update(want map[netip.Addr]ProbeTarget) {
 	kept := map[netip.Addr]bool{}
 	for ip, t := range p.targets {
 		if w, ok := want[ip]; !ok || w != t.target {
+			t.stop()
+			// Read once the prober has stopped, so a late answer counts.
 			if ok && w.Mark == t.target.Mark && t.down.Load() {
 				kept[ip] = true
 			}
-			t.stop()
 			delete(p.targets, ip)
 		}
 	}
