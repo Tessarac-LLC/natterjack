@@ -19,7 +19,7 @@ locals {
 # the higher (as text) of its two with a load balancer, the lower being its
 # target address (gwlb.tf). Read once and kept, as the target address is.
 resource "terraform_data" "slot_egress_ip" {
-  for_each = var.state_sync ? local.slots : {}
+  for_each = local.sync_slots
 
   input = try(local.slot_secondary_ips[each.key][local.gwlb ? 1 : 0], null)
 
@@ -29,19 +29,19 @@ resource "terraform_data" "slot_egress_ip" {
 
     postcondition {
       condition     = can(cidrhost("${self.output}/32", 0))
-      error_message = "Slot ${each.key} has no secondary private address to use as its egress address: slots made before state_sync was on have none. Replace them: terraform apply -replace='${local.gwlb ? "aws_network_interface.slot_gwlb" : "aws_network_interface.slot"}[\"${each.key}\"]'."
+      error_message = "Slot ${each.key} has no secondary private address to use as its egress address: slots made before state_sync was on have none. Replace them, one zone at a time (state_sync_zones): terraform apply -replace='${local.gwlb ? "aws_network_interface.slot_gwlb" : "aws_network_interface.slot"}[\"${each.key}\"]'."
     }
   }
 }
 
 # The slot ENI's ID, so a replaced ENI reads its addresses again.
 resource "terraform_data" "slot_id" {
-  for_each = var.state_sync ? local.slots : {}
+  for_each = local.sync_slots
   input    = local.slot_enis[each.key].id
 }
 
 resource "aws_ec2_tag" "slot_egress_ip" {
-  for_each = var.state_sync ? local.slots : {}
+  for_each = local.sync_slots
 
   resource_id = local.slot_enis[each.key].id
   key         = "natterjack.io/egress-ip"
@@ -49,7 +49,7 @@ resource "aws_ec2_tag" "slot_egress_ip" {
 }
 
 resource "aws_ec2_tag" "slot_egress_eip" {
-  for_each = var.state_sync ? local.slots : {}
+  for_each = local.sync_slots
 
   resource_id = local.slot_enis[each.key].id
   key         = "natterjack.io/egress-eip"
@@ -74,10 +74,12 @@ resource "aws_iam_role_policy" "controller_statesync" {
   policy = templatefile("${path.module}/controller-policy-statesync.json.tftpl", { cluster_name = var.cluster_name })
 }
 
-# The agents' state sync, gateway to gateway over mutual TLS. Nodes reach
-# each other on it; the slots' security group does not admit it.
+# The agents' state sync, gateway to gateway over mutual TLS. The gateway
+# nodes' groups reach each other on it (state_sync_security_group_ids);
+# the slots' security group does not admit it. Any pod in one of those
+# groups can reach it too: mutual TLS and the handshake limits protect it.
 resource "aws_vpc_security_group_ingress_rule" "state_sync" {
-  for_each = var.state_sync ? local.node_security_group_pairs : {}
+  for_each = var.state_sync ? local.sync_security_group_pairs : {}
 
   security_group_id            = each.value.to
   referenced_security_group_id = each.value.from

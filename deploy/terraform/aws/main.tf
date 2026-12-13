@@ -19,6 +19,18 @@ locals {
     "node.k8s.amazonaws.com/no_manage" = "true"
   }
 
+  # The zones whose slots have an egress address (state_sync), and those
+  # slots: one zone at a time while existing slots are replaced.
+  sync_zones = var.state_sync ? (var.state_sync_zones == null ? keys(var.slot_subnets) : var.state_sync_zones) : []
+  sync_slots = { for k, v in local.slots : k => v if contains(local.sync_zones, v.zone) }
+
+  # The gateway nodes' groups reach each other on the state sync port.
+  sync_security_group_ids = var.state_sync_security_group_ids == null ? var.node_security_group_ids : var.state_sync_security_group_ids
+  sync_security_group_pairs = {
+    for p in setproduct(range(length(local.sync_security_group_ids)), range(length(local.sync_security_group_ids))) :
+    "${p[0]}/${p[1]}" => { from = local.sync_security_group_ids[p[0]], to = local.sync_security_group_ids[p[1]] }
+  }
+
   # Every node group can reach every other. Keyed by position: the IDs of
   # groups created in the same apply are unknown at plan time.
   node_security_group_pairs = {
@@ -97,7 +109,7 @@ resource "aws_network_interface" "slot" {
   source_dest_check  = false
   ipv6_address_count = local.slot_ipv6 ? 1 : null
   # With state_sync, one secondary address: the slot's egress address.
-  private_ips_count = var.state_sync ? 1 : null
+  private_ips_count = contains(local.sync_zones, each.value.zone) ? 1 : null
   description       = "Natterjack egress slot for ${var.cluster_name}"
   tags              = merge(var.tags, { Name = "natterjack-${var.cluster_name}-${each.key}" }, local.slot_tags)
 
@@ -151,9 +163,10 @@ locals {
 
 # With state_sync the controller associates each Elastic IP with its slot's
 # egress address, wherever that address is (statesync.tf), so Terraform
-# holds no association that would fight it.
+# holds no association that would fight it: only for slots of zones not
+# turned over to state sync yet (state_sync_zones), which keep theirs.
 resource "aws_eip_association" "slot" {
-  for_each = var.state_sync ? {} : local.slots
+  for_each = { for k, v in local.slots : k => v if !contains(keys(local.sync_slots), k) }
 
   allocation_id        = local.slot_eips[each.key].allocation_id
   network_interface_id = local.slot_enis[each.key].id
