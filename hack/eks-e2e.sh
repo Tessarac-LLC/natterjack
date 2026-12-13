@@ -723,12 +723,26 @@ keep_flows() { cp "$work/flows-$1" "$OUT/flows-$1-$(date -u +%H%M%S)"; }
 gap_fail() {
 	keep_flows "$1"
 	echo "failed requests from $1 (on $(kubectl -n e2e get pod "$1" -o jsonpath='{.spec.nodeName}')):" >&2
+	# jq, not date -d: the suite also runs where date is BSD's.
 	awk '$2 == "FAIL"' "$work/flows-$1" | while read -r ms rest; do
-		echo "  $(date -u -d "@$((ms / 1000))" +%H:%M:%S).$(printf '%03d' $((ms % 1000))) $rest"
+		echo "  $(jq -rn --argjson s "$((ms / 1000))" '$s | strftime("%H:%M:%S")').$(printf '%03d' $((ms % 1000))) $rest"
 	done >&2
 	echo "agents (node, started, container started):" >&2
 	kubectl -n "$ns" get pods -l app.kubernetes.io/component=agent \
 		-o jsonpath='{range .items[*]}  {.metadata.name} {.spec.nodeName} {.status.startTime} {.status.containerStatuses[0].state.running.startedAt}{"\n"}{end}' >&2 || true
+	# What the source node's agent and every gateway's agent logged around
+	# the failure, and the controller's decisions: the slot moves, readiness
+	# and ring changes that explain a gap.
+	local src p
+	src="$(kubectl -n e2e get pod "$1" -o jsonpath='{.spec.nodeName}' 2>/dev/null)" || true
+	for p in $(kubectl -n "$ns" get pods -l app.kubernetes.io/component=agent -o name); do
+		if [[ "$(kubectl -n "$ns" get "$p" -o jsonpath='{.spec.nodeName}')" == "$src" ]] ||
+			[[ -n "$(kubectl -n "$ns" get "$p" -o jsonpath='{.metadata.labels.natterjack\.io/gateway}')" ]]; then
+			echo "--- $p, last 3 minutes:" >&2
+			kubectl -n "$ns" logs "$p" --since=3m >&2 || true
+		fi
+	done
+	kubectl get events -A --field-selector involvedObject.kind=EgressPool --sort-by=.metadata.creationTimestamp >&2 || true
 	fail "$2"
 }
 # flows_in_zone POD ZONE: whether every answered request left from a slot in
