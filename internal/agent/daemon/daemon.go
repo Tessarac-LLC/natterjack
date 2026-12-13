@@ -515,17 +515,34 @@ func (a *Agent) targets(s *agent.Snapshot, d *agent.Desired, pools []v1.EgressPo
 	for i := range pools {
 		byName[pools[i].Name] = &pools[i]
 	}
+	zoneOf := map[string]string{}
+	for i := range s.Nodes {
+		zoneOf[s.Nodes[i].Name] = s.Nodes[i].Labels[corev1.LabelTopologyZone]
+	}
+	home := ""
+	if s.Node != nil {
+		home = s.Node.Labels[corev1.LabelTopologyZone]
+	}
 	ipOf := agent.NodeAddrs(s.Nodes, s.Agents, s.RememberedIPv4)
 	poolOf := map[netip.Addr]string{}
+	zoneOfIP := map[netip.Addr]string{}
+	local := map[string]bool{} // pools with a gateway in this node's zone
 	for i := range s.Gateways {
-		if ip, ok := ipOf[s.Gateways[i].Spec.NodeName]; ok {
-			poolOf[ip] = s.Gateways[i].Labels[v1.LabelPool]
+		g := &s.Gateways[i]
+		z := zoneOf[g.Spec.NodeName]
+		if ip, ok := ipOf[g.Spec.NodeName]; ok {
+			poolOf[ip] = g.Labels[v1.LabelPool]
+			zoneOfIP[ip] = z
+		}
+		if home != "" && z == home {
+			local[g.Labels[v1.LabelPool]] = true
 		}
 	}
 	out := map[netip.Addr]agent.ProbeTarget{}
 	for mark, ip := range d.Gateways {
 		t := agent.ProbeTarget{Mark: mark, Interval: defaultProbeInterval, Threshold: defaultProbeThreshold}
-		if p := byName[poolOf[ip]]; p != nil {
+		pool := poolOf[ip]
+		if p := byName[pool]; p != nil {
 			if p.Spec.Probe.IntervalMilliseconds > 0 {
 				t.Interval = time.Duration(p.Spec.Probe.IntervalMilliseconds) * time.Millisecond
 			}
@@ -533,10 +550,30 @@ func (a *Agent) targets(s *agent.Snapshot, d *agent.Desired, pools []v1.EgressPo
 				t.Threshold = int(p.Spec.Probe.FailureThreshold)
 			}
 		}
+		// A gateway in another zone carries this node's flows only while its
+		// own zone has none of the pool's: probing it as often as the zone's
+		// own gateways would pay inter-zone data charges for nothing.
+		// Two misses in a row then call it down, so that this node's view,
+		// which route-table failover needs from a second zone, still comes
+		// within about two seconds.
+		if z := zoneOfIP[ip]; home != "" && z != "" && z != home && local[pool] {
+			t.Interval = max(t.Interval*remoteProbeFactor, remoteProbeFloor)
+			t.Threshold = min(t.Threshold, remoteProbeThreshold)
+		}
 		out[ip] = t
 	}
 	return out
 }
+
+// A gateway in another zone, while the node's zone has one of its own, is
+// probed remoteProbeFactor times less often, and at least remoteProbeFloor
+// apart: probes cross zones every interval, and inter-zone traffic is
+// charged both ways.
+const (
+	remoteProbeFactor    = 10
+	remoteProbeFloor     = time.Second
+	remoteProbeThreshold = 2
+)
 
 // serve answers probes while the slot carries traffic, and self-tests it.
 func (a *Agent) serve(role *agent.GatewayRole, st dataplane.Status) {

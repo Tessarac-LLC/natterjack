@@ -659,3 +659,40 @@ func TestSnapshotRemembersTunnelPorts(t *testing.T) {
 		t.Fatalf("the snapshot remembers ports %v for ports-1; want 6081,6181", got)
 	}
 }
+
+// A gateway in another zone is probed ten times less often while the
+// node's own zone has a gateway of the pool; with none there, it carries the
+// node's flows and is probed at the pool's interval.
+func TestRemoteGatewaysAreProbedLessOften(t *testing.T) {
+	mkNode := func(name, zone, ip string) corev1.Node {
+		return corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{corev1.LabelTopologyZone: zone}},
+			Status:     corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: ip}}},
+		}
+	}
+	gw := func(node string) corev1.Pod {
+		return corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "agent-" + node, Labels: map[string]string{v1.LabelPool: "p"}}, Spec: corev1.PodSpec{NodeName: node}}
+	}
+	self := mkNode("self", "a", "10.0.0.1")
+	nodes := []corev1.Node{self, mkNode("gw-a", "a", "10.0.0.2"), mkNode("gw-b", "b", "10.0.0.3")}
+	pool := v1.EgressPool{ObjectMeta: metav1.ObjectMeta{Name: "p"}, Spec: v1.EgressPoolSpec{Probe: v1.Probe{IntervalMilliseconds: 100, FailureThreshold: 3}}}
+	d := &agent.Desired{Gateways: map[uint32]netip.Addr{1 << 16: netip.MustParseAddr("10.0.0.2"), 2 << 16: netip.MustParseAddr("10.0.0.3")}}
+	a := &Agent{}
+
+	s := &agent.Snapshot{Node: &self, Nodes: nodes, Gateways: []corev1.Pod{gw("gw-a"), gw("gw-b")}}
+	got := a.targets(s, d, []v1.EgressPool{pool})
+	if got[netip.MustParseAddr("10.0.0.2")].Interval != 100*time.Millisecond {
+		t.Fatalf("the zone's own gateway is probed every %s; want the pool's 100ms", got[netip.MustParseAddr("10.0.0.2")].Interval)
+	}
+	if r := got[netip.MustParseAddr("10.0.0.3")]; r.Interval != time.Second || r.Threshold != 2 {
+		t.Fatalf("a gateway in another zone is probed every %s, down after %d misses; want 1s (10x, at least 1s) and 2", r.Interval, r.Threshold)
+	}
+
+	// Zone a's gateway gone: zone b's carries this node's flows.
+	s.Gateways = []corev1.Pod{gw("gw-b")}
+	delete(d.Gateways, 1<<16)
+	got = a.targets(s, d, []v1.EgressPool{pool})
+	if got[netip.MustParseAddr("10.0.0.3")].Interval != 100*time.Millisecond {
+		t.Fatalf("with no gateway in its zone, a node probes another zone's every %s; want 100ms", got[netip.MustParseAddr("10.0.0.3")].Interval)
+	}
+}
