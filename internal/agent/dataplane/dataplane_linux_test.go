@@ -851,16 +851,30 @@ func TestTunnel(t *testing.T) {
 			must(t, err)
 			_, _ = early.Write([]byte("early"))
 			_ = early.Close()
+			// A flow to the same port on another host is not the redirect's
+			// and must survive.
+			passing, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IP(source.AsSlice()), Port: int(cfg.NextWireGuardPort)})
+			must(t, err)
+			_, _ = passing.Write([]byte("passing"))
+			_ = passing.Close()
 		}
 		st, err := dp.Apply(want)
 		must(t, err)
 		if wgNext {
 			flows, err := netlink.ConntrackTableList(netlink.ConntrackTable, netlink.FAMILY_V4)
 			must(t, err)
+			local := unredirected{port: cfg.NextWireGuardPort, local: map[netip.Addr]bool{node: true}}
+			kept := false
 			for _, f := range flows {
-				if (unredirected{cfg.NextWireGuardPort}).MatchConntrackFlow(f) {
+				if local.MatchConntrackFlow(f) {
 					t.Fatalf("a flow to the next WireGuard port from before its redirect survived the apply: %s", f)
 				}
+				if f.Forward.DstIP.Equal(net.IP(source.AsSlice())) && f.Forward.DstPort == cfg.NextWireGuardPort {
+					kept = true
+				}
+			}
+			if !kept {
+				t.Fatal("flushing flows to the next WireGuard port also removed one to another host")
 			}
 			// A restarted agent finds the WireGuard device up, but publishes
 			// the next port only once it has applied the redirect itself.

@@ -214,10 +214,18 @@ func (d *Dataplane) Apply(want *agent.Desired) (Status, error) {
 	if err := c.Flush(); err != nil {
 		return st, fmt.Errorf("apply host nftables: %w", err)
 	}
-	if wgNext != 0 && d.wgRedirected.Load() != uint32(wgNext) {
-		d.flushUnredirected(wgNext)
+	switch {
+	case wgNext == 0:
+		d.wgRedirected.Store(0)
+	case d.wgRedirected.Load() != uint32(wgNext):
+		// Published only once flows from before the redirect are gone; a
+		// failed flush is retried on the next apply.
+		if err := d.flushUnredirected(wgNext); err != nil {
+			d.log.Error(err, "flush flows to the next WireGuard port from before its redirect; not publishing it yet", "port", wgNext)
+		} else {
+			d.wgRedirected.Store(uint32(wgNext))
+		}
 	}
-	d.wgRedirected.Store(uint32(wgNext))
 	if st.Serving {
 		if x, err := d.xlatStats(); err != nil {
 			d.log.Error(err, "read the NAT64 translator's counters")
@@ -630,27 +638,44 @@ func (f markFilter) MatchConntrackFlow(flow *netlink.ConntrackFlow) bool {
 	return f.marks[flow.Mark&f.mask]
 }
 
-// unredirected matches UDP flows to port that netfilter did not redirect:
-// flows that began before the redirect existed. NAT applies only to a
-// flow's first packet, and WireGuard's handshake retries keep such a flow
-// alive, so it would never reach the device.
-type unredirected struct{ port uint16 }
-
-func (f unredirected) MatchConntrackFlow(flow *netlink.ConntrackFlow) bool {
-	return flow.Forward.Protocol == unix.IPPROTO_UDP && flow.Forward.DstPort == f.port && flow.Reverse.SrcPort == f.port
+// unredirected matches UDP flows to port on one of this host's addresses
+// that netfilter did not redirect: flows that began before the redirect
+// existed. NAT applies only to a flow's first packet, and WireGuard's
+// handshake retries keep such a flow alive, so it would never reach the
+// device. Flows to that port on other hosts, passing through, are not the
+// redirect's and are left alone.
+type unredirected struct {
+	port  uint16
+	local map[netip.Addr]bool
 }
 
-// flushUnredirected removes flows to the next WireGuard port that began
-// before its redirect, so their next packet is redirected.
-func (d *Dataplane) flushUnredirected(port uint16) {
-	n, err := netlink.ConntrackDeleteFilters(netlink.ConntrackTable, unix.AF_INET, unredirected{port})
+func (f unredirected) MatchConntrackFlow(flow *netlink.ConntrackFlow) bool {
+	dst, ok := netip.AddrFromSlice(flow.Forward.DstIP)
+	return ok && f.local[dst.Unmap()] && flow.Forward.Protocol == unix.IPPROTO_UDP &&
+		flow.Forward.DstPort == f.port && flow.Reverse.SrcPort == f.port
+}
+
+// flushUnredirected removes flows to the next WireGuard port on this host
+// that began before its redirect, so their next packet is redirected.
+func (d *Dataplane) flushUnredirected(port uint16) error {
+	addrs, err := netlink.AddrList(nil, netlink.FAMILY_V4)
 	if err != nil {
-		d.log.Error(err, "flush flows to the next WireGuard port from before its redirect", "port", port)
-		return
+		return fmt.Errorf("list this host's addresses: %w", err)
+	}
+	f := unredirected{port: port, local: map[netip.Addr]bool{}}
+	for _, a := range addrs {
+		if ip, ok := netip.AddrFromSlice(a.IP); ok {
+			f.local[ip.Unmap()] = true
+		}
+	}
+	n, err := netlink.ConntrackDeleteFilters(netlink.ConntrackTable, unix.AF_INET, f)
+	if err != nil {
+		return fmt.Errorf("flush conntrack: %w", err)
 	}
 	if n > 0 {
 		d.log.Info("flushed flows to the next WireGuard port from before its redirect", "flows", n, "port", port)
 	}
+	return nil
 }
 
 // anyMark matches conntrack entries carrying any of the agent's mark bits.
