@@ -652,13 +652,19 @@ table inet njinvalid {
 NFT
 	done
 }
+# no_invalid NODE...: the counters read 0 everywhere, and NODE (the
+# stand-in, and the node the slot came home on) has them.
 no_invalid() {
-	local n c total=0
+	local n t c total=0
 	for n in $(kind get nodes --name "$cluster" | grep -v control-plane); do
-		c="$(docker exec "$n" nsenter --net=/run/natterjack/netns/gateway nft list table inet njinvalid 2>/dev/null |
-			grep -oE 'packets [0-9]+' | awk '{s += $2} END {print s + 0}')" || c=0
-		echo "$n: ${c:-0} invalid packets of the internet host's flows in its gateway namespace"
-		total=$((total + ${c:-0}))
+		if ! t="$(docker exec "$n" nsenter --net=/run/natterjack/netns/gateway nft list table inet njinvalid 2>/dev/null)"; then
+			[[ " $* " == *" $n "* ]] && fail "$n's gateway namespace has no invalid-packet counter"
+			echo "$n: no counter (not running, or no gateway namespace)"
+			continue
+		fi
+		c="$(grep -oE 'packets [0-9]+' <<<"$t" | awk '{s += $2} END {print s + 0}')"
+		echo "$n: $c invalid packets of the internet host's flows in its gateway namespace"
+		total=$((total + c))
 	done
 	((total == 0)) || fail "gateway namespaces found $total packets of the taken-over flows invalid"
 }
@@ -1021,7 +1027,7 @@ lb_checks() {
 		eventually $((secs + 60)) "the long flows finish" streams_done
 		streams_survived 198.51.100.11 "$secs"
 		took_over 10.250.1.30 2
-		no_invalid
+		no_invalid "$gw2" "$(slot eni-a1 node)"
 		docker start "$gw" >/dev/null
 	else
 		eventually $((secs + 60)) "the long flows finish" streams_done
@@ -1091,7 +1097,7 @@ state_sync_checks() {
 	eventually 300 "the long flows finish" streams_done
 	streams_survived "${public[$x]}" 240
 	took_over "${egress[$x]}" 2
-	no_invalid
+	no_invalid "$gw2" "$(slot "$x" node)"
 	docker start "$gw" >/dev/null
 	eventually 60 "the instance leaves from $x's Elastic IP again" routed_from "${public[$x]}"
 	[[ -z "$(kubectl get egresspool default -o jsonpath='{.metadata.annotations.natterjack\.io/moved-routes}')" ]] ||
