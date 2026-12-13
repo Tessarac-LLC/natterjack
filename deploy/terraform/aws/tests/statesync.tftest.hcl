@@ -269,57 +269,33 @@ run "sync_port_between_gateway_groups_only" {
   }
 }
 
-# State sync slots carry a group of the untracked shape (all traffic in
-# and out), so EC2 tracks none of their connections and a stand-in's
-# interface does not drop the replies of a TCP connection it takes over.
-run "state_sync_slots_are_untracked" {
+# The untracked group (all traffic in and out, so EC2 tracks none of a
+# slot's connections) is created, tagged for the controller to find, and
+# attached to no slot: the controller adds it to a slot only while the
+# slot's gateway holds it.
+run "the_untracked_group_is_created_not_attached" {
   command = plan
 
   assert {
     condition = (length(aws_security_group.slot_untracked) == 1
+      && one(aws_security_group.slot_untracked).tags["natterjack.io/cluster"] == "prod-east"
+      && one(aws_security_group.slot_untracked).tags["natterjack.io/untracked"] == "true"
       && one(aws_vpc_security_group_ingress_rule.untracked_ipv4).ip_protocol == "-1"
       && one(aws_vpc_security_group_ingress_rule.untracked_ipv4).cidr_ipv4 == "0.0.0.0/0"
       && one(aws_vpc_security_group_egress_rule.untracked_ipv4).ip_protocol == "-1"
       && one(aws_vpc_security_group_egress_rule.untracked_ipv4).cidr_ipv4 == "0.0.0.0/0"
     && length(aws_vpc_security_group_ingress_rule.untracked_ipv6) == 0)
-    error_message = "One untracked group: all protocols in from and out to 0.0.0.0/0, and no IPv6 rule on IPv4-only slots."
+    error_message = "One untracked group, tagged for the controller: all protocols in from and out to 0.0.0.0/0, and no IPv6 rule on IPv4-only slots."
   }
 
   assert {
-    condition     = alltrue([for e in aws_network_interface.slot : length(e.security_groups) == 2])
-    error_message = "Each state sync slot carries the slot group and the untracked group."
-  }
-}
-
-run "untracked_only_in_state_sync_zones" {
-  command   = apply
-  state_key = "untracked-zones"
-
-  variables {
-    slot_subnets = {
-      "us-east-1a" = "subnet-0000000000000000a"
-      "us-east-1b" = "subnet-0000000000000000b"
-    }
-    state_sync_zones = ["us-east-1a"]
-  }
-
-  override_resource {
-    target = aws_network_interface.slot["us-east-1b/0"]
-    values = { private_ip = "10.40.0.10", private_ips = ["10.40.0.10"] }
-  }
-  override_resource {
-    target = aws_network_interface.slot["us-east-1b/1"]
-    values = { private_ip = "10.40.0.11", private_ips = ["10.40.0.11"] }
-  }
-  override_data {
-    target = data.aws_subnet.slot["us-east-1b"]
-    values = { vpc_id = "vpc-0000000000000000a", availability_zone = "us-east-1b", cidr_block = "10.40.16.0/20" }
+    condition     = alltrue([for e in aws_network_interface.slot : length(e.security_groups) == 1])
+    error_message = "No slot carries the untracked group from Terraform."
   }
 
   assert {
-    condition = (length(aws_network_interface.slot["us-east-1a/0"].security_groups) == 2
-    && length(aws_network_interface.slot["us-east-1b/0"].security_groups) == 1)
-    error_message = "Only the listed zone's slots carry the untracked group."
+    condition     = aws_security_group.slot.tags["natterjack.io/cluster"] == "prod-east"
+    error_message = "With state_sync the slot group is tagged with the cluster, so the controller may keep it on a slot while it sets the slot's groups."
   }
 }
 
@@ -333,8 +309,9 @@ run "no_state_sync_no_untracked_group" {
 
   assert {
     condition = (length(aws_security_group.slot_untracked) == 0 && length(aws_vpc_security_group_ingress_rule.untracked_ipv4) == 0
-    && alltrue([for e in aws_network_interface.slot : length(e.security_groups) == 1]))
-    error_message = "Without state_sync no slot is untracked."
+      && alltrue([for e in aws_network_interface.slot : length(e.security_groups) == 1])
+    && !contains(keys(aws_security_group.slot.tags), "natterjack.io/cluster"))
+    error_message = "Without state_sync there is no untracked group, and the slot group is tagged as before."
   }
 }
 
@@ -353,6 +330,6 @@ run "no_zone_yet_no_untracked_group" {
 
   assert {
     condition     = length(aws_security_group.slot_untracked) == 0 && alltrue([for e in aws_network_interface.slot : length(e.security_groups) == 1])
-    error_message = "With no zone listed no slot is untracked."
+    error_message = "With no zone listed there is no untracked group."
   }
 }
