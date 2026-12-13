@@ -192,7 +192,10 @@ type Discovery struct {
 
 // Probe sets gateway liveness probing from every source node.
 type Probe struct {
-	// IntervalMilliseconds between probes to each gateway.
+	// IntervalMilliseconds between probes to each gateway in the node's own
+	// zone. A gateway in another zone is probed at most once a second while
+	// the node's flows stay in its zone, since probes between zones are
+	// charged.
 	// +optional
 	// +kubebuilder:default=100
 	// +kubebuilder:validation:Minimum=20

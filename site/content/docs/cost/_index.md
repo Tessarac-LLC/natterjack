@@ -75,6 +75,37 @@ the slot stack is created.
 - **Operating it.** Natterjack is software you run and upgrade. A managed
   NAT gateway is not.
 
+## Data between zones
+
+AWS charges $0.01 per GB for data between Availability Zones, on each side
+(AWS price list, us-east-1, regional data transfer), so a GB that crosses
+zones costs $0.02. Natterjack keeps its traffic inside each zone wherever it
+can:
+
+- **Steered traffic** goes to a gateway in the source node's zone. It
+  crosses zones only while that zone has no serving gateway; the pool's
+  `CrossZoneEgress` condition says when, and [Sizing](../sizing/) shows how
+  many gateways a zone needs so that it rarely happens.
+- **Routed traffic** stays in its zone. A route table's route moves to a
+  slot in another zone only while its own zone has no serving slot, and
+  comes back when one serves.
+- **Probes.** Every node probes every gateway, so that a source can leave a
+  failed gateway within a second. A probe is 40 bytes, 76 on the wire in a
+  GENEVE tunnel over IPv4 (more over WireGuard or IPv6). While a node's
+  flows stay in its zone, it probes gateways in other zones at most once a
+  second: about 0.4 GB a month, both ways, for each pair of a node and a
+  gateway in different zones, under one cent. At the default 100 ms it would
+  be ten times that: about $32 a month across a 100-node cluster in three
+  zones with two gateways in each. When the node's flows leave its zone
+  (its zone has no serving gateway), the other zones' gateways carry them
+  and are probed at the pool's full rate.
+- **The controller's metrics Service** prefers endpoints in the caller's
+  zone (`trafficDistribution: PreferSameZone`).
+
+Your own pods' traffic to Services in other zones is outside Natterjack;
+`trafficDistribution: PreferSameZone` on those Services keeps it in the
+zone where an endpoint is there.
+
 ## When a NAT gateway is still cheaper
 
 Without traffic, three NAT gateways cost $109.50 a month and Natterjack's
