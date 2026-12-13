@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net/netip"
 	"reflect"
 	"runtime"
@@ -238,5 +239,48 @@ func TestReadFrameRefusesBadLengths(t *testing.T) {
 	_, _, err := ReadFrame(strings.NewReader(string(b[:])+"short"), nil)
 	if err == nil {
 		t.Fatal("accepted a truncated frame")
+	}
+}
+
+// The decoder refuses every record the encoder refuses, so a frame decoded
+// and encoded again is the frame received: IPv4-mapped addresses, ICMP
+// types conntrack does not track as queries, TCP states it does not keep.
+func TestDecodeRefusesWhatEncodeRefuses(t *testing.T) {
+	v6 := udpRecord("[fd00::5]:1000", "[2001:db8::1]:53", "[2001:db8:1::1]:1000")
+	enc := func(r Record) []byte {
+		b, skipped := AppendFrame(nil, FrameRecords, []Record{r})
+		if skipped != 0 {
+			t.Fatalf("could not encode %+v", r)
+		}
+		return b
+	}
+	const addrs = 2 + 4 + 3 // version, type, count, op, flags, proto
+	mapped := netip.MustParseAddr("::ffff:192.0.2.1").AsSlice()
+	cases := map[string][]byte{}
+	for i, name := range []string{"mapped source", "mapped destination", "mapped NAT"} {
+		b := enc(v6)
+		copy(b[addrs+16*i:], mapped)
+		cases[name] = b
+	}
+	icmp := sampleRecords()[3]
+	b := enc(icmp)
+	b[addrs+12+2] = 3 // the type byte of DstPort: destination unreachable
+	cases["ICMP error type"] = b
+	tcp := tcpRecord("10.0.0.5:40000", "198.51.100.1:443", "192.0.2.1:40000")
+	for _, st := range []byte{0, 10, 255} {
+		b := enc(tcp)
+		b[len(b)-5] = st
+		cases[fmt.Sprintf("TCP state %d", st)] = b
+	}
+	for name, b := range cases {
+		if f, err := DecodeFrame(b); err == nil {
+			t.Errorf("%s: decoded %+v", name, f.Records)
+		}
+	}
+	// A TCP destroy carries no state, and is fine.
+	d := tcp
+	d.Op, d.TCP = OpDestroy, TCPInfo{}
+	if _, err := DecodeFrame(enc(d)); err != nil {
+		t.Fatal(err)
 	}
 }

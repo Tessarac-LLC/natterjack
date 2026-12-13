@@ -59,7 +59,9 @@ func PeerNode(cert *x509.Certificate) (string, error) {
 }
 
 // serverTLS accepts only TLS 1.3 clients whose certificate chains to the
-// current CA and names a node allow accepts now.
+// current CA and names a node allow accepts now. A certificate is the
+// node's only if its one name is a DNS name: one that also carries an IP
+// address, email or URI is refused (PeerNode).
 func serverTLS(cred Credentials, allow func(node string) bool) *tls.Config {
 	return &tls.Config{
 		MinVersion: tls.VersionTLS13,

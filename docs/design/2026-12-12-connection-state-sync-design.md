@@ -88,21 +88,93 @@ every other detail exact (UDP and ICMP, timeouts, TCP window tracking).
    its pool and zone, its possible standbys. Each receiver keeps them in a
    cache in the agent, not in the kernel, keyed by the sender's egress
    address. Batched every 100 ms; a full resync on connect and every
-   minute, so a lost batch heals.
+   minute, so a lost batch heals. Every resync dumps conntrack afresh: the
+   sender drops the batches queued before a resync, so the resync must name
+   every flow they named, which only a dump begun after the drop does (a
+   dump shared between resyncs for a second lost the flows made in between).
 3. **Takeover.** When the controller gives a gateway a dead slot's egress
    (and target) address, the gateway commits that slot's cached entries to
    its kernel conntrack (netlink create, with their NAT bindings) before it
    takes the address on its interface, so the first packet of each flow
-   finds its mapping. Entries it cannot commit are counted, not fatal.
+   finds its mapping. Entries it cannot commit are counted, not fatal. A
+   create the kernel refuses as existing is looked up: the same binding
+   counts as existing; another binding that is not assured (a packet of the
+   flow translated before the takeover, which leaves the flow dead) is
+   deleted and replaced with the synced one; an assured one (a flow carried
+   both ways here) is left alone and counted as a conflict, as is a flow
+   whose translated tuple another entry holds. ICMP and ICMPv6 flows are
+   synced only for the query types conntrack tracks (echo, timestamp,
+   information, address mask; ICMPv6 echo and node information), each
+   committed with its reply type.
 4. **Transport and trust.** Gateway to gateway over TCP with mutual TLS 1.3.
    The controller runs a small CA in a Kubernetes Secret and signs each
-   agent a short-lived certificate for its node, renewed before expiry; a
-   gateway accepts sync only from a certificate for a node that currently
-   serves a slot of its pool. Nothing listens on a port the internet or the
-   VPC's clients can reach: the slots' security groups do not admit it.
+   agent a short-lived certificate for its node (one DNS name and nothing
+   else), renewed before expiry; a gateway accepts sync only from a
+   certificate for a node that currently serves a slot of its pool. Nothing
+   listens on a port the internet or the VPC's clients can reach: the
+   slots' security groups do not admit it. See "Trust and limits" below for
+   what a peer is trusted with.
 5. **Off until asked.** `EgressPool.spec.stateSync: Enabled | Disabled`,
    default Disabled in v1.2.0, so an upgrade changes nothing until a pool
    opts in; the default flips once EKS numbers support it.
+
+### Trust and limits
+
+A synced entry committed to conntrack is an established flow, which the
+gateway's forward chain accepts in both directions; so a peer able to put
+any record in a taker's cache could open an inbound path through it. A
+peer is therefore trusted only to say which flows exist on its own egress
+address, never to open any other path:
+
+- **Ownership.** The receiver's `Allow(node)` returns the egress addresses
+  a node may sync for: those of the slots it serves. A record for any other
+  address is dropped and counted (`cache_rejected_total{reason="not-owned"}`),
+  as is one for an address another peer already holds flows for. Only the
+  owner updates, destroys or sweeps an address's flows. When a node loses
+  an address, or its place in the pool, its flows for it are dropped within
+  a second (the receiver re-asks `Allow` for every node it holds flows of,
+  connected or not). So a takeover still finds them, the caller's `Allow`
+  must keep returning a dead node's address until this gateway's `Commit` of
+  it has returned, or until another node serves the slot.
+- **Policy.** Every record is checked on receipt and again at commit against
+  what the gateway's own forward chain would have let out
+  (`gatewayRuleset`): its source a cluster node, a routed source, or the
+  NAT64 translator's `Xlat4`; its destination unicast, outside the excluded
+  ranges and not the gateway's own; its translation the egress address
+  being taken over. Its mark is masked with the policy's mark mask, which
+  must keep routedMark (0x1) or taken-over routed flows lose their way back
+  out of the slot; its timeout is bounded by the gateway's own conntrack
+  timeouts (by default the kernel's: TCP established 5 days, other TCP
+  states their defaults, UDP stream 120 s, ICMP 30 s, read from Linux 7.0).
+- **Bounds.** Flows are bounded per egress address and NAT64 legs per peer,
+  never globally, so no peer crowds another out; a flow is kept no longer
+  than its bounded timeout plus a grace. A sweep (a resync's end) looks at
+  the sending peer's flows only, and a connection sweeps at most once a
+  second. Unauthenticated connections get a small handshake budget (16, 4
+  per address) and a 3-second deadline; after the handshake each node gets
+  two connections, its newest closing its oldest. An accept error such as
+  running out of file descriptors is retried with a backoff.
+
+What remains trusted: the owner of an egress address can make a taker
+commit a flow from a real cluster source to any public destination on that
+address. That is a flow the owner could have made through itself, and the
+taker only carries it on.
+
+### NAT64 flows
+
+A NAT64 flow is two conntrack entries on its gateway: the NAT66 leg (client
+to the NAT64 prefix, translated to `Xlat6` and a random port) and the NAT44
+leg (`Xlat4` and that port, translated to the egress address). The stateless
+translator maps one to the other port for port. Both are synced: the NAT66
+legs (translated to `Xlat6`, the same on every gateway) are held per peer,
+and a takeover pairs each NAT44 leg of the egress address with its owner's
+NAT66 leg of the same port, protocol and embedded destination, and commits
+both. The client's next packet then gets its old `Xlat6` port, so the
+translated packet finds the committed NAT44 leg. A NAT66 leg whose port the
+taker's own NAT64 flows already use is a conflict, counted, and that flow
+does not survive. The privileged suite proves the NAT66 half through real
+NAT (the translator is not in that lab); the whole path through the
+translator is for the kind and EKS suites (see Delivery).
 
 ### Open questions, answered by tests before the build depends on them
 

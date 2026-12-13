@@ -142,6 +142,16 @@ const (
 	syncMark = 0x00010000
 )
 
+// labPolicy is the lab gateways': clients in 10.1.0.0/24, the private
+// ranges excluded, the lab's mark bits and routedMark kept.
+func labPolicy() Policy {
+	return Policy{
+		Sources:  prefixes("10.1.0.0/24"),
+		Private:  prefixes("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "198.51.100.0/30", "198.51.101.0/30"),
+		MarkMask: 0x00ff0001,
+	}
+}
+
 // lab is a client, two gateways and a server:
 //
 //	client (10.1.0.2, 10.1.0.3) --cA-- A --wanA-- server (203.0.113.10)
@@ -459,7 +469,7 @@ func TestTakeover(t *testing.T) {
 	// its mapping, then the address and the routes.
 	before := len(conntrack(t, l.b))
 	committer := NewCommitter(l.b, rx.cache, testr.New(t))
-	res, err := committer.Commit(egress)
+	res, err := committer.Commit(egress, labPolicy())
 	must(t, err)
 	if res.Created != 5 || res.Existing != 0 || res.Failed != 0 {
 		t.Fatalf("commit: %+v", res)
@@ -468,7 +478,7 @@ func TestTakeover(t *testing.T) {
 		t.Fatalf("B has %d entries after the commit, want %d", got, before+5)
 	}
 	// Safe to call twice.
-	res, err = committer.Commit(egress)
+	res, err = committer.Commit(egress, labPolicy())
 	must(t, err)
 	if res.Created != 0 || res.Existing != 5 || res.Failed != 0 {
 		t.Fatalf("second commit: %+v", res)
@@ -517,10 +527,11 @@ func TestTakeover(t *testing.T) {
 func TestCommitUnknownEgress(t *testing.T) {
 	privileged(t)
 	l := newLab(t)
-	cache := NewCache(10, time.Minute)
+	cache := NewCache(CacheConfig{MaxFlows: 10, Grace: time.Minute})
+	cache.Grant("node-a", []netip.Addr{netip.MustParseAddr(egressIP)})
 	cache.Apply("node-a", 1, []Record{udpRecord("10.1.0.2:5000", serverIP+":9001", egressIP+":5000")}, time.Now())
 	before := conntrack(t, l.b)
-	res, err := NewCommitter(l.b, cache, testr.New(t)).Commit(netip.MustParseAddr("192.0.2.99"))
+	res, err := NewCommitter(l.b, cache, testr.New(t)).Commit(netip.MustParseAddr("192.0.2.99"), labPolicy())
 	must(t, err)
 	if res.Created != 0 || res.Existing != 0 || res.Failed != 0 {
 		t.Fatalf("commit of an unknown egress: %+v", res)
@@ -536,14 +547,18 @@ func BenchmarkCommit10k(b *testing.B) {
 	ns := newNS(b)
 	sysctls(b, ns)
 	nft(b, ns, "table ip nat {\n\tchain post {\n\t\ttype nat hook postrouting priority srcnat; policy accept;\n\t}\n}\n")
-	cache := NewCache(20000, time.Minute)
+	cache := NewCache(CacheConfig{MaxFlows: 20000, Grace: time.Minute})
 	recs := make([]Record, 10000)
 	for i := range recs {
 		recs[i] = udpRecord(fmt.Sprintf("10.%d.%d.%d:5000", i/62500, i/250%250, i%250+1), serverIP+":53", fmt.Sprintf("%s:%d", egressIP, 1024+i))
 		recs[i].Timeout = 120
 	}
+	cache.Grant("node-a", []netip.Addr{netip.MustParseAddr(egressIP)})
 	cache.Apply("node-a", 1, recs, time.Now())
 	c := NewCommitter(ns, cache, logr.Discard())
+	p := labPolicy()
+	p.Sources = prefixes("10.0.0.0/8")
+	p.Private = nil
 	h, err := netlink.NewHandleAt(ns)
 	must(b, err)
 	defer h.Close()
@@ -552,7 +567,7 @@ func BenchmarkCommit10k(b *testing.B) {
 		b.StopTimer()
 		must(b, h.ConntrackTableFlush(netlink.ConntrackTable))
 		b.StartTimer()
-		res, err := c.Commit(netip.MustParseAddr(egressIP))
+		res, err := c.Commit(netip.MustParseAddr(egressIP), p)
 		if err != nil || res.Created != len(recs) {
 			b.Fatalf("%+v %v", res, err)
 		}

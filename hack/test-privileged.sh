@@ -57,7 +57,7 @@ run "$net-gateway" "" -- -test.run 'TestSteerPrograms|TestEBPFFastPath|TestEBPFF
 docker rm "$net-gateway" >/dev/null
 
 echo "--- state sync"
-TEST=statesync run "$net-gateway" "" -- -test.run 'TestTakeover|TestCommitUnknownEgress' -test.bench Commit10k -test.benchtime 20x
+TEST=statesync run "$net-gateway" "" -- -test.run 'TestTakeover|TestCommitUnknownEgress|TestForgedRecordsOpenNoPinhole|TestResyncSnapshotIsFresh|TestCommitSettlesExistingEntries|TestCreateICMPQueries|TestNAT64LegKeepsItsPort' -test.bench Commit10k -test.benchtime 20x
 docker rm "$net-gateway" >/dev/null
 
 status=0

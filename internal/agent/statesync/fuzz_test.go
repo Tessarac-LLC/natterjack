@@ -31,10 +31,19 @@ func FuzzDecodeFrame(f *testing.F) {
 	f.Add(good)
 	f.Add([]byte{Version, byte(FrameResyncStart)})
 	f.Add([]byte{Version, byte(FrameRecords), 0xff, 0xff, 0xff, 0xff})
+	// An IPv6 record whose NAT address is IPv4-mapped.
+	mapped, _ := AppendFrame(nil, FrameRecords, sampleRecords()[1:2])
+	copy(mapped[2+4+3+32:], netip.MustParseAddr("::ffff:192.0.2.1").AsSlice())
+	f.Add(mapped)
 	f.Fuzz(func(t *testing.T, b []byte) {
 		fr, err := DecodeFrame(b)
 		if err != nil {
 			return
+		}
+		for i := range fr.Records {
+			if err := fr.Records[i].Valid(); err != nil {
+				t.Fatalf("decoded an invalid record %+v: %v", fr.Records[i], err)
+			}
 		}
 		if len(fr.Records)*minRecordLen > len(b) {
 			t.Fatalf("%d records from %d bytes", len(fr.Records), len(b))

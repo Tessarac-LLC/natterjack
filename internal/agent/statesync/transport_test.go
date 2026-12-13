@@ -18,15 +18,21 @@ package statesync
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -84,29 +90,38 @@ func eventually(t *testing.T, what string, cond func() bool) {
 	}
 }
 
-// allowList is a live allow-list.
+// allowList is a live allow-list: each listed node is granted egressA and
+// egressB unless set says otherwise.
 type allowList struct {
 	mu    sync.Mutex
-	nodes map[string]bool
+	nodes map[string][]netip.Addr
 }
 
 func newAllow(nodes ...string) *allowList {
-	a := &allowList{nodes: map[string]bool{}}
+	a := &allowList{nodes: map[string][]netip.Addr{}}
 	for _, n := range nodes {
-		a.nodes[n] = true
+		a.nodes[n] = []netip.Addr{egressA, egressB}
 	}
 	return a
 }
 
-func (a *allowList) allow(n string) bool {
+func (a *allowList) allow(n string) []netip.Addr {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.nodes[n]
 }
 
 func (a *allowList) set(n string, ok bool) {
+	if ok {
+		a.grant(n, egressA, egressB)
+	} else {
+		a.grant(n)
+	}
+}
+
+func (a *allowList) grant(n string, egress ...netip.Addr) {
 	a.mu.Lock()
-	a.nodes[n] = ok
+	a.nodes[n] = egress
 	a.mu.Unlock()
 }
 
@@ -116,14 +131,26 @@ type receiver struct {
 	stop  func()
 }
 
-func startServer(t *testing.T, ca *TestCA, node string, allow func(string) bool, ln net.Listener) *receiver {
+func startServer(t *testing.T, ca *TestCA, node string, allow func(string) []netip.Addr, ln net.Listener) *receiver {
+	t.Helper()
+	return startServerWith(t, ca, node, allow, ln, nil)
+}
+
+func startServerWith(t *testing.T, ca *TestCA, node string, allow func(string) []netip.Addr, ln net.Listener, tweak func(*ServerConfig)) *receiver {
 	t.Helper()
 	cred, err := ca.Credentials(node)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cache := NewCache(100000, time.Minute)
-	s, err := NewServer(ServerConfig{Credentials: cred, Allow: allow, Cache: cache, Log: testr.New(t), AllowRecheck: 10 * time.Millisecond})
+	cache := NewCache(CacheConfig{MaxFlows: 100000, Grace: time.Minute, Xlat6: xlat6})
+	cfg := ServerConfig{
+		Credentials: cred, Allow: allow, Policy: testPolicy, Cache: cache, Log: testr.New(t),
+		AllowRecheck: 10 * time.Millisecond, MinSweepGap: time.Millisecond,
+	}
+	if tweak != nil {
+		tweak(&cfg)
+	}
+	s, err := NewServer(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -312,10 +339,27 @@ func TestTLSIdentityChecks(t *testing.T) {
 	refused("two names", client(issue(ca, "node-a", "node-x"), ca.Pool, "node-b"))
 	refused("expired", client(expired, ca.Pool, "node-b"))
 	refused("no certificate", &tls.Config{MinVersion: tls.VersionTLS13, ServerName: "node-b", RootCAs: ca.Pool})
+	refused("an IP address beside the name", client(issueIP(t, ca, "node-a", "10.0.0.5"), ca.Pool, "node-b"))
+	refused("an email beside the name", client(issueWith(t, ca, func(c *x509.Certificate) {
+		c.DNSNames, c.EmailAddresses = []string{"node-a"}, []string{"a@example.com"}
+	}), ca.Pool, "node-b"))
+
+	// TLS 1.2: the server ends the handshake with a protocol version
+	// alert, and nothing it is sent applies.
 	tls12 := client(issue(ca, "node-a"), ca.Pool, "node-b")
 	tls12.MinVersion, tls12.MaxVersion = tls.VersionTLS12, tls.VersionTLS12
-	if err := sendOne(t, rx.addr, tls12); err == nil {
-		t.Fatal("TLS 1.2 accepted")
+	applied := rx.cache.Stats().Applied
+	c12, err := tlsDial(rx.addr, tls12)
+	if err == nil {
+		_ = c12.Close()
+		t.Fatalf("TLS 1.2 accepted: version %#x", c12.ConnectionState().Version)
+	}
+	// The server's protocol_version alert (70), as crypto/tls reports it.
+	if !strings.Contains(err.Error(), "remote error: tls: protocol version not supported") {
+		t.Fatalf("TLS 1.2 refused with %v, want the protocol_version alert", err)
+	}
+	if n := rx.cache.Stats().Applied - applied; n != 0 {
+		t.Fatalf("applied %d records over TLS 1.2", n)
 	}
 
 	// The client refuses a server whose certificate names another node,
@@ -348,14 +392,52 @@ func TestTLSIdentityChecks(t *testing.T) {
 	_ = send(udpRecord("10.0.0.6:1000", "198.51.100.1:53", "192.0.2.1:1001"))
 	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
 	var b [1]byte
-	if _, err := c.Read(b[:]); err == nil {
-		t.Fatal("connection of a revoked node stayed open")
+	_, err = c.Read(b[:])
+	var ne net.Error
+	if err == nil || errors.As(err, &ne) && ne.Timeout() {
+		t.Fatalf("connection of a revoked node stayed open: %v", err)
 	}
-	if n := rx.cache.Len(egressA); n != 1 {
-		t.Fatalf("a revoked node's record applied: %d flows", n)
+	// Its flows are gone with it: a revoked node's flows are never
+	// committed.
+	eventually(t, "the revoked node's flows to go", func() bool { return rx.cache.Len(egressA) == 0 })
+	if s := rx.cache.Stats(); s.Applied != applied+1 || s.Revoked != 1 {
+		t.Fatalf("stats after revocation %+v", s)
 	}
 	// And a new connection is refused.
 	refused("revoked node", client(issue(ca, "node-a"), ca.Pool, "node-b"))
+}
+
+// issueWith signs a node certificate shaped by f.
+func issueWith(t *testing.T, ca *TestCA, f func(*x509.Certificate)) *tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: serial(),
+		NotBefore:    time.Now().Add(-time.Minute),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
+	}
+	f(tmpl)
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.Cert, key.Public(), ca.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}
+}
+
+func issueIP(t *testing.T, ca *TestCA, name, ip string) *tls.Certificate {
+	t.Helper()
+	return issueWith(t, ca, func(c *x509.Certificate) {
+		c.DNSNames, c.IPAddresses = []string{name}, []net.IP{net.ParseIP(ip)}
+	})
 }
 
 func TestPeerNode(t *testing.T) {
@@ -368,6 +450,9 @@ func TestPeerNode(t *testing.T) {
 		if n, err := PeerNode(c.Leaf); err == nil {
 			t.Fatalf("%q: accepted as %q", names, n)
 		}
+	}
+	if n, err := PeerNode(issueIP(t, ca, "node-a", "10.0.0.5").Leaf); err == nil {
+		t.Fatalf("a name and an IP address: accepted as %q", n)
 	}
 	c, _ := ca.Issue(time.Hour, "node-a")
 	if n, err := PeerNode(c.Leaf); err != nil || n != "node-a" {
@@ -533,38 +618,254 @@ func TestConfigChecks(t *testing.T) {
 	if _, err := NewServer(ServerConfig{Credentials: cred}); err == nil {
 		t.Fatal("server without allow and cache")
 	}
+	if _, err := NewServer(ServerConfig{Credentials: cred, Allow: newAllow().allow, Cache: NewCache(CacheConfig{})}); err == nil {
+		t.Fatal("server without a policy")
+	}
 	if _, err := NewReplicator(ReplicatorConfig{Credentials: cred}); err == nil {
 		t.Fatal("replicator without source")
 	}
 }
 
-// Connections past MaxConns are closed at once.
-func TestServerConnectionLimit(t *testing.T) {
+// Connections past the handshake budget are closed at once, whoever opens
+// them, and so are connections past one address's share of it.
+func TestServerHandshakeBudget(t *testing.T) {
 	ca := mustCA(t)
-	cred := mustCred(t, ca, "node-b")
-	s, err := NewServer(ServerConfig{Credentials: cred, Allow: func(string) bool { return true }, Cache: NewCache(10, time.Minute), MaxConns: 1})
-	if err != nil {
-		t.Fatal(err)
+	for _, c := range []struct {
+		name          string
+		total, per    int
+		holdsTheLimit int
+	}{
+		{"total", 1, 4, 1},
+		{"per address", 16, 2, 2},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			rx := startServerWith(t, ca, "node-b", newAllow("node-a").allow, nil, func(cfg *ServerConfig) {
+				cfg.MaxHandshakes, cfg.MaxHandshakesPerIP = c.total, c.per
+				cfg.HandshakeTimeout = time.Minute
+			})
+			for range c.holdsTheLimit {
+				hold, err := dial(rx.addr) // holds a slot in its handshake
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = hold.Close() }()
+			}
+			before := testutil.ToFloat64(refusedPeers.WithLabelValues("limit"))
+			eventually(t, "a refused connection", func() bool {
+				c, err := dial(rx.addr)
+				if err == nil {
+					_ = c.Close()
+				}
+				return testutil.ToFloat64(refusedPeers.WithLabelValues("limit")) > before
+			})
+		})
 	}
-	ln, err := listen("127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { defer close(done); _ = s.Serve(ctx, ln) }()
-	defer func() { cancel(); <-done }()
-	hold, err := dial(ln.Addr().String()) // holds the one slot in its handshake
+}
+
+// A client that never finishes its handshake gives its slot back at the
+// handshake deadline.
+func TestServerHandshakeDeadline(t *testing.T) {
+	ca := mustCA(t)
+	rx := startServerWith(t, ca, "node-b", newAllow("node-a").allow, nil, func(cfg *ServerConfig) {
+		cfg.MaxHandshakes, cfg.HandshakeTimeout = 1, 200*time.Millisecond
+	})
+	hold, err := dial(rx.addr)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = hold.Close() }()
-	before := testutil.ToFloat64(refusedPeers.WithLabelValues("limit"))
-	eventually(t, "a refused connection", func() bool {
-		c, err := dial(ln.Addr().String())
-		if err == nil {
-			_ = c.Close()
+	_ = hold.SetReadDeadline(time.Now().Add(5 * time.Second))
+	var b [1]byte
+	start := time.Now()
+	_, err = hold.Read(b[:])
+	var ne net.Error
+	switch {
+	case err == nil:
+		t.Fatal("the server sent to a silent client")
+	case errors.As(err, &ne) && ne.Timeout():
+		t.Fatal("the server never closed a silent client")
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("closed after %v", d)
+	}
+	if err := sendOne(t, rx.addr, clientTLS(mustCred(t, ca, "node-a"), "node-b")); err == nil {
+		t.Fatal("sendOne: the server never closed")
+	}
+	eventually(t, "node-a's flow", func() bool { return rx.cache.Len(egressA) == 1 })
+}
+
+// One allowed node cannot hold every connection: past its share its older
+// connections close, and another node still gets through.
+func TestServerConnectionsPerNode(t *testing.T) {
+	ca := mustCA(t)
+	rx := startServer(t, ca, "node-b", newAllow("node-a", "node-c").allow, nil)
+	a := clientTLS(mustCred(t, ca, "node-a"), "node-b")
+	before := testutil.ToFloat64(refusedPeers.WithLabelValues("node-limit"))
+	var conns []*tls.Conn
+	for i := range 64 {
+		c, err := tlsDial(rx.addr, a)
+		if err != nil {
+			t.Fatalf("conn %d: %v", i, err)
 		}
-		return testutil.ToFloat64(refusedPeers.WithLabelValues("limit")) > before
+		conns = append(conns, c)
+		defer func() { _ = c.Close() }()
+		// The server takes the client's certificate after the client's
+		// handshake returns; a frame read is the proof.
+		payload, _ := AppendFrame(nil, FrameResyncStart, nil)
+		if err := WriteFrame(c, payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	eventually(t, "node-a's older connections to close", func() bool {
+		return testutil.ToFloat64(refusedPeers.WithLabelValues("node-limit"))-before == 62
 	})
+	// The two newest are open: a frame they send applies.
+	for _, c := range conns[62:] {
+		payload, _ := AppendFrame(nil, FrameRecords, []Record{udpRecord(fmt.Sprintf("10.0.0.%d:1000", len(conns)), "198.51.100.1:53", "192.0.2.1:1000")})
+		if err := WriteFrame(c, payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	eventually(t, "node-a's newest connection's flow", func() bool { return rx.cache.Len(egressA) == 1 })
+	// node-c gets through.
+	cc, err := tlsDial(rx.addr, clientTLS(mustCred(t, ca, "node-c"), "node-b"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cc.Close() }()
+	payload, _ := AppendFrame(nil, FrameRecords, []Record{udpRecord("10.0.0.9:1000", "198.51.100.1:53", "192.0.2.2:1000")})
+	if err := WriteFrame(cc, payload); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "node-c's flow", func() bool { return rx.cache.Len(egressB) == 1 })
+}
+
+// A peer that sends resync ends in a loop sweeps at most once per
+// MinSweepGap.
+func TestServerThrottlesSweeps(t *testing.T) {
+	ca := mustCA(t)
+	rx := startServerWith(t, ca, "node-b", newAllow("node-a").allow, nil, func(cfg *ServerConfig) {
+		cfg.MinSweepGap = time.Hour
+	})
+	c, err := tlsDial(rx.addr, clientTLS(mustCred(t, ca, "node-a"), "node-b"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	before := testutil.ToFloat64(sweepsThrottled)
+	end, _ := AppendFrame(nil, FrameResyncEnd, nil)
+	for range 100 {
+		if err := WriteFrame(c, end); err != nil {
+			t.Fatal(err)
+		}
+	}
+	eventually(t, "the throttled sweeps", func() bool { return testutil.ToFloat64(sweepsThrottled)-before == 99 })
+}
+
+// flakyListener fails its first accepts as a process out of file
+// descriptors does.
+type flakyListener struct {
+	net.Listener
+	fails atomic.Int32
+}
+
+func (l *flakyListener) Accept() (net.Conn, error) {
+	if l.fails.Add(-1) >= 0 {
+		return nil, &net.OpError{Op: "accept", Net: "tcp", Err: syscall.EMFILE}
+	}
+	return l.Listener.Accept()
+}
+
+// Serve goes on after accept errors that pass, and stops only when its
+// listener is closed.
+func TestServeSurvivesAcceptErrors(t *testing.T) {
+	ca := mustCA(t)
+	inner, err := listen("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln := &flakyListener{Listener: inner}
+	ln.fails.Store(5)
+	before := testutil.ToFloat64(acceptErrors)
+	rx := startServer(t, ca, "node-b", newAllow("node-a").allow, ln)
+	_ = sendOne(t, rx.addr, clientTLS(mustCred(t, ca, "node-a"), "node-b"))
+	eventually(t, "a flow after the accept errors", func() bool { return rx.cache.Len(egressA) == 1 })
+	if n := testutil.ToFloat64(acceptErrors) - before; n != 5 {
+		t.Fatalf("counted %v accept errors, want 5", n)
+	}
+
+	// A listener closed under Serve ends it with an error.
+	cred := mustCred(t, ca, "node-b")
+	s, err := NewServer(ServerConfig{Credentials: cred, Allow: newAllow().allow, Policy: testPolicy, Cache: NewCache(CacheConfig{})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln2, err := listen("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- s.Serve(context.Background(), ln2) }()
+	time.Sleep(50 * time.Millisecond)
+	_ = ln2.Close()
+	select {
+	case err := <-done:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("Serve returned %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve went on with a closed listener")
+	}
+}
+
+// The receiver drops, and counts, records of flows its own gateway would
+// not have let out, before they reach the cache, and masks the mark and
+// bounds the timeout of those it keeps.
+func TestServerDropsRecordsOutsidePolicy(t *testing.T) {
+	ca := mustCA(t)
+	rx := startServer(t, ca, "node-b", newAllow("node-a").allow, nil)
+	c, err := tlsDial(rx.addr, clientTLS(mustCred(t, ca, "node-a"), "node-b"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	outside := udpRecord("203.0.113.9:1000", "198.51.100.1:53", "192.0.2.1:1000")
+	private := udpRecord("10.0.0.5:1000", "192.168.1.1:53", "192.0.2.1:1001")
+	good := udpRecord("10.0.0.5:1000", "198.51.100.1:53", "192.0.2.1:1002")
+	good.Mark, good.Timeout = 0xffffffff, ^uint32(0)
+	before := testutil.ToFloat64(cacheRejected.WithLabelValues("policy"))
+	payload, _ := AppendFrame(nil, FrameRecords, []Record{outside, private, good})
+	if err := WriteFrame(c, payload); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the admitted flow", func() bool { return rx.cache.Len(egressA) == 1 })
+	if n := testutil.ToFloat64(cacheRejected.WithLabelValues("policy")) - before; n != 2 {
+		t.Fatalf("%v records refused by policy, want 2", n)
+	}
+	got := rx.cache.Flows(egressA, time.Now())[0]
+	if got.Key != good.Key || got.Mark != testPolicy().MarkMask || got.Timeout != 120 {
+		t.Fatalf("cached %+v", got.Record)
+	}
+}
+
+// A node's flows go when it loses its egress address even after its
+// connection is gone, as after it died; until then they stay for a
+// takeover.
+func TestDisconnectedPeerLosesItsFlows(t *testing.T) {
+	ca := mustCA(t)
+	allow := newAllow("node-a")
+	rx := startServer(t, ca, "node-b", allow.allow, nil)
+	_ = sendOne(t, rx.addr, clientTLS(mustCred(t, ca, "node-a"), "node-b"))
+	eventually(t, "node-a's flow", func() bool { return rx.cache.Len(egressA) == 1 })
+	time.Sleep(50 * time.Millisecond) // several rechecks with node-a still granted
+	if rx.cache.Len(egressA) != 1 {
+		t.Fatal("a disconnected node's flows went while it was still granted")
+	}
+	allow.grant("node-a", egressB)
+	eventually(t, "node-a's flows for egressA to go", func() bool { return rx.cache.Len(egressA) == 0 })
+	if p := rx.cache.Peers(); len(p) != 1 {
+		t.Fatalf("peers %v", p)
+	}
+	allow.set("node-a", false)
+	eventually(t, "node-a to be forgotten", func() bool { return len(rx.cache.Peers()) == 0 })
 }

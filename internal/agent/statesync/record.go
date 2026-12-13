@@ -62,7 +62,8 @@ const (
 )
 
 // FlowKey is a flow's original tuple, as the client sent it. For ICMP and
-// ICMPv6 echo, SrcPort is the echo identifier and DstPort is type<<8|code.
+// ICMPv6, SrcPort is the query's identifier and DstPort is type<<8|code;
+// the type is one conntrack tracks as a query (see icmpReplyType).
 type FlowKey struct {
 	Proto            uint8
 	Src, Dst         netip.Addr
@@ -127,6 +128,8 @@ var (
 	errBadProto    = errors.New("protocol not synced")
 	errBadFamily   = errors.New("addresses of mixed families")
 	errBadICMPFam  = errors.New("ICMP protocol does not match the address family")
+	errBadICMPType = errors.New("ICMP type is not a query conntrack tracks")
+	errBadTCPState = errors.New("TCP state is not one conntrack keeps")
 	errBadVersion  = errors.New("unknown encoding version")
 	errBadType     = errors.New("unknown frame type")
 	errBadCount    = errors.New("record count larger than the frame")
@@ -169,7 +172,63 @@ func (r *Record) Valid() error {
 	if dst.Is4() == v6 || nat.Is4() == v6 {
 		return errBadFamily
 	}
-	return supported(r.Key.Proto, v6)
+	if err := supported(r.Key.Proto, v6); err != nil {
+		return err
+	}
+	switch r.Key.Proto {
+	case ProtoICMP, ProtoICMPv6:
+		if _, ok := icmpReplyType(r.Key.Proto, uint8(r.Key.DstPort>>8)); !ok { //nolint:gosec // the type half
+			return errBadICMPType
+		}
+	case ProtoTCP:
+		// A destroy event carries no protocol info, so its state is 0.
+		if r.Op == OpUpdate && (r.TCP.State == tcpStateNone || r.TCP.State > tcpStateMax) {
+			return errBadTCPState
+		}
+	}
+	return nil
+}
+
+// TCP states conntrack keeps (enum tcp_conntrack): 1 SYN_SENT to 9
+// SYN_SENT2. 0 is NONE, never a confirmed entry's; the kernel refuses a
+// create with a state of 10 or more.
+const (
+	tcpStateNone        = 0
+	tcpStateSynSent     = 1
+	tcpStateSynRecv     = 2
+	tcpStateEstablished = 3
+	tcpStateFinWait     = 4
+	tcpStateCloseWait   = 5
+	tcpStateLastAck     = 6
+	tcpStateTimeWait    = 7
+	tcpStateClose       = 8
+	tcpStateSynSent2    = 9
+	tcpStateMax         = tcpStateSynSent2
+)
+
+// icmpReplyType returns the reply type of an ICMP or ICMPv6 query that
+// conntrack tracks, and false for any other type. These are the types that
+// may open a conntrack entry (valid_new in nf_conntrack_proto_icmp.c and
+// nf_conntrack_proto_icmpv6.c) and their replies (invmap there): echo,
+// timestamp, information and address mask for ICMP; echo and node
+// information for ICMPv6. Every other type is an error or untracked, so it
+// never has an entry of its own to sync.
+func icmpReplyType(proto, typ uint8) (uint8, bool) {
+	if proto == ProtoICMP {
+		switch typ {
+		case 8, 13, 15, 17: // echo, timestamp, info, address mask
+			if typ == 8 {
+				return 0, true
+			}
+			return typ + 1, true
+		}
+		return 0, false
+	}
+	switch typ {
+	case 128, 139: // echo request, node information query
+		return typ + 1, true
+	}
+	return 0, false
 }
 
 // AppendRecord appends r's encoding to b.
@@ -269,6 +328,12 @@ func decodeRecord(b []byte, r *Record) ([]byte, error) {
 	if proto == ProtoTCP {
 		r.TCP = TCPInfo{State: p[0], WScaleOrig: p[1], WScaleReply: p[2], FlagsOrig: p[3], FlagsReply: p[4]}
 		p = p[tcpLen:]
+	}
+	// What the encoder refuses, the decoder refuses: IPv4-mapped
+	// addresses, ICMP types and TCP states conntrack does not keep. So
+	// decoding and encoding again gives back the input.
+	if err := r.Valid(); err != nil {
+		return nil, err
 	}
 	return p, nil
 }

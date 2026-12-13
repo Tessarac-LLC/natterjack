@@ -115,11 +115,6 @@ const (
 	tcpFlagCloseInit   = 0x04
 	tcpFlagBeLiberal   = 0x08
 	tcpKeptFlags       = tcpFlagWindowScale | tcpFlagSACKPerm | tcpFlagCloseInit
-
-	icmpEchoRequest   = 8
-	icmpEchoReply     = 0
-	icmpv6EchoRequest = 128
-	icmpv6EchoReply   = 129
 )
 
 var (
@@ -428,33 +423,57 @@ func (m *msgBuilder) tuple(typ uint16, src, dst netip.Addr, proto uint8, sport, 
 	m.end()
 }
 
+func family(r *Record) uint8 {
+	if r.Key.Src.Is6() {
+		return afInet6
+	}
+	return afInet
+}
+
+// tuples appends r's original tuple and, when reply is set, its untranslated
+// reply tuple: the original inverted, with an ICMP query's reply type.
+func tuples(m *msgBuilder, r *Record, reply bool) {
+	k := &r.Key
+	switch k.Proto {
+	case ProtoICMP, ProtoICMPv6:
+		typ, code := uint8(k.DstPort>>8), uint8(k.DstPort) //nolint:gosec // the type and code halves
+		m.tuple(ctaTupleOrig, k.Src, k.Dst, k.Proto, k.SrcPort, 0, typ, code)
+		if reply {
+			// Valid records carry only query types, which have one.
+			rtyp, _ := icmpReplyType(k.Proto, typ)
+			m.tuple(ctaTupleReply, k.Dst, k.Src, k.Proto, k.SrcPort, 0, rtyp, code)
+		}
+	default:
+		m.tuple(ctaTupleOrig, k.Src, k.Dst, k.Proto, k.SrcPort, k.DstPort, 0, 0)
+		if reply {
+			m.tuple(ctaTupleReply, k.Dst, k.Src, k.Proto, k.DstPort, k.SrcPort, 0, 0)
+		}
+	}
+}
+
+// appendGet appends a request for the entry with r's original tuple.
+func appendGet(m *msgBuilder, r *Record, seq uint32) {
+	at := m.header(nfnlSubsysCTNetlink<<8|ctMsgGet, nlmFRequest, seq, family(r))
+	tuples(m, r, false)
+	m.finish(at)
+}
+
+// appendDelete appends a request deleting the entry with r's original
+// tuple.
+func appendDelete(m *msgBuilder, r *Record, seq uint32) {
+	at := m.header(nfnlSubsysCTNetlink<<8|ctMsgDelete, nlmFRequest|nlmFAck, seq, family(r))
+	tuples(m, r, false)
+	m.finish(at)
+}
+
 // appendCreate appends a request creating r's entry, with its reply tuple
 // untranslated and its NAT binding as CTA_NAT_SRC: given an already
 // translated reply, conntrack sees no translation left to do and the entry
 // translates nothing (measured 2026-12-12, Linux 7.0).
 func appendCreate(m *msgBuilder, r *Record, seq, timeout uint32) {
 	k := &r.Key
-	family := uint8(afInet)
-	if k.Src.Is6() {
-		family = afInet6
-	}
-	at := m.header(nfnlSubsysCTNetlink<<8|ctMsgNew, nlmFRequest|nlmFAck|nlmFCreate|nlmFExcl, seq, family)
-	switch k.Proto {
-	case ProtoICMP, ProtoICMPv6:
-		typ, code := uint8(k.DstPort>>8), uint8(k.DstPort) //nolint:gosec // the type and code halves
-		reply := uint8(icmpEchoReply)
-		if k.Proto == ProtoICMPv6 {
-			reply = icmpv6EchoReply
-		}
-		if typ != icmpEchoRequest && typ != icmpv6EchoRequest {
-			reply = typ
-		}
-		m.tuple(ctaTupleOrig, k.Src, k.Dst, k.Proto, k.SrcPort, 0, typ, code)
-		m.tuple(ctaTupleReply, k.Dst, k.Src, k.Proto, k.SrcPort, 0, reply, 0)
-	default:
-		m.tuple(ctaTupleOrig, k.Src, k.Dst, k.Proto, k.SrcPort, k.DstPort, 0, 0)
-		m.tuple(ctaTupleReply, k.Dst, k.Src, k.Proto, k.DstPort, k.SrcPort, 0, 0)
-	}
+	at := m.header(nfnlSubsysCTNetlink<<8|ctMsgNew, nlmFRequest|nlmFAck|nlmFCreate|nlmFExcl, seq, family(r))
+	tuples(m, r, true)
 	m.begin(ctaNATSrc)
 	nat := r.NAT.Addr().AsSlice()
 	if r.NAT.Addr().Is4() {

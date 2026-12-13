@@ -35,6 +35,7 @@ type SourceConfig struct {
 	NS            netns.NsHandle
 	Log           logr.Logger
 	MarkMask      uint32
+	Xlat6         netip.Addr
 	BatchInterval time.Duration
 	MaxPending    int
 	MinResyncGap  time.Duration
@@ -69,4 +70,6 @@ type Committer struct{ MinTimeout time.Duration }
 func NewCommitter(netns.NsHandle, *Cache, logr.Logger) *Committer { return &Committer{} }
 
 // Commit fails off Linux.
-func (*Committer) Commit(netip.Addr) (CommitResult, error) { return CommitResult{}, errLinuxOnly }
+func (*Committer) Commit(netip.Addr, Policy) (CommitResult, error) {
+	return CommitResult{}, errLinuxOnly
+}

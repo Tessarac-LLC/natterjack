@@ -36,8 +36,14 @@ type SourceConfig struct {
 	NS  netns.NsHandle
 	Log logr.Logger
 	// MarkMask keeps the mark bits the agent owns; other bits are not
-	// synced.
+	// synced. It must hold routedMark (0x1), which a routed flow's replies
+	// need to leave by the slot (see Policy.MarkMask).
 	MarkMask uint32
+	// Xlat6 is the NAT64 translator's IPv6 address, zero for a pool without
+	// NAT64. Flows translated to it are NAT64 flows' IPv6 legs, synced so a
+	// taker gives each flow's next packet the port its IPv4 leg was synced
+	// with.
+	Xlat6 netip.Addr
 	// BatchInterval is how often pending changes go out. Default 100 ms.
 	BatchInterval time.Duration
 	// MaxPending bounds the distinct flows waiting for the next batch.
@@ -66,10 +72,8 @@ type Source struct {
 	cfg    SourceConfig
 	egress atomic.Pointer[map[netip.Addr]bool]
 
-	snapMu   sync.Mutex
-	snap     []Record
-	snapTime time.Time
-	seq      atomic.Uint32
+	snapMu sync.Mutex
+	seq    atomic.Uint32
 
 	// Counters for tests; the metrics carry the same.
 	events, dropped, lost atomic.Uint64
@@ -99,24 +103,20 @@ func (s *Source) SetEgress(addrs []netip.Addr) {
 		m[a.Unmap()] = true
 	}
 	s.egress.Store(&m)
-	// A cached snapshot was filtered with the old set.
-	s.snapMu.Lock()
-	s.snap, s.snapTime = nil, time.Time{}
-	s.snapMu.Unlock()
 }
 
-func (s *Source) isEgress(a netip.Addr) bool { return (*s.egress.Load())[a] }
-
-// snapshotTTL lets peers that reconnect together share one dump.
-const snapshotTTL = time.Second
+func (s *Source) isEgress(a netip.Addr) bool {
+	return (*s.egress.Load())[a] || (s.cfg.Xlat6.IsValid() && a == s.cfg.Xlat6)
+}
 
 // Snapshot dumps the namespace's conntrack and returns the synced flows.
+// Every call dumps afresh: the replicator drops the batches queued before a
+// resync, so the resync must hold every flow those batches named, which
+// only a dump begun after the drop does. (A dump shared between resyncs
+// lost the flows made between its start and a later resync's drop.)
 func (s *Source) Snapshot(ctx context.Context) ([]Record, error) {
 	s.snapMu.Lock()
 	defer s.snapMu.Unlock()
-	if s.snap != nil && time.Since(s.snapTime) < snapshotTTL {
-		return s.snap, nil
-	}
 	sock, err := openNetlink(s.cfg.NS, 0)
 	if err != nil {
 		return nil, err
@@ -152,7 +152,6 @@ func (s *Source) Snapshot(ctx context.Context) ([]Record, error) {
 			break
 		}
 	}
-	s.snap, s.snapTime = out, time.Now()
 	return out, nil
 }
 

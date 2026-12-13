@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -33,23 +34,45 @@ import (
 // ServerConfig configures the receiving side.
 type ServerConfig struct {
 	Credentials Credentials
-	// Allow reports whether a node may sync to this gateway now: one that
-	// serves a slot of this gateway's pool. It is asked at the handshake
-	// and again at least every AllowRecheck while the connection lives.
-	Allow func(node string) bool
-	Cache *Cache
-	Log   logr.Logger
+	// Allow returns the egress addresses a node may sync flows for now: the
+	// addresses of the slots of this gateway's pool it serves. A node with
+	// none is refused, and its connection closed. It is asked at the
+	// handshake, and at least every AllowRecheck for every node the cache
+	// holds flows of, connected or not: a node's flows for an address it no
+	// longer has are dropped (Cache.Grant).
+	//
+	// So a takeover finds its flows, Allow must keep returning a dead
+	// node's address until this gateway's Commit of it has returned, or
+	// until another node serves the slot: the flows of a gateway that died
+	// are exactly what its taker commits.
+	Allow func(node string) []netip.Addr
+	// Policy returns the flows this gateway accepts from peers (see Policy);
+	// records outside it are dropped and counted before they reach the
+	// cache. It is read for every records frame.
+	Policy func() Policy
+	Cache  *Cache
+	Log    logr.Logger
 	// IdleTimeout closes a connection that sent nothing for this long. A
 	// sender resyncs every minute, so a live one is never idle that long.
 	// Default 3 minutes.
 	IdleTimeout time.Duration
-	// HandshakeTimeout bounds the TLS handshake. Default 10 seconds.
+	// HandshakeTimeout bounds the TLS handshake. Default 3 seconds.
 	HandshakeTimeout time.Duration
-	// AllowRecheck is how often a live connection's node is checked again.
-	// Default 1 second.
+	// AllowRecheck is how often nodes are checked again. Default 1 second.
 	AllowRecheck time.Duration
-	// MaxConns bounds concurrent connections. Default 64.
-	MaxConns int
+	// MaxHandshakes bounds the connections not yet past their handshake,
+	// from anyone, and MaxHandshakesPerIP from one address: unauthenticated
+	// clients can hold no more. Defaults 16 and 4.
+	MaxHandshakes, MaxHandshakesPerIP int
+	// MaxConnsPerNode bounds one node's connections after the handshake.
+	// A node's newer connection closes its oldest past the bound: a peer
+	// that restarted reconnects while its old connection still looks open.
+	// Default 2.
+	MaxConnsPerNode int
+	// MinSweepGap is the least time between two sweeps one connection
+	// causes (FrameResyncEnd); a resync end sooner is not swept for, and the
+	// next resync's sweep catches up. Default 1 second.
+	MinSweepGap time.Duration
 	// ExpireEvery is how often the cache drops expired flows. Default 10
 	// seconds.
 	ExpireEvery time.Duration
@@ -60,7 +83,23 @@ type Server struct {
 	cfg  ServerConfig
 	tls  *tls.Config
 	gens atomic.Uint64
-	sem  chan struct{}
+
+	mu         sync.Mutex
+	handshakes int
+	perIP      map[netip.Addr]int
+	nodes      map[string][]*serverConn
+}
+
+type serverConn struct {
+	c      net.Conn
+	closed atomic.Bool
+}
+
+func (c *serverConn) close(reason string) {
+	if c.closed.CompareAndSwap(false, true) {
+		refusedPeers.WithLabelValues(reason).Inc()
+		_ = c.c.Close()
+	}
 }
 
 // NewServer checks the configuration and fills in defaults.
@@ -68,74 +107,134 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if err := cfg.Credentials.valid(); err != nil {
 		return nil, err
 	}
-	if cfg.Allow == nil || cfg.Cache == nil {
-		return nil, errors.New("a server needs an allow function and a cache")
+	if cfg.Allow == nil || cfg.Policy == nil || cfg.Cache == nil {
+		return nil, errors.New("a server needs an allow function, a policy and a cache")
 	}
 	def := func(d *time.Duration, v time.Duration) {
 		if *d <= 0 {
 			*d = v
 		}
 	}
+	defN := func(n *int, v int) {
+		if *n <= 0 {
+			*n = v
+		}
+	}
 	def(&cfg.IdleTimeout, 3*time.Minute)
-	def(&cfg.HandshakeTimeout, 10*time.Second)
+	def(&cfg.HandshakeTimeout, 3*time.Second)
 	def(&cfg.AllowRecheck, time.Second)
 	def(&cfg.ExpireEvery, 10*time.Second)
-	if cfg.MaxConns <= 0 {
-		cfg.MaxConns = 64
-	}
-	return &Server{cfg: cfg, tls: serverTLS(cfg.Credentials, cfg.Allow), sem: make(chan struct{}, cfg.MaxConns)}, nil
+	def(&cfg.MinSweepGap, time.Second)
+	defN(&cfg.MaxHandshakes, 16)
+	defN(&cfg.MaxHandshakesPerIP, 4)
+	defN(&cfg.MaxConnsPerNode, 2)
+	allowed := func(node string) bool { return len(cfg.Allow(node)) > 0 }
+	return &Server{
+		cfg: cfg, tls: serverTLS(cfg.Credentials, allowed),
+		perIP: map[netip.Addr]int{}, nodes: map[string][]*serverConn{},
+	}, nil
 }
 
 // Serve accepts connections on ln until ctx ends, then closes ln and every
-// connection and waits for them.
+// connection and waits for them. An accept error (out of file descriptors,
+// say) is counted and retried after a backoff; Serve returns early only if
+// ln is closed under it.
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	var wg sync.WaitGroup
 	defer wg.Wait()
+	defer cancel() // before the wait: it ends the goroutines
 	wg.Go(func() {
 		<-ctx.Done()
 		_ = ln.Close()
 	})
-	wg.Go(func() {
-		t := time.NewTicker(s.cfg.ExpireEvery)
-		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case now := <-t.C:
-				s.cfg.Cache.Expire(now)
-			}
-		}
-	})
+	wg.Go(func() { s.housekeeping(ctx) })
+	var backoff time.Duration
 	for {
 		c, err := ln.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
+			if errors.Is(err, net.ErrClosed) {
+				return fmt.Errorf("accept: %w", err)
+			}
 			var ne net.Error
 			if errors.As(err, &ne) && ne.Timeout() {
 				continue
 			}
-			return fmt.Errorf("accept: %w", err)
+			acceptErrors.Inc()
+			backoff = min(max(2*backoff, 5*time.Millisecond), time.Second)
+			s.cfg.Log.Info("could not accept a state sync connection; retrying", "error", err.Error(), "after", backoff)
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(backoff):
+			}
+			continue
 		}
-		select {
-		case s.sem <- struct{}{}:
-		default:
+		backoff = 0
+		ip := remoteIP(c)
+		if !s.startHandshake(ip) {
 			refusedPeers.WithLabelValues("limit").Inc()
 			_ = c.Close()
 			continue
 		}
-		wg.Go(func() {
-			defer func() { <-s.sem }()
-			s.handle(ctx, c)
-		})
+		wg.Go(func() { s.handle(ctx, c, ip) })
 	}
 }
 
-func (s *Server) handle(ctx context.Context, raw net.Conn) {
+func remoteIP(c net.Conn) netip.Addr {
+	if a, ok := c.RemoteAddr().(*net.TCPAddr); ok {
+		return a.AddrPort().Addr().Unmap()
+	}
+	return netip.Addr{}
+}
+
+// startHandshake takes a handshake slot for a connection from ip.
+func (s *Server) startHandshake(ip netip.Addr) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.handshakes >= s.cfg.MaxHandshakes || s.perIP[ip] >= s.cfg.MaxHandshakesPerIP {
+		return false
+	}
+	s.handshakes++
+	s.perIP[ip]++
+	return true
+}
+
+func (s *Server) endHandshake(ip netip.Addr) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.handshakes--
+	if s.perIP[ip]--; s.perIP[ip] <= 0 {
+		delete(s.perIP, ip)
+	}
+}
+
+// housekeeping expires flows and checks every node the cache holds flows
+// of against Allow, so a node's flows go when it loses its address, even
+// when it is no longer connected.
+func (s *Server) housekeeping(ctx context.Context) {
+	expire := time.NewTicker(s.cfg.ExpireEvery)
+	defer expire.Stop()
+	recheck := time.NewTicker(s.cfg.AllowRecheck)
+	defer recheck.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-expire.C:
+			s.cfg.Cache.Expire(now)
+		case <-recheck.C:
+			for _, node := range s.cfg.Cache.Peers() {
+				s.cfg.Cache.Grant(node, s.cfg.Allow(node))
+			}
+		}
+	}
+}
+
+func (s *Server) handle(ctx context.Context, raw net.Conn, ip netip.Addr) {
 	log := s.cfg.Log.WithValues("peer", raw.RemoteAddr().String())
 	c := tls.Server(raw, s.tls)
 	defer func() { _ = c.Close() }()
@@ -144,6 +243,7 @@ func (s *Server) handle(ctx context.Context, raw net.Conn) {
 	hctx, cancel := context.WithTimeout(ctx, s.cfg.HandshakeTimeout)
 	err := c.HandshakeContext(hctx)
 	cancel()
+	s.endHandshake(ip)
 	if err != nil {
 		refusedPeers.WithLabelValues("handshake").Inc()
 		log.V(1).Info("refused a state sync connection", "error", err.Error())
@@ -151,19 +251,69 @@ func (s *Server) handle(ctx context.Context, raw net.Conn) {
 	}
 	node, _ := PeerNode(c.ConnectionState().PeerCertificates[0]) // checked by the handshake
 	log = log.WithValues("node", node)
+	sc := &serverConn{c: c}
+	s.register(node, sc)
+	defer s.unregister(node, sc)
 	log.V(1).Info("state sync connection accepted")
-	if err := s.receive(c, node); err != nil && ctx.Err() == nil {
+	if err := s.receive(c, node); err != nil && ctx.Err() == nil && !sc.closed.Load() {
 		log.Info("state sync connection closed", "error", err.Error())
+	}
+}
+
+// register adds a node's connection, closing its oldest past the bound.
+func (s *Server) register(node string, sc *serverConn) {
+	s.mu.Lock()
+	s.nodes[node] = append(s.nodes[node], sc)
+	conns := s.nodes[node]
+	var drop []*serverConn
+	if extra := len(conns) - s.cfg.MaxConnsPerNode; extra > 0 {
+		drop, conns = conns[:extra], conns[extra:]
+	}
+	s.nodes[node] = conns
+	s.mu.Unlock()
+	for _, d := range drop {
+		d.close("node-limit")
+	}
+}
+
+func (s *Server) unregister(node string, sc *serverConn) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	conns := s.nodes[node]
+	for i, c := range conns {
+		if c == sc {
+			conns = append(conns[:i], conns[i+1:]...)
+			break
+		}
+	}
+	if len(conns) == 0 {
+		delete(s.nodes, node)
+	} else {
+		s.nodes[node] = conns
 	}
 }
 
 var errRevoked = errors.New("node no longer allowed")
 
+// grant asks Allow about node and hands the answer to the cache, which
+// drops the node's flows for addresses it lost. It reports whether the
+// node is still allowed.
+func (s *Server) grant(node string) bool {
+	egress := s.cfg.Allow(node)
+	s.cfg.Cache.Grant(node, egress)
+	return len(egress) > 0
+}
+
 func (s *Server) receive(c net.Conn, node string) error {
 	r := bufio.NewReaderSize(c, 64<<10)
 	var buf []byte
 	gen := s.gens.Add(1)
+	if !s.grant(node) {
+		refusedPeers.WithLabelValues("revoked").Inc()
+		return errRevoked
+	}
 	checked := time.Now()
+	var swept time.Time
 	for {
 		if err := c.SetReadDeadline(time.Now().Add(s.cfg.IdleTimeout)); err != nil {
 			return fmt.Errorf("set deadline: %w", err)
@@ -175,7 +325,7 @@ func (s *Server) receive(c net.Conn, node string) error {
 		}
 		now := time.Now()
 		if now.Sub(checked) >= s.cfg.AllowRecheck {
-			if !s.cfg.Allow(node) {
+			if !s.grant(node) {
 				refusedPeers.WithLabelValues("revoked").Inc()
 				return errRevoked
 			}
@@ -191,9 +341,32 @@ func (s *Server) receive(c net.Conn, node string) error {
 			gen = s.gens.Add(1)
 		case FrameRecords:
 			receivedRecords.Add(float64(len(f.Records)))
-			s.cfg.Cache.Apply(node, gen, f.Records, now)
+			s.cfg.Cache.Apply(node, gen, s.admit(f.Records), now)
 		case FrameResyncEnd:
+			if !swept.IsZero() && now.Sub(swept) < s.cfg.MinSweepGap {
+				sweepsThrottled.Inc()
+				continue
+			}
+			swept = now
 			s.cfg.Cache.Sweep(node, gen)
 		}
 	}
+}
+
+// admit keeps the records the policy admits, in place: destroys, and
+// updates of flows this gateway would have let out, with their mark masked
+// and their timeout bounded. Which node may send for which egress address
+// is the cache's check.
+func (s *Server) admit(recs []Record) []Record {
+	p := s.cfg.Policy()
+	out := recs[:0]
+	for i := range recs {
+		r := recs[i]
+		if r.Op == OpUpdate && p.admit(&r, r.NAT.Addr()) != nil {
+			cacheRejected.WithLabelValues("policy").Inc()
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
 }

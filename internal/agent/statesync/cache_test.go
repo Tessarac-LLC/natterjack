@@ -30,7 +30,8 @@ var (
 )
 
 func TestCacheKeepsLatestPerFlowByEgress(t *testing.T) {
-	c := NewCache(100, time.Minute)
+	c := NewCache(CacheConfig{MaxFlows: 100, Grace: time.Minute})
+	c.Grant("n1", []netip.Addr{egressA, egressB})
 	a := udpRecord("10.0.0.5:1000", "198.51.100.1:53", "192.0.2.1:1000")
 	b := udpRecord("10.0.0.6:1000", "198.51.100.1:53", "192.0.2.2:2000")
 	c.Apply("n1", 1, []Record{a, b}, t0)
@@ -61,7 +62,8 @@ func TestCacheKeepsLatestPerFlowByEgress(t *testing.T) {
 }
 
 func TestCacheBounded(t *testing.T) {
-	c := NewCache(3, time.Minute)
+	c := NewCache(CacheConfig{MaxFlows: 3, Grace: time.Minute})
+	c.Grant("n1", []netip.Addr{egressA})
 	var recs []Record
 	for i := range 5 {
 		recs = append(recs, udpRecord(fmt.Sprintf("10.0.0.%d:1000", i+1), "198.51.100.1:53", "192.0.2.1:1000"))
@@ -90,7 +92,8 @@ func TestCacheBounded(t *testing.T) {
 }
 
 func TestCacheExpiryAfterTimeoutAndGrace(t *testing.T) {
-	c := NewCache(10, 30*time.Second)
+	c := NewCache(CacheConfig{MaxFlows: 10, Grace: 30 * time.Second})
+	c.Grant("n1", []netip.Addr{egressA})
 	r := udpRecord("10.0.0.5:1000", "198.51.100.1:53", "192.0.2.1:1000") // 29 s
 	c.Apply("n1", 1, []Record{r}, t0)
 	// Past its timeout, within grace: still there, with time left <= 0.
@@ -112,7 +115,9 @@ func TestCacheExpiryAfterTimeoutAndGrace(t *testing.T) {
 }
 
 func TestCacheSweepDropsOnlyThatPeersOldFlows(t *testing.T) {
-	c := NewCache(10, time.Minute)
+	c := NewCache(CacheConfig{MaxFlows: 10, Grace: time.Minute})
+	c.Grant("n1", []netip.Addr{egressA})
+	c.Grant("n2", []netip.Addr{egressB})
 	a := udpRecord("10.0.0.5:1000", "198.51.100.1:53", "192.0.2.1:1000")
 	b := udpRecord("10.0.0.6:1000", "198.51.100.1:53", "192.0.2.1:1001")
 	other := udpRecord("10.0.0.7:1000", "198.51.100.1:53", "192.0.2.2:1000")
@@ -145,13 +150,15 @@ func BenchmarkEncodeDecodeCacheInsert(b *testing.B) {
 			name = "insert"
 		}
 		b.Run(name, func(b *testing.B) {
-			c := NewCache(1<<20, time.Minute)
+			c := NewCache(CacheConfig{MaxFlows: 1 << 20, Grace: time.Minute})
+			c.Grant("n1", []netip.Addr{egressA})
 			var buf []byte
 			b.ReportAllocs()
 			for b.Loop() {
 				if insert {
 					b.StopTimer()
-					c = NewCache(1<<20, time.Minute)
+					c = NewCache(CacheConfig{MaxFlows: 1 << 20, Grace: time.Minute})
+					c.Grant("n1", []netip.Addr{egressA})
 					b.StartTimer()
 				}
 				buf, _ = AppendFrame(buf[:0], FrameRecords, recs)

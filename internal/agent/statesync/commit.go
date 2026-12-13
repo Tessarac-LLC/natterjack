@@ -20,11 +20,21 @@ package statesync
 type CommitResult struct {
 	// Created is the flows written to conntrack.
 	Created int
-	// Existing is the flows conntrack already had, or whose translated
-	// tuple another entry holds.
+	// Existing is the flows conntrack already had with the same binding:
+	// a second commit's, or one a peer's earlier sync had made.
 	Existing int
+	// Replaced is the flows conntrack had with another binding that was
+	// not assured, replaced with the synced one (see Committer.Commit).
+	Replaced int
+	// Conflict is the flows conntrack had with another binding that was
+	// assured, and those whose translated tuple another flow holds: either
+	// way the synced flow cannot have its binding here, and its next
+	// packets are not the flow its server knows.
+	Conflict int
+	// Refused is the flows outside the policy, or past its bound.
+	Refused int
 	// Failed is the flows conntrack refused, or whose answer was lost.
 	Failed int
-	// Errors counts the failures by error.
+	// Errors counts the refusals and failures by error.
 	Errors map[string]int
 }

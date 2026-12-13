@@ -99,9 +99,9 @@ func TestCreateRequest(t *testing.T) {
 			if e.orig.icmpID != k.SrcPort || e.reply.icmpID != k.SrcPort || uint16(e.orig.icmpType)<<8|uint16(e.orig.icmpCd) != k.DstPort {
 				t.Fatalf("icmp orig %+v reply %+v", e.orig, e.reply)
 			}
-			want := uint8(icmpEchoReply)
+			want := uint8(0) // echo reply
 			if k.Proto == ProtoICMPv6 {
-				want = icmpv6EchoReply
+				want = 129
 			}
 			if e.reply.icmpType != want {
 				t.Fatalf("reply type %d", e.reply.icmpType)
@@ -129,6 +129,127 @@ func TestCreateRequest(t *testing.T) {
 			t.Fatal("TCP info on a non-TCP flow")
 		}
 	}
+}
+
+// Every ICMP query conntrack tracks gets its reply type in the reply tuple
+// (invmap in nf_conntrack_proto_icmp.c and _icmpv6.c), and its code; any
+// other type is refused before it is synced.
+func TestICMPQueryReplyTypes(t *testing.T) {
+	for _, c := range []struct {
+		proto, typ, reply uint8
+	}{
+		{ProtoICMP, 8, 0},
+		{ProtoICMP, 13, 14},
+		{ProtoICMP, 15, 16},
+		{ProtoICMP, 17, 18},
+		{ProtoICMPv6, 128, 129},
+		{ProtoICMPv6, 139, 140},
+	} {
+		r := udpRecord("10.0.0.5:4242", "198.51.100.1:0", "192.0.2.1:777")
+		if c.proto == ProtoICMPv6 {
+			r = udpRecord("[fd00::5]:4242", "[2001:db8::1]:0", "[2001:db8:1::1]:777")
+		}
+		r.Key.Proto, r.Key.DstPort = c.proto, uint16(c.typ)<<8|3
+		var m msgBuilder
+		appendCreate(&m, &r, 1, 30)
+		msgs, err := splitMessages(m.b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e, err := parseEntry(msgs[0].data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if e.orig.icmpType != c.typ || e.reply.icmpType != c.reply || e.reply.icmpCd != 3 || e.orig.icmpCd != 3 {
+			t.Errorf("proto %d type %d: orig %+v reply %+v", c.proto, c.typ, e.orig, e.reply)
+		}
+	}
+	for _, c := range []struct{ proto, typ uint8 }{
+		{ProtoICMP, 0},
+		{ProtoICMP, 3},
+		{ProtoICMP, 11},
+		{ProtoICMP, 14},
+		{ProtoICMP, 18},
+		{ProtoICMPv6, 1},
+		{ProtoICMPv6, 129},
+		{ProtoICMPv6, 135},
+		{ProtoICMPv6, 140},
+	} {
+		r := udpRecord("10.0.0.5:4242", "198.51.100.1:0", "192.0.2.1:777")
+		if c.proto == ProtoICMPv6 {
+			r = udpRecord("[fd00::5]:4242", "[2001:db8::1]:0", "[2001:db8:1::1]:777")
+		}
+		r.Key.Proto, r.Key.DstPort = c.proto, uint16(c.typ)<<8
+		if err := r.Valid(); err == nil {
+			t.Errorf("proto %d type %d: valid", c.proto, c.typ)
+		}
+		e, err := parseEntry(kernelICMP(c.proto, c.typ))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r, err := e.record(OpUpdate, func(netip.Addr) bool { return true }, ^uint32(0)); err == nil {
+			t.Errorf("proto %d type %d: synced %+v", c.proto, c.typ, r)
+		}
+	}
+}
+
+// Lookups and deletes carry the original tuple alone, and only a delete
+// asks for an ack.
+func TestGetAndDeleteRequests(t *testing.T) {
+	for _, r := range sampleRecords()[:5] {
+		for _, del := range []bool{false, true} {
+			var m msgBuilder
+			typ, flags := uint16(ctMsgGet), uint16(nlmFRequest)
+			if del {
+				appendDelete(&m, &r, 7)
+				typ, flags = ctMsgDelete, nlmFRequest|nlmFAck
+			} else {
+				appendGet(&m, &r, 7)
+			}
+			msgs, err := splitMessages(m.b)
+			if err != nil || len(msgs) != 1 {
+				t.Fatalf("%v %d", err, len(msgs))
+			}
+			msg := msgs[0]
+			if msg.typ != nfnlSubsysCTNetlink<<8|typ || msg.flags != flags || msg.seq != 7 || msg.data[0] != family(&r) {
+				t.Fatalf("header %+v", msg)
+			}
+			var orig, reply bool
+			_ = attrs(msg.data[nfgenLen:], func(typ uint16, v []byte) error {
+				switch typ {
+				case ctaTupleOrig:
+					orig = true
+					tu, err := parseTuple(v)
+					if err != nil || tu.src != r.Key.Src || tu.dst != r.Key.Dst || tu.proto != r.Key.Proto {
+						t.Fatalf("orig %+v %v", tu, err)
+					}
+				case ctaTupleReply:
+					reply = true
+				}
+				return nil
+			})
+			if !orig || reply {
+				t.Fatalf("orig %v reply %v", orig, reply)
+			}
+		}
+	}
+}
+
+// kernelICMP is a NATed ICMP entry of type typ, as the kernel reports one.
+func kernelICMP(proto, typ uint8) []byte {
+	src, dst, nat := netip.MustParseAddr("10.0.0.5"), netip.MustParseAddr("198.51.100.1"), netip.MustParseAddr("192.0.2.1")
+	fam := uint8(afInet)
+	if proto == ProtoICMPv6 {
+		src, dst, nat = netip.MustParseAddr("fd00::5"), netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("2001:db8:1::1")
+		fam = afInet6
+	}
+	var m msgBuilder
+	at := m.header(nfnlSubsysCTNetlink<<8|ctMsgNew, 0, 0, fam)
+	m.tuple(ctaTupleOrig, src, dst, proto, 7, 0, typ, 0)
+	m.tuple(ctaTupleReply, dst, nat, proto, 9, 0, typ+1, 0)
+	m.be32(ctaStatus, ipsSrcNAT|ipsConfirmed)
+	m.finish(at)
+	return m.b[nlmsgHdrLen:]
 }
 
 // kernelEntry builds an entry as the kernel reports one: original tuple,
