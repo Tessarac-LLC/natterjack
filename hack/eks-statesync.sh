@@ -857,11 +857,11 @@ run_case() {
 		# timeline sample since the death showing it on no node, or on
 		# $victim_node (unless that node is its home again), shows the
 		# group off.
-		local since unheld bad
-		since="$(date -u -d "@$start" +%H:%M:%S 2>/dev/null || date -u -r "$start" +%H:%M:%S)"
+		local died unheld bad
+		died="$(date -u -d "@$start" +%H:%M:%S 2>/dev/null || date -u -r "$start" +%H:%M:%S)"
 		unheld="untracked=yes slot=[^@]*@\$"
 		[[ "$home_node" == "$victim_node" ]] || unheld="untracked=yes slot=[^@]*@($victim_node)?\$"
-		bad="$(awk -v d="$since" '$1 >= d' "$tl" | grep -E "$unheld" || true)"
+		bad="$(awk -v d="$died" '$1 >= d' "$tl" | grep -E "$unheld" || true)"
 		[[ -z "$bad" ]] || fail "$c: $victim carried the untracked group while on no gateway or its dead node: $bad (see $tl)"
 		record "$c: $victim home on $home_node, with $eg, $victim_pub and its $($lb && echo "target address" || echo route), after $(t)"
 		gw_conntrack "$home_node" >"$OUT/statesync-conntrack-$c-home.txt" 2>&1 || true
