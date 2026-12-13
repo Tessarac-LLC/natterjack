@@ -244,6 +244,23 @@ all_egress_home() {
 	local s
 	for s in $(slot_ids); do egress_home "$s" || return 1; done
 }
+# untracked ENI: one of the ENI's security groups admits all traffic, of
+# every protocol, from 0.0.0.0/0 (and ::/0 or not) and nothing else, and
+# lets all of it out to 0.0.0.0/0: EC2 then tracks none of its
+# connections, and a stand-in gets the replies of a TCP connection it did
+# not see start.
+untracked() {
+	local g
+	for g in $(aws ec2 describe-network-interfaces --network-interface-ids "$1" --query 'NetworkInterfaces[0].Groups[].GroupId' --output text); do
+		aws ec2 describe-security-group-rules --filters "Name=group-id,Values=$g" --output json |
+			jq -e '[.SecurityGroupRules[] | select(.IsEgress | not)] as $in | [.SecurityGroupRules[] | select(.IsEgress)] as $out |
+				($in | length) > 0 and
+				($in | all(.IpProtocol == "-1" and ((.CidrIpv4 // "") == "0.0.0.0/0" or (.CidrIpv6 // "") == "::/0"))) and
+				($in | any(.CidrIpv4 == "0.0.0.0/0")) and
+				($out | any(.IpProtocol == "-1" and .CidrIpv4 == "0.0.0.0/0"))' >/dev/null && return 0
+	done
+	return 1
+}
 
 # --- Kubernetes ---------------------------------------------------------------
 nodes_ready() { (($(kubectl get nodes --no-headers | grep -cw Ready) >= 8)); }
@@ -488,6 +505,10 @@ record "install: $(slot_ids | grep -c .) slots active in $mode mode; pool route 
 
 step "egress addresses and Elastic IPs, as EC2 reports them"
 eventually 300 "every slot holds its egress address with its Elastic IP associated on it (EC2)" all_egress_home
+for s in $(slot_ids); do
+	untracked "$s" || fail "slot $s carries no untracked security group (EC2): EC2 tracks its connections, so TCP flows end with a gateway's death"
+done
+record "every slot carries a security group that keeps EC2 from tracking its connections (EC2)"
 for s in $(slot_ids); do
 	record "ec2: $s ($(sfield "$s" availability_zone)) holds egress $(sfield "$s" egress_ip); $(sfield "$s" public_ip) associated with $(eip_on "$(sfield "$s" public_ip)")"
 done
