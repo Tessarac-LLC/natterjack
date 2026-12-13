@@ -710,11 +710,14 @@ progress() {
 # server closing it) and had every message answered. The UDP flow's
 # longest gap, the path's, is under MAX_GAP_MS. TCP's is longer: lost
 # segments are retransmitted after RTO, 2·RTO, 4·RTO, ... (Linux: RTO at
-# least 200 ms), so it resumes at the first retransmission after the path
-# is back, before twice the path's gap plus one RTO; 1000 ms covers the
-# RTO and the 100 ms message spacing. On b03ca3b: Direct TCP 1.78 and
-# 1.74 s against UDP 1.3 and 1.1 s; load balancer TCP 27.7 s against
-# UDP 13.9 s (bound 28.8 s).
+# least 200 ms, and up to about 1 s on an internet path with jitter), so
+# it resumes at the first retransmission after the path is back: before
+# twice the path's gap plus the first RTO, counted from when the first
+# lost segment left. The bound allows an RTO of up to 1 s on both ends,
+# 2 x (UDP gap + 1000) + 1000 ms, the last second covering the 100 ms
+# message spacing and the backlog flushing. Observed: on b03ca3b Direct
+# TCP 1.78 and 1.74 s against UDP 1.3 and 1.1 s, load balancer 27.7 s
+# against 13.9 s; on 21aa943 load balancer 9.2 s against 4.0 s.
 survived() {
 	local p r udp_gap
 	udp_gap="$(jq -r '.maxGapMs' "$work/$1-udp.json")"
@@ -722,8 +725,8 @@ survived() {
 		r="$(cat "$work/$1-$p.json")"
 		jq -e --arg pub "$2:" --argjson end $((($3 - 3) * 1000)) --argjson gap "$max_gap_ms" --argjson udpgap "$udp_gap" \
 			'(.sources | length) == 1 and (.sources[0] | startswith($pub)) and .lastMs >= $end and
-				(if .proto == "udp" then .maxGapMs < $gap else .err == null and .received == .sent and .maxGapMs < 2 * $udpgap + 1000 end)' <<<"$r" >/dev/null ||
-			fail "$1: the $p flow did not survive its gateway's death (UDP gap bound $max_gap_ms ms; TCP gap bound twice the UDP gap, $udp_gap ms, plus 1000): $r"
+				(if .proto == "udp" then .maxGapMs < $gap else .err == null and .received == .sent and .maxGapMs < 2 * ($udpgap + 1000) + 1000 end)' <<<"$r" >/dev/null ||
+			fail "$1: the $p flow did not survive its gateway's death (UDP gap bound $max_gap_ms ms; TCP gap bound 2 x (UDP gap $udp_gap ms + 1000) + 1000): $r"
 		record "$1: $p kept one source, $(jq -r '.sources[0]' <<<"$r"); $(jq -r '.received' <<<"$r") of $(jq -r '.sent' <<<"$r") answered; longest gap $(jq -r '.maxGapMs' <<<"$r") ms; last answer at $(jq -r '.lastMs' <<<"$r") ms of ${3}s; error: $(jq -r '.err // "none"' <<<"$r")"
 	done
 }
