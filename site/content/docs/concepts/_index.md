@@ -105,6 +105,7 @@ language.
 | `SlotsUnschedulable` | A slot has no eligible node in its zone. |
 | `ForeignSlots` | A slot is attached outside this cluster. |
 | `CloudAccess` | The controller can read the cloud. When false, the message names the failing call and the identity the controller used. |
+| `RouteTablesUntagged` | A route table sends traffic to one of the pool's slots without this cluster's routes tag, so that route never moves to another gateway. The message names each table, route and slot. |
 
 ```sh
 kubectl get egresspools
@@ -231,7 +232,8 @@ for the slot:
 
 Only routes in route tables tagged `natterjack.io/routes=<cluster>` or
 `natterjack.io/routes-nat64=<cluster>` move (the Terraform module's
-`repoint_routes`, on by default). Agents publish a gateway as down at once,
+`repoint_routes`, on by default). A route to a slot in any other table stays
+where it is, and the pool's `RouteTablesUntagged` condition names it. Agents publish a gateway as down at once,
 and as recovered only after it has stayed up for 10 seconds, so a gateway
 that flaps costs few API writes. Each move is an
 event on the pool (`RouteMoved`) and counts in

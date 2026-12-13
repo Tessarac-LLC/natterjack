@@ -1174,3 +1174,80 @@ func TestUnclaimedSlotOnClusterNodeIsDetached(t *testing.T) {
 		t.Fatal("a slot no EgressPool claims must not stay on a cluster node")
 	}
 }
+
+// A route table that sends traffic to a slot but lacks this cluster's routes
+// tag (Terraform's next apply stripped it, say) makes the pool say so, in a
+// condition and once in a Warning event, instead of failover silently
+// stopping. Tagging the table again clears the condition.
+func TestRouteTablesUntaggedIsReported(t *testing.T) {
+	h := newHarness(t, "untagged")
+	rec := h.r.Recorder.(*events.FakeRecorder)
+	h.create(&v1.EgressPool{ObjectMeta: metav1.ObjectMeta{Name: "untagged"}})
+	route := cloud.Route{Table: "rtb-1", Destination: "0.0.0.0/0"}
+	h.cloud.slots["eni-1"] = &cloud.Slot{ID: "eni-1", Zone: "us-east-2a", PublicIP: "203.0.113.1", MAC: "02:00:00:00:00:01", PrivateIP: "10.0.0.5", SubnetCIDR: "10.0.0.0/24", RouteTarget: true, Routes: []cloud.Route{route}, Tags: map[string]string{}}
+	condition := func() metav1.Condition {
+		t.Helper()
+		p := &v1.EgressPool{}
+		if err := k8s.Get(h.ctx, client.ObjectKey{Name: "untagged"}, p); err != nil {
+			t.Fatal(err)
+		}
+		c := meta.FindStatusCondition(p.Status.Conditions, v1.ConditionRouteTablesUntagged)
+		if c == nil {
+			t.Fatalf("no %s condition: %+v", v1.ConditionRouteTablesUntagged, p.Status.Conditions)
+		}
+		return *c
+	}
+	warnings := func() []string {
+		var out []string
+		for {
+			select {
+			case e := <-rec.Events:
+				if strings.Contains(e, "RouteTablesUntagged") {
+					out = append(out, e)
+				}
+				continue
+			default:
+			}
+			return out
+		}
+	}
+
+	// Tagged: nothing to report.
+	h.reconcile()
+	if c := condition(); c.Status != metav1.ConditionFalse {
+		t.Fatalf("tagged table: %+v", c)
+	}
+	if w := warnings(); len(w) != 0 {
+		t.Fatalf("tagged table warned: %v", w)
+	}
+
+	// The tag is stripped: the route is no longer the controller's to move.
+	setRoutes := func(routes, untagged []cloud.Route) {
+		h.cloud.mu.Lock()
+		defer h.cloud.mu.Unlock()
+		h.cloud.slots["eni-1"].Routes, h.cloud.slots["eni-1"].UntaggedRoutes = routes, untagged
+	}
+	setRoutes(nil, []cloud.Route{route})
+	h.reconcile()
+	if c := condition(); c.Status != metav1.ConditionTrue || !strings.Contains(c.Message, "rtb-1 (0.0.0.0/0 to eni-1)") {
+		t.Fatalf("stripped tag: %+v", c)
+	}
+	if w := warnings(); len(w) != 1 || !strings.HasPrefix(w[0], corev1.EventTypeWarning) || !strings.Contains(w[0], "rtb-1") {
+		t.Fatalf("stripped tag: events %v; want one Warning naming rtb-1", w)
+	}
+	// Once per change, not once per reconcile.
+	h.reconcile()
+	if w := warnings(); len(w) != 0 {
+		t.Fatalf("repeated warning: %v", w)
+	}
+
+	// Tagged again.
+	setRoutes([]cloud.Route{route}, nil)
+	h.reconcile()
+	if c := condition(); c.Status != metav1.ConditionFalse {
+		t.Fatalf("tagged again: %+v", c)
+	}
+	if w := warnings(); len(w) != 0 {
+		t.Fatalf("tagged again warned: %v", w)
+	}
+}

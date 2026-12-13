@@ -163,6 +163,31 @@ detaches it, because it might be in use. Detach it yourself if that instance
 should not have it; the controller then takes it over. A foreign slot's
 address is left out of `status.publicIPs`.
 
+### RouteTablesUntagged
+
+`True` with reason `MissingRoutesTag`: a route table sends traffic to one of
+the pool's slots but carries neither `natterjack.io/routes=<clusterName>`
+nor `natterjack.io/routes-nat64=<clusterName>`. The message lists each
+table, route and slot, for example `rtb-0abc (0.0.0.0/0 to eni-0def)`. The
+controller may not repoint those routes, so when that slot's gateway stops,
+the traffic waits for the slot to move to another node (tens of seconds)
+instead of moving to another gateway in about a second. A Warning event with
+the same reason is recorded each time the list changes.
+
+The usual cause is Terraform managing the route table and the Natterjack
+module tagging it: the route table's next apply removes the tags. Add
+`ignore_tags` for `natterjack.io/routes` and `natterjack.io/routes-nat64` to
+the provider that manages the route table, then apply again; the module puts
+the tags back, and the condition clears at the next reconcile. The
+[module's README](https://github.com/Tessarac-LLC/natterjack/tree/main/deploy/terraform/aws#route-tables-terraform-already-manages)
+explains why and lists the alternatives. With CloudFormation, add the tags to
+the route table's `Tags` in the stack that owns it.
+
+`True` is also what you see with `repoint_routes = false`, or a table you
+route to a slot on purpose without letting the controller change it: the
+condition then describes the setup you chose. Reason `None` is the state in
+which every such route can fail over.
+
 ## Slot states
 
 | State | Meaning | Usual reasons |
@@ -190,6 +215,7 @@ The controller records events on the pool:
 | `SlotAttached`, `SlotDetached` | Normal | An attach or detach succeeded, with the reason for a detach |
 | `AttachFailed`, `DetachFailed` | Warning | The cloud refused; the message has its error |
 | `UnclaimedSlots` | Warning | Slots of this cluster that no pool claims, or slots tagged for another cluster |
+| `RouteTablesUntagged` | Warning | A route table sends traffic to the pool's slots without this cluster's routes tag; the message names the tables (cut at 1 kB; the condition has the full list) |
 | `RouteMoved` | Normal | A route-table entry moved off a slot whose gateway stopped serving, or back to its zone; the message names the table, the route, both slots and why |
 | `RouteMoveFailed` | Warning | The cloud refused to repoint a route; the message has its error |
 
@@ -225,7 +251,8 @@ cluster are ignored; if they are meant for this one, fix their
 `natterjack.io/routes-nat64=<clusterName>` (NAT64 route) tag the controller's
 policy requires: set `repoint_routes = true` in the Terraform module, or tag
 the table yourself. A
-route in an untagged table never moves; it waits for its slot to move.
+route in an untagged table never moves; it waits for its slot to move, and
+the pool says so in [RouteTablesUntagged](#routetablesuntagged).
 
 ## The agent
 

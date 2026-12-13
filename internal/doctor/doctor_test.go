@@ -226,6 +226,10 @@ func TestEveryProblemIsReported(t *testing.T) {
 		{"degraded", "", func(o map[string]client.Object) {
 			o["pool"].(*v1.EgressPool).Status.Conditions[2] = condition(v1.ConditionDegraded, metav1.ConditionTrue, "zone a has one ready gateway")
 		}, Warn, "Degraded: zone a has one ready gateway"},
+		{"route table untagged", "", func(o map[string]client.Object) {
+			p := o["pool"].(*v1.EgressPool)
+			p.Status.Conditions = append(p.Status.Conditions, condition(v1.ConditionRouteTablesUntagged, metav1.ConditionTrue, "routes never move: rtb-1 (0.0.0.0/0 to eni-1)"))
+		}, Warn, "RouteTablesUntagged: routes never move: rtb-1 (0.0.0.0/0 to eni-1)"},
 		{"quarantined slot", "", func(o map[string]client.Object) {
 			p := o["pool"].(*v1.EgressPool)
 			p.Status.Slots = append(p.Status.Slots, v1.SlotStatus{ID: "eni-3", Zone: "b", State: v1.SlotQuarantined, Reason: "security group sg-1 allows inbound traffic"})

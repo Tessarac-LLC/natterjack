@@ -17,11 +17,14 @@ limitations under the License.
 package controller
 
 import (
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/events"
 
 	v1 "github.com/Tessarac-LLC/natterjack/api/v1alpha1"
 )
@@ -40,11 +43,11 @@ func TestStatusHealthy(t *testing.T) {
 		{ID: "eni-1", Zone: "a", PublicIP: "203.0.113.1", State: v1.SlotActive},
 		{ID: "eni-2", Zone: "a", PublicIP: "203.0.113.2", State: v1.SlotActive},
 		{ID: "eni-3", Zone: "a", PublicIP: "203.0.113.3", State: v1.SlotSpare},
-	}, []string{"a"}, nil)
+	}, []string{"a"}, nil, nil)
 	for typ, want := range map[string]metav1.ConditionStatus{
 		v1.ConditionReady: metav1.ConditionTrue, v1.ConditionDegraded: metav1.ConditionFalse, v1.ConditionCrossZoneEgress: metav1.ConditionFalse,
 		v1.ConditionSlotsQuarantined: metav1.ConditionFalse, v1.ConditionSlotsUnschedulable: metav1.ConditionFalse, v1.ConditionForeignSlots: metav1.ConditionFalse,
-		v1.ConditionCloudAccess: metav1.ConditionTrue,
+		v1.ConditionCloudAccess: metav1.ConditionTrue, v1.ConditionRouteTablesUntagged: metav1.ConditionFalse,
 	} {
 		if c := cond(t, st, typ); c.Status != want || c.ObservedGeneration != 3 {
 			t.Errorf("%s: %+v", typ, c)
@@ -64,7 +67,7 @@ func TestStatusProblems(t *testing.T) {
 		{ID: "eni-2", Zone: "b", PublicIP: "203.0.113.2", State: v1.SlotQuarantined},
 		{ID: "eni-3", Zone: "b", State: v1.SlotUnschedulable},
 		{ID: "eni-4", Zone: "a", PublicIP: "198.51.100.9", State: v1.SlotForeign},
-	}, []string{"a", "b", "c"}, nil)
+	}, []string{"a", "b", "c"}, nil, nil)
 	if c := cond(t, st, v1.ConditionDegraded); c.Status != metav1.ConditionTrue || c.Message != "no ready gateway in b, c; a single gateway, so no in-zone redundancy, in a" {
 		t.Fatalf("degraded %+v", c)
 	}
@@ -82,8 +85,68 @@ func TestStatusProblems(t *testing.T) {
 }
 
 func TestStatusNothingReady(t *testing.T) {
-	st := Status(1, nil, []string{"a"}, nil)
+	st := Status(1, nil, []string{"a"}, nil, nil)
 	if cond(t, st, v1.ConditionReady).Status != metav1.ConditionFalse || cond(t, st, v1.ConditionCrossZoneEgress).Status != metav1.ConditionFalse {
 		t.Fatalf("%+v", st.Conditions)
+	}
+}
+
+// A route table that sends traffic to a slot without this cluster's routes
+// tag is named, with the route and the slot, because its routes never move.
+func TestStatusRouteTablesUntagged(t *testing.T) {
+	slots := []v1.SlotStatus{{ID: "eni-1", Zone: "a", State: v1.SlotActive}}
+	st := Status(1, slots, []string{"a"}, []UntaggedRoute{
+		{Table: "rtb-1", Destination: "0.0.0.0/0", Slot: "eni-1"},
+		{Table: "rtb-2", Destination: "64:ff9b::/96", Slot: "eni-1"},
+	}, nil)
+	c := cond(t, st, v1.ConditionRouteTablesUntagged)
+	if c.Status != metav1.ConditionTrue || c.Reason != "MissingRoutesTag" {
+		t.Fatalf("untagged: %+v", c)
+	}
+	for _, want := range []string{"rtb-1 (0.0.0.0/0 to eni-1)", "rtb-2 (64:ff9b::/96 to eni-1)", v1.TagRoutes, v1.TagRoutesNAT64} {
+		if !strings.Contains(c.Message, want) {
+			t.Errorf("message %q lacks %q", c.Message, want)
+		}
+	}
+	// Tagged again: the condition clears.
+	st = Status(1, slots, []string{"a"}, nil, st.Conditions)
+	if c := cond(t, st, v1.ConditionRouteTablesUntagged); c.Status != metav1.ConditionFalse || c.Reason != "None" {
+		t.Fatalf("tagged again: %+v", c)
+	}
+}
+
+// A condition message holds at most 32768 characters; a longer one would
+// fail every status update of the pool, so the list is cut and counted.
+func TestUntaggedConditionFitsAMessage(t *testing.T) {
+	var untagged []UntaggedRoute
+	for i := range 1000 {
+		untagged = append(untagged, UntaggedRoute{Table: fmt.Sprintf("rtb-%017d", i), Destination: "0.0.0.0/0", Slot: "eni-0123456789abcdef0"})
+	}
+	c := cond(t, Status(1, nil, nil, untagged, nil), v1.ConditionRouteTablesUntagged)
+	if len(c.Message) > 32768 {
+		t.Fatalf("message of %d characters", len(c.Message))
+	}
+	if !strings.Contains(c.Message, "rtb-00000000000000099 ") || strings.Contains(c.Message, "rtb-00000000000000100 ") || !strings.HasSuffix(c.Message, "and 900 more") {
+		t.Fatalf("message does not list the first %d and count the rest: ...%s", maxUntaggedListed, c.Message[len(c.Message)-80:])
+	}
+}
+
+// An event's note holds at most 1kB, so a long list of untagged tables is
+// cut in the event and kept whole in the condition.
+func TestUntaggedWarningFitsAnEvent(t *testing.T) {
+	var untagged []UntaggedRoute
+	for i := range 100 {
+		untagged = append(untagged, UntaggedRoute{Table: fmt.Sprintf("rtb-%017d", i), Destination: "0.0.0.0/0", Slot: "eni-0123456789abcdef0"})
+	}
+	st := Status(1, nil, nil, untagged, nil)
+	rec := events.NewFakeRecorder(1)
+	(&Reconciler{Recorder: rec}).untaggedTransition(&v1.EgressPool{}, st)
+	e := <-rec.Events
+	note := strings.TrimPrefix(e, "Warning RouteTablesUntagged ")
+	if len(note) > 1024 || !strings.HasSuffix(note, "condition for the rest") {
+		t.Fatalf("note of %d bytes: %q", len(note), note)
+	}
+	if c := cond(t, st, v1.ConditionRouteTablesUntagged); !strings.Contains(c.Message, "rtb-00000000000000099") {
+		t.Fatal("the condition must keep every table")
 	}
 }

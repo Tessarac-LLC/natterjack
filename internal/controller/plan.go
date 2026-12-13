@@ -144,6 +144,17 @@ type Plan struct {
 	// Routes move route-table entries off slots whose gateway is not
 	// serving. They run first: they are the fastest repair.
 	Routes []RouteMove
+	// UntaggedRoutes are, per pool, the routes to its slots in route tables
+	// not tagged for this cluster, sorted: they never move.
+	UntaggedRoutes map[string][]UntaggedRoute
+}
+
+// UntaggedRoute is a route to a slot in a route table the controller may not
+// repoint.
+type UntaggedRoute struct {
+	Table       string
+	Destination string
+	Slot        string
 }
 
 // AgentWant is the desired gateway state of one agent pod.
@@ -154,7 +165,7 @@ type AgentWant struct {
 
 // Compute plans one reconcile.
 func Compute(in Input) Plan {
-	p := Plan{Agents: map[string]AgentWant{}, Pools: map[string][]v1.SlotStatus{}}
+	p := Plan{Agents: map[string]AgentWant{}, Pools: map[string][]v1.SlotStatus{}, UntaggedRoutes: map[string][]UntaggedRoute{}}
 	owners, unmatched := matchPools(in.Pools, in.Slots)
 	p.Unmatched = unmatched
 
@@ -180,6 +191,9 @@ func Compute(in Input) Plan {
 			}
 		}
 		p.Pools[pool.Name] = pp.run(mine, owners)
+		if u := untaggedRoutes(mine); len(u) > 0 {
+			p.UntaggedRoutes[pool.Name] = u
+		}
 	}
 
 	// A slot no pool claims has no gateway to keep its interface isolated,
@@ -196,6 +210,21 @@ func Compute(in Input) Plan {
 	}
 	planRoutes(in, &p, byInstance)
 	return p
+}
+
+// untaggedRoutes lists the routes to slots in route tables not tagged for
+// this cluster, sorted by table, destination and slot.
+func untaggedRoutes(slots []cloud.Slot) []UntaggedRoute {
+	var out []UntaggedRoute
+	for _, s := range slots {
+		for _, r := range s.UntaggedRoutes {
+			out = append(out, UntaggedRoute{Table: r.Table, Destination: r.Destination, Slot: s.ID})
+		}
+	}
+	slices.SortFunc(out, func(a, b UntaggedRoute) int {
+		return strings.Compare(a.Table+" "+a.Destination+" "+a.Slot, b.Table+" "+b.Destination+" "+b.Slot)
+	})
+	return out
 }
 
 // matchPools maps each slot to the pools that claim it. A pool claims a slot

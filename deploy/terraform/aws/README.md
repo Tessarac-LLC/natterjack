@@ -22,6 +22,14 @@ Creates everything Natterjack needs in an AWS account for one cluster:
 ## Usage
 
 ```hcl
+provider "aws" {
+  # Required when Terraform also manages the route tables passed below, as
+  # module.vpc does: see "Route tables Terraform already manages".
+  ignore_tags {
+    keys = ["natterjack.io/routes", "natterjack.io/routes-nat64"]
+  }
+}
+
 module "natterjack" {
   source = "github.com/Tessarac-LLC/natterjack//deploy/terraform/aws?ref=v1.0.0"
 
@@ -68,6 +76,52 @@ module then admits the VPC's primary CIDR, or `bootstrap_source_cidrs`.
 Adding an inbound rule from anywhere outside the VPC's own IPv4 and IPv6
 blocks, turning the source/destination check back on, or removing a tag makes
 the controller quarantine the slot and report why.
+
+## Route tables Terraform already manages
+
+**If an `aws_route_table` (yours, or one inside a module such as
+`terraform-aws-modules/vpc`) manages the tables you pass in
+`bootstrap_route_table_ids` or `nat64_route_table_ids`, add `ignore_tags`
+for the two routes keys to the provider that manages those tables, as in the
+usage example above.** Without it, route failover stops silently at your next
+apply.
+
+With `repoint_routes` (the default) the module tags each of those tables
+`natterjack.io/routes=<cluster_name>` and, for NAT64,
+`natterjack.io/routes-nat64=<cluster_name>`, with `aws_ec2_tag`. The
+controller repoints only routes in tables carrying one of them, and its IAM
+policy allows `ec2:ReplaceRoute` on no other table. The AWS provider manages
+all of a resource's tags through its `tags` argument and its documentation
+says `aws_ec2_tag` "should not be combined with the Terraform resource for
+managing the parent resource": the route table's next apply removes the tag
+`aws_ec2_tag` added, and the apply after that adds it back, for ever. Between
+the two, a gateway that stops leaves its zone's private subnets without a way
+out until its slot moves to another node, tens of seconds instead of about a
+second.
+
+The provider's `ignore_tags` hides the listed keys from every resource's tags
+under that provider, so the route table no longer sees the module's tags to
+remove them; `aws_ec2_tag` does not use `ignore_tags` and keeps managing
+them. Then `terraform plan` stays empty. Add the block to every provider
+configuration (aliases included) that manages those route tables, and do not
+also list either key in a resource's `tags`: the provider then reports a
+difference on every plan. This module sets neither key through a `tags`
+argument.
+
+The alternatives:
+
+- Put both tags in your route table's own `tags`, with your cluster's name,
+  and set `repoint_routes = false` so the module does not also manage them.
+  The controller's policy allows repointing tagged tables whatever
+  `repoint_routes` says; you then own the tags.
+- `lifecycle { ignore_changes = [tags] }` on your `aws_route_table` also keeps
+  the tags, but Terraform then ignores every later tag change on that table,
+  and a module's route tables cannot be given one.
+
+The controller reports the mistake if it happens: a pool's
+`RouteTablesUntagged` condition turns true, with a Warning event of the same
+reason, naming each route table that sends traffic to one of its slots
+without either tag.
 
 ## NAT64 on IPv6 clusters
 
@@ -171,7 +225,7 @@ No modules.
 | node\_security\_group\_ids | Security groups of the cluster's nodes. The module allows the agent tunnels (UDP) from each of these groups to each. Empty to manage the rules yourself. | `list(string)` | `[]` | no |
 | oidc\_provider\_arn | ARN of the cluster's IAM OIDC provider. Required when identity is "irsa". | `string` | `null` | no |
 | permissions\_boundary | ARN of a permissions boundary for the controller's IAM role, for accounts that require one on every role. Null for none. | `string` | `null` | no |
-| repoint\_routes | Let the controller repoint the bootstrap and NAT64 routes at another of the pool's slots, in about a second, when the gateway they target stops serving: the module tags those route tables natterjack.io/routes=<cluster\_name>, the only tables the controller's policy may change. False leaves each route on its slot, which then recovers only when the slot moves to another node (tens of seconds). | `bool` | `true` | no |
+| repoint\_routes | Let the controller repoint the bootstrap and NAT64 routes at another of the pool's slots, in about a second, when the gateway they target stops serving: the module tags those route tables natterjack.io/routes=<cluster\_name>, the only tables the controller's policy may change. False leaves each route on its slot, which then recovers only when the slot moves to another node (tens of seconds). If Terraform also manages those route tables, give their provider ignore\_tags for natterjack.io/routes and natterjack.io/routes-nat64, or its next apply removes the tags; see the README. | `bool` | `true` | no |
 | service\_account | The controller's ServiceAccount name. The chart default is `<release>-controller`, so `natterjack-controller` for a release named natterjack. | `string` | `"natterjack-controller"` | no |
 | slot\_eip\_allocation\_ids | Existing Elastic IP allocations to give slots instead of new ones, keyed by slot as zone/index ("us-east-1a/0" is the zone's first slot). Use it to keep addresses others allow-list, such as a NAT gateway's after deleting the gateway. Terraform never releases an adopted address. | `map(string)` | `{}` | no |
 | slot\_ipv6 | Give every slot ENI an IPv6 address from its subnet, which must then have an IPv6 CIDR block. Null gives them one exactly when nat64\_route\_table\_ids is set: AWS asks that an appliance receiving routed IPv6 traffic support IPv6. | `bool` | `null` | no |

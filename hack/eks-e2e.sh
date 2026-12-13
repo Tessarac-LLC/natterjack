@@ -22,7 +22,8 @@
 #      recreates it;
 #   9. a broken workload identity is reported as CloudAccess with the
 #      failing call, without disturbing traffic, and clears once restored;
-#  10. after all of that, `terraform plan` shows no changes;
+#  10. after all of that, `terraform plan` shows no changes, and the route
+#      tables keep the tags that let the controller repoint them;
 #  11. attacks are dropped: an opened slot security group quarantines every
 #      slot (Enforce), and with the slots kept in use (Warn), scans of every
 #      Elastic IP find nothing open, and packets for private addresses or
@@ -1102,6 +1103,13 @@ rc=$?
 set -e
 ((rc == 0)) || fail "terraform plan after the controller moved slots exited $rc: $(grep -E '^\s+[~+-]|will be|must be' "$work/plan.log" | head -n 40)"
 record "IaC: terraform plan shows no changes after the controller moved slots"
+
+# The applies above ran again over route tables Terraform owns: the
+# controller must still be allowed to repoint them, and say so.
+step "route tables keep the controller's tag"
+tagged() { [[ "$(kubectl get egresspool default -o jsonpath='{.status.conditions[?(@.type=="RouteTablesUntagged")].status}')" == False ]]; }
+eventually 120 "RouteTablesUntagged false" tagged
+record "IaC: every route table routing to a slot keeps its natterjack.io/routes tag across applies"
 
 step "attack: opened security group, Enforce"
 perms='IpProtocol=-1,IpRanges=[{CidrIp=0.0.0.0/0,Description=natterjack e2e attack}]'

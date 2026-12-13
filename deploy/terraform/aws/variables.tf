@@ -102,7 +102,7 @@ variable "bootstrap_source_cidrs" {
 }
 
 variable "repoint_routes" {
-  description = "Let the controller repoint the bootstrap and NAT64 routes at another of the pool's slots, in about a second, when the gateway they target stops serving: the module tags those route tables natterjack.io/routes=<cluster_name>, the only tables the controller's policy may change. False leaves each route on its slot, which then recovers only when the slot moves to another node (tens of seconds)."
+  description = "Let the controller repoint the bootstrap and NAT64 routes at another of the pool's slots, in about a second, when the gateway they target stops serving: the module tags those route tables natterjack.io/routes=<cluster_name>, the only tables the controller's policy may change. False leaves each route on its slot, which then recovers only when the slot moves to another node (tens of seconds). If Terraform also manages those route tables, give their provider ignore_tags for natterjack.io/routes and natterjack.io/routes-nat64, or its next apply removes the tags; see the README."
   type        = bool
   default     = true
 }

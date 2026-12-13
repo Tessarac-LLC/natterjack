@@ -62,6 +62,10 @@ type Slot struct {
 	// controller moves them to another slot when this one's gateway is
 	// down.
 	Routes []Route
+	// UntaggedRoutes are the routes that target this slot in route tables
+	// not tagged for this cluster. They never move: their traffic waits for
+	// the slot itself to move. Zone is not set.
+	UntaggedRoutes []Route
 	// Tags on the slot, used to match it to a pool.
 	Tags map[string]string
 	// Problems are failed safety checks, in plain language. A slot with any

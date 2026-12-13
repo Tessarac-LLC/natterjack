@@ -274,6 +274,11 @@ const (
 	// ConditionCloudAccess is false, with the failing call and the identity in
 	// use, while the controller cannot read the cloud.
 	ConditionCloudAccess = "CloudAccess"
+	// ConditionRouteTablesUntagged is true, naming them, while route tables
+	// send traffic to the pool's slots without TagRoutes or TagRoutesNAT64
+	// for this cluster: their routes never move off a gateway that stops,
+	// and wait for its slot to move instead.
+	ConditionRouteTablesUntagged = "RouteTablesUntagged"
 )
 
 // EgressPoolStatus is the observed state of an EgressPool.
@@ -298,7 +303,7 @@ type EgressPoolStatus struct {
 	// +listMapKey=id
 	Slots []SlotStatus `json:"slots,omitempty"`
 	// Conditions: Ready, Degraded, CrossZoneEgress, SlotsQuarantined,
-	// SlotsUnschedulable, ForeignSlots, CloudAccess.
+	// SlotsUnschedulable, ForeignSlots, CloudAccess, RouteTablesUntagged.
 	// +optional
 	// +listType=map
 	// +listMapKey=type
