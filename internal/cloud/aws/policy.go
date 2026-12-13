@@ -51,7 +51,7 @@ func Policy(cluster string) (string, error) {
 var loadBalancerPolicyTemplate string
 
 // targetGroupARN matches an Elastic Load Balancing target group ARN.
-var targetGroupARN = regexp.MustCompile(`^arn:aws[a-z-]*:elasticloadbalancing:[a-z0-9-]+:[0-9]{12}:targetgroup/[A-Za-z0-9-]{1,32}/[0-9a-f]{16}$`)
+var targetGroupARN = regexp.MustCompile(`^arn:aws[a-z-]*:elasticloadbalancing:[a-z0-9-]+:[0-9]{12}:targetgroup/[A-Za-z0-9-]{1,32}/[0-9a-f]+$`)
 
 // LoadBalancerPolicy returns what the controller additionally needs for a
 // pool behind the Gateway Load Balancer whose target group is arn: read the

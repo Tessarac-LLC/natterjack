@@ -58,7 +58,7 @@ Parameters:
       stack's TargetGroupArn output: the role may then register gateways in
       that target group, and move target addresses onto this cluster's slots.
       Empty for direct mode.
-    AllowedPattern: "^$|^arn:[a-z-]+:elasticloadbalancing:[a-z0-9-]+:[0-9]{12}:targetgroup/[A-Za-z0-9-]{1,32}/[0-9a-f]{16}$"
+    AllowedPattern: "^$|^arn:[a-z-]+:elasticloadbalancing:[a-z0-9-]+:[0-9]{12}:targetgroup/[A-Za-z0-9-]{1,32}/[0-9a-f]+$"
 
 Conditions:
   HasNodeGroup: !Not [!Equals [!Ref NodeSecurityGroupId, ""]]

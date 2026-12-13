@@ -93,7 +93,7 @@ spec:
                     description: |-
                       TargetGroupARN is the Gateway Load Balancer's GENEVE target group,
                       with IP targets, that the controller registers the pool's gateways in.
-                    pattern: ^arn:aws[a-z-]*:elasticloadbalancing:[a-z0-9-]+:[0-9]{12}:targetgroup/[A-Za-z0-9-]{1,32}/[0-9a-f]{16}$
+                    pattern: ^arn:aws[a-z-]*:elasticloadbalancing:[a-z0-9-]+:[0-9]{12}:targetgroup/[A-Za-z0-9-]{1,32}/[0-9a-f]+$
                     type: string
                 required:
                 - targetGroupARN
