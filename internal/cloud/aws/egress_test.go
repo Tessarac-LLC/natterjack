@@ -222,3 +222,38 @@ func TestDescribeAddressesDeniedIsMarked(t *testing.T) {
 		}
 	}
 }
+
+// Untracked security groups: a group admitting all traffic from everywhere,
+// and letting it all out, and nothing else, is the untracked shape a state
+// sync slot needs: it is no problem here, and marks the slot Untracked (the
+// controller refuses it for pools without stateSync). Anything wider or
+// narrower than exactly that shape stays a problem.
+func TestUntrackedSecurityGroupShape(t *testing.T) {
+	all4 := types.IpPermission{IpProtocol: aws.String("-1"), IpRanges: []types.IpRange{{CidrIp: aws.String("0.0.0.0/0")}}}
+	all6 := types.IpPermission{IpProtocol: aws.String("-1"), Ipv6Ranges: []types.Ipv6Range{{CidrIpv6: aws.String("::/0")}}}
+	tcp4 := types.IpPermission{IpProtocol: aws.String("tcp"), FromPort: aws.Int32(0), ToPort: aws.Int32(65535), IpRanges: []types.IpRange{{CidrIp: aws.String("0.0.0.0/0")}}}
+	half := types.IpPermission{IpProtocol: aws.String("-1"), IpRanges: []types.IpRange{{CidrIp: aws.String("0.0.0.0/1")}}}
+	for name, tc := range map[string]struct {
+		in, out   []types.IpPermission
+		untracked bool
+	}{
+		"all in and out":               {[]types.IpPermission{all4}, []types.IpPermission{all4}, true},
+		"all in and out, IPv6 too":     {[]types.IpPermission{all4, all6}, []types.IpPermission{all4, all6}, true},
+		"no egress rule":               {[]types.IpPermission{all4}, nil, false},
+		"TCP only":                     {[]types.IpPermission{tcp4}, []types.IpPermission{all4}, false},
+		"half the internet":            {[]types.IpPermission{half}, []types.IpPermission{all4}, false},
+		"IPv6 only":                    {[]types.IpPermission{all6}, []types.IpPermission{all4}, false},
+		"all, and SSH from everywhere": {[]types.IpPermission{all4, tcp4}, []types.IpPermission{all4}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := egressENI("10.0.1.30")
+			e.Groups = append(e.Groups, types.GroupIdentifier{GroupId: aws.String("sg-untracked")})
+			f := withEIP(newFake(e), nil)
+			f.sgs["sg-untracked"] = types.SecurityGroup{GroupId: aws.String("sg-untracked"), VpcId: aws.String("vpc-1"), IpPermissions: tc.in, IpPermissionsEgress: tc.out}
+			got := slots(t, f)["eni-a"]
+			if got.Untracked != tc.untracked || got.Usable() != tc.untracked {
+				t.Fatalf("untracked %v problems %v; want untracked and usable %v", got.Untracked, got.Problems, tc.untracked)
+			}
+		})
+	}
+}

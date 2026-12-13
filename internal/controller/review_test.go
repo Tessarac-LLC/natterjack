@@ -47,6 +47,9 @@ func TestReviewVanishedEgressAddressIsAssignedBack(t *testing.T) {
 			slots[0].SecondaryIPs, slots[0].PrivateIP = nil, "10.0.1.10"
 			spec := syncSpec
 			spec.StateSync = mode
+			for i := range slots {
+				slots[i].Untracked = mode == v1.StateSyncEnabled
+			}
 			p := runEgress(spec, slots, nodes...)
 			if got := egressMovesOf(p); !slices.Equal(got, []string{"10.0.1.201 ->eni-1"}) {
 				t.Fatalf("moves %v; want 10.0.1.201 assigned back to eni-1", got)
@@ -377,7 +380,7 @@ func newEgressScene(t *testing.T, prefix string, mode v1.StateSync) *egressScene
 	mk := func(id, mac, priv, egress string) *cloud.Slot {
 		return &cloud.Slot{
 			ID: id, Zone: "us-east-2a", SubnetID: "subnet-a", PublicIP: "203.0.113." + id[4:], MAC: mac, PrivateIP: priv, SubnetCIDR: "10.0.0.0/24",
-			EgressIP: egress, EgressAllocationID: "eipalloc-" + id, SecondaryIPs: []string{egress}, Tags: map[string]string{},
+			EgressIP: egress, EgressAllocationID: "eipalloc-" + id, SecondaryIPs: []string{egress}, Tags: map[string]string{}, Untracked: mode == v1.StateSyncEnabled,
 		}
 	}
 	h.cloud.slots["eni-1"] = mk("eni-1", "02:00:00:00:00:01", "10.0.0.5", "10.0.0.51")
@@ -639,5 +642,46 @@ func TestReviewNotReadyHolderIsWaitedFor(t *testing.T) {
 		if x.Node == "gw1" {
 			t.Fatalf("a holder whose node is gone is a peer: %+v", x)
 		}
+	}
+}
+
+// Untracked security groups: a state sync slot whose groups let EC2 track
+// its connections is named (its TCP connections end with its gateway); an
+// untracked group on a slot of a pool without stateSync is refused.
+func TestUntrackedSecurityGroupOnlyWithStateSync(t *testing.T) {
+	slots, nodes := egressCluster()
+	slots[0].Untracked = false
+	p := runEgress(syncSpec, slots, nodes...)
+	if m := strings.Join(p.EgressMissing["default"], "; "); !strings.Contains(m, "eni-1: its security groups let EC2 track its connections") || strings.Contains(m, "eni-2:") {
+		t.Fatalf("missing %q; want eni-1 named as tracked, and only it", m)
+	}
+	if !slots[1].Usable() {
+		t.Fatal("fixture: eni-2 has problems")
+	}
+	spec := syncSpec
+	spec.StateSync = v1.StateSyncDisabled
+	slots, nodes = egressCluster()
+	p = runEgress(spec, slots, nodes...)
+	st := state(t, p, "default", "eni-1")
+	if st.State != v1.SlotQuarantined || !strings.Contains(st.Reason, "untracked") {
+		t.Fatalf("eni-1 in a pool without stateSync: %s %q; want quarantined for its untracked group", st.State, st.Reason)
+	}
+	if len(p.EgressMissing["default"]) != 0 {
+		t.Fatalf("a pool without stateSync names tracked slots: %v", p.EgressMissing["default"])
+	}
+}
+
+// Every slot's status carries its MAC, for the agents' host namespace
+// guard.
+func TestSlotStatusCarriesItsMAC(t *testing.T) {
+	slots, nodes := egressCluster()
+	p := runEgress(syncSpec, slots, nodes...)
+	for _, st := range p.Pools["default"] {
+		if st.MAC == "" {
+			t.Fatalf("slot %s's status has no MAC", st.ID)
+		}
+	}
+	if got := state(t, p, "default", "eni-1").MAC; got != slots[0].MAC {
+		t.Fatalf("eni-1's MAC %q, want %q", got, slots[0].MAC)
 	}
 }

@@ -19,6 +19,7 @@ limitations under the License.
 package agent
 
 import (
+	"net"
 	"net/netip"
 	"slices"
 )
@@ -30,6 +31,11 @@ const Buckets = 64
 
 // Desired is the complete data path one node should have.
 type Desired struct {
+	// SlotMACs are the hardware addresses of every slot of every pool
+	// (SlotStatus.MAC): the host namespace drops what arrives for them, so
+	// a slot attached to this node takes nothing before its gateway moves
+	// it into the gateway namespace.
+	SlotMACs []net.HardwareAddr
 	// NodeIP is this node's IPv4 address. Steered flows are translated to it
 	// (NAT64 flows to the IPv6 address embedding it) before they enter the
 	// tunnel, so replies find their way back.

@@ -310,6 +310,9 @@ func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
 			if s.EgressUnknown != "" {
 				missing = append(missing, s.ID+": its Elastic IP "+s.EgressAllocationID+" could not be read ("+s.EgressUnknown+"); its association is left as it is")
 			}
+			if sync && !s.Untracked {
+				missing = append(missing, s.ID+": its security groups let EC2 track its connections, so a stand-in's interface drops the replies of TCP connections it takes over: they end with the gateway; add the untracked group (Terraform state_sync, CloudFormation StateSync)")
+			}
 			held[holder[s.EgressIP]]++
 			owned = append(owned, s)
 		}

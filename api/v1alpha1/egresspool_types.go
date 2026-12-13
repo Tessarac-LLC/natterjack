@@ -335,6 +335,12 @@ type SlotStatus struct {
 	// PublicIP is the public IPv4 address traffic leaves from.
 	// +optional
 	PublicIP string `json:"publicIP,omitempty"`
+	// MAC is the slot interface's hardware address. Every agent drops what
+	// arrives in its node's own network namespace addressed to a slot's
+	// MAC: a slot attached to the node sits there until its gateway moves
+	// it into the gateway namespace, and must take nothing meanwhile.
+	// +optional
+	MAC string `json:"mac,omitempty"`
 	// State of the slot.
 	State SlotState `json:"state"`
 	// Node the slot is attached or assigned to.

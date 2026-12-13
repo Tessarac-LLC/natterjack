@@ -825,3 +825,19 @@ func TestGatewayRoleStateSyncPeers(t *testing.T) {
 		}
 	}
 }
+
+// Every slot of every pool is guarded in the host namespace, once each,
+// whatever its state; a MAC that does not parse is left out.
+func TestSlotMACsFromEveryPool(t *testing.T) {
+	pools := []v1.EgressPool{
+		{Status: v1.EgressPoolStatus{Slots: []v1.SlotStatus{{ID: "eni-2", MAC: "02:00:00:00:00:02"}, {ID: "eni-1", MAC: "02:00:00:00:00:01", State: v1.SlotSpare}}}},
+		{Status: v1.EgressPoolStatus{Slots: []v1.SlotStatus{{ID: "eni-1", MAC: "02:00:00:00:00:01"}, {ID: "eni-x", MAC: "not a mac"}, {ID: "eni-old"}}}},
+	}
+	var got []string
+	for _, m := range slotMACs(pools) {
+		got = append(got, m.String())
+	}
+	if want := []string{"02:00:00:00:00:01", "02:00:00:00:00:02"}; !slices.Equal(got, want) {
+		t.Fatalf("slot MACs %v, want %v", got, want)
+	}
+}
