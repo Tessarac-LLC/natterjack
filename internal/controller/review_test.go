@@ -802,6 +802,9 @@ func TestUntrackedGroupOnlyWhileHeld(t *testing.T) {
 	if !strings.Contains(m, "eni-1: it carries security groups not tagged") || !strings.Contains(m, "tag the slot's own group") {
 		t.Fatalf("missing %q; want eni-1's untagged group named, with the advice", m)
 	}
+	if strings.Contains(m, "eni-1: it carries the untracked security group") {
+		t.Fatalf("missing %q; eni-1's group cannot come off, so it is not said to be taken off", m)
+	}
 	if strings.Contains(m, "eni-2: it carries security groups not tagged") {
 		t.Fatalf("missing %q; eni-2 carries no untracked group and needs no change", m)
 	}

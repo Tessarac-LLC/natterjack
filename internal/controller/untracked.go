@@ -74,7 +74,7 @@ func planUntracked(in Input, p *Plan, byInstance map[string]*Node) {
 			why = "no pool claims the slot"
 		case !sync[pool]:
 			why = "its pool does not sync state"
-			if s.Untracked {
+			if s.Untracked && len(s.ForeignGroups) == 0 {
 				if p.EgressMissing == nil {
 					p.EgressMissing = map[string][]string{}
 				}
