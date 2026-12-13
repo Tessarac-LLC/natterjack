@@ -8,6 +8,9 @@
 #   3. Three containers on one network: a gateway node, a source node that
 #      steers IPv4 and NAT64 flows through the tunnel (GENEVE, then
 #      WireGuard), and an outsider that tries to.
+#   4. Connection-state sync: one gateway streams its NATed flows to another
+#      over mutual TLS, dies, and the other takes its flows over; and the
+#      cost of committing 10,000 flows.
 set -euo pipefail
 
 image="alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f"
@@ -26,8 +29,9 @@ cleanup() {
 trap cleanup EXIT
 
 (cd "$root" && GOWORK=off GOOS=linux CGO_ENABLED=0 go test -c -o "$work/dataplane.test" ./internal/agent/dataplane/)
+(cd "$root" && GOWORK=off GOOS=linux CGO_ENABLED=0 go test -c -o "$work/statesync.test" ./internal/agent/statesync/)
 
-run() { # name, ip, env..., -- test args
+run() { # name, ip, env..., -- test args; TEST picks the test binary
 	local name="$1" ip="$2"
 	shift 2
 	local envs=()
@@ -35,7 +39,7 @@ run() { # name, ip, env..., -- test args
 	shift
 	docker run --name "$name" --privileged --network "$net" ${ip:+--ip "$ip"} \
 		-v "$work:/t" -e NATTERJACK_PRIVILEGED_TESTS=1 "${envs[@]}" "$image" \
-		sh -c 'apk add -q --no-progress nftables iproute2 >/dev/null && exec /t/dataplane.test -test.v -test.count=1 "$@"' _ "$@"
+		sh -c 'apk add -q --no-progress nftables iproute2 >/dev/null && exec "/t/$0.test" -test.v -test.count=1 "$@"' "${TEST:-dataplane}" "$@"
 }
 
 docker network create --subnet "$subnet" "$net" >/dev/null
@@ -50,6 +54,10 @@ docker rm "$net-gateway" >/dev/null
 
 echo "--- eBPF fast path"
 run "$net-gateway" "" -- -test.run 'TestSteerPrograms|TestEBPFFastPath|TestEBPFFastPathNAT64|TestRemoveEBPFReadOnly'
+docker rm "$net-gateway" >/dev/null
+
+echo "--- state sync"
+TEST=statesync run "$net-gateway" "" -- -test.run 'TestTakeover|TestCommitUnknownEgress' -test.bench Commit10k -test.benchtime 20x
 docker rm "$net-gateway" >/dev/null
 
 status=0
