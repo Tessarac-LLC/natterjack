@@ -42,7 +42,10 @@ const minReporters = 2
 // is down, or "" when they do not. Agreement needs at least minReporters
 // nodes, from at least two zones when the cluster's reporting agents span
 // more than one. An agent that sees every gateway it probes down is cut off
-// itself and does not count.
+// itself and does not count, nor does one whose container is not ready: a
+// crash-looping or restarting agent leaves its last report on the pod. (An
+// agent hung while its container stays ready is not caught here: telling
+// that apart would take a heartbeat write from every node.)
 func probedDown(in Input, n *Node) string {
 	if !n.Addr.IsValid() {
 		return ""
@@ -52,7 +55,7 @@ func probedDown(in Input, n *Node) string {
 	allZones := map[string]bool{}
 	for i := range in.Nodes {
 		o := &in.Nodes[i]
-		if o.Name == n.Name || o.Agent == nil || !o.Agent.Reported || !o.Ready {
+		if o.Name == n.Name || o.Agent == nil || !o.Agent.Reported || !o.Agent.Ready || !o.Ready {
 			continue
 		}
 		a := o.Agent

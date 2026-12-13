@@ -254,7 +254,9 @@ installing the older release removes it.
 lists the node addresses of those it sees as down (empty when none). The
 controller moves route-table traffic off a gateway once agents on two or more
 other nodes, in two zones when the cluster has several, list it. An agent
-listing every gateway is cut off itself; check its node's network.
+listing every gateway is cut off itself; check its node's network. The list of
+an agent whose container is not ready, such as one restarting, does not count:
+it is what the agent saw before it stopped.
 
 ### natterjack.io/gateway-ready
 
