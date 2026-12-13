@@ -368,6 +368,14 @@ kubectl -n e2e wait pod --all --for=condition=Ready --timeout=300s >/dev/null ||
 # from I PORT: the address the outside host saw for a request from zone I's
 # source node, from local PORT: a distinct port is a distinct flow.
 from() { kubectl -n e2e exec "node-$1" -- curl -fsS --max-time "${3:-5}" --local-port "$2" "http://$outside_ip/"; }
+# A target address that moved while its slot attached (a gateway that came
+# up first takes a slot's address, which comes home once that slot serves)
+# can leave a few seconds in which new flows to it fail: wait until each
+# zone's routed flows work at all before holding every one to account.
+settled() { local i; for i in "${!zones[@]}"; do from "$i" $((41000 + RANDOM % 900)) >/dev/null 2>&1 || return 1; done; }
+settle_start=$(date +%s)
+eventually 120 "routed flows work from every zone" settled
+record "routed: flows from every zone worked $(($(date +%s) - settle_start))s after the routed step began (target moves during install: $(kubectl get events -A --field-selector reason=TargetMoved --no-headers 2>/dev/null | grep -c . || true))"
 for i in "${!zones[@]}"; do
 	z="${zones[$i]}"
 	seen=""
