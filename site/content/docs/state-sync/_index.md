@@ -125,7 +125,10 @@ synced it every connection of that address (`StateSyncPending`), then
 reports, with its data path up, that it waits for the address
 (`EgressAway`); it commits those connections and takes the address, and
 keeps it, with the routes or target address that came with it, while it
-passes its self-tests. Only the agent serving that slot speaks for it.
+passes its self-tests. Its target address comes with it; in `Direct`
+mode the routes the controller moved off the slot (remembered on the
+pool, in `natterjack.io/moved-routes`) come home with it in the same pass.
+Only the agent serving that slot speaks for it.
 The wait is bounded: after `agent.stateSyncWait` (3 minutes) without the
 stand-in's resync, the gateway takes the address back anyway, and the
 connections the stand-in carried for it end
@@ -138,10 +141,11 @@ stops serving or fails its safety checks (an agent restarting within its
 60-second grace is waited for): then they move as they would without
 state sync, retried every pass until they have, and the dead gateway's
 connections end (`natterjack_takeover_waits_expired_total`, a Warning
-`RouteMoved` or `TargetMoved` event). A gateway coming home does not wait
-for the resync of a stand-in that has itself died: the controller lists
-it to its peers as down, and what it synced before it died is all there
-is.
+`RouteMoved` or `TargetMoved` event). A gateway coming home waits for the
+resync of a stand-in whose node is not ready, or that agents see down, as
+for any other (at most `agent.stateSyncWait`): it may still be up and
+send it. A stand-in whose node is gone is no longer a peer, so there is
+nothing to wait for.
 
 **Addresses that cannot be placed.** An egress address that is on no slot
 (the interface holding it was deleted) is assigned back to its own slot,
@@ -154,9 +158,9 @@ slots name the same one. A failed read of the Elastic IPs leaves them
 where they are for that pass; one refused for lack of permission (the
 controller's role is missing its state sync policy) also makes the
 controller not ready, with the identity it uses, as a refused discovery
-does. `EgressAddressMissing` names each case. Its target address comes with it; in `Direct` mode
-the routes the controller moved off the slot (remembered on the pool, in
-`natterjack.io/moved-routes`) come home with it in the same pass.
+does: on any pool whose slots carry egress tags, with or without
+`stateSync`. Failover goes on meanwhile; only the Elastic IPs' state is
+unknown. `EgressAddressMissing` names each case.
 
 ## Trust
 
@@ -168,7 +172,10 @@ trusted only to say which connections exist on its own egress addresses:
   (`<release>-statesync-ca`), creates it the first time a pool needs it, and
   rotates it 30 days before it expires: the new CA first goes into every
   gateway's bundle, and signs only 10 minutes after a pass has given that
-  bundle to every gateway; the old one is trusted until it expires. If
+  bundle to every gateway (a gateway whose certificate request is refused
+  still counts: it got the bundle); the old one is trusted until it
+  expires. If that never happens, the new CA signs anyway 7 days before
+  the old one expires, with a Warning (`StateSyncCAPromotedEarly`); if
   the signing CA becomes unusable while a new one is pending, the new
   one signs at once. It
   signs each gateway a 24-hour certificate for the key its agent publishes,
@@ -268,4 +275,5 @@ expires or the controller stops granting it the address.
 | `natterjack_takeover_waits_expired_total` | A dead slot's routes or target address stopped waiting for its stand-in and moved without its connections. |
 | `natterjack_agent_statesync_waits_expired_total` | A gateway coming home stopped waiting for its stand-in's resync; the stand-in's connections of the address ended. |
 | Event `StateSyncCARotating`, `StateSyncCARotated` on the CA Secret | A new CA was made and goes to every gateway; ten minutes after every gateway has it, it signs. |
+| `natterjack_statesync_ca_rotation_pending_seconds`, Warning `StateSyncCARotationStalled` | A new CA has waited an hour or more to sign: passes keep failing to give every gateway its bundle. |
 | Condition `EgressAddressMissing` | Slots whose connections cannot survive their gateway's death, and why. |

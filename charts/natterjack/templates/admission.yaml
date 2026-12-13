@@ -2,7 +2,10 @@
 {{- if .Values.agent.enabled }}
 # An agent may change the status of its own pod and no other: its
 # ServiceAccount token is bound to its pod, and the API server names that pod
-# in the request.
+# in the request. Through pods/status it changes only the status: the API
+# server also takes a pod's labels and annotations from a status update, and
+# those carry what the controller tells the agent (its assignment, its state
+# sync certificate), which no agent may write. It writes only conditions.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -27,6 +30,11 @@ spec:
         request.userInfo.extra["authentication.kubernetes.io/pod-name"] == [request.name] &&
         request.namespace == "{{ .Release.Namespace }}"
       message: an agent may only change its own pod's status
+      reason: Forbidden
+    - expression: >-
+        (has(object.metadata.labels) ? object.metadata.labels : {}) == (has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}) &&
+        (has(object.metadata.annotations) ? object.metadata.annotations : {}) == (has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {})
+      message: an agent may not change its pod's labels or annotations
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1

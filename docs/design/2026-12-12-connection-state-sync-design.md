@@ -392,9 +392,8 @@ Third review (2026-12-13), and what changed:
   Elastic IP on the egress address, and quarantine it for a pass: the docs
   say to replace the zone's slots when turning it off, as when turning it
   on.
-- **A dead holder is listed down** to its peers (`StateSyncPeer.Down`), so
-  a gateway coming home does not wait `stateSyncWait` for a resync that
-  cannot come.
+- **A dead holder is listed down**: reverted in the fourth review (see
+  below).
 - **Giving up is kept**: a dead slot whose routes or target address gave
   up waiting keeps its clock until they have moved, so a failed move is
   retried every pass, not after another timeout.
@@ -415,6 +414,33 @@ Third review (2026-12-13), and what changed:
   (us-east-1): an address another interface holds is refused with
   `InvalidParameterValue`, "[ip] assigned, but move is not allowed.", and
   stays where it is.
+
+Fourth review (2026-12-13), and what changed:
+
+- **A dead holder is waited for again.** `StateSyncPeer.Down` is gone. A
+  holder whose node is not ready, or that agents see down, may still be
+  up and resync, so a gateway coming home waits for it, at most
+  `stateSyncWait`: a few minutes' delay coming home, against taking an
+  address back from a stand-in whose flows are not cached yet. A holder
+  whose node is gone is no peer at all, so there is no one to wait for.
+- **CA rotation cannot stall into expiry.** A `next.shipped-at` that is
+  not a time is written again, with a Warning. A refused certificate
+  request does not count against shipping: the bundle was written to that
+  pod first. A next CA never recorded as shipped signs anyway 7 days
+  before the signing CA expires (Warning `StateSyncCAPromotedEarly`), and
+  one waiting an hour or more is warned about and measured
+  (`natterjack_statesync_ca_rotation_pending_seconds`). A certificate as
+  long-lived as its CA allows is not signed again near the CA's end, which
+  re-signed every gateway every pass for the CA's last 8 hours.
+- **An agent cannot write its pod's labels or annotations.** The API
+  server takes them from a `pods/status` update too, and they carry the
+  agent's assignment and certificate. The `<release>-agent-own-pod`
+  admission policy, which already kept an agent to its own pod (checked
+  on an API server with the rendered policy), now also refuses any change
+  to them; the agent writes only conditions.
+- **A refused Elastic IP read** makes the leader not ready on any pool
+  whose slots carry egress tags, with or without `stateSync`; failover is
+  unaffected.
 
 Known gaps:
 
