@@ -761,24 +761,24 @@ flows_in_zone() {
 }
 
 # routed_check STEP SLOT SECONDS: after a gateway failure, routed-a's NAT64
-# flows, which its subnet's route table sends to the zone's first slot
-# wherever it is attached. They may wait while that slot moves (SECONDS, how
-# long the move took, and 15s for the attach to settle), but not otherwise,
-# and every answered request left from that slot's Elastic IP.
+# flows, which its subnet's route table sends to a slot of its zone: the
+# zone's first, until the controller repoints the route at another serving
+# slot of the zone, where it then stays. They may wait while that slot moves
+# (SECONDS, how long the move took, and 15s for the attach to settle), but
+# not otherwise, and every answered request left from a slot of the zone.
 routed_check() {
-	local gap bound ip bad
+	local gap bound bad
 	stop_flows routed-a
 	gap="$(flow_gap routed-a)"
-	ip="$(slot0_ip "${zones[0]}")"
 	if [[ "$2" == "$(slot0_eni "${zones[0]}")" ]]; then
 		bound=$((($3 + 15) * 1000))
 	else
 		bound=3000
 	fi
 	((gap <= bound)) || gap_fail routed-a "$1: routed NAT64 failed for ${gap}ms (bound ${bound}ms; slot $2 moved in ${3}s)"
-	bad="$(awk -v ip="$ip" '$2 != "FAIL" && $2 != ip' "$work/flows-routed-a" | head -n 5)"
-	[[ -z "$bad" ]] || gap_fail routed-a "$1: routed NAT64 left from somewhere other than $ip: $bad"
-	eventually 120 "$1: routed-a leaves from $ip again" leaves_from routed-a "$ip"
+	bad="$(awk -v ips="$(slot_ips "${zones[0]}" | paste -sd, -)" 'BEGIN { n = split(ips, a, ","); for (i = 1; i <= n; i++) ok[a[i]] = 1 } $2 != "FAIL" && !($2 in ok)' "$work/flows-routed-a" | head -n 5)"
+	[[ -z "$bad" ]] || gap_fail routed-a "$1: routed NAT64 left from outside ${zones[0]}'s slots: $bad"
+	eventually 120 "$1: routed-a leaves through ${zones[0]} again" node_steered routed-a "${zones[0]}"
 	keep_flows routed-a
 	record "$1: routed NAT64 through ${zones[0]}'s route, longest run of failed new connections ${gap}ms (slot $2 moved: $([[ "$2" == "$(slot0_eni "${zones[0]}")" ]] && echo yes || echo no))"
 }
@@ -1266,7 +1266,7 @@ if $v6; then
 	# The advertisements changed nothing: steered and routed NAT64 still
 	# leave from the zone.
 	eventually 60 "steered-a still leaves through ${zones[0]} after router advertisements" node_steered steered-a "${zones[0]}"
-	eventually 60 "routed-a still leaves through ${zones[0]} after router advertisements" leaves_from routed-a "$(slot0_ip "${zones[0]}")"
+	eventually 60 "routed-a still leaves through ${zones[0]} after router advertisements" node_steered routed-a "${zones[0]}"
 	record "attack, Warn: router advertisements sent to a slot changed no NAT64 path"
 fi
 # shellcheck disable=SC2086 # one ID per word
