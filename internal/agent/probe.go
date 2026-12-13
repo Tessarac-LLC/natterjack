@@ -96,14 +96,19 @@ func (p *Prober) Probed() int {
 	return len(p.targets)
 }
 
-// Update probes exactly want. A gateway whose target changes starts again
-// as up; a new gateway starts as up, since the cluster already says it is
-// ready.
+// Update probes exactly want. A gateway whose mark changes starts again as
+// up, since its path changed; one whose only change is how often it is
+// probed keeps its verdict; a new gateway starts as up, since the cluster
+// already says it is ready.
 func (p *Prober) Update(want map[netip.Addr]ProbeTarget) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	kept := map[netip.Addr]bool{}
 	for ip, t := range p.targets {
 		if w, ok := want[ip]; !ok || w != t.target {
+			if ok && w.Mark == t.target.Mark && t.down.Load() {
+				kept[ip] = true
+			}
 			t.stop()
 			delete(p.targets, ip)
 		}
@@ -114,6 +119,7 @@ func (p *Prober) Update(want map[netip.Addr]ProbeTarget) {
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		t := &prober{target: w, cancel: cancel, done: make(chan struct{})}
+		t.down.Store(kept[ip])
 		p.targets[ip] = t
 		go p.run(ctx, t)
 	}

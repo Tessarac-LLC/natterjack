@@ -526,16 +526,11 @@ func (a *Agent) targets(s *agent.Snapshot, d *agent.Desired, pools []v1.EgressPo
 	ipOf := agent.NodeAddrs(s.Nodes, s.Agents, s.RememberedIPv4)
 	poolOf := map[netip.Addr]string{}
 	zoneOfIP := map[netip.Addr]string{}
-	local := map[string]bool{} // pools with a gateway in this node's zone
 	for i := range s.Gateways {
 		g := &s.Gateways[i]
-		z := zoneOf[g.Spec.NodeName]
 		if ip, ok := ipOf[g.Spec.NodeName]; ok {
 			poolOf[ip] = g.Labels[v1.LabelPool]
-			zoneOfIP[ip] = z
-		}
-		if home != "" && z == home {
-			local[g.Labels[v1.LabelPool]] = true
+			zoneOfIP[ip] = zoneOf[g.Spec.NodeName]
 		}
 	}
 	out := map[netip.Addr]agent.ProbeTarget{}
@@ -550,14 +545,14 @@ func (a *Agent) targets(s *agent.Snapshot, d *agent.Desired, pools []v1.EgressPo
 				t.Threshold = int(p.Spec.Probe.FailureThreshold)
 			}
 		}
-		// A gateway in another zone carries this node's flows only while its
-		// own zone has none of the pool's: probing it as often as the zone's
-		// own gateways would pay inter-zone data charges for nothing.
-		// Two misses in a row then call it down, so that this node's view,
-		// which route-table failover needs from a second zone, still comes
-		// within about two seconds.
-		if z := zoneOfIP[ip]; home != "" && z != "" && z != home && local[pool] {
-			t.Interval = max(t.Interval*remoteProbeFactor, remoteProbeFloor)
+		// A gateway in another zone carries this node's flows only when the
+		// pool's ring leaves the zone (d.CrossZone: no gateway here serves).
+		// Until then it is probed at most once a second, since probes
+		// between zones are charged both ways; two misses then call it down,
+		// so that this node's view, which route-table failover needs from a
+		// second zone, still comes within about two seconds.
+		if z := zoneOfIP[ip]; home != "" && z != "" && z != home && !slices.Contains(d.CrossZone, pool) {
+			t.Interval = max(t.Interval, remoteProbeInterval)
 			t.Threshold = min(t.Threshold, remoteProbeThreshold)
 		}
 		out[ip] = t
@@ -565,13 +560,11 @@ func (a *Agent) targets(s *agent.Snapshot, d *agent.Desired, pools []v1.EgressPo
 	return out
 }
 
-// A gateway in another zone, while the node's zone has one of its own, is
-// probed remoteProbeFactor times less often, and at least remoteProbeFloor
-// apart: probes cross zones every interval, and inter-zone traffic is
-// charged both ways.
+// A gateway in another zone, while the node's flows stay in its own zone,
+// is probed no more often than remoteProbeInterval, and called down after
+// remoteProbeThreshold misses.
 const (
-	remoteProbeFactor    = 10
-	remoteProbeFloor     = time.Second
+	remoteProbeInterval  = time.Second
 	remoteProbeThreshold = 2
 )
 

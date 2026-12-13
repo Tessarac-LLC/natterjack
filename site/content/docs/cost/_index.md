@@ -86,22 +86,19 @@ can:
   crosses zones only while that zone has no serving gateway; the pool's
   `CrossZoneEgress` condition says when, and [Sizing](../sizing/) shows how
   many gateways a zone needs so that it rarely happens.
-- **Routed traffic** stays in its zone in both route modes. In `Direct`
-  mode a route table's route moves to another zone only while its own zone
-  has no serving slot, and comes back when one serves. In
-  `GatewayLoadBalancer` mode the load balancer runs with cross-zone load
-  balancing off, every zone has its own endpoint, and a dead gateway's
-  target address moves only to a gateway in the same zone.
+- **Routed traffic** stays in its zone. A route table's route moves to a
+  slot in another zone only while its own zone has no serving slot, and
+  comes back when one serves.
 - **Probes.** Every node probes every gateway, so that a source can leave a
-  failed gateway within a second. A probe is 40 bytes, 76 on the wire in
-  the tunnel. A node probes a gateway in another zone once a second, ten
-  times less often than one in its own zone, while its own zone has a
-  gateway of the pool: about 0.4 GB a month, both ways, for each pair of a
-  node and a gateway in different zones, under one cent. At the full rate it
-  would be ten times that: about $32 a month across a 100-node cluster in
-  three zones with two gateways in each. With no gateway in
-  its zone, the other zones' gateways carry the node's flows and are probed
-  at the pool's full rate.
+  failed gateway within a second. A probe is 40 bytes, 76 on the wire in a
+  GENEVE tunnel over IPv4 (more over WireGuard or IPv6). While a node's
+  flows stay in its zone, it probes gateways in other zones at most once a
+  second: about 0.4 GB a month, both ways, for each pair of a node and a
+  gateway in different zones, under one cent. At the default 100 ms it would
+  be ten times that: about $32 a month across a 100-node cluster in three
+  zones with two gateways in each. When the node's flows leave its zone
+  (its zone has no serving gateway), the other zones' gateways carry them
+  and are probed at the pool's full rate.
 - **The controller's metrics Service** prefers endpoints in the caller's
   zone (`trafficDistribution: PreferSameZone`).
 

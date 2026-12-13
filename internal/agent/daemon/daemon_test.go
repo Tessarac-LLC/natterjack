@@ -660,9 +660,11 @@ func TestSnapshotRemembersTunnelPorts(t *testing.T) {
 	}
 }
 
-// A gateway in another zone is probed ten times less often while the
-// node's own zone has a gateway of the pool; with none there, it carries the
-// node's flows and is probed at the pool's interval.
+// A gateway in another zone is probed at most once a second while the
+// node's flows stay in its zone; once the pool's ring leaves the zone, which
+// the planner decides from readiness, probes and drains (d.CrossZone), even
+// with the zone's dead gateway pod still listed, it is probed at the pool's
+// rate. A pool slower than a second is not slowed further.
 func TestRemoteGatewaysAreProbedLessOften(t *testing.T) {
 	mkNode := func(name, zone, ip string) corev1.Node {
 		return corev1.Node{
@@ -675,24 +677,30 @@ func TestRemoteGatewaysAreProbedLessOften(t *testing.T) {
 	}
 	self := mkNode("self", "a", "10.0.0.1")
 	nodes := []corev1.Node{self, mkNode("gw-a", "a", "10.0.0.2"), mkNode("gw-b", "b", "10.0.0.3")}
-	pool := v1.EgressPool{ObjectMeta: metav1.ObjectMeta{Name: "p"}, Spec: v1.EgressPoolSpec{Probe: v1.Probe{IntervalMilliseconds: 100, FailureThreshold: 3}}}
-	d := &agent.Desired{Gateways: map[uint32]netip.Addr{1 << 16: netip.MustParseAddr("10.0.0.2"), 2 << 16: netip.MustParseAddr("10.0.0.3")}}
+	pool := func(ms int32) v1.EgressPool {
+		return v1.EgressPool{ObjectMeta: metav1.ObjectMeta{Name: "p"}, Spec: v1.EgressPoolSpec{Probe: v1.Probe{IntervalMilliseconds: ms, FailureThreshold: 3}}}
+	}
+	local, remote := netip.MustParseAddr("10.0.0.2"), netip.MustParseAddr("10.0.0.3")
+	d := &agent.Desired{Gateways: map[uint32]netip.Addr{1 << 16: local, 2 << 16: remote}}
+	s := &agent.Snapshot{Node: &self, Nodes: nodes, Gateways: []corev1.Pod{gw("gw-a"), gw("gw-b")}}
 	a := &Agent{}
 
-	s := &agent.Snapshot{Node: &self, Nodes: nodes, Gateways: []corev1.Pod{gw("gw-a"), gw("gw-b")}}
-	got := a.targets(s, d, []v1.EgressPool{pool})
-	if got[netip.MustParseAddr("10.0.0.2")].Interval != 100*time.Millisecond {
-		t.Fatalf("the zone's own gateway is probed every %s; want the pool's 100ms", got[netip.MustParseAddr("10.0.0.2")].Interval)
+	got := a.targets(s, d, []v1.EgressPool{pool(100)})
+	if got[local].Interval != 100*time.Millisecond || got[local].Threshold != 3 {
+		t.Fatalf("the zone's own gateway: %+v; want the pool's 100ms and 3", got[local])
 	}
-	if r := got[netip.MustParseAddr("10.0.0.3")]; r.Interval != time.Second || r.Threshold != 2 {
-		t.Fatalf("a gateway in another zone is probed every %s, down after %d misses; want 1s (10x, at least 1s) and 2", r.Interval, r.Threshold)
+	if r := got[remote]; r.Interval != time.Second || r.Threshold != 2 {
+		t.Fatalf("a gateway in another zone: %+v; want 1s and 2 misses", r)
 	}
-
-	// Zone a's gateway gone: zone b's carries this node's flows.
-	s.Gateways = []corev1.Pod{gw("gw-b")}
-	delete(d.Gateways, 1<<16)
-	got = a.targets(s, d, []v1.EgressPool{pool})
-	if got[netip.MustParseAddr("10.0.0.3")].Interval != 100*time.Millisecond {
-		t.Fatalf("with no gateway in its zone, a node probes another zone's every %s; want 100ms", got[netip.MustParseAddr("10.0.0.3")].Interval)
+	// The zone's gateway is dead but its pod is still listed: the planner
+	// already sends the node's flows to zone b, which is probed at full rate.
+	d.CrossZone = []string{"p"}
+	if r := a.targets(s, d, []v1.EgressPool{pool(100)})[remote]; r.Interval != 100*time.Millisecond || r.Threshold != 3 {
+		t.Fatalf("with the node's flows in another zone, its gateway: %+v; want 100ms and 3", r)
+	}
+	// A pool probing every 2s is not slowed further.
+	d.CrossZone = nil
+	if r := a.targets(s, d, []v1.EgressPool{pool(2000)})[remote]; r.Interval != 2*time.Second {
+		t.Fatalf("a 2s pool's remote gateway is probed every %s; want 2s", r.Interval)
 	}
 }

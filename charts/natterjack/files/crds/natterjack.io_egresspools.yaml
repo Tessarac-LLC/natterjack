@@ -170,7 +170,11 @@ spec:
                     type: integer
                   intervalMilliseconds:
                     default: 100
-                    description: IntervalMilliseconds between probes to each gateway.
+                    description: |-
+                      IntervalMilliseconds between probes to each gateway in the node's own
+                      zone. A gateway in another zone is probed at most once a second while
+                      the node's flows stay in its zone, since probes between zones are
+                      charged.
                     format: int32
                     maximum: 10000
                     minimum: 20

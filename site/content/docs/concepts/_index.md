@@ -72,8 +72,8 @@ spec:
 | `gatewayTolerations` | none | Lets gateways run on tainted nodes. Give the agent DaemonSet the same tolerations in the Helm values. |
 | `maxGatewaysPerZone` | one per healthy slot | Caps gateways per zone. Healthy slots beyond the cap stay unattached as `Spare`. |
 | `tunnel` | `Geneve` | Encapsulation from source nodes to gateways. `WireGuard` encrypts it. |
-| `probe.intervalMilliseconds` | `100` | Time between probes from each node to each gateway (20 to 10000). |
-| `probe.failureThreshold` | `3` | Missed probes before a gateway is treated as down (1 to 100). |
+| `probe.intervalMilliseconds` | `100` | Time between probes from each node to each gateway in its own zone (20 to 10000). A gateway in another zone is probed at most once a second while the node's flows stay in its zone. |
+| `probe.failureThreshold` | `3` | Missed probes before a gateway is treated as down (1 to 100); 2 at most for a gateway in another zone probed once a second. |
 | `drainSeconds` | `60` | How long established flows keep a gateway that is being removed on purpose (0 to 3600). |
 | `safetyChecks` | `Enforce` | `Enforce` quarantines a slot that fails a safety check. `Warn` uses it and reports the failure. A slot attached outside the cluster is never used. |
 
@@ -211,8 +211,9 @@ for the slot:
   before it stopped.
 - **The route moves, the slot does not.** The controller points the route at
   another serving slot of the same pool, in the route's zone when one serves
-  there. That takes about a second, well before Kubernetes marks the node
-  not ready. The slot itself still waits for Kubernetes, so a wrong verdict
+  there. That takes two to three seconds at the default probe settings
+  (agents in another zone probe the gateway once a second), well before
+  Kubernetes marks the node not ready. The slot itself still waits for Kubernetes, so a wrong verdict
   moves traffic but never takes a working gateway's slot away.
 - **The route comes home.** A route that crossed to another zone returns
   once a slot in its own zone serves again.
