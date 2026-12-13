@@ -497,28 +497,6 @@ func TestReviewTargetStopsWaitingForASilentTaker(t *testing.T) {
 	}
 }
 
-// Third review, 2: a dead holder kept as a peer is listed down, so a
-// gateway waiting for its resync does not wait for one that cannot come.
-func TestReviewDeadHolderIsListedDown(t *testing.T) {
-	slots, nodes := egressCluster()
-	byName(nodes, "gw1").Ready = false
-	p := runEgress(syncSpec, slots, nodes...)
-	p.keepUnmoved(map[string]bool{"10.0.1.201": true})
-	for _, x := range p.Agents["agent-gw2"].Gateway.StateSync.Peers {
-		if x.Node == "gw1" && !x.Down {
-			t.Fatalf("gw1, whose node is not ready, is listed up: %+v", x)
-		}
-	}
-	for _, x := range runEgress(syncSpec, egressClusterSlots(), egressClusterNodes()...).Agents["agent-gw2"].Gateway.StateSync.Peers {
-		if x.Down {
-			t.Fatalf("a live peer is listed down: %+v", x)
-		}
-	}
-}
-
-func egressClusterSlots() []cloud.Slot { s, _ := egressCluster(); return s }
-func egressClusterNodes() []Node       { _, n := egressCluster(); return n }
-
 // Third review, 3: after a dead slot's route gave up waiting, a failed
 // route move is retried on the next pass, not after another timeout.
 func TestReviewGivenUpRouteRetriesEveryPass(t *testing.T) {
@@ -582,6 +560,9 @@ func TestReviewDeniedElasticIPReadFailsReadiness(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "UnauthorizedOperation") || !strings.Contains(err.Error(), "system:serviceaccount:") {
 		t.Fatalf("readiness %v; want the refused read, with the identity", err)
 	}
+	if strings.Contains(err.Error(), "describe addresses: describe addresses") {
+		t.Fatalf("readiness %q says it twice", err)
+	}
 	if c := meta.FindStatusCondition(sc.h.pool2(sc.pool).Conditions, v1.ConditionEgressAddressMissing); c == nil || c.Status != metav1.ConditionTrue {
 		t.Fatalf("EgressAddressMissing %+v", c)
 	}
@@ -631,5 +612,32 @@ func TestReviewUnassignableAddressNamedOnce(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("eni-1 named %d times: %v", n, p.EgressMissing["default"])
+	}
+}
+
+// Fourth review, F4: a holder whose node is not ready, or that agents see
+// down, may still be up and resync: it stays an ordinary peer, waited for
+// (at most stateSyncWait), and is not marked as unable to resync.
+func TestReviewNotReadyHolderIsWaitedFor(t *testing.T) {
+	slots, nodes := egressCluster()
+	byName(nodes, "gw1").Ready = false
+	p := runEgress(syncSpec, slots, nodes...)
+	p.keepUnmoved(map[string]bool{"10.0.1.201": true})
+	raw, err := json.Marshal(p.Agents["agent-gw2"].Gateway.StateSync)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"node":"gw1"`) || strings.Contains(string(raw), `"down"`) {
+		t.Fatalf("gw2's peers %s; want gw1 an ordinary peer holding its address", raw)
+	}
+	// A holder whose node is gone is no peer: there is no one to wait for.
+	slots, nodes = egressCluster()
+	nodes = slices.DeleteFunc(nodes, func(n Node) bool { return n.Name == "gw1" })
+	p = runEgress(syncSpec, slots, nodes...)
+	p.keepUnmoved(map[string]bool{"10.0.1.201": true})
+	for _, x := range p.Agents["agent-gw2"].Gateway.StateSync.Peers {
+		if x.Node == "gw1" {
+			t.Fatalf("a holder whose node is gone is a peer: %+v", x)
+		}
 	}
 }

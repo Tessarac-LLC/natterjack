@@ -204,8 +204,6 @@ type syncRun struct {
 	// gaveUp holds the addresses ReadyFor stopped waiting for, so it
 	// counts and logs each once.
 	gaveUp map[netip.Addr]bool
-	// down are the peers the controller lists as dead.
-	down map[string]bool
 }
 
 // runKey is what a run is built for: a change restarts it, its cache lost.
@@ -346,8 +344,10 @@ func (r *syncRun) currentPolicy() statesync.Policy { return *r.policy.Load() }
 // ReadyFor reports whether this gateway may take egress over now: the peer
 // holding it has resynced to it since its sync started, so its cache holds
 // that peer's flows of the address. An address no peer holds, or a gateway
-// that does not sync, is ready: there is nothing to wait for; so is an
-// address held by a peer the controller lists as dead. After Wait
+// that does not sync, is ready: there is nothing to wait for. A holder
+// whose node is gone is no peer at all, so its address has no holder here.
+// One whose node is not ready, or that agents see down, may still be up
+// and resync: it is waited for, at most Wait. After Wait
 // without that resync it is ready anyway, logged and counted: the flows
 // the holder carries for the address then end.
 func (s *Syncer) ReadyFor(egress netip.Addr) bool {
@@ -371,9 +371,7 @@ func (s *Syncer) ReadyFor(egress netip.Addr) bool {
 	if t := r.holderSince[egress]; t.After(since) {
 		since = t
 	}
-	// A holder the controller lists as dead sends nothing more: what it
-	// synced before it died is all there is.
-	if holder == "" || r.down[holder] || r.server.LastResync(holder).After(since) {
+	if holder == "" || r.server.LastResync(holder).After(since) {
 		r.mu.Unlock()
 		return true
 	}
@@ -422,7 +420,6 @@ func (s *Syncer) Update(d *agent.Desired) {
 	var peers []statesync.Peer
 	grants := map[string][]netip.Addr{}
 	addrs := map[netip.Addr]bool{}
-	down := map[string]bool{}
 	for _, node := range slices.Sorted(maps.Keys(d.Gateway.StateSync.Peers)) {
 		p := d.Gateway.StateSync.Peers[node]
 		if node == s.Node {
@@ -435,11 +432,10 @@ func (s *Syncer) Update(d *agent.Desired) {
 		peers = append(peers, statesync.Peer{Node: node, Addr: at})
 		grants[node] = slices.Clone(p.Egress)
 		addrs[p.Addr] = true
-		down[node] = p.Down
 	}
 	r.mu.Lock()
 	old := r.grants
-	r.grants, r.addrs, r.down = grants, addrs, down
+	r.grants, r.addrs = grants, addrs
 	// Taken after the new grants are in place, under the lock Allow takes:
 	// a resync whose grants were read later (Server.LastResync) saw them.
 	now := time.Now()

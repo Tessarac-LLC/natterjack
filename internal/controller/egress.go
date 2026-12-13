@@ -285,14 +285,6 @@ func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
 			}
 			return "", false
 		}
-		for _, s := range slots {
-			if _, gone := dead(s); gone {
-				if p.deadSlots == nil {
-					p.deadSlots = map[string]bool{}
-				}
-				p.deadSlots[s.ID] = true
-			}
-		}
 		held := map[string]int{}
 		var missing []string
 		var owned []cloud.Slot // slots with a usable egress address, by ID
@@ -762,8 +754,6 @@ func (p *Plan) syncPeers() {
 		gatewayNode
 		pool, slot string
 	}
-	// A peer whose slot's gateway died is listed down: a gateway waiting
-	// for its resync before taking an address back waits for nothing.
 	var members []member
 	for pod, w := range p.Agents {
 		members = append(members, member{pod: pod, gatewayNode: p.gateways[pod], pool: w.Gateway.Pool, slot: w.Gateway.SlotID})
@@ -802,7 +792,7 @@ func (p *Plan) syncPeers() {
 			if ips == nil {
 				ips = []string{}
 			}
-			peers = append(peers, v1.StateSyncPeer{Node: m.node, Address: m.addr.String(), EgressIPs: ips, Down: p.deadSlots[m.slot]})
+			peers = append(peers, v1.StateSyncPeer{Node: m.node, Address: m.addr.String(), EgressIPs: ips})
 		}
 		slices.SortFunc(peers, func(a, b v1.StateSyncPeer) int { return strings.Compare(a.Node, b.Node) })
 		w.Gateway.StateSync = &v1.GatewayStateSync{Peers: peers}

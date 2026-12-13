@@ -33,6 +33,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"k8s.io/client-go/tools/events"
+
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -330,5 +333,168 @@ func TestStateSyncCAPromotion(t *testing.T) {
 	h.reconcile()
 	if s = secret(); string(s.Data[caCertKey]) != string(cert2) {
 		t.Fatal("an unusable CA was replaced by a fresh one, not by the next one gateways trust")
+	}
+}
+
+// caScene is a state sync pool with one gateway and its CA, for the
+// rotation tests.
+func caScene(t *testing.T, name string) (*harness, func() corev1.Secret) {
+	t.Helper()
+	h := newHarness(t, name)
+	h.r.CASecret = name + "-ca"
+	t.Cleanup(func() {
+		_ = k8s.Delete(context.Background(), &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name + "-ca"}})
+	})
+	h.create(&v1.EgressPool{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: v1.EgressPoolSpec{StateSync: v1.StateSyncEnabled}})
+	h.node(name+"-n1", "us-east-2a")
+	h.agent(name, name+"-n1")
+	h.cloud.slots["eni-1"] = &cloud.Slot{ID: "eni-1", Zone: "us-east-2a", PublicIP: "203.0.113.1", MAC: "02:00:00:00:00:01", PrivateIP: "10.0.0.5", SubnetCIDR: "10.0.0.0/24", Tags: map[string]string{}}
+	h.reconcile()
+	return h, func() corev1.Secret {
+		t.Helper()
+		var s corev1.Secret
+		if err := k8s.Get(h.ctx, client.ObjectKey{Namespace: ns, Name: name + "-ca"}, &s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+}
+
+// publishCSR sets the agent pod's certificate request condition.
+func publishCSR(t *testing.T, h *harness, pod, csr string) {
+	t.Helper()
+	p := h.pod(pod)
+	p.Status.Conditions = slices.DeleteFunc(p.Status.Conditions, func(c corev1.PodCondition) bool { return c.Type == v1.ConditionStateSyncCSR })
+	p.Status.Conditions = append(p.Status.Conditions, corev1.PodCondition{Type: v1.ConditionStateSyncCSR, Status: corev1.ConditionTrue, Message: csr})
+	if err := k8s.Status().Update(h.ctx, p); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// pendNext stores a next CA in the Secret, with shippedAt as its
+// next.shipped-at ("" for none), and returns it.
+func pendNext(t *testing.T, h *harness, s corev1.Secret, shippedAt string) []byte {
+	t.Helper()
+	cert, k, err := newCA(h.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Data[caNextCertKey], s.Data[caNextKeyKey] = cert, k
+	delete(s.Data, caShippedKey)
+	if shippedAt != "" {
+		s.Data[caShippedKey] = []byte(shippedAt)
+	}
+	if err := k8s.Update(h.ctx, &s); err != nil {
+		t.Fatal(err)
+	}
+	return cert
+}
+
+// Fourth review, F1: a next.shipped-at that is not a time is recorded
+// again, with a Warning, instead of blocking the rotation for ever.
+func TestStateSyncCACorruptShippedAtIsRepaired(t *testing.T) {
+	h, secret := caScene(t, "cacorrupt")
+	cert := pendNext(t, h, secret(), "garbage")
+	h.reconcile()
+	if got := string(secret().Data[caShippedKey]); got == "garbage" {
+		t.Fatalf("next.shipped-at %q was not recorded again", got)
+	}
+	if drainEvents(h.r.Recorder.(*events.FakeRecorder), "StateSyncCAShippedAtInvalid") == 0 {
+		t.Fatal("no Warning for the corrupt next.shipped-at")
+	}
+	h.now = h.now.Add(caPromoteAfter + time.Minute)
+	h.reconcile()
+	if got := secret().Data[caCertKey]; string(got) != string(cert) {
+		t.Fatal("the next CA never signs after a corrupt next.shipped-at")
+	}
+}
+
+// Fourth review, F2: one gateway whose certificate request is refused got
+// the bundle all the same: it does not hold the rotation up.
+func TestStateSyncCABadRequestDoesNotBlockRotation(t *testing.T) {
+	h, secret := caScene(t, "cabadcsr")
+	publishCSR(t, h, "agent-cabadcsr-n1", base64.StdEncoding.EncodeToString([]byte("not a request")))
+	cert := pendNext(t, h, secret(), "")
+	if _, err := h.r.Reconcile(h.ctx, request); err == nil || !strings.Contains(err.Error(), "certificate request") {
+		t.Fatalf("a refused request: %v", err)
+	}
+	if !strings.Contains(h.pod("agent-cabadcsr-n1").Annotations[v1.AnnotationStateSyncCA], string(cert)) {
+		t.Fatal("the gateway with a refused request did not get the bundle")
+	}
+	if len(secret().Data[caShippedKey]) == 0 {
+		t.Fatal("a refused certificate request kept the next CA from being recorded as shipped")
+	}
+	h.now = h.now.Add(caPromoteAfter + time.Minute)
+	_, _ = h.r.Reconcile(h.ctx, request)
+	if got := secret().Data[caCertKey]; string(got) != string(cert) {
+		t.Fatal("one refused certificate request blocked the rotation")
+	}
+}
+
+// Fourth review, F3: a next CA never recorded as shipped signs anyway
+// caForceBefore before the signing CA expires, with a Warning; a rotation
+// stalled for caStalledAfter is warned about and measured.
+func TestStateSyncCABeforeExpiry(t *testing.T) {
+	h, secret := caScene(t, "caexpiry")
+	_, csr := csrFor(t, "caexpiry-n1")
+	publishCSR(t, h, "agent-caexpiry-n1", csr)
+	h.reconcile()
+	s := secret()
+	old, err := parseCert(s.Data[caCertKey])
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A next CA made two hours ago that no pass has shipped yet.
+	cert := pendNext(t, h, s, "")
+	rec := h.r.Recorder.(*events.FakeRecorder)
+	h.now = h.now.Add(2 * time.Hour)
+	_, _ = h.r.Reconcile(h.ctx, request)
+	if got := testutil.ToFloat64(caRotationPending); got < time.Hour.Seconds() {
+		t.Fatalf("rotation pending %v s after two hours", got)
+	}
+	if drainEvents(rec, "StateSyncCARotationStalled") == 0 {
+		t.Fatal("no Warning for a stalled rotation")
+	}
+	// Its shipping is then never recorded (here: the record is lost), and
+	// the signing CA reaches its last week.
+	s = secret()
+	s.Data[caShippedKey] = []byte("never")
+	if err := k8s.Update(h.ctx, &s); err != nil {
+		t.Fatal(err)
+	}
+	h.now = old.NotAfter.Add(-caForceBefore + time.Hour)
+	_, _ = h.r.Reconcile(h.ctx, request)
+	if got := secret().Data[caCertKey]; string(got) != string(cert) {
+		t.Fatal("the next CA did not sign before the signing CA's last week")
+	}
+	if drainEvents(rec, "StateSyncCAPromotedEarly") == 0 {
+		t.Fatal("no Warning for a promotion forced by the signing CA's expiry")
+	}
+	if got := testutil.ToFloat64(caRotationPending); got != 0 {
+		t.Fatalf("rotation pending %v s with no next CA", got)
+	}
+}
+
+// Fourth review, F3: a gateway's certificate capped by its CA's end is not
+// signed again every pass in the CA's last hours, which rewrote every
+// gateway's pod each pass: signing it again could not extend it.
+func TestStateSyncCertCappedByItsCAIsKept(t *testing.T) {
+	now := time.Now()
+	caPEM, keyPEM, err := newCA(now.Add(-365*24*time.Hour + 4*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, err := parseCA(caPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, csr := csrFor(t, "n")
+	der, _ := base64.StdEncoding.DecodeString(csr)
+	leaf, err := ca.certFor("", der, "n", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again, err := ca.certFor(leaf, der, "n", now.Add(time.Minute)); err != nil || again != leaf {
+		t.Fatalf("a certificate capped at its CA's end was signed again (%v)", err)
 	}
 }

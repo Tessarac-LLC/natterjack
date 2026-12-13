@@ -120,6 +120,8 @@ type Reconciler struct {
 	// report is made once, not every pass.
 	stuck  string
 	strays string
+	// caStalled is the serial of the next CA last warned about as stalled.
+	caStalled string
 	// agents remembers, per node, the slot its agent last served and since
 	// when it has had no running agent.
 	agents map[string]agentSeen
@@ -234,7 +236,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 	// any refused discovery.
 	for _, s := range slots {
 		if s.EgressDenied {
-			r.Health.Set(r.cloudError("describe addresses", errors.New(s.EgressUnknown)))
+			r.Health.Set(r.cloudError("read the slots' Elastic IPs", errors.New(s.EgressUnknown)))
 			break
 		}
 	}
@@ -408,8 +410,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 		errs = append(errs, err)
 	}
 	// Whether every gateway of a pool with stateSync was given its
-	// assignment, with the CA bundle, this pass.
-	allSynced := err == nil
+	// assignment, with the CA bundle, this pass: the CA was read and every
+	// write succeeded. A refused certificate request is not counted: the
+	// bundle is written to that pod all the same, and one bad request must
+	// not hold a rotation up.
+	allSynced := ca != nil
 	for _, d := range plan.Detaches {
 		if a := agentOn(nodes, d.Node); a != "" {
 			if err := r.setAgent(ctx, agents[a], nil); err != nil {

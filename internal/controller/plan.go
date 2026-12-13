@@ -246,9 +246,6 @@ type Plan struct {
 	// holders describes the node of every slot attached to one, for
 	// syncPeers to keep a dead holder of addresses a peer.
 	holders map[string]restartingGateway
-	// deadSlots are the slots whose gateway died without warning
-	// (planEgress), listed down to their peers.
-	deadSlots map[string]bool
 	// egressAt is the slot each egress address ends up on, after this
 	// pass's moves.
 	egressAt map[string]string

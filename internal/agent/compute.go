@@ -428,7 +428,7 @@ func stateSync(g v1.Gateway, subnet netip.Prefix) (*StateSync, error) {
 		if _, dup := out.Peers[p.Node]; dup {
 			return nil, fmt.Errorf("gateway assignment for %s names state sync peer %q twice", g.SlotID, p.Node)
 		}
-		peer := SyncPeer{Addr: addr, Down: p.Down}
+		peer := SyncPeer{Addr: addr}
 		for _, s := range p.EgressIPs {
 			a, err := netip.ParseAddr(s)
 			if err != nil || !a.Is4() || !subnet.Contains(a) {
