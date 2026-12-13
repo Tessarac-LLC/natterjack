@@ -110,10 +110,15 @@ every other detail exact (UDP and ICMP, timeouts, TCP window tracking).
    The controller runs a small CA in a Kubernetes Secret and signs each
    agent a short-lived certificate for its node (one DNS name and nothing
    else), renewed before expiry; a gateway accepts sync only from a
-   certificate for a node that currently serves a slot of its pool. Nothing
-   listens on a port the internet or the VPC's clients can reach: the
-   slots' security groups do not admit it. See "Trust and limits" below for
-   what a peer is trusted with.
+   certificate for a node that currently serves a slot of its pool. The
+   port listens on the node's own address, which the slots' security groups
+   never see, so the internet and the VPC's clients behind the slots cannot
+   reach it; but the node security groups that admit it between gateway
+   nodes also admit every pod sharing them (under the VPC CNI, every pod on
+   those nodes without security groups for pods). Mutual TLS, the
+   handshake limits and the per-node connection bound are what protect it,
+   not the network. See "Trust and limits" below for what a peer is
+   trusted with.
 5. **Off until asked.** `EgressPool.spec.stateSync: Enabled | Disabled`,
    default Disabled in v1.2.0, so an upgrade changes nothing until a pool
    opts in; the default flips once EKS numbers support it.
@@ -167,6 +172,26 @@ What remains trusted: the owner of an egress address can make a taker
 commit a flow from a real cluster source to any public destination on that
 address. That is a flow the owner could have made through itself, and the
 taker only carries it on.
+
+What a compromised peer (its node's key and certificate, or its agent) can
+plant, and what it cannot:
+
+- **Can**: conntrack entries on a taker, for its own egress addresses only,
+  each one a flow the taker's forward chain would have let out (a cluster
+  node, routed source or the NAT64 translator, to a public destination
+  outside the excluded ranges, translated to that address), with a timeout
+  no longer than the taker's own. Such an entry admits the named public
+  destination's replies to that source and port, through the taker, until
+  it times out: a pinhole for traffic the peer could have opened itself as
+  that address's gateway. It can also fill its own addresses' share of the
+  cache (65,536 per address) and so make its own flows fail to survive, and
+  hold two connections and its share of handshakes.
+- **Cannot**: plant flows for another gateway's address, for a source
+  outside the cluster, to a private or excluded destination, or with a
+  mark outside the mask; crowd another peer's addresses out of the cache;
+  keep a connection once its certificate or the CA expires (the receiver
+  closes it within a second), or keep flows cached for an address after
+  the controller stops granting it the address (dropped within a second).
 
 ### NAT64 flows
 
@@ -268,7 +293,94 @@ they rest on:
   controller signs a 24-hour certificate naming the pod's node, from
   `spec.nodeName`, whatever the request names, and writes it and the CA
   bundle as pod annotations. The CA is a P-256 key in a Secret, rotated 30
-  days before its year ends.
+  days before its year ends, in two steps (see "Second review" below).
+
+Second review (2026-12-13), and what changed:
+
+- **An egress address on no slot** (its stand-in's interface deleted, the
+  address released) is assigned back to its own slot, with or without
+  `stateSync`, by `AssignPrivateIpAddresses` without reassignment: never
+  taken from whatever uses it now. If AWS refuses (the address is in use),
+  the slot's gateway serves from its primary address with the Elastic IP
+  associated there, and `EgressAddressMissing` says so, rather than wait
+  for the address for ever; the assignment is retried each pass. The
+  condition is set on any pool with such a slot, not only with
+  `stateSync`.
+- **Moved routes are crash-safe.** The routes about to move with a dead
+  slot's address are written to `natterjack.io/moved-routes` before
+  `ReplaceRoute`, and a route going home is forgotten only after its
+  `ReplaceRoute` succeeded. A failed write does not hold the moves up: a
+  route left on a dead gateway is an outage, one not brought home later
+  only a detour.
+- **Bounded waits.** A dead slot's routes and target address wait for the
+  taker to hold its address at most `--takeover-timeout` (chart
+  `controller.takeoverTimeout`, 30 s; a taker commits from memory in
+  seconds), and not at all once the taker stops being one (not live, not
+  usable, its agent not ready); then they move as without state sync,
+  counted in `natterjack_takeover_waits_expired_total` with a Warning
+  event. A gateway coming home waits for the stand-in's resync at most
+  `--state-sync-wait` (chart `agent.stateSyncWait`, 3 minutes: three
+  resync intervals), then reports `EgressAway` anyway, logged and counted
+  in `natterjack_agent_statesync_waits_expired_total`; the stand-in's flows
+  of the address end.
+- **The controller trusts its own recent moves.** For a minute after it
+  moves an egress address it believes the move over an EC2 read that
+  still shows the address where it was (EC2 reads are eventually
+  consistent): such a read right after an address came home would hand it
+  straight back. The memory is the leader's; a new leader starts without
+  it.
+- **`EgressAway` counts only from the agent of the node the slot is
+  attached to, assigned that slot.**
+- **A failed `DescribeAddresses`** no longer fails discovery: slots with
+  egress tags are marked unknown (`cloud.Slot.EgressUnknown`), keep the
+  public address their pool last reported, are not quarantined and are not
+  re-associated unless their address moves; others are untouched.
+- **CA rotation in two steps.** A new CA is first shipped in every
+  gateway's bundle beside the signing one (Secret keys `next.crt`,
+  `next.key`, `next.promote-after`), and signs only 10 minutes later, when
+  every agent has applied the bundle (agents apply it on the watch event
+  its write causes, in seconds; the margin covers restarts and failed
+  passes; the old CA stays good for 30 days). A CA that is unusable or
+  already expired is replaced at once: there is nothing trusted to keep.
+- **An egress address or Elastic IP tagged on more than one slot** is
+  refused: neither slot's address is moved or associated, the condition
+  names them, and a slot not holding the address serves from its primary.
+- **A dead holder stays a peer** while it holds addresses after the pass
+  (its node not ready, so no assignment, and the move of its address
+  failed or found no taker): before, its peers dropped its flows within a
+  second and a later takeover found none.
+- **Readiness counts only a resync evaluated against current grants.** The
+  receiver re-reads `Allow` at every resync's start and dates the resync
+  by that read (`Server.LastResync`); the agent dates a grant after it is
+  in place. A resync that began before a grant, whose records for the new
+  address were dropped as not owned, no longer makes `ReadyFor` true.
+- **Handshake budget**: a handshake is counted under the key decided at its
+  start, so a peer list that changes meanwhile cannot leak or overdraw it.
+- **Expired certificates** end open connections, checked every
+  `AllowRecheck` (1 s) against the earliest expiry of the verified chain.
+- **The sync port** can be limited to the gateway nodes' security groups
+  (Terraform `state_sync_security_group_ids`); see "Transport and trust"
+  for what still reaches it.
+- **Turning `state_sync` on one zone at a time.** Terraform
+  `state_sync_zones` lists the zones whose slots get egress addresses
+  (null: all). Before, turning `state_sync` on removed every slot's
+  Elastic IP association in one apply, and the plan refused every slot
+  not replaced in that apply, so the documented zone-by-zone replacement
+  could not be done; a `terraform test` against the old module confirmed
+  the first. CloudFormation was already per zone (one slots stack each).
+- Accepted by design: when a taker commits a synced flow and its own
+  conntrack already holds an unassured entry with the same original tuple
+  but another binding (`commit_linux.go`, `resolve`), the synced flow
+  replaces it. That entry is almost always the same connection's packet
+  that reached the taker before the commit and was translated anew; the
+  server knows only the synced binding, so keeping the new one would end
+  the connection. A genuinely new connection reusing the tuple within the
+  synced flow's lifetime is the rare case it costs, and telling them apart
+  would need conntrack timestamps (`nf_conntrack_timestamp`, off by
+  default).
+- The `natterjack_agent_statesync_running` gauge drops to 0 when a gateway
+  stops syncing because its pool turned state sync off or it stopped
+  serving (it stayed 1).
 
 Known gaps:
 

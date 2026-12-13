@@ -51,10 +51,20 @@ spec:
 
 > **Turning `state_sync` on or off replaces the slots.** AWS has no
 > Terraform resource for a secondary address on its own, so a slot made
-> without an egress address cannot be given one. The plan's check names the
-> slots to replace (`terraform apply -replace=...`). Replace them one zone at
-> a time: a zone's traffic moves to another zone while its slots are
-> replaced.
+> without an egress address cannot be given one. Replace them one zone at
+> a time, so a zone's traffic moves to another zone while its slots are
+> replaced:
+>
+> 1. `state_sync = true` with `state_sync_zones = []`: the controller gets
+>    its policy and the sync port opens; no slot changes.
+> 2. Add one zone to `state_sync_zones` and apply with
+>    `-replace=` for that zone's slots (the plan's check names them). Its
+>    slots get egress addresses; the other zones' keep their Elastic IP on
+>    their primary address, and `EgressAddressMissing` names them.
+> 3. Repeat for each zone, then drop `state_sync_zones` (null: every zone).
+>
+> Turning it off goes the same way, removing zones. With CloudFormation,
+> each zone is its own slots stack: change one stack at a time.
 
 What the module and templates do with `state_sync`:
 
@@ -63,7 +73,7 @@ What the module and templates do with `state_sync`:
 | One more secondary address per slot, tagged `natterjack.io/egress-ip` | The address the gateway translates flows to. Behind a Gateway Load Balancer, of a slot's two secondary addresses the lower is the target address and the higher the egress address. |
 | The Elastic IP's allocation ID in `natterjack.io/egress-eip`, the Elastic IP tagged `natterjack.io/cluster` | The controller associates the Elastic IP with the egress address wherever it is, and its role may associate only this cluster's Elastic IPs. Terraform holds no association that would fight it. |
 | `ec2:DescribeAddresses`, `ec2:AssignPrivateIpAddresses` and `ec2:AssociateAddress` for the controller | Only on ENIs tagged `natterjack.io/egress=true` and `natterjack.io/cluster=<cluster>`, and Elastic IPs tagged with the cluster. |
-| TCP `state_sync_port` (6087) between the node security groups | The gateways' sync connections. The slots' security group does not admit it: it listens on the node's own address. |
+| TCP `state_sync_port` (6087) between the gateway nodes' security groups (`state_sync_security_group_ids`, by default every group in `node_security_group_ids`) | The gateways' sync connections. The slots' security group does not admit it: it listens on the node's own address. Pods that share a node security group (the VPC CNI's default) can reach it too; see Trust. |
 
 The agent's port is the chart's `agent.stateSyncPort` (6087; 0 turns state
 sync off on every node).
@@ -109,7 +119,26 @@ synced it every connection of that address (`StateSyncPending`), then
 reports, with its data path up, that it waits for the address
 (`EgressAway`); it commits those connections and takes the address, and
 keeps it, with the routes or target address that came with it, while it
-passes its self-tests. Its target address comes with it; in `Direct` mode
+passes its self-tests. Only the agent serving that slot speaks for it.
+The wait is bounded: after `agent.stateSyncWait` (3 minutes) without the
+stand-in's resync, the gateway takes the address back anyway, and the
+connections the stand-in carried for it end
+(`natterjack_agent_statesync_waits_expired_total`).
+
+**Bounded takeover.** A dead slot's routes or target address wait for the
+stand-in to say it holds the address at most `controller.takeoverTimeout`
+(30 seconds; it normally takes a few), and not at all once the stand-in
+stops serving: then they move as they would without state sync, and the
+dead gateway's connections end (`natterjack_takeover_waits_expired_total`,
+a Warning `RouteMoved` or `TargetMoved` event).
+
+**Addresses that cannot be placed.** An egress address that is on no slot
+(the interface holding it was deleted) is assigned back to its own slot,
+never taken from anything that uses it now; if AWS refuses, the slot's
+gateway serves from its primary address with the Elastic IP there until
+it can. An egress address or Elastic IP tagged on two slots is neither
+moved nor associated. A failed read of the Elastic IPs leaves them where
+they are for that pass. `EgressAddressMissing` names each case. Its target address comes with it; in `Direct` mode
 the routes the controller moved off the slot (remembered on the pool, in
 `natterjack.io/moved-routes`) come home with it in the same pass.
 
@@ -121,11 +150,14 @@ trusted only to say which connections exist on its own egress addresses:
 
 - **Mutual TLS 1.3.** The controller keeps a small CA in a Secret
   (`<release>-statesync-ca`), creates it the first time a pool needs it, and
-  rotates it 30 days before it expires, trusting the old one until then. It
+  rotates it 30 days before it expires: the new CA first goes into every
+  gateway's bundle, and signs only 10 minutes later, once every gateway
+  trusts it; the old one is trusted until it expires. It
   signs each gateway a 24-hour certificate for the key its agent publishes,
   naming the gateway's node and nothing else, whatever the request asks.
   The agent's key never leaves its memory. A gateway takes sync only from a
-  certificate for a node that serves its pool, in its zone.
+  certificate for a node that serves its pool, in its zone, and closes a
+  connection whose certificate, or CA, expires while it is open.
 - **Only its own addresses.** A peer's connections are kept only for the
   egress addresses the controller says it holds.
 - **Only what the gateway would let out itself.** Every connection is
@@ -138,7 +170,28 @@ trusted only to say which connections exist on its own egress addresses:
   more than a few handshakes, and none from a peer's own address.
 
 The agents run in the host network, so a Kubernetes NetworkPolicy does not
-apply to the sync port; the node security groups do.
+apply to the sync port; the node security groups do, and they admit more
+than the gateways: under the VPC CNI a pod shares its node's security
+group, so any pod on a node in a group the port is open to can connect to
+it. Limiting the port to the gateway nodes' groups
+(`state_sync_security_group_ids`) narrows that to pods on gateway nodes.
+What protects the port is the protocol: nothing is read before a mutual
+TLS handshake with a certificate the controller signed for a node of the
+pool, unauthenticated clients hold at most a few handshakes for 3 seconds
+each, and the gateways' own addresses have handshake slots no one else can
+take.
+
+**What a compromised gateway can do.** A node whose key or agent an
+attacker holds can, through its peers, plant only connections for its own
+egress addresses that their forward chain would have let out anyway (from
+a cluster node or routed source to a public destination outside the
+excluded ranges, translated to that address), each for no longer than the
+peer's own timeout: on a stand-in, such an entry lets that destination's
+replies back to that source and port, as the dead gateway would have. It
+cannot plant connections for another gateway's address, from outside the
+cluster or to a private or excluded destination, crowd another gateway's
+connections out of a peer's memory, or keep syncing once its certificate
+expires or the controller stops granting it the address.
 
 ## Limits
 
@@ -163,6 +216,13 @@ apply to the sync port; the node security groups do.
   translation the stand-in's own connections already use is a conflict: it
   is not written, and it ends. Counted in
   `natterjack_agent_statesync_committed_flows_total{result="conflict"}`.
+  One the stand-in has under the same client address and port but another
+  translation, not yet answered, is replaced by the synced one (`replaced`):
+  that is almost always the same connection's packet that reached the
+  stand-in first, and the server knows only the synced translation. A new
+  connection that reused the client's port within the old one's lifetime
+  would end; telling the two apart would need kernel connection timestamps,
+  which are off by default.
 
 ## Cost
 
@@ -185,6 +245,9 @@ apply to the sync port; the node security groups do.
 | Event `StateSyncTakeover` on the stand-in's agent pod | How many connections it created, found already there, replaced, refused or lost to a conflict or failure. A warning when any conflicted or failed. |
 | `natterjack_agent_statesync_running` | 1 while a gateway syncs. 0 on a gateway that should and cannot: its log says why (no certificate yet, the port taken). |
 | `natterjack_agent_statesync_cached_flows` | Peers' connections held for a takeover. |
-| `natterjack_agent_statesync_refused_connections_total` | Sync connections refused, by reason (`handshake` for a certificate the gateway does not trust). |
+| `natterjack_agent_statesync_refused_connections_total` | Sync connections refused or closed, by reason (`handshake` for a certificate the gateway does not trust, `expired` for one that expired while connected). |
 | `natterjack_egress_moves_total`, `natterjack_egress_associations_total` | The controller's moves and associations, by pool. |
+| `natterjack_takeover_waits_expired_total` | A dead slot's routes or target address stopped waiting for its stand-in and moved without its connections. |
+| `natterjack_agent_statesync_waits_expired_total` | A gateway coming home stopped waiting for its stand-in's resync; the stand-in's connections of the address ended. |
+| Event `StateSyncCARotating`, `StateSyncCARotated` on the CA Secret | A new CA was shipped to every gateway; ten minutes later it signs. |
 | Condition `EgressAddressMissing` | Slots whose connections cannot survive their gateway's death, and why. |
