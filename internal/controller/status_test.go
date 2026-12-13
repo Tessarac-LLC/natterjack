@@ -115,6 +115,22 @@ func TestStatusRouteTablesUntagged(t *testing.T) {
 	}
 }
 
+// A condition message holds at most 32768 characters; a longer one would
+// fail every status update of the pool, so the list is cut and counted.
+func TestUntaggedConditionFitsAMessage(t *testing.T) {
+	var untagged []UntaggedRoute
+	for i := range 1000 {
+		untagged = append(untagged, UntaggedRoute{Table: fmt.Sprintf("rtb-%017d", i), Destination: "0.0.0.0/0", Slot: "eni-0123456789abcdef0"})
+	}
+	c := cond(t, Status(1, nil, nil, untagged, nil), v1.ConditionRouteTablesUntagged)
+	if len(c.Message) > 32768 {
+		t.Fatalf("message of %d characters", len(c.Message))
+	}
+	if !strings.Contains(c.Message, "rtb-00000000000000099 ") || strings.Contains(c.Message, "rtb-00000000000000100 ") || !strings.HasSuffix(c.Message, "and 900 more") {
+		t.Fatalf("message does not list the first %d and count the rest: ...%s", maxUntaggedListed, c.Message[len(c.Message)-80:])
+	}
+}
+
 // An event's note holds at most 1kB, so a long list of untagged tables is
 // cut in the event and kept whole in the condition.
 func TestUntaggedWarningFitsAnEvent(t *testing.T) {

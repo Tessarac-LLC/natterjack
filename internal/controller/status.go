@@ -123,9 +123,15 @@ func Status(generation int64, slots []v1.SlotStatus, nodeZones []string, untagge
 	list(v1.ConditionSlotsUnschedulable, v1.SlotUnschedulable, "NoEligibleNode", "slots with no eligible node")
 	list(v1.ConditionForeignSlots, v1.SlotForeign, "AttachedOutsideCluster", "slots attached outside this cluster")
 	if len(untagged) > 0 {
-		routes := make([]string, 0, len(untagged))
-		for _, r := range untagged {
+		// A condition message holds at most 32768 characters, and one
+		// over it fails the whole status update: list the first
+		// maxUntaggedListed and count the rest.
+		routes := make([]string, 0, min(len(untagged), maxUntaggedListed)+1)
+		for _, r := range untagged[:min(len(untagged), maxUntaggedListed)] {
 			routes = append(routes, fmt.Sprintf("%s (%s to %s)", r.Table, r.Destination, r.Slot))
+		}
+		if n := len(untagged) - maxUntaggedListed; n > 0 {
+			routes = append(routes, fmt.Sprintf("and %d more", n))
 		}
 		cond(v1.ConditionRouteTablesUntagged, true, "MissingRoutesTag", fmt.Sprintf(
 			"route tables without a %s or %s tag naming this cluster send traffic to this pool's slots; "+
@@ -136,3 +142,8 @@ func Status(generation int64, slots []v1.SlotStatus, nodeZones []string, untagge
 	}
 	return st
 }
+
+// maxUntaggedListed is how many untagged routes the RouteTablesUntagged
+// condition names; at about 120 bytes each they stay far below the 32768
+// characters a condition message may hold.
+const maxUntaggedListed = 100
