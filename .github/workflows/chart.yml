@@ -69,7 +69,7 @@ jobs:
         run: make chart-e2e
 
   datapath:
-    name: datapath / e2e (${{ matrix.cni }}${{ matrix.mesh && format(', {0}', matrix.mesh) || '' }}${{ matrix.family == 'ipv6' && ', ipv6' || '' }}${{ matrix.tunnel == 'wireguard' && ', wireguard' || '' }})
+    name: datapath / e2e (${{ matrix.cni }}${{ matrix.mesh && format(', {0}', matrix.mesh) || '' }}${{ matrix.family == 'ipv6' && ', ipv6' || '' }}${{ matrix.tunnel == 'wireguard' && ', wireguard' || '' }}${{ matrix.route == 'gatewayLoadBalancer' && ', gateway load balancer' || '' }})
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     permissions:
@@ -83,6 +83,9 @@ jobs:
         mesh: [""]
         family: [ipv4]
         tunnel: [geneve]
+        # An original key, so the Gateway Load Balancer entry below is a job
+        # of its own rather than merged into the base kindnet one.
+        route: [direct]
         include:
           # Service meshes redirect pod traffic to their proxies and mark
           # their own sockets.
@@ -102,6 +105,9 @@ jobs:
           # (agent.sendNextTunnelPort); every other GENEVE job checks it is
           # never used, and the IPv6 WireGuard job that WireGuard's is not.
           - {cni: kindnet, mesh: "", family: ipv4, tunnel: geneve, next: "true"}
+          # The pool behind the fake Gateway Load Balancer: registration,
+          # spreading, a dead gateway's target address moving, and back.
+          - {cni: kindnet, route: gatewayLoadBalancer}
     steps:
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
@@ -123,7 +129,8 @@ jobs:
           IPFAMILY: ${{ matrix.family }}
           TUNNEL: ${{ matrix.tunnel }}
           SEND_NEXT_TUNNEL_PORT: ${{ matrix.next || 'false' }}
-        run: make datapath-e2e CNI="$CNI" MESH="$MESH" IPFAMILY="${IPFAMILY:-ipv4}" TUNNEL="${TUNNEL:-geneve}"
+          ROUTE_MODE: ${{ matrix.route }}
+        run: make datapath-e2e CNI="$CNI" MESH="$MESH" IPFAMILY="${IPFAMILY:-ipv4}" TUNNEL="${TUNNEL:-geneve}" ROUTE_MODE="$ROUTE_MODE"
 
   release-dry-run:
     name: release / dry-run

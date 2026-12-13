@@ -381,14 +381,66 @@ func gatewayRole(p *corev1.Pod) (*GatewayRole, error) {
 		}
 		router6 = r
 	}
+	lb, err := loadBalancer(g, priv, subnet)
+	if err != nil {
+		return nil, err
+	}
 	// Every supported cloud puts the subnet router at the first host
 	// address.
 	router := subnet.Masked().Addr().Next()
 	return &GatewayRole{
 		Pool: g.Pool, SlotID: g.SlotID, MAC: strings.ToLower(g.MAC), Address: netip.PrefixFrom(priv, subnet.Bits()),
 		Router: router, Router6: router6, Public: pub, Routed: routed, Draining: p.Annotations[v1.AnnotationDrainStarted] != "",
-		WireGuard: g.Tunnel == v1.TunnelWireGuard,
+		WireGuard: g.Tunnel == v1.TunnelWireGuard, LoadBalancer: lb,
 	}, nil
+}
+
+// minSourceBits is the widest load balancer source prefix taken: the widest
+// an AWS VPC's own block can be. It stops only a prefix wider than any VPC;
+// keeping GENEVE to the load balancer's addresses rests on the controller
+// sending its subnets.
+const minSourceBits = 16
+
+// loadBalancer reads the assignment's Gateway Load Balancer settings. A
+// target outside the slot's subnet could not be an address of the slot
+// interface, and a source the agent cannot read would be dropped from the
+// allowed set silently: either refuses the role, like a bad routed source.
+func loadBalancer(g v1.Gateway, priv netip.Addr, subnet netip.Prefix) (*LoadBalancer, error) {
+	in := g.LoadBalancer
+	if in == nil {
+		return nil, nil
+	}
+	lb := &LoadBalancer{HealthPort: DefaultHealthCheckPort}
+	if in.HealthCheckPort != 0 {
+		if in.HealthCheckPort < 1 || in.HealthCheckPort > 65535 {
+			return nil, fmt.Errorf("gateway assignment for %s has an invalid health check port %d", g.SlotID, in.HealthCheckPort)
+		}
+		lb.HealthPort = uint16(in.HealthCheckPort)
+	}
+	for _, s := range in.TargetIPs {
+		a, err := netip.ParseAddr(s)
+		if err != nil || !a.Is4() || !subnet.Contains(a) || a == priv || a == subnet.Masked().Addr().Next() {
+			return nil, fmt.Errorf("gateway assignment for %s has an invalid load balancer target %q: it must be another IPv4 address in the slot's subnet %s", g.SlotID, s, subnet)
+		}
+		if !slices.Contains(lb.Targets, a) {
+			lb.Targets = append(lb.Targets, a)
+		}
+	}
+	slices.SortFunc(lb.Targets, netip.Addr.Compare)
+	for _, s := range in.Sources {
+		// A bare address is one host.
+		p, err := netip.ParsePrefix(s)
+		if a, aerr := netip.ParseAddr(s); aerr == nil {
+			p, err = a.Prefix(a.BitLen())
+		}
+		// The load balancer's subnets: a prefix wider than any VPC's block
+		// is not one of them.
+		if err != nil || !p.Addr().Is4() || p.Bits() < minSourceBits {
+			return nil, fmt.Errorf("gateway assignment for %s has an invalid load balancer source %q: it must be an IPv4 address or a prefix of /%d or longer", g.SlotID, s, minSourceBits)
+		}
+		lb.Sources = append(lb.Sources, p.Masked())
+	}
+	return lb, nil
 }
 
 // ValidWireGuardKey reports whether key is a base64 Curve25519 public key,

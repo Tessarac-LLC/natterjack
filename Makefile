@@ -50,10 +50,10 @@ generate: $(CONTROLLER_GEN) bpf ## Regenerate deepcopy code, CRDs and the eBPF o
 	cp config/crd/*.yaml charts/natterjack/files/crds/
 
 .PHONY: bpf
-bpf: ## Build the eBPF objects: the fast path, the probe responder and the NAT64 translator (needs Docker)
+bpf: ## Build the eBPF objects: the fast path, the probe responder, the NAT64 translator and the Gateway Load Balancer termination (needs Docker)
 	docker run --rm --platform linux/amd64 --network none -u "$$(id -u):$$(id -g)" \
 		-v "$(CURDIR)/$(BPF_DIR):/src" -w /src $(BPF_BUILDER) sh -ec '\
-		for p in steer respond nat64; do \
+		for p in steer respond nat64 gwlb; do \
 			clang-22 -O2 -g -Wall -Werror -target bpfel -mcpu=v3 -I/usr/include/x86_64-linux-gnu -c $$p.c -o $${p}_bpfel.o; \
 			llvm-strip-22 -g $${p}_bpfel.o; \
 		done'
@@ -108,12 +108,13 @@ CNI ?= kindnet
 MESH ?=
 IPFAMILY ?= ipv4
 TUNNEL ?= geneve
+ROUTE_MODE ?= direct
 
 .PHONY: datapath-e2e
-datapath-e2e: chart-tools ## Send real egress traffic through a kind cluster and a fake EC2 under CNI=kindnet|cilium|calico, optionally MESH=istio|ambient|linkerd, or IPFAMILY=ipv6 for NAT64 on an IPv6 cluster, and TUNNEL=wireguard for an encrypted pool (needs Docker)
+datapath-e2e: chart-tools ## Send real egress traffic through a kind cluster and a fake EC2 under CNI=kindnet|cilium|calico, optionally MESH=istio|ambient|linkerd, or IPFAMILY=ipv6 for NAT64 on an IPv6 cluster, and TUNNEL=wireguard for an encrypted pool, or ROUTE_MODE=gatewayLoadBalancer behind a fake Gateway Load Balancer (needs Docker)
 	PATH="$(CHART_PATH)" CILIUM_VERSION=$(CILIUM_VERSION) CALICO_VERSION=$(CALICO_VERSION) \
 		ISTIO_VERSION=$(ISTIO_VERSION) LINKERD_VERSION=$(LINKERD_VERSION) GATEWAY_API_VERSION=$(GATEWAY_API_VERSION) \
-		MESH=$(MESH) IPFAMILY=$(IPFAMILY) TUNNEL=$(TUNNEL) ./hack/datapath-e2e.sh $(CNI) $(KIND_NODE_IMAGE)
+		MESH=$(MESH) IPFAMILY=$(IPFAMILY) TUNNEL=$(TUNNEL) ROUTE_MODE=$(ROUTE_MODE) ./hack/datapath-e2e.sh $(CNI) $(KIND_NODE_IMAGE)
 
 .PHONY: eks-e2e
 eks-e2e: chart-tools ## Run the end-to-end suite on the EKS cluster test/eks built (needs AWS credentials, OUT, TF_VAR_run_id, TF_VAR_api_allowed_cidrs)

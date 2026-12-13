@@ -55,6 +55,9 @@ type EC2 interface {
 	DescribeVpcs(context.Context, *ec2.DescribeVpcsInput, ...func(*ec2.Options)) (*ec2.DescribeVpcsOutput, error)
 	AttachNetworkInterface(context.Context, *ec2.AttachNetworkInterfaceInput, ...func(*ec2.Options)) (*ec2.AttachNetworkInterfaceOutput, error)
 	DetachNetworkInterface(context.Context, *ec2.DetachNetworkInterfaceInput, ...func(*ec2.Options)) (*ec2.DetachNetworkInterfaceOutput, error)
+	// AssignPrivateIpAddresses moves a Gateway Load Balancer target address
+	// between slots (LoadBalancerPolicy grants it).
+	AssignPrivateIpAddresses(context.Context, *ec2.AssignPrivateIpAddressesInput, ...func(*ec2.Options)) (*ec2.AssignPrivateIpAddressesOutput, error)
 }
 
 // Provider is the AWS cloud.Provider.
@@ -66,6 +69,8 @@ type Provider struct {
 	// pollInterval and detachTimeout bound the wait for a detach to finish.
 	pollInterval  time.Duration
 	detachTimeout time.Duration
+	// elb serves GatewayLoadBalancer pools; nil without one.
+	elb ELBv2
 }
 
 // New returns a provider for the cluster.
@@ -110,7 +115,7 @@ func (p *Provider) Slots(ctx context.Context, d cloud.Discovery) ([]cloud.Slot, 
 	if err != nil {
 		return nil, err
 	}
-	igw, routeTargets, managed, err := p.routes(ctx, enis, d.ClusterName)
+	igw, routeTargets, managed, untagged, err := p.routes(ctx, enis, d.ClusterName)
 	if err != nil {
 		return nil, err
 	}
@@ -135,6 +140,7 @@ func (p *Provider) Slots(ctx context.Context, d cloud.Discovery) ([]cloud.Slot, 
 			SubnetCIDR:     cidrs[aws.ToString(e.SubnetId)],
 			RouteTarget:    routeTargets[aws.ToString(e.NetworkInterfaceId)],
 			Routes:         managed[aws.ToString(e.NetworkInterfaceId)],
+			UntaggedRoutes: untagged[aws.ToString(e.NetworkInterfaceId)],
 			RoutedSources:  ins.routedSources(e, false),
 			RoutedSources6: ins.routedSources(e, true),
 			Router6:        Router6,
@@ -145,6 +151,12 @@ func (p *Provider) Slots(ctx context.Context, d cloud.Discovery) ([]cloud.Slot, 
 		}
 		if e.Association != nil {
 			s.PublicIP = aws.ToString(e.Association.PublicIp)
+		}
+		s.TargetIP = s.Tags[v1.TagTargetIP]
+		for _, a := range e.PrivateIpAddresses {
+			if !aws.ToBool(a.Primary) && aws.ToString(a.PrivateIpAddress) != "" {
+				s.SecondaryIPs = append(s.SecondaryIPs, aws.ToString(a.PrivateIpAddress))
+			}
 		}
 		if e.Attachment != nil && e.Attachment.Status != types.AttachmentStatusDetached {
 			s.Instance = aws.ToString(e.Attachment.InstanceId)
@@ -370,9 +382,9 @@ func withinVPC(perms []types.IpPermission, blocks []netip.Prefix) bool {
 }
 
 // routes reports which subnets route 0.0.0.0/0 to an internet gateway,
-// which ENIs are the target of any route, and the routes to each ENI in the
-// tables cluster may repoint.
-func (p *Provider) routes(ctx context.Context, enis []types.NetworkInterface, cluster string) (igw, targets map[string]bool, managed map[string][]cloud.Route, err error) {
+// which ENIs are the target of any route, the routes to each ENI in the
+// tables cluster may repoint, and those in the tables it may not.
+func (p *Provider) routes(ctx context.Context, enis []types.NetworkInterface, cluster string) (igw, targets map[string]bool, managed, untagged map[string][]cloud.Route, err error) {
 	var vpcs []string
 	for i := range enis {
 		vpcs = append(vpcs, aws.ToString(enis[i].VpcId))
@@ -385,7 +397,7 @@ func (p *Provider) routes(ctx context.Context, enis []types.NetworkInterface, cl
 	for pager.HasMorePages() {
 		page, err := pager.NextPage(ctx)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("describe route tables: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("describe route tables: %w", err)
 		}
 		tables = append(tables, page.RouteTables...)
 	}
@@ -394,6 +406,7 @@ func (p *Provider) routes(ctx context.Context, enis []types.NetworkInterface, cl
 	mainTable := map[string]*types.RouteTable{} // vpc -> main table
 	targets = map[string]bool{}
 	managed = map[string][]cloud.Route{}
+	untagged = map[string][]cloud.Route{}
 	served := map[string][]string{} // managed table -> subnets it serves
 	for i := range tables {
 		t := &tables[i]
@@ -420,6 +433,9 @@ func (p *Provider) routes(ctx context.Context, enis []types.NetworkInterface, cl
 			if dest == "" {
 				dest = aws.ToString(r.DestinationIpv6CidrBlock)
 			}
+			if !ours && dest != "" {
+				untagged[eni] = append(untagged[eni], cloud.Route{Table: aws.ToString(t.RouteTableId), Destination: dest})
+			}
 			if ours && dest != "" {
 				managed[eni] = append(managed[eni], cloud.Route{Table: aws.ToString(t.RouteTableId), Destination: dest})
 				for _, a := range t.Associations {
@@ -441,9 +457,9 @@ func (p *Provider) routes(ctx context.Context, enis []types.NetworkInterface, cl
 		igw[subnet] = t != nil && defaultRouteToIGW(t)
 	}
 	if err := p.homeZones(ctx, managed, served); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
-	return igw, targets, managed, nil
+	return igw, targets, managed, untagged, nil
 }
 
 // homeZones sets each managed route's zone: the one zone of every subnet its

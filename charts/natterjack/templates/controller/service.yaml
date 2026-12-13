@@ -8,6 +8,9 @@ metadata:
   labels:
     {{- include "natterjack.componentLabels" (dict "root" . "component" "controller") | nindent 4 }}
 spec:
+  # A scrape through the Service stays in the scraper's zone where it can:
+  # traffic between zones is charged both ways.
+  trafficDistribution: PreferSameZone
   selector:
     {{- include "natterjack.selectorLabels" (dict "root" . "component" "controller") | nindent 4 }}
   ports:

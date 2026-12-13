@@ -22,9 +22,39 @@ mock_provider "aws" {
   }
 }
 
+# These runs cover route_mode "direct", which must plan exactly as it did
+# before the mode existed. tests/gwlb.tftest.hcl covers the default,
+# "gatewayLoadBalancer".
 variables {
   cluster_name = "prod-east"
   slot_subnets = { "us-east-1a" = "subnet-0000000000000000a" }
+  route_mode   = "direct"
+}
+
+# Switching a load balancer install to Direct is warned too: its pools
+# still say GatewayLoadBalancer.
+run "switching_a_load_balancer_install_to_direct_is_warned" {
+  command = plan
+
+  override_data {
+    target = data.aws_network_interfaces.existing_gwlb_slots
+    values = { ids = ["eni-0000000000000000e"] }
+  }
+
+  expect_failures = [check.route_mode_matches_existing_slots]
+}
+
+run "a_direct_install_is_not_warned" {
+  command = plan
+
+  override_data {
+    target = data.aws_network_interfaces.existing_slots
+    values = { ids = ["eni-0000000000000000d"] }
+  }
+  override_data {
+    target = data.aws_network_interfaces.existing_gwlb_slots
+    values = { ids = [] }
+  }
 }
 
 run "slots_pass_the_controllers_safety_checks" {
@@ -772,4 +802,61 @@ run "malformed_ipam_pool_ids_are_refused" {
   }
 
   expect_failures = [var.eip_ipam_pool_id]
+}
+
+run "direct_mode_builds_no_load_balancer" {
+  command = plan
+
+  variables {
+    bootstrap_route_table_ids = { "us-east-1a" = "rtb-0000000000000000a" }
+    nat64_route_table_ids     = { "us-east-1a" = "rtb-0000000000000000b" }
+  }
+
+  assert {
+    condition = (
+      length(aws_lb.gwlb) == 0 && length(aws_lb_target_group.gwlb) == 0 && length(aws_lb_listener.gwlb) == 0
+      && length(aws_vpc_endpoint_service.gwlb) == 0 && length(aws_vpc_endpoint_service_allowed_principal.gwlb) == 0
+      && length(aws_vpc_endpoint.gwlb) == 0 && length(aws_network_interface.slot_gwlb) == 0
+      && length(terraform_data.slot_target_ip) == 0 && length(aws_ec2_tag.slot_target_ip) == 0
+      && length(aws_vpc_security_group_ingress_rule.slot_geneve) == 0 && length(aws_vpc_security_group_ingress_rule.slot_health) == 0
+      && length(aws_iam_role_policy.controller_gwlb) == 0
+    )
+    error_message = "Direct mode creates nothing of the Gateway Load Balancer mode."
+  }
+
+  assert {
+    condition = (
+      aws_route.bootstrap["us-east-1a"].vpc_endpoint_id == null && aws_route.nat64["us-east-1a"].vpc_endpoint_id == null
+      && length(aws_network_interface.slot) == 2
+    )
+    error_message = "Direct routes target no endpoint, and the slots are Direct mode's ENIs."
+  }
+
+  assert {
+    condition     = output.route_mode == "Direct" && output.target_group_arn == null && output.gateway_load_balancer_endpoint_ids == {} && output.egress_pool_route == "routeMode: Direct\n"
+    error_message = "Direct mode reports no target group or endpoint, and a Direct pool."
+  }
+}
+
+run "direct_routes_target_the_first_slot" {
+  command = apply
+
+  variables {
+    bootstrap_route_table_ids = { "us-east-1a" = "rtb-0000000000000000a" }
+    nat64_route_table_ids     = { "us-east-1a" = "rtb-0000000000000000b" }
+  }
+
+  assert {
+    condition = (
+      aws_route.bootstrap["us-east-1a"].network_interface_id == aws_network_interface.slot["us-east-1a/0"].id
+      && aws_route.nat64["us-east-1a"].network_interface_id == aws_network_interface.slot["us-east-1a/0"].id
+      && terraform_data.first_slot["us-east-1a"].output == aws_network_interface.slot["us-east-1a/0"].id
+    )
+    error_message = "In Direct mode the bootstrap and NAT64 routes target the zone's first slot ENI."
+  }
+
+  assert {
+    condition     = output.slots["us-east-1a/0"].target_ip == null
+    error_message = "Direct slots have no target address."
+  }
 }

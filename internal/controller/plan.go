@@ -94,6 +94,9 @@ type Agent struct {
 type Pool struct {
 	Name string
 	Spec v1.EgressPoolSpec
+	// Created is when the pool was created: of two pools naming one target
+	// group, the older keeps it.
+	Created time.Time
 }
 
 // Input is everything the planner looks at.
@@ -110,6 +113,14 @@ type Input struct {
 	// meanwhile.
 	AgentGrace time.Duration
 	Now        time.Time
+	// LoadBalancers are the target groups of GatewayLoadBalancer pools, as
+	// read this reconcile, by ARN. One that could not be read is missing:
+	// its targets are left as they are.
+	LoadBalancers map[string]cloud.LoadBalancerState
+	// TargetGroupsGone are target groups that do not exist or cannot carry
+	// a pool, with why: unlike one that failed to read, their gateways'
+	// old sources are not kept.
+	TargetGroupsGone map[string]string
 }
 
 // Detach removes a slot from its node.
@@ -144,6 +155,36 @@ type Plan struct {
 	// Routes move route-table entries off slots whose gateway is not
 	// serving. They run first: they are the fastest repair.
 	Routes []RouteMove
+	// TargetMoves move Gateway Load Balancer target addresses between
+	// slots, for the same reason as Routes, and run with them.
+	TargetMoves []TargetMove
+	// TargetChanges register and deregister target addresses.
+	TargetChanges []TargetChange
+	// Untargeted names, by GatewayLoadBalancer pool, the slots that cannot
+	// take the load balancer's traffic, each as "<slot>: <why>": no target
+	// address tag, or a target address on no slot of the pool.
+	Untargeted map[string][]string
+	// TargetGroupMissing maps each GatewayLoadBalancer pool whose target
+	// group does not exist, or cannot carry it, to why.
+	TargetGroupMissing map[string]string
+	// TargetGroupUnread holds each GatewayLoadBalancer pool whose target
+	// group could not be read this pass, for a transient reason: whether it
+	// exists is not known.
+	TargetGroupUnread map[string]bool
+	// TargetGroupShared maps each GatewayLoadBalancer pool refused because
+	// an older pool names the same target group to that pool.
+	TargetGroupShared map[string]string
+	// UntaggedRoutes are, per pool, the routes to its slots in route tables
+	// not tagged for this cluster, sorted: they never move.
+	UntaggedRoutes map[string][]UntaggedRoute
+}
+
+// UntaggedRoute is a route to a slot in a route table the controller may not
+// repoint.
+type UntaggedRoute struct {
+	Table       string
+	Destination string
+	Slot        string
 }
 
 // AgentWant is the desired gateway state of one agent pod.
@@ -154,7 +195,7 @@ type AgentWant struct {
 
 // Compute plans one reconcile.
 func Compute(in Input) Plan {
-	p := Plan{Agents: map[string]AgentWant{}, Pools: map[string][]v1.SlotStatus{}}
+	p := Plan{Agents: map[string]AgentWant{}, Pools: map[string][]v1.SlotStatus{}, UntaggedRoutes: map[string][]UntaggedRoute{}}
 	owners, unmatched := matchPools(in.Pools, in.Slots)
 	p.Unmatched = unmatched
 
@@ -180,6 +221,9 @@ func Compute(in Input) Plan {
 			}
 		}
 		p.Pools[pool.Name] = pp.run(mine, owners)
+		if u := untaggedRoutes(mine); len(u) > 0 {
+			p.UntaggedRoutes[pool.Name] = u
+		}
 	}
 
 	// A slot no pool claims has no gateway to keep its interface isolated,
@@ -195,7 +239,23 @@ func Compute(in Input) Plan {
 		p.Detaches = append(p.Detaches, d)
 	}
 	planRoutes(in, &p, byInstance)
+	planLoadBalancers(in, &p, byInstance)
 	return p
+}
+
+// untaggedRoutes lists the routes to slots in route tables not tagged for
+// this cluster, sorted by table, destination and slot.
+func untaggedRoutes(slots []cloud.Slot) []UntaggedRoute {
+	var out []UntaggedRoute
+	for _, s := range slots {
+		for _, r := range s.UntaggedRoutes {
+			out = append(out, UntaggedRoute{Table: r.Table, Destination: r.Destination, Slot: s.ID})
+		}
+	}
+	slices.SortFunc(out, func(a, b UntaggedRoute) int {
+		return strings.Compare(a.Table+" "+a.Destination+" "+a.Slot, b.Table+" "+b.Destination+" "+b.Slot)
+	})
+	return out
 }
 
 // matchPools maps each slot to the pools that claim it. A pool claims a slot
@@ -406,6 +466,12 @@ func (pp *planner) drain(s cloud.Slot, n *Node, why string, set func(cloud.Slot,
 		started = pp.in.Now
 	}
 	window := time.Duration(pp.pool.Spec.DrainSeconds) * time.Second
+	// Behind a Gateway Load Balancer, the deregistered gateway keeps its
+	// flows for the target group's deregistration delay: the slot stays
+	// that long at least.
+	if lb := pp.pool.Spec.GatewayLoadBalancer; pp.pool.Spec.RouteMode == v1.RouteModeGatewayLoadBalancer && lb != nil {
+		window = max(window, pp.in.LoadBalancers[lb.TargetGroupARN].DeregistrationDelay)
+	}
 	if left := started.Add(window).Sub(pp.in.Now); left > 0 {
 		pp.plan.Agents[n.Agent.Pod] = AgentWant{Gateway: pp.gateway(s), DrainStarted: started}
 		pp.requeue(left)

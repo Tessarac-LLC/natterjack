@@ -43,3 +43,26 @@ func Policy(cluster string) (string, error) {
 	}
 	return strings.ReplaceAll(policyTemplate, "CLUSTER_NAME", cluster), nil
 }
+
+// loadBalancerPolicyTemplate is what a GatewayLoadBalancer pool adds to the
+// controller's policy. CLUSTER_NAME and TARGET_GROUP_ARN are replaced.
+//
+//go:embed policy_gwlb.json
+var loadBalancerPolicyTemplate string
+
+// targetGroupARN matches an Elastic Load Balancing target group ARN.
+var targetGroupARN = regexp.MustCompile(`^arn:aws[a-z-]*:elasticloadbalancing:[a-z0-9-]+:[0-9]{12}:targetgroup/[A-Za-z0-9-]{1,32}/[0-9a-f]+$`)
+
+// LoadBalancerPolicy returns what the controller additionally needs for a
+// pool behind the Gateway Load Balancer whose target group is arn: read the
+// load balancer, register and deregister targets only in that group, and
+// move target addresses only onto this cluster's egress ENIs.
+func LoadBalancerPolicy(cluster, arn string) (string, error) {
+	if !clusterName.MatchString(cluster) {
+		return "", fmt.Errorf("cluster name %q is not a valid EKS cluster name", cluster)
+	}
+	if !targetGroupARN.MatchString(arn) {
+		return "", fmt.Errorf("%q is not a target group ARN", arn)
+	}
+	return strings.NewReplacer("CLUSTER_NAME", cluster, "TARGET_GROUP_ARN", arn).Replace(loadBalancerPolicyTemplate), nil
+}

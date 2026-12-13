@@ -226,6 +226,24 @@ func TestEveryProblemIsReported(t *testing.T) {
 		{"degraded", "", func(o map[string]client.Object) {
 			o["pool"].(*v1.EgressPool).Status.Conditions[2] = condition(v1.ConditionDegraded, metav1.ConditionTrue, "zone a has one ready gateway")
 		}, Warn, "Degraded: zone a has one ready gateway"},
+		{"route table untagged", "", func(o map[string]client.Object) {
+			p := o["pool"].(*v1.EgressPool)
+			p.Status.Conditions = append(p.Status.Conditions, condition(v1.ConditionRouteTablesUntagged, metav1.ConditionTrue, "routes never move: rtb-1 (0.0.0.0/0 to eni-1)"))
+		}, Warn, "RouteTablesUntagged: routes never move: rtb-1 (0.0.0.0/0 to eni-1)"},
+		{"untargeted slots", "", func(o map[string]client.Object) {
+			p := o["pool"].(*v1.EgressPool)
+			p.Status.Conditions = append(p.Status.Conditions, condition(v1.ConditionUntargetedSlots, metav1.ConditionTrue, "eni-1: no natterjack.io/target-ip tag"))
+		}, Warn, "UntargetedSlots: eni-1: no natterjack.io/target-ip tag"},
+		// A pool whose target group is missing or another pool's carries
+		// no load balancer traffic at all, though its gateways are ready.
+		{"target group missing", "", func(o map[string]client.Object) {
+			p := o["pool"].(*v1.EgressPool)
+			p.Status.Conditions = append(p.Status.Conditions, condition(v1.ConditionTargetGroupMissing, metav1.ConditionTrue, "target group arn:x does not exist"))
+		}, Fail, "pool default: TargetGroupMissing: target group arn:x does not exist"},
+		{"target group shared", "", func(o map[string]client.Object) {
+			p := o["pool"].(*v1.EgressPool)
+			p.Status.Conditions = append(p.Status.Conditions, condition(v1.ConditionTargetGroupShared, metav1.ConditionTrue, "pool other, older, also names target group arn:x"))
+		}, Warn, "pool default: TargetGroupShared: pool other, older, also names target group arn:x"},
 		{"quarantined slot", "", func(o map[string]client.Object) {
 			p := o["pool"].(*v1.EgressPool)
 			p.Status.Slots = append(p.Status.Slots, v1.SlotStatus{ID: "eni-3", Zone: "b", State: v1.SlotQuarantined, Reason: "security group sg-1 allows inbound traffic"})

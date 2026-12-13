@@ -27,12 +27,21 @@ locals {
   }
 
   oidc_issuer = var.oidc_provider_arn == null ? "" : replace(var.oidc_provider_arn, "/^.*oidc-provider\\//", "")
+
+  # The route mode: how the route tables reach the gateways. Direct points
+  # each zone's routes at one slot ENI; gatewayLoadBalancer points them at the
+  # zone's Gateway Load Balancer endpoint (gwlb.tf).
+  direct = var.route_mode == "direct"
+  gwlb   = var.route_mode == "gatewayLoadBalancer"
+
+  # Every slot ENI, whichever resource holds it in this mode.
+  slot_enis = merge(aws_network_interface.slot, aws_network_interface.slot_gwlb)
 }
 
 # --- Slots -------------------------------------------------------------------
 
 data "aws_vpc" "slot" {
-  count = (length(var.bootstrap_route_table_ids) > 0 && var.bootstrap_source_cidrs == null) || (local.nat64 && var.nat64_source_cidrs == null) ? 1 : 0
+  count = local.direct && ((length(var.bootstrap_route_table_ids) > 0 && var.bootstrap_source_cidrs == null) || (local.nat64 && var.nat64_source_cidrs == null)) ? 1 : 0
   id    = one(local.vpc_ids)
 }
 
@@ -41,9 +50,11 @@ locals {
   nat64     = length(var.nat64_route_table_ids) > 0
   slot_ipv6 = coalesce(var.slot_ipv6, local.nat64)
   # Counted, as the IPv4 sources are, so it plans before a new VPC exists.
-  nat64_source_count = local.nat64 ? (var.nat64_source_cidrs == null ? 1 : length(var.nat64_source_cidrs)) : 0
+  # Only Direct mode routes client packets to the slots themselves; behind a
+  # Gateway Load Balancer they arrive inside GENEVE from its own addresses.
+  nat64_source_count = local.direct && local.nat64 ? (var.nat64_source_cidrs == null ? 1 : length(var.nat64_source_cidrs)) : 0
   # Without nat64_source_cidrs, the VPC's one IPv6 block.
-  vpc_ipv6_blocks = local.nat64 && var.nat64_source_cidrs == null ? sort([
+  vpc_ipv6_blocks = local.direct && local.nat64 && var.nat64_source_cidrs == null ? sort([
     for a in data.aws_vpc.slot[0].ipv6_cidr_block_associations : a.ipv6_cidr_block if a.state == "associated"
   ]) : []
   nat64_sources = var.nat64_source_cidrs == null ? local.vpc_ipv6_blocks : var.nat64_source_cidrs
@@ -73,8 +84,13 @@ resource "aws_vpc_security_group_egress_rule" "slot_ipv4" {
   tags              = var.tags
 }
 
+# Direct mode's slots. In gatewayLoadBalancer mode the same slots are
+# aws_network_interface.slot_gwlb (gwlb.tf), which also hold a target address.
+# Two resources, so switching modes replaces the ENIs: AWS has no
+# Terraform resource for a secondary address on its own, and a slot made in
+# one mode must not be half-converted to the other.
 resource "aws_network_interface" "slot" {
-  for_each = local.slots
+  for_each = local.direct ? local.slots : {}
 
   subnet_id          = each.value.subnet_id
   security_groups    = [aws_security_group.slot.id]
@@ -130,35 +146,45 @@ resource "aws_eip_association" "slot" {
   for_each = local.slots
 
   allocation_id        = local.slot_eips[each.key].allocation_id
-  network_interface_id = aws_network_interface.slot[each.key].id
+  network_interface_id = local.slot_enis[each.key].id
 }
 
-# The bootstrap route targets the zone's first slot. It stays valid when the
-# controller moves that ENI between nodes. When that slot's gateway stops
-# serving, the controller repoints the route at another of the pool's slots
-# (repoint_routes), so Terraform creates the route but leaves its target to
-# the controller afterwards.
+# In Direct mode the bootstrap route targets the zone's first slot. It stays
+# valid when the controller moves that ENI between nodes. When that slot's
+# gateway stops serving, the controller repoints the route at another of the
+# pool's slots (repoint_routes), so Terraform creates the route but leaves its
+# target to the controller afterwards.
+#
+# In gatewayLoadBalancer mode it targets the zone's Gateway Load Balancer
+# endpoint, which spreads flows over every serving gateway of the zone. The
+# controller never moves it: a dead gateway's target address moves instead.
 resource "aws_route" "bootstrap" {
   for_each = var.bootstrap_route_table_ids
 
   route_table_id         = each.value
   destination_cidr_block = "0.0.0.0/0"
-  network_interface_id   = aws_network_interface.slot["${each.key}/0"].id
+  network_interface_id   = local.direct ? local.slot_enis["${each.key}/0"].id : null
+  vpc_endpoint_id        = local.gwlb ? aws_vpc_endpoint.gwlb[each.key].id : null
 
-  # The target is the controller's once the route exists, but a replaced
-  # first slot (a new ENI ID) recreates the route on it: the controller only
-  # moves routes that target a slot it knows.
+  # In Direct mode the target is the controller's once the route exists, but
+  # a replaced first slot (a new ENI ID) recreates the route on it: the
+  # controller only moves routes that target a slot it knows. A change of
+  # route mode changes the target the same way, so it also recreates the
+  # route: deleted first, then created, since a table holds one 0.0.0.0/0.
   lifecycle {
     ignore_changes       = [network_interface_id]
     replace_triggered_by = [terraform_data.first_slot[each.key]]
   }
 }
 
-# Each zone's first slot, as a value a route can be replaced by.
+# What each zone's routes target, as a value a route can be replaced by: the
+# zone's first slot in Direct mode, its endpoint in gatewayLoadBalancer mode.
+# Its name predates the endpoint; renaming it would move every install's
+# state for nothing.
 resource "terraform_data" "first_slot" {
   for_each = toset(concat(keys(var.bootstrap_route_table_ids), keys(var.nat64_route_table_ids)))
 
-  input = aws_network_interface.slot["${each.key}/0"].id
+  input = local.direct ? local.slot_enis["${each.key}/0"].id : aws_vpc_endpoint.gwlb[each.key].id
 }
 
 # The controller may repoint routes only in route tables carrying one of
@@ -166,9 +192,10 @@ resource "terraform_data" "first_slot" {
 # on nothing else, and it moves no route in an untagged table. The bootstrap
 # and NAT64 routes each get their own tag key, so a table holding both is
 # tagged twice under different keys, and removing one never strips the
-# other.
+# other. In gatewayLoadBalancer mode the routes target an endpoint that never
+# needs moving, so no table is tagged and the controller can change none.
 resource "aws_ec2_tag" "routes" {
-  for_each = var.repoint_routes ? var.bootstrap_route_table_ids : {}
+  for_each = var.repoint_routes && local.direct ? var.bootstrap_route_table_ids : {}
 
   resource_id = each.value
   key         = "natterjack.io/routes"
@@ -176,7 +203,7 @@ resource "aws_ec2_tag" "routes" {
 }
 
 resource "aws_ec2_tag" "routes_nat64" {
-  for_each = var.repoint_routes ? var.nat64_route_table_ids : {}
+  for_each = var.repoint_routes && local.direct ? var.nat64_route_table_ids : {}
 
   resource_id = each.value
   key         = "natterjack.io/routes-nat64"
@@ -186,9 +213,11 @@ resource "aws_ec2_tag" "routes_nat64" {
 # The VPC applies the slot's security group to traffic a bootstrap route sends
 # through it, as for any NAT instance. Only private sources reach it that way;
 # the gateway forwards them to the internet and nowhere else. Counted, not
-# keyed by CIDR, so it plans before a new VPC exists.
+# keyed by CIDR, so it plans before a new VPC exists. Direct mode only: behind
+# a Gateway Load Balancer the slots see GENEVE from its addresses instead
+# (gwlb.tf).
 resource "aws_vpc_security_group_ingress_rule" "slot_routed" {
-  count = length(var.bootstrap_route_table_ids) > 0 ? (var.bootstrap_source_cidrs == null ? 1 : length(var.bootstrap_source_cidrs)) : 0
+  count = local.direct && length(var.bootstrap_route_table_ids) > 0 ? (var.bootstrap_source_cidrs == null ? 1 : length(var.bootstrap_source_cidrs)) : 0
 
   security_group_id = aws_security_group.slot.id
   description       = "Traffic routed to the slot by a bootstrap route."
@@ -198,18 +227,21 @@ resource "aws_vpc_security_group_ingress_rule" "slot_routed" {
 }
 
 # The NAT64 route sends the prefix DNS64 synthesizes addresses in to the
-# zone's first slot, as the bootstrap route sends 0.0.0.0/0: IPv6 pods and
-# nodes reach IPv4-only destinations through it before their agent runs, and
-# whenever no policy selects them. It stays valid when the ENI moves.
+# zone's first slot (or, in gatewayLoadBalancer mode, the zone's endpoint), as
+# the bootstrap route sends 0.0.0.0/0: IPv6 pods and nodes reach IPv4-only
+# destinations through it before their agent runs, and whenever no policy
+# selects them. It stays valid when the ENI moves.
 resource "aws_route" "nat64" {
   for_each = var.nat64_route_table_ids
 
   route_table_id              = each.value
   destination_ipv6_cidr_block = var.nat64_prefix
-  network_interface_id        = aws_network_interface.slot["${each.key}/0"].id
+  network_interface_id        = local.direct ? local.slot_enis["${each.key}/0"].id : null
+  vpc_endpoint_id             = local.gwlb ? aws_vpc_endpoint.gwlb[each.key].id : null
 
-  # As for the bootstrap route: the controller owns the target afterwards,
-  # and a replaced first slot recreates the route on it.
+  # As for the bootstrap route: in Direct mode the controller owns the target
+  # afterwards, and a replaced first slot, or a change of mode, recreates the
+  # route.
   lifecycle {
     ignore_changes       = [network_interface_id]
     replace_triggered_by = [terraform_data.first_slot[each.key]]
@@ -356,4 +388,41 @@ resource "aws_eks_pod_identity_association" "controller" {
   service_account = var.service_account
   role_arn        = aws_iam_role.controller.arn
   tags            = var.tags
+}
+
+# --- Route mode against the slots that exist ---------------------------------
+#
+# route_mode defaults to "gatewayLoadBalancer". An install made before that
+# mode existed never set route_mode and has Direct slots: upgrading the
+# module replaces them with load balancer slots while its EgressPools still
+# say routeMode: Direct, and routed egress stops until every pool is changed
+# to the egress_pool_route output. Terraform cannot read the pools, but it can
+# read the slots: a load balancer slot carries natterjack.io/route-mode, set
+# with the ENI itself, and natterjack.io/target-ip, set just after (a slot
+# from before the first tag has only the second); a Direct slot carries
+# neither. The check below warns, in every plan and apply, when the slots
+# this cluster has now are of the other mode.
+data "aws_network_interfaces" "existing_slots" {
+  tags = { "natterjack.io/egress" = "true", "natterjack.io/cluster" = var.cluster_name }
+}
+
+data "aws_network_interfaces" "existing_gwlb_slots" {
+  tags = { "natterjack.io/egress" = "true", "natterjack.io/cluster" = var.cluster_name }
+
+  # Either tag: the values of one filter are alternatives.
+  filter {
+    name   = "tag-key"
+    values = ["natterjack.io/route-mode", "natterjack.io/target-ip"]
+  }
+}
+
+check "route_mode_matches_existing_slots" {
+  assert {
+    condition = (local.gwlb
+      ? length(setsubtract(data.aws_network_interfaces.existing_slots.ids, data.aws_network_interfaces.existing_gwlb_slots.ids)) == 0
+    : length(data.aws_network_interfaces.existing_gwlb_slots.ids) == 0)
+    error_message = (local.gwlb
+      ? "route_mode is \"gatewayLoadBalancer\" (the module's default), but this cluster has Direct slots (${join(", ", sort(setsubtract(data.aws_network_interfaces.existing_slots.ids, data.aws_network_interfaces.existing_gwlb_slots.ids)))}). This change replaces them with Gateway Load Balancer slots and repoints the bootstrap and NAT64 routes at the load balancer's endpoints; EgressPools that still say routeMode: Direct stop carrying routed egress. To keep Direct mode, set route_mode = \"direct\". To switch, apply and then set every pool's spec from the egress_pool_route output at once."
+    : "route_mode is \"direct\", but this cluster has Gateway Load Balancer slots (${join(", ", sort(data.aws_network_interfaces.existing_gwlb_slots.ids))}). This change replaces them with Direct slots and removes the load balancer; EgressPools that still say routeMode: GatewayLoadBalancer stop carrying routed egress. To switch, apply and then set every pool's spec from the egress_pool_route output at once.")
+  }
 }

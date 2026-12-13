@@ -28,6 +28,8 @@ creates, for one cluster:
   and a security group that admits nothing from the internet;
 - the controller's IAM role, which may attach and detach only this cluster's
   slots, and only on this cluster's instances;
+- in the default route mode, a Gateway Load Balancer and an endpoint in each
+  zone (see [the route mode](#the-route-mode));
 - optionally, the rules that let the agent tunnel (UDP 6081, and 6181 for
   its staged move off 6081) and WireGuard (UDP 51871, and 51881 for its
   staged move off 51871) pass between nodes,
@@ -51,9 +53,66 @@ traffic leaves from; give them to anyone who allow-lists you.
 With IRSA, set `identity = "irsa"` and `oidc_provider_arn`. The module's
 README lists every input.
 
+### The route mode
+
+Policies steer traffic from a node straight to its gateway. Route tables are
+the other way in: the bootstrap and NAT64 routes, for nodes before their agent
+runs and for anything no policy selects. `route_mode` decides where those
+routes point.
+
+| | `gatewayLoadBalancer` (default) | `direct` |
+| --- | --- | --- |
+| A zone's routes point at | the zone's Gateway Load Balancer endpoint | one slot's ENI |
+| Routed traffic is carried by | every serving gateway in the zone | one gateway |
+| When that gateway dies | the controller moves its target address to a live gateway; in [measurements](https://github.com/Tessarac-LLC/natterjack/blob/main/test/gwlb-proto/RESULTS.md) most new flows worked 1 to 2 s after the move began, and a few failed for up to 6 s | the controller repoints the route at another slot; new flows worked about 1 s after the call began |
+| Extra AWS charges | the load balancer and its endpoints (see [Cost](../cost/#the-gateway-load-balancer)) | none |
+
+In both modes, connections that were open through the dead gateway carried
+its public address and break.
+
+Use `direct` when routed traffic is light, or the zone has one gateway.
+Use the default when routed traffic needs more than one gateway's bandwidth.
+
+In `gatewayLoadBalancer` mode the module also creates:
+
+- one Gateway Load Balancer in the slot subnets, with cross-zone load
+  balancing off, so each zone's traffic stays in its zone;
+- a GENEVE target group of IP targets. Its HTTP health check asks each
+  gateway for `/healthz` on `health_check_port` (default 6088) every 5
+  seconds;
+- an endpoint service, and one endpoint in each zone's slot subnet;
+- a second private address on every slot, its target address, which the
+  controller registers in the target group. The slot's
+  `natterjack.io/target-ip` tag names it;
+- rules that let the slots accept GENEVE (UDP 6081) and the health check
+  only from the slot subnets, where the load balancer is. The agent goes
+  further: it takes GENEVE only from the load balancer's own network
+  interface addresses, which the controller reads from EC2 (see
+  [Security](../security/));
+- a second IAM policy for the controller (see
+  [Cloud permissions](../security/#cloud-permissions)).
+
+Changing `route_mode` on an existing install replaces every slot ENI and
+recreates the routes. The Elastic IPs stay, but gateways stop while the
+controller attaches the new slots.
+
+> **Upgrading an install from before route modes stops its routed egress
+> unless you act.** `route_mode` defaults to `gatewayLoadBalancer`, and an
+> install that never set it has Direct slots and pools that say
+> `routeMode: Direct`. Upgrading the module as it is replaces the slots and
+> points the bootstrap and NAT64 routes at the load balancer, while the pools
+> still say Direct: everything that follows the route tables loses egress
+> until every pool changes. Before you upgrade, add `route_mode = "direct"`
+> to keep the install as it is, or switch on purpose: apply, then set every
+> pool's spec from the `egress_pool_route` output at once. Every plan warns
+> (check `route_mode_matches_existing_slots`) when the cluster's slots are of
+> the other mode. With CloudFormation, pass `RouteMode=direct` to existing
+> slots stacks.
+
 **With CloudFormation**, deploy
 [`deploy/cloudformation`](https://github.com/Tessarac-LLC/natterjack/tree/main/deploy/cloudformation)'s
-`controller.yaml` once for the cluster and `slots.yaml` once per zone. They
+`gateway-load-balancer.yaml` (in the default route mode) and
+`controller.yaml` once for the cluster, and `slots.yaml` once per zone. They
 create the same resources, with Pod Identity; their README lists the
 parameters.
 
@@ -101,7 +160,25 @@ spec: {}
 
 With no settings, the pool claims every slot of the cluster that has no
 `natterjack.io/pool` tag, and runs a gateway for each on any Linux node in
-its zone. [Concepts](../concepts/#egresspool) describes every field. Within a
+its zone. Its routes are `Direct`.
+
+With the module's default route mode, give the pool the target group too.
+The module's `egress_pool_route` output holds these lines:
+
+```yaml
+apiVersion: natterjack.io/v1alpha1
+kind: EgressPool
+metadata:
+  name: default
+spec:
+  routeMode: GatewayLoadBalancer
+  gatewayLoadBalancer:
+    targetGroupARN: arn:aws:elasticloadbalancing:us-east-1:111122223333:targetgroup/njgw-.../...
+    healthCheckPort: 6088
+```
+
+`targetGroupARN` is the module's `target_group_arn` output, and
+`healthCheckPort` must equal its `health_check_port`. [Concepts](../concepts/#egresspool) describes every field. Within a
 minute:
 
 ```sh
@@ -161,21 +238,49 @@ spec:
 
 Nodes still need a way out before their agent runs, to pull images and join
 the cluster. The module's `bootstrap_route_table_ids` points each private
-subnet's default route at its zone's first slot, in place of the NAT
-gateway:
+subnet's default route at its zone's endpoint (or, in `direct` mode, its
+first slot), in place of the NAT gateway:
 
 ```hcl
   bootstrap_route_table_ids = zipmap(module.vpc.azs, module.vpc.private_route_table_ids)
 ```
 
-AWS filters traffic routed through an ENI by the ENI's security groups, so
-the module then lets the slots admit the VPC's primary CIDR. If nodes or pods
-use a secondary CIDR, list every source in `bootstrap_source_cidrs`.
+In `direct` mode, AWS filters traffic routed through an ENI by the ENI's
+security groups, so the module then lets the slots admit the VPC's primary
+CIDR. If nodes or pods use a secondary CIDR, list every source in
+`bootstrap_source_cidrs`. In `gatewayLoadBalancer` mode the slots receive
+routed traffic inside GENEVE from the load balancer, so they admit only the
+load balancer's subnets, and the agent only its addresses.
 
-The route names the ENI, so it stays valid when the controller moves the slot
-to another node. While that slot has no gateway, for instance during its
-repair after a node failure, nodes in the zone that have no agent yet cannot
-reach the internet; running agents steer around it.
+In `direct` mode the route names the ENI, so it stays valid when the
+controller moves the slot to another node. While that slot has no gateway,
+for instance during its repair after a node failure, nodes in the zone that
+have no agent yet cannot reach the internet; running agents steer around it.
+In `gatewayLoadBalancer` mode the route names the endpoint, which never
+moves; the load balancer sends new flows to the zone's serving gateways.
+
+**If Terraform also manages those route tables** (an `aws_route_table` of
+your own, or `module.vpc`'s), add `ignore_tags` for the module's two routes
+tags to the provider that manages them:
+
+```hcl
+provider "aws" {
+  ignore_tags {
+    keys = ["natterjack.io/routes", "natterjack.io/routes-nat64"]
+  }
+}
+```
+
+The module tags each table with `aws_ec2_tag` so the controller may repoint
+its route to another slot in about a second when a gateway stops. Without
+`ignore_tags`, the route table's next apply removes those tags, and failover
+then waits for the slot itself to move, tens of seconds. The pool's
+`RouteTablesUntagged` condition and `natterjack doctor` report it if it
+happens; the module's README covers the alternatives. With CloudFormation,
+whose `slots.yaml` does not tag route tables, put
+`natterjack.io/routes=<clusterName>` (and
+`natterjack.io/routes-nat64=<clusterName>` for NAT64) in the `Tags` of the
+`AWS::EC2::RouteTable` in the stack that owns it.
 
 Apply the routes, run `natterjack doctor` again, and delete the NAT gateways
 once traffic has left through the slots for a while. [Cost](../cost/)

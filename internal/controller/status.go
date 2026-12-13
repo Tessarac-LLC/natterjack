@@ -30,8 +30,9 @@ import (
 
 // Status builds a pool's status from its slot table. nodeZones are the zones
 // that have nodes with an agent, because pods there need egress even when
-// the zone has no slot.
-func Status(generation int64, slots []v1.SlotStatus, nodeZones []string, old []metav1.Condition) v1.EgressPoolStatus {
+// the zone has no slot. untagged are the routes to the pool's slots that the
+// controller may not repoint.
+func Status(generation int64, slots []v1.SlotStatus, nodeZones []string, untagged []UntaggedRoute, old []metav1.Condition) v1.EgressPoolStatus {
 	st := v1.EgressPoolStatus{ObservedGeneration: generation, Slots: slots, Conditions: slices.Clone(old)}
 
 	zones := map[string]*v1.ZoneStatus{}
@@ -121,5 +122,70 @@ func Status(generation int64, slots []v1.SlotStatus, nodeZones []string, old []m
 	list(v1.ConditionSlotsQuarantined, v1.SlotQuarantined, "SafetyCheckFailed", "slots failing safety checks")
 	list(v1.ConditionSlotsUnschedulable, v1.SlotUnschedulable, "NoEligibleNode", "slots with no eligible node")
 	list(v1.ConditionForeignSlots, v1.SlotForeign, "AttachedOutsideCluster", "slots attached outside this cluster")
+	if len(untagged) > 0 {
+		// A condition message holds at most 32768 characters, and one
+		// over it fails the whole status update: list the first
+		// maxUntaggedListed and count the rest.
+		routes := make([]string, 0, min(len(untagged), maxUntaggedListed)+1)
+		for _, r := range untagged[:min(len(untagged), maxUntaggedListed)] {
+			routes = append(routes, fmt.Sprintf("%s (%s to %s)", r.Table, r.Destination, r.Slot))
+		}
+		if n := len(untagged) - maxUntaggedListed; n > 0 {
+			routes = append(routes, fmt.Sprintf("and %d more", n))
+		}
+		cond(v1.ConditionRouteTablesUntagged, true, "MissingRoutesTag", fmt.Sprintf(
+			"route tables without a %s or %s tag naming this cluster send traffic to this pool's slots; "+
+				"those routes never move when a gateway stops, but wait for its slot to move (tens of seconds): %s",
+			v1.TagRoutes, v1.TagRoutesNAT64, strings.Join(routes, ", ")))
+	} else {
+		cond(v1.ConditionRouteTablesUntagged, false, "None", "every route to this pool's slots is in a route table the controller may repoint")
+	}
 	return st
 }
+
+// loadBalancerConditions sets a GatewayLoadBalancer pool's UntargetedSlots
+// and TargetGroupShared conditions from the plan, and removes them from any
+// other pool.
+func loadBalancerConditions(st *v1.EgressPoolStatus, pool *v1.EgressPool, plan Plan) {
+	lb := pool.Spec.GatewayLoadBalancer
+	if pool.Spec.RouteMode != v1.RouteModeGatewayLoadBalancer || lb == nil {
+		meta.RemoveStatusCondition(&st.Conditions, v1.ConditionUntargetedSlots)
+		meta.RemoveStatusCondition(&st.Conditions, v1.ConditionTargetGroupShared)
+		meta.RemoveStatusCondition(&st.Conditions, v1.ConditionTargetGroupMissing)
+		return
+	}
+	cond := func(t string, ok bool, reason, msg string) {
+		s := metav1.ConditionFalse
+		if ok {
+			s = metav1.ConditionTrue
+		}
+		meta.SetStatusCondition(&st.Conditions, metav1.Condition{Type: t, Status: s, Reason: reason, Message: msg, ObservedGeneration: pool.Generation})
+	}
+	if why, ok := plan.TargetGroupMissing[pool.Name]; ok {
+		cond(v1.ConditionTargetGroupMissing, true, "TargetGroupMissing",
+			"the pool's target group cannot be used, so its gateways take no load balancer traffic and nothing is registered: "+why)
+	} else if !plan.TargetGroupUnread[pool.Name] {
+		cond(v1.ConditionTargetGroupMissing, false, "TargetGroupFound", "the target group exists and carries IP targets over GENEVE")
+	}
+	// A group not read this pass is neither found nor missing: the
+	// condition stays as it was.
+	if owner := plan.TargetGroupShared[pool.Name]; owner != "" {
+		cond(v1.ConditionTargetGroupShared, true, "TargetGroupShared",
+			fmt.Sprintf("pool %s, older, also names target group %s, so this pool is refused: nothing of it is registered and its gateways take no load balancer traffic; give it a target group of its own", owner, lb.TargetGroupARN))
+		// Its targets are not planned, so nothing is known of them.
+		meta.RemoveStatusCondition(&st.Conditions, v1.ConditionUntargetedSlots)
+		return
+	}
+	cond(v1.ConditionTargetGroupShared, false, "OwnTargetGroup", "no other pool names this target group")
+	if ids := plan.Untargeted[pool.Name]; len(ids) > 0 {
+		cond(v1.ConditionUntargetedSlots, true, "NoTargetAddress",
+			"slots that cannot take the load balancer's traffic, though their gateways may report serving: "+strings.Join(ids, "; "))
+	} else {
+		cond(v1.ConditionUntargetedSlots, false, "None", "none")
+	}
+}
+
+// maxUntaggedListed is how many untagged routes the RouteTablesUntagged
+// condition names; at about 120 bytes each they stay far below the 32768
+// characters a condition message may hold.
+const maxUntaggedListed = 100

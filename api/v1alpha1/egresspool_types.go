@@ -74,6 +74,11 @@ const (
 	// TagRoutesNAT64 does the same for a table's NAT64 route; a table that
 	// holds both routes carries both tags, so removing one keeps the other.
 	TagRoutesNAT64 = Group + "/routes-nat64"
+	// TagTargetIP names, on a slot of a GatewayLoadBalancer pool, the
+	// secondary private IP created with it as its load balancer target
+	// address. The controller registers it and moves it between the pool's
+	// slots; it never creates or deletes one.
+	TagTargetIP = Group + "/target-ip"
 )
 
 // TunnelType selects the encapsulation between source nodes and gateways.
@@ -100,8 +105,40 @@ const (
 	SafetyChecksWarn SafetyChecks = "Warn"
 )
 
+// RouteMode is how VPC route tables reach a pool's gateways.
+// +kubebuilder:validation:Enum=Direct;GatewayLoadBalancer
+type RouteMode string
+
+const (
+	// RouteModeDirect points each route table at one gateway's slot
+	// interface. When the gateway dies, the controller repoints the route at
+	// another serving slot. It costs nothing beyond the gateways.
+	RouteModeDirect RouteMode = "Direct"
+	// RouteModeGatewayLoadBalancer points route tables at an AWS Gateway Load
+	// Balancer endpoint, which spreads routed flows over every serving
+	// gateway of the zone. The controller registers the gateways as targets.
+	RouteModeGatewayLoadBalancer RouteMode = "GatewayLoadBalancer"
+)
+
+// GatewayLoadBalancerSpec configures RouteModeGatewayLoadBalancer.
+type GatewayLoadBalancerSpec struct {
+	// TargetGroupARN is the Gateway Load Balancer's GENEVE target group,
+	// with IP targets, that the controller registers the pool's gateways in.
+	// +kubebuilder:validation:Pattern=`^arn:aws[a-z-]*:elasticloadbalancing:[a-z0-9-]+:[0-9]{12}:targetgroup/[A-Za-z0-9-]{1,32}/[0-9a-f]+$`
+	TargetGroupARN string `json:"targetGroupARN"`
+	// HealthCheckPort is the TCP port each gateway answers the target
+	// group's HTTP health check on, at its target address: 200 while its
+	// datapath self-test passes. It must match the target group's.
+	// +optional
+	// +kubebuilder:default=6088
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65535
+	HealthCheckPort int32 `json:"healthCheckPort,omitempty"`
+}
+
 // EgressPoolSpec defines a set of egress slots and how gateways are run for them.
 // +kubebuilder:validation:XValidation:rule="!has(self.maxGatewaysPerZone) || self.maxGatewaysPerZone >= 1",message="maxGatewaysPerZone must be at least 1"
+// +kubebuilder:validation:XValidation:rule="(has(self.routeMode) && self.routeMode == 'GatewayLoadBalancer') == has(self.gatewayLoadBalancer)",message="gatewayLoadBalancer is required with routeMode GatewayLoadBalancer, and allowed only with it"
 type EgressPoolSpec struct {
 	// Discovery selects the cloud slots that belong to this pool.
 	// +optional
@@ -150,6 +187,19 @@ type EgressPoolSpec struct {
 	// the NAT64 prefix that DNS64 synthesizes addresses in.
 	// +optional
 	NAT64 NAT64 `json:"nat64,omitempty"`
+
+	// RouteMode is how VPC route tables reach the pool's gateways: Direct,
+	// to one gateway's slot interface per route table, or
+	// GatewayLoadBalancer, through a Gateway Load Balancer that spreads
+	// routed flows over every gateway of the zone. Steered traffic, from
+	// nodes running the agent, never takes the load balancer.
+	// +optional
+	// +kubebuilder:default=Direct
+	RouteMode RouteMode `json:"routeMode,omitempty"`
+
+	// GatewayLoadBalancer configures routeMode GatewayLoadBalancer.
+	// +optional
+	GatewayLoadBalancer *GatewayLoadBalancerSpec `json:"gatewayLoadBalancer,omitempty"`
 }
 
 // NAT64 configures a pool's IPv6 to IPv4 translation.
@@ -192,7 +242,10 @@ type Discovery struct {
 
 // Probe sets gateway liveness probing from every source node.
 type Probe struct {
-	// IntervalMilliseconds between probes to each gateway.
+	// IntervalMilliseconds between probes to each gateway in the node's own
+	// zone. A gateway in another zone is probed at most once a second while
+	// the node's flows stay in its zone, since probes between zones are
+	// charged.
 	// +optional
 	// +kubebuilder:default=100
 	// +kubebuilder:validation:Minimum=20
@@ -271,6 +324,26 @@ const (
 	// ConditionCloudAccess is false, with the failing call and the identity in
 	// use, while the controller cannot read the cloud.
 	ConditionCloudAccess = "CloudAccess"
+	// ConditionUntargetedSlots is true, naming them, while slots of a
+	// GatewayLoadBalancer pool cannot take the load balancer's traffic: no
+	// natterjack.io/target-ip tag, or a target address on no slot of the
+	// pool. Set on GatewayLoadBalancer pools only.
+	ConditionUntargetedSlots = "UntargetedSlots"
+	// ConditionTargetGroupShared is true while an older pool names the same
+	// target group: this pool is then refused, nothing of it is registered,
+	// and its gateways take no load balancer traffic. Set on
+	// GatewayLoadBalancer pools only.
+	ConditionTargetGroupShared = "TargetGroupShared"
+	// ConditionRouteTablesUntagged is true, naming them, while route tables
+	// send traffic to the pool's slots without TagRoutes or TagRoutesNAT64
+	// for this cluster: their routes never move off a gateway that stops,
+	// and wait for its slot to move instead.
+	ConditionRouteTablesUntagged = "RouteTablesUntagged"
+	// ConditionTargetGroupMissing is true while the pool's target group
+	// does not exist or cannot carry it (not IP targets over GENEVE): its
+	// gateways then take no load balancer traffic. Set on
+	// GatewayLoadBalancer pools only.
+	ConditionTargetGroupMissing = "TargetGroupMissing"
 )
 
 // EgressPoolStatus is the observed state of an EgressPool.
@@ -295,7 +368,9 @@ type EgressPoolStatus struct {
 	// +listMapKey=id
 	Slots []SlotStatus `json:"slots,omitempty"`
 	// Conditions: Ready, Degraded, CrossZoneEgress, SlotsQuarantined,
-	// SlotsUnschedulable, ForeignSlots, CloudAccess.
+	// SlotsUnschedulable, ForeignSlots, CloudAccess, RouteTablesUntagged and,
+	// for a GatewayLoadBalancer pool, UntargetedSlots, TargetGroupShared and
+	// TargetGroupMissing.
 	// +optional
 	// +listType=map
 	// +listMapKey=type

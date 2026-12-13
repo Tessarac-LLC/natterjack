@@ -18,6 +18,28 @@ variable "slot_subnets" {
   }
 }
 
+variable "route_mode" {
+  description = "How the route tables reach the gateways. \"gatewayLoadBalancer\" points each zone's routes at a Gateway Load Balancer endpoint, which spreads flows over every serving gateway of the zone; the module then creates the load balancer, its GENEVE target group, an endpoint per zone, and gives each slot a target address. Set the pools' spec.routeMode to GatewayLoadBalancer and spec.gatewayLoadBalancer from the egress_pool_route output. \"direct\" points each zone's routes at one slot ENI, which the controller repoints on failover, with no load balancer cost. Changing it on an existing install replaces every slot ENI (the Elastic IPs stay) and recreates the bootstrap and NAT64 routes."
+  type        = string
+  default     = "gatewayLoadBalancer"
+
+  validation {
+    condition     = contains(["gatewayLoadBalancer", "direct"], var.route_mode)
+    error_message = "route_mode must be \"gatewayLoadBalancer\" or \"direct\"."
+  }
+}
+
+variable "health_check_port" {
+  description = "TCP port each gateway answers the Gateway Load Balancer's HTTP health check on, at its target address. Must match the pools' spec.gatewayLoadBalancer.healthCheckPort (default 6088). Used only when route_mode is \"gatewayLoadBalancer\"."
+  type        = number
+  default     = 6088
+
+  validation {
+    condition     = var.health_check_port >= 1 && var.health_check_port <= 65535 && floor(var.health_check_port) == var.health_check_port
+    error_message = "health_check_port must be a port number."
+  }
+}
+
 variable "slots_per_subnet" {
   description = "Slots (ENI with an Elastic IP) per subnet. Two give a zone a warm replacement: the controller fails over by moving an attached slot or using a spare."
   type        = number
@@ -78,7 +100,7 @@ variable "eip_ipam_pool_id" {
 }
 
 variable "bootstrap_route_table_ids" {
-  description = "Private route tables, keyed by zone name as in slot_subnets, whose 0.0.0.0/0 route should point at that zone's first slot. Nodes then reach the internet before their agent runs. Leave empty if the cluster keeps another default route."
+  description = "Private route tables, keyed by zone name as in slot_subnets, whose 0.0.0.0/0 route should point at that zone's first slot (route_mode \"direct\") or its Gateway Load Balancer endpoint (route_mode \"gatewayLoadBalancer\"). Nodes then reach the internet before their agent runs. Leave empty if the cluster keeps another default route."
   type        = map(string)
   default     = {}
 
@@ -89,7 +111,7 @@ variable "bootstrap_route_table_ids" {
 }
 
 variable "bootstrap_source_cidrs" {
-  description = "Sources the slots admit when bootstrap_route_table_ids is set: the addresses of the nodes and pods behind those route tables. Null admits the VPC's primary CIDR; list a secondary CIDR here if nodes or pods use one."
+  description = "Sources the slots admit when bootstrap_route_table_ids is set, in route_mode \"direct\" (behind a Gateway Load Balancer the slots admit only its subnets): the addresses of the nodes and pods behind those route tables. Null admits the VPC's primary CIDR; list a secondary CIDR here if nodes or pods use one."
   type        = list(string)
   default     = null
 
@@ -102,13 +124,13 @@ variable "bootstrap_source_cidrs" {
 }
 
 variable "repoint_routes" {
-  description = "Let the controller repoint the bootstrap and NAT64 routes at another of the pool's slots, in about a second, when the gateway they target stops serving: the module tags those route tables natterjack.io/routes=<cluster_name>, the only tables the controller's policy may change. False leaves each route on its slot, which then recovers only when the slot moves to another node (tens of seconds)."
+  description = "Let the controller repoint the bootstrap and NAT64 routes at another of the pool's slots, in about a second, when the gateway they target stops serving: the module tags those route tables natterjack.io/routes=<cluster_name>, the only tables the controller's policy may change. Direct mode only: in gatewayLoadBalancer mode the routes target endpoints that never move. False leaves each route on its slot, which then recovers only when the slot moves to another node (tens of seconds). If Terraform also manages those route tables, give their provider ignore_tags for natterjack.io/routes and natterjack.io/routes-nat64, or its next apply removes the tags; see the README."
   type        = bool
   default     = true
 }
 
 variable "nat64_route_table_ids" {
-  description = "Route tables, keyed by zone name as in slot_subnets, whose nat64_prefix route should point at that zone's first slot, for IPv6 pods and nodes (an EKS cluster with ip_family ipv6, DNS64 on its subnets) reaching IPv4-only destinations through Natterjack instead of a NAT gateway. Pools must enable NAT64 with the same prefix. Leave empty to keep another NAT64 route."
+  description = "Route tables, keyed by zone name as in slot_subnets, whose nat64_prefix route should point at that zone's first slot (or, in route_mode \"gatewayLoadBalancer\", its endpoint), for IPv6 pods and nodes (an EKS cluster with ip_family ipv6, DNS64 on its subnets) reaching IPv4-only destinations through Natterjack instead of a NAT gateway. Pools must enable NAT64 with the same prefix. Leave empty to keep another NAT64 route."
   type        = map(string)
   default     = {}
 
@@ -135,7 +157,7 @@ variable "nat64_prefix" {
 }
 
 variable "nat64_source_cidrs" {
-  description = "IPv6 sources the slots admit when nat64_route_table_ids is set: the addresses of the pods and nodes behind those route tables. Null admits the VPC's primary IPv6 CIDR; list the blocks yourself if the VPC has more than one."
+  description = "IPv6 sources the slots admit when nat64_route_table_ids is set, in route_mode \"direct\": the addresses of the pods and nodes behind those route tables. Null admits the VPC's primary IPv6 CIDR; list the blocks yourself if the VPC has more than one."
   type        = list(string)
   default     = null
 
