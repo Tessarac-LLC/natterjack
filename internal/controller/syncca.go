@@ -53,12 +53,13 @@ const (
 	certLifetime    = 24 * time.Hour
 	certRenewBefore = 8 * time.Hour
 	// caPromoteAfter is how long a new CA is only trusted, shipped in every
-	// gateway's bundle beside the one that signs, before it signs. Agents
-	// apply their pod's bundle on the watch event its write causes, in
-	// seconds; this leaves room for an agent restarting (AgentRestartGrace)
-	// and for passes that fail, so no gateway is handed a certificate its
-	// peers cannot verify yet. The old CA stays good for caRenewBefore,
-	// far longer.
+	// gateway's bundle beside the one that signs, counted from the first
+	// pass that wrote that bundle to every gateway's assignment, before it
+	// signs. Agents apply their pod's bundle on the watch event its write
+	// causes, in seconds; this leaves room for an agent restarting
+	// (AgentRestartGrace), so no gateway is handed a certificate its peers
+	// cannot verify yet. The old CA stays good for caRenewBefore, far
+	// longer.
 	caPromoteAfter = 10 * time.Minute
 )
 
@@ -68,10 +69,11 @@ const (
 	caKeyKey      = "ca.key"
 	caPreviousKey = "previous.crt"
 	// The CA that takes over next, trusted but not signing yet, and when
-	// it may start signing (RFC 3339).
+	// a pass first wrote a bundle holding it to every gateway (RFC 3339;
+	// absent until one has): it signs caPromoteAfter after that.
 	caNextCertKey = "next.crt"
 	caNextKeyKey  = "next.key"
-	caPromoteKey  = "next.promote-after"
+	caShippedKey  = "next.shipped-at"
 )
 
 // syncCA is the state sync CA: its certificate and key, and the bundle
@@ -80,6 +82,10 @@ type syncCA struct {
 	cert   *x509.Certificate
 	key    crypto.Signer
 	bundle string
+	// next is the CA shipped in the bundle that does not sign yet, and
+	// shipped whether a pass has written that bundle to every gateway.
+	next    *x509.Certificate
+	shipped bool
 }
 
 // stateSyncCA reads the CA from its Secret, creating it the first time and
@@ -123,11 +129,20 @@ func (r *Reconciler) stateSyncCA(ctx context.Context, now time.Time) (*syncCA, e
 		ca = &syncCA{cert: &x509.Certificate{}}
 	}
 	next, nextErr := parseCA(s.Data[caNextCertKey], s.Data[caNextKeyKey])
-	promote, perr := time.Parse(time.RFC3339, string(s.Data[caPromoteKey]))
-	if nextErr != nil || perr != nil {
+	if nextErr != nil || !now.Before(next.cert.NotAfter) {
 		next = nil
 	}
+	shippedAt, serr := time.Parse(time.RFC3339, string(s.Data[caShippedKey]))
+	shipped := serr == nil
 	switch {
+	case ca.cert.Raw == nil && next != nil:
+		// The signing CA cannot be used, but the next one, which gateways
+		// may already trust, can: it signs now.
+		s.Data = map[string][]byte{caCertKey: s.Data[caNextCertKey], caKeyKey: s.Data[caNextKeyKey]}
+		if err := r.Client.Update(ctx, &s); err != nil {
+			return nil, fmt.Errorf("replace the state sync CA in %s with the next one: %w", key, err)
+		}
+		ca, next = next, nil
 	case ca.cert.Raw == nil:
 		// Nothing usable signs: the replacement signs at once, as there is
 		// no trusted CA whose certificates it would cut off.
@@ -142,7 +157,7 @@ func (r *Reconciler) stateSyncCA(ctx context.Context, now time.Time) (*syncCA, e
 		if ca, err = parseCA(cert, k); err != nil {
 			return nil, err
 		}
-	case next != nil && !now.Before(promote):
+	case next != nil && shipped && !now.Before(shippedAt.Add(caPromoteAfter)):
 		// Every gateway has had the new CA in its bundle for
 		// caPromoteAfter: it signs now, the old one trusted until it
 		// expires.
@@ -160,12 +175,13 @@ func (r *Reconciler) stateSyncCA(ctx context.Context, now time.Time) (*syncCA, e
 			return nil, err
 		}
 		s.Data[caNextCertKey], s.Data[caNextKeyKey] = cert, k
-		s.Data[caPromoteKey] = []byte(now.Add(caPromoteAfter).UTC().Format(time.RFC3339))
+		delete(s.Data, caShippedKey)
+		shipped = false
 		// Optimistic: a conflict means another replica started it first.
 		if err := r.Client.Update(ctx, &s); err != nil {
 			return nil, fmt.Errorf("start rotating the state sync CA in %s: %w", key, err)
 		}
-		r.Recorder.Eventf(&s, nil, corev1.EventTypeNormal, "StateSyncCARotating", "RotateCA", "made a new state sync CA; gateways trust it now, and it signs from %s", now.Add(caPromoteAfter).UTC().Format(time.RFC3339))
+		r.Recorder.Eventf(&s, nil, corev1.EventTypeNormal, "StateSyncCARotating", "RotateCA", "made a new state sync CA; it goes into every gateway's bundle now, and signs %s after every gateway has been given it", caPromoteAfter)
 		if next, err = parseCA(cert, k); err != nil {
 			return nil, err
 		}
@@ -173,6 +189,7 @@ func (r *Reconciler) stateSyncCA(ctx context.Context, now time.Time) (*syncCA, e
 	bundle := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.cert.Raw}))
 	if next != nil {
 		bundle += string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: next.cert.Raw}))
+		ca.next, ca.shipped = next.cert, shipped
 	}
 	if prev, err := parseCert(s.Data[caPreviousKey]); err == nil && now.Before(prev.NotAfter) {
 		bundle += string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: prev.Raw}))
@@ -326,7 +343,7 @@ func (ca *syncCA) good(have string, spki []byte, node string, now time.Time) boo
 // and the CA bundle, from the request its agent published. A gateway that
 // has published none yet gets the bundle alone; its peers refuse it until
 // it has a certificate.
-func (r *Reconciler) signAgents(ctx context.Context, plan Plan, agents map[string]*corev1.Pod, now time.Time) error {
+func (r *Reconciler) signAgents(ctx context.Context, plan Plan, agents map[string]*corev1.Pod, now time.Time) (*syncCA, error) {
 	need := false
 	for _, w := range plan.Agents {
 		if w.Gateway.StateSync != nil {
@@ -334,7 +351,7 @@ func (r *Reconciler) signAgents(ctx context.Context, plan Plan, agents map[strin
 		}
 	}
 	if !need || r.CASecret == "" {
-		return nil
+		return nil, nil
 	}
 	ca, caErr := r.stateSyncCA(ctx, now)
 	var errs []error
@@ -362,5 +379,34 @@ func (r *Reconciler) signAgents(ctx context.Context, plan Plan, agents map[strin
 		}
 		plan.Agents[name] = w
 	}
-	return errors.Join(errs...)
+	return ca, errors.Join(errs...)
+}
+
+// caShipped records, the first time a pass wrote the bundle holding the
+// next CA to every gateway's assignment, when that was: the next CA signs
+// caPromoteAfter later. A pass with any gateway not written records
+// nothing.
+func (r *Reconciler) caShipped(ctx context.Context, ca *syncCA, now time.Time) error {
+	if ca == nil || ca.next == nil || ca.shipped {
+		return nil
+	}
+	reader := r.CAReader
+	if reader == nil {
+		reader = r.Client
+	}
+	key := client.ObjectKey{Namespace: r.Namespace, Name: r.CASecret}
+	var s corev1.Secret
+	if err := reader.Get(ctx, key, &s); err != nil {
+		return fmt.Errorf("read the state sync CA secret %s: %w", key, err)
+	}
+	// Rotated or promoted meanwhile, or recorded already: nothing to do.
+	next, perr := parseCert(s.Data[caNextCertKey])
+	if perr != nil || !bytes.Equal(next.Raw, ca.next.Raw) || len(s.Data[caShippedKey]) > 0 {
+		return nil //nolint:nilerr // a next CA that is gone or changed is not an error here
+	}
+	s.Data[caShippedKey] = []byte(now.UTC().Format(time.RFC3339))
+	if err := r.Client.Update(ctx, &s); err != nil {
+		return fmt.Errorf("record that every gateway has the next state sync CA in %s: %w", key, err)
+	}
+	return nil
 }

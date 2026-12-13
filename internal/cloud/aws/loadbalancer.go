@@ -255,8 +255,11 @@ func (p *Provider) MoveEgressIP(ctx context.Context, ip, slotID string) error {
 }
 
 // AssignEgressIP implements cloud.EgressMover: no reassignment, so an
-// address another interface of the subnet now uses is refused
-// (PrivateIpAddressInUse), never taken from it.
+// address another interface of the subnet now uses is refused, never taken
+// from it. Any error is a refusal; measured on AWS (us-east-1, 2026-12-13),
+// an address another interface holds, as a secondary or its primary, fails
+// with InvalidParameterValue, "[<ip>] assigned, but move is not allowed.",
+// and stays where it is.
 func (p *Provider) AssignEgressIP(ctx context.Context, ip, slotID string) error {
 	_, err := p.ec2.AssignPrivateIpAddresses(ctx, &ec2.AssignPrivateIpAddressesInput{
 		NetworkInterfaceId: aws.String(slotID),

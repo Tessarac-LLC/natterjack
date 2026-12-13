@@ -158,7 +158,7 @@ func (f *fakeCloud) AssignEgressIP(_ context.Context, ip, slot string) error {
 	}
 	for _, s := range f.slots {
 		if slices.Contains(s.SecondaryIPs, ip) {
-			return errors.New("PrivateIpAddressInUse")
+			return errors.New("InvalidParameterValue: [" + ip + "] assigned, but move is not allowed.")
 		}
 	}
 	f.ops = append(f.ops, "assign "+ip+" "+slot)

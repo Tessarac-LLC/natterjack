@@ -168,6 +168,13 @@ locals {
 resource "aws_eip_association" "slot" {
   for_each = { for k, v in local.slots : k => v if !contains(keys(local.sync_slots), k) }
 
+  # A zone leaving state_sync_zones without its slots replaced: its egress
+  # tags go first, so the controller no longer associates the Elastic IP
+  # with the egress address once Terraform has put it on the primary.
+  # Terraform orders this create after those destroys only through this
+  # dependency; without it they run in parallel.
+  depends_on = [aws_ec2_tag.slot_egress_ip, aws_ec2_tag.slot_egress_eip]
+
   allocation_id        = local.slot_eips[each.key].allocation_id
   network_interface_id = local.slot_enis[each.key].id
 }

@@ -283,6 +283,7 @@ func egressProblems(s *cloud.Slot, eips map[string]egressEIP, eipErr error) []st
 	s.EgressAllocationID = alloc
 	if eipErr != nil {
 		s.EgressUnknown = eipErr.Error()
+		s.EgressDenied = denied(eipErr)
 		return nil
 	}
 	eip, ok := eips[alloc]
@@ -292,6 +293,19 @@ func egressProblems(s *cloud.Slot, eips map[string]egressEIP, eipErr error) []st
 	s.PublicIP = eip.publicIP
 	s.EgressAssociation = eip.assoc
 	return nil
+}
+
+// denied reports whether err is EC2 refusing a call for lack of permission.
+func denied(err error) bool {
+	var api smithy.APIError
+	if !errors.As(err, &api) {
+		return false
+	}
+	switch api.ErrorCode() {
+	case "UnauthorizedOperation", "AccessDenied", "AccessDeniedException":
+		return true
+	}
+	return false
 }
 
 func hasTag(tags []types.Tag, key, value string) bool {

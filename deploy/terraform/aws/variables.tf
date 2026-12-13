@@ -273,7 +273,7 @@ variable "state_sync" {
 }
 
 variable "state_sync_zones" {
-  description = "With state_sync, the zones (keys of slot_subnets) whose slots get an egress address; null for every zone. Turning state_sync on for existing slots replaces them: list one zone at a time (an empty list first turns on the controller's policy and the sync port and changes no slot), replace that zone's slots, then add the next. Slots of the other zones keep their Elastic IP on their primary address, held by Terraform, and their pool's EgressAddressMissing condition names them meanwhile."
+  description = "With state_sync, the zones (keys of slot_subnets) whose slots get an egress address; null for every zone. Turning state_sync on for existing slots replaces them: list one zone at a time (an empty list first turns on the controller's policy and the sync port and changes no slot), replace that zone's slots, then add the next. Turning it off goes the same way, removing a zone and replacing its slots. Slots of the other zones keep their Elastic IP on their primary address, held by Terraform, and their pool's EgressAddressMissing condition names them meanwhile."
   type        = list(string)
   default     = null
 

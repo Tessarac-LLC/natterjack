@@ -259,3 +259,76 @@ func parseLeaf(t *testing.T, b64 string) *x509.Certificate {
 }
 
 func jsonUnmarshal(s string, v any) error { return json.Unmarshal([]byte(s), v) }
+
+// Third review, 7: the next CA signs only caPromoteAfter after a pass gave
+// every gateway the bundle holding it, not on a clock that ran while no
+// pass could; and a signing CA that cannot be used gives way to a next one
+// gateways already trust, not to a fresh one.
+func TestStateSyncCAPromotion(t *testing.T) {
+	h := newHarness(t, "promote")
+	h.r.CASecret = "promote-ca"
+	t.Cleanup(func() {
+		_ = k8s.Delete(context.Background(), &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "promote-ca"}})
+	})
+	h.create(&v1.EgressPool{ObjectMeta: metav1.ObjectMeta{Name: "promote"}, Spec: v1.EgressPoolSpec{StateSync: v1.StateSyncEnabled}})
+	h.node("pr-1", "us-east-2a")
+	h.agent("promote", "pr-1")
+	h.cloud.slots["eni-1"] = &cloud.Slot{ID: "eni-1", Zone: "us-east-2a", PublicIP: "203.0.113.1", MAC: "02:00:00:00:00:01", PrivateIP: "10.0.0.5", SubnetCIDR: "10.0.0.0/24", Tags: map[string]string{}}
+	h.reconcile()
+	secret := func() corev1.Secret {
+		t.Helper()
+		var s corev1.Secret
+		if err := k8s.Get(h.ctx, client.ObjectKey{Namespace: ns, Name: "promote-ca"}, &s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	// A next CA made long ago that no pass has shipped (every pass failed
+	// since): it is shipped now and signs only caPromoteAfter later.
+	s := secret()
+	oldCA := s.Data[caCertKey]
+	cert, k, err := newCA(h.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Data[caNextCertKey], s.Data[caNextKeyKey] = cert, k
+	s.Data["next.promote-after"] = []byte(h.now.Add(-time.Hour).UTC().Format(time.RFC3339))
+	if err := k8s.Update(h.ctx, &s); err != nil {
+		t.Fatal(err)
+	}
+	h.now = h.now.Add(time.Hour)
+	h.reconcile()
+	if s = secret(); string(s.Data[caCertKey]) != string(oldCA) {
+		t.Fatal("the next CA signed in the pass that first gave it to the gateways")
+	}
+	if !strings.Contains(h.pod("agent-pr-1").Annotations[v1.AnnotationStateSyncCA], string(cert)) {
+		t.Fatal("the next CA is not in the gateway's bundle")
+	}
+	h.now = h.now.Add(caPromoteAfter - time.Minute)
+	h.reconcile()
+	if s = secret(); string(s.Data[caCertKey]) != string(oldCA) {
+		t.Fatal("the next CA signed before caPromoteAfter had passed since it was shipped")
+	}
+	h.now = h.now.Add(2 * time.Minute)
+	h.reconcile()
+	if s = secret(); string(s.Data[caCertKey]) != string(cert) {
+		t.Fatal("the next CA did not sign caPromoteAfter after it was shipped")
+	}
+
+	// A next CA is pending and the signing one becomes unusable: the next
+	// one signs, as gateways may trust it already.
+	cert2, k2, err := newCA(h.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s = secret()
+	s.Data[caNextCertKey], s.Data[caNextKeyKey] = cert2, k2
+	s.Data[caKeyKey] = []byte("not a key")
+	if err := k8s.Update(h.ctx, &s); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile()
+	if s = secret(); string(s.Data[caCertKey]) != string(cert2) {
+		t.Fatal("an unusable CA was replaced by a fresh one, not by the next one gateways trust")
+	}
+}

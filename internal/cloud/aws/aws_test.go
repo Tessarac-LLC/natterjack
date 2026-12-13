@@ -110,7 +110,7 @@ func (f *fakeEC2) AssignPrivateIpAddresses(_ context.Context, in *ec2.AssignPriv
 			}
 			held := slices.ContainsFunc(e.PrivateIpAddresses, func(a types.NetworkInterfacePrivateIpAddress) bool { return aws.ToString(a.PrivateIpAddress) == ip })
 			if held && !aws.ToBool(in.AllowReassignment) {
-				return nil, &smithy.GenericAPIError{Code: "PrivateIpAddressInUse", Message: ip + " is in use"}
+				return nil, &smithy.GenericAPIError{Code: "InvalidParameterValue", Message: "[" + ip + "] assigned, but move is not allowed."}
 			}
 			e.PrivateIpAddresses = slices.DeleteFunc(e.PrivateIpAddresses, func(a types.NetworkInterfacePrivateIpAddress) bool { return aws.ToString(a.PrivateIpAddress) == ip })
 		}

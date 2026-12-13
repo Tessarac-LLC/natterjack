@@ -801,9 +801,12 @@ func TestGatewayRoleStateSyncPeers(t *testing.T) {
 		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{v1.LabelGateway: "true"}, Annotations: map[string]string{v1.AnnotationGateway: string(raw)}}}
 		return gatewayRole(p)
 	}
-	r, err := role(v1.StateSyncPeer{Node: "gw-2", Address: "10.0.1.2", EgressIPs: []string{"10.0.9.31", "10.0.9.30", "10.0.9.31"}}, v1.StateSyncPeer{Node: "gw-3", Address: "10.0.1.3", EgressIPs: []string{}})
+	r, err := role(v1.StateSyncPeer{Node: "gw-2", Address: "10.0.1.2", EgressIPs: []string{"10.0.9.31", "10.0.9.30", "10.0.9.31"}}, v1.StateSyncPeer{Node: "gw-3", Address: "10.0.1.3", EgressIPs: []string{}, Down: true})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if r.StateSync.Peers["gw-2"].Down || !r.StateSync.Peers["gw-3"].Down {
+		t.Fatalf("a peer listed down is not read as down: %+v", r.StateSync.Peers)
 	}
 	p := r.StateSync.Peers["gw-2"]
 	if p.Addr != netip.MustParseAddr("10.0.1.2") || !slices.Equal(p.Egress, []netip.Addr{netip.MustParseAddr("10.0.9.30"), netip.MustParseAddr("10.0.9.31")}) || len(r.StateSync.Peers) != 2 {

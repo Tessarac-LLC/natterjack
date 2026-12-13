@@ -82,7 +82,7 @@ func TestReviewReconcilerAssignsVanishedAddressBack(t *testing.T) {
 	sc := newEgressScene(t, "rvanish", v1.StateSyncDisabled)
 	sc.h.cloud.slots["eni-1"].SecondaryIPs = nil
 	sc.h.cloud.ops = nil
-	sc.h.cloud.failAssignEgress = errors.New("PrivateIpAddressInUse")
+	sc.h.cloud.failAssignEgress = errors.New("InvalidParameterValue: [10.0.0.51] assigned, but move is not allowed")
 	if _, err := sc.h.r.Reconcile(sc.h.ctx, request); err == nil {
 		t.Fatal("a refused assignment was not reported")
 	}
@@ -167,16 +167,18 @@ func TestReviewRoutesStopWaitingForASilentTaker(t *testing.T) {
 	}
 }
 
-// C3: a route does not wait for a taker that can no longer take: one whose
-// agent stopped being ready keeps the address (it is not dead) but will
-// never say it holds it. The route goes where it would without state sync.
+// C3: a route does not wait for a taker that can no longer take: one that
+// failed its safety checks keeps the address (it is not dead) but is no
+// route target. The route goes where it would without state sync.
 func TestReviewRoutesDoNotWaitForATakerThatCannotTake(t *testing.T) {
 	slots, nodes := egressCluster()
 	sees(nodes, byName(nodes, "gw1").Addr, "w5", "w6")
 	slots[0].SecondaryIPs = nil
 	slots[1].SecondaryIPs = []string{"10.0.1.201", "10.0.1.202"}
-	byName(nodes, "gw2").Agent.Ready = false
-	p := runEgress(syncSpec, slots, nodes...)
+	slots[1].Problems = []string{"source/destination check is enabled"}
+	spec := syncSpec
+	spec.SafetyChecks = v1.SafetyChecksWarn
+	p := runEgress(spec, slots, nodes...)
 	var off []RouteMove
 	for _, m := range p.Routes {
 		if m.From == "eni-1" {
@@ -492,5 +494,142 @@ func TestReviewTargetStopsWaitingForASilentTaker(t *testing.T) {
 	p = Compute(in)
 	if len(p.TargetMoves) != 1 || p.TargetMoves[0].From != "eni-1" || !p.TargetMoves[0].GaveUp || !strings.Contains(p.TargetMoves[0].Reason, "no longer waiting") {
 		t.Fatalf("target moves %+v; want 10.0.1.101 off the dead eni-1, given up", p.TargetMoves)
+	}
+}
+
+// Third review, 2: a dead holder kept as a peer is listed down, so a
+// gateway waiting for its resync does not wait for one that cannot come.
+func TestReviewDeadHolderIsListedDown(t *testing.T) {
+	slots, nodes := egressCluster()
+	byName(nodes, "gw1").Ready = false
+	p := runEgress(syncSpec, slots, nodes...)
+	p.keepUnmoved(map[string]bool{"10.0.1.201": true})
+	for _, x := range p.Agents["agent-gw2"].Gateway.StateSync.Peers {
+		if x.Node == "gw1" && !x.Down {
+			t.Fatalf("gw1, whose node is not ready, is listed up: %+v", x)
+		}
+	}
+	for _, x := range runEgress(syncSpec, egressClusterSlots(), egressClusterNodes()...).Agents["agent-gw2"].Gateway.StateSync.Peers {
+		if x.Down {
+			t.Fatalf("a live peer is listed down: %+v", x)
+		}
+	}
+}
+
+func egressClusterSlots() []cloud.Slot { s, _ := egressCluster(); return s }
+func egressClusterNodes() []Node       { _, n := egressCluster(); return n }
+
+// Third review, 3: after a dead slot's route gave up waiting, a failed
+// route move is retried on the next pass, not after another timeout.
+func TestReviewGivenUpRouteRetriesEveryPass(t *testing.T) {
+	sc := newEgressScene(t, "rretry", v1.StateSyncEnabled)
+	sc.holdOwn()
+	sc.kill()
+	sc.h.reconcile() // the address moves; the route waits
+	sc.h.reconcile()
+	sc.h.now = sc.h.now.Add(DefaultTakeoverTimeout + time.Second)
+	sc.h.cloud.failRoute = errors.New("RequestLimitExceeded")
+	if _, err := sc.h.r.Reconcile(sc.h.ctx, request); err == nil {
+		t.Fatal("a failed route move was not reported")
+	}
+	sc.h.cloud.failRoute = nil
+	sc.h.now = sc.h.now.Add(time.Second)
+	sc.h.reconcile()
+	if !slices.Contains(sc.h.cloud.routes, "rtb-1 0.0.0.0/0 eni-2") {
+		t.Fatalf("routes %v; a route that gave up waiting and failed to move waits a whole timeout again", sc.h.cloud.routes)
+	}
+}
+
+// Third review, 4: a taker whose agent restarts within the restart grace
+// is still a taker: the route waits for it (bounded by the takeover
+// timeout), rather than giving its flows up at once. One whose container
+// is not ready for a moment waits the same way.
+func TestReviewTakerRestartingWithinGraceIsWaitedFor(t *testing.T) {
+	for name, set := range map[string]func(n *Node){
+		"agent restarting":    func(n *Node) { n.Agent, n.AgentGone, n.LastServed = nil, t0.Add(-5*time.Second), "eni-2" },
+		"container not ready": func(n *Node) { n.Agent.Ready = false },
+	} {
+		t.Run(name, func(t *testing.T) {
+			slots, nodes := egressCluster()
+			sees(nodes, byName(nodes, "gw1").Addr, "w5", "w6")
+			slots[0].SecondaryIPs = nil
+			slots[1].SecondaryIPs = []string{"10.0.1.201", "10.0.1.202"}
+			set(byName(nodes, "gw2"))
+			p := Compute(Input{Pools: pool(syncSpec), Slots: slots, Nodes: nodes, Now: t0, AgentGrace: time.Minute})
+			for _, m := range p.Routes {
+				if m.From == "eni-1" {
+					t.Fatalf("route moves %v while the taker's agent restarts within its grace", movesOf(p))
+				}
+			}
+			if !p.FollowWaiting["eni-1"] {
+				t.Fatal("the route does not wait for the taker")
+			}
+		})
+	}
+}
+
+// Third review, 5: an Elastic IP read refused for lack of permission is a
+// configuration fault: the controller's readiness says so, with the
+// identity it uses, while the slots degrade.
+func TestReviewDeniedElasticIPReadFailsReadiness(t *testing.T) {
+	sc := newEgressScene(t, "rdenied", v1.StateSyncEnabled)
+	for _, id := range []string{"eni-1", "eni-2"} {
+		sc.h.cloud.slots[id].EgressUnknown = "describe addresses: UnauthorizedOperation"
+		sc.h.cloud.slots[id].EgressDenied = true
+	}
+	sc.h.reconcile()
+	err := sc.h.r.Health.Check(nil)
+	if err == nil || !strings.Contains(err.Error(), "UnauthorizedOperation") || !strings.Contains(err.Error(), "system:serviceaccount:") {
+		t.Fatalf("readiness %v; want the refused read, with the identity", err)
+	}
+	if c := meta.FindStatusCondition(sc.h.pool2(sc.pool).Conditions, v1.ConditionEgressAddressMissing); c == nil || c.Status != metav1.ConditionTrue {
+		t.Fatalf("EgressAddressMissing %+v", c)
+	}
+	// Another failure degrades the slots without failing readiness.
+	for _, id := range []string{"eni-1", "eni-2"} {
+		sc.h.cloud.slots[id].EgressDenied = false
+		sc.h.cloud.slots[id].EgressUnknown = "describe addresses: RequestLimitExceeded"
+	}
+	sc.h.reconcile()
+	if err := sc.h.r.Health.Check(nil); err != nil {
+		t.Fatalf("readiness %v for a throttled read", err)
+	}
+}
+
+// Third review, 6: a slot refused for duplicate tags whose address is on
+// the other slot serves from its primary address, its own Elastic IP
+// moved there; one whose Elastic IP is the shared one is left alone.
+func TestReviewRefusedSlotGetsItsElasticIPOnItsPrimary(t *testing.T) {
+	slots, nodes := egressCluster()
+	slots[1].PrivateIP = "10.0.1.20"
+	slots[1].EgressIP, slots[1].SecondaryIPs = slots[0].EgressIP, nil
+	p := runEgress(syncSpec, slots, nodes...)
+	if got := associationsOf(p); !slices.Equal(got, []string{"eipalloc-eni-2 10.0.1.20@eni-2"}) {
+		t.Fatalf("associations %v; want eni-2's own Elastic IP on its primary address", got)
+	}
+	slots, nodes = egressCluster()
+	slots[1].PrivateIP = "10.0.1.20"
+	slots[1].EgressAllocationID = slots[0].EgressAllocationID
+	slots[1].EgressIP, slots[1].SecondaryIPs = slots[0].EgressIP, nil
+	if p = runEgress(syncSpec, slots, nodes...); len(p.EgressAssociations) != 0 {
+		t.Fatalf("associations %v of a shared Elastic IP", associationsOf(p))
+	}
+}
+
+// Third review, 8: a slot whose address could not be assigned back is
+// named once in EgressAddressMissing.
+func TestReviewUnassignableAddressNamedOnce(t *testing.T) {
+	slots, nodes := egressCluster()
+	slots[0].SecondaryIPs, slots[0].PrivateIP = nil, "10.0.1.10"
+	p := runEgress(syncSpec, slots, nodes...)
+	p.keepUnmoved(map[string]bool{"10.0.1.201": true})
+	n := 0
+	for _, m := range p.EgressMissing["default"] {
+		if strings.HasPrefix(m, "eni-1:") {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("eni-1 named %d times: %v", n, p.EgressMissing["default"])
 	}
 }

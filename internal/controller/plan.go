@@ -235,7 +235,9 @@ type Plan struct {
 	MovedRoutes             map[string]map[string]string
 	routeAdds, routeReturns map[string]map[string]string
 	// FollowWaiting holds the dead slots whose routes or target address
-	// wait this pass for the taker of their egress address (Input.FollowSince).
+	// wait this pass for the taker of their egress address, or gave up
+	// waiting and have yet to move: their clock (Input.FollowSince) is
+	// kept, so a move that fails after giving up is retried every pass.
 	FollowWaiting map[string]bool
 	// gateways describes each agent pod in Agents, and restarting each
 	// slot kept on a node while its agent restarts, for syncPeers.
@@ -244,6 +246,9 @@ type Plan struct {
 	// holders describes the node of every slot attached to one, for
 	// syncPeers to keep a dead holder of addresses a peer.
 	holders map[string]restartingGateway
+	// deadSlots are the slots whose gateway died without warning
+	// (planEgress), listed down to their peers.
+	deadSlots map[string]bool
 	// egressAt is the slot each egress address ends up on, after this
 	// pass's moves.
 	egressAt map[string]string

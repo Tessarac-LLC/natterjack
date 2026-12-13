@@ -209,3 +209,16 @@ func TestAssignEgressIPNeverReassigns(t *testing.T) {
 		t.Fatalf("assigned %+v; want one call without reassignment", f.assigned)
 	}
 }
+
+// Third review, 5: a DescribeAddresses refused for lack of permission is
+// marked as such on the slots it degrades; another failure is not.
+func TestDescribeAddressesDeniedIsMarked(t *testing.T) {
+	for code, want := range map[string]bool{"UnauthorizedOperation": true, "RequestLimitExceeded": false} {
+		f := withEIP(newFake(egressENI("10.0.1.30")), nil)
+		f.addressErr = &smithy.GenericAPIError{Code: code, Message: "refused"}
+		got := slots(t, f)["eni-a"]
+		if got.EgressDenied != want || got.EgressUnknown == "" || !got.Usable() {
+			t.Fatalf("%s: denied %v unknown %q problems %v", code, got.EgressDenied, got.EgressUnknown, got.Problems)
+		}
+	}
+}
