@@ -90,6 +90,11 @@ type Slot struct {
 	// PublicIP are not known, and the controller leaves the association
 	// as it is unless the address itself moves.
 	EgressUnknown string
+	// EgressDenied is set with EgressUnknown when the read was refused for
+	// lack of permission: the controller's role is missing its state sync
+	// policy, a configuration fault reported on its readiness, not a
+	// transient one.
+	EgressDenied bool
 	// UntaggedRoutes are the routes that target this slot in route tables
 	// not tagged for this cluster. They never move: their traffic waits for
 	// the slot itself to move. Zone is not set.

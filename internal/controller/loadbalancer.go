@@ -209,7 +209,13 @@ func planLoadBalancers(in Input, p *Plan, byInstance map[string]*Node, e egressP
 					to, reason = follow, "with the slot's egress address"
 				case e.gaveUp[s.ID] != "":
 					// The taker stopped serving or did not hold the address
-					// in time: as without state sync.
+					// in time: as without state sync. The clock is kept
+					// until it has moved, so a failed move, or one with
+					// nowhere to go yet, is retried every pass.
+					if p.FollowWaiting == nil {
+						p.FollowWaiting = map[string]bool{}
+					}
+					p.FollowWaiting[s.ID] = true
 					if !live(h) {
 						why, _ := l.serving(h)
 						if alt := pick(s.Zone); alt != "" && alt != from {

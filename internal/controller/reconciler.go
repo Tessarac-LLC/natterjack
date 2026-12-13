@@ -228,6 +228,16 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 		return reconcile.Result{}, r.cloudDown(ctx, pools.Items, r.cloudError("list slots of other clusters", err))
 	}
 	r.Health.Set(nil)
+	// Missing permission to read the Elastic IPs is a configuration fault:
+	// the slots that need them degrade (cloud.Slot.EgressUnknown), and the
+	// controller says so on its readiness, with the identity in use, as for
+	// any refused discovery.
+	for _, s := range slots {
+		if s.EgressDenied {
+			r.Health.Set(r.cloudError("describe addresses", errors.New(s.EgressUnknown)))
+			break
+		}
+	}
 
 	nodes, agents := r.observe(ctx, nodeList.Items, pods.Items, now)
 	onNode := map[string]bool{}
@@ -393,9 +403,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 		changed = true
 	}
 	errs = append(errs, egressErrs...)
-	if err := r.signAgents(ctx, plan, agents, now); err != nil {
+	ca, err := r.signAgents(ctx, plan, agents, now)
+	if err != nil {
 		errs = append(errs, err)
 	}
+	// Whether every gateway of a pool with stateSync was given its
+	// assignment, with the CA bundle, this pass.
+	allSynced := err == nil
 	for _, d := range plan.Detaches {
 		if a := agentOn(nodes, d.Node); a != "" {
 			if err := r.setAgent(ctx, agents[a], nil); err != nil {
@@ -437,6 +451,19 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 			want = &w
 		}
 		if err := r.setAgent(ctx, agents[name], want); err != nil {
+			errs = append(errs, err)
+			if want != nil && want.Gateway.StateSync != nil {
+				allSynced = false
+			}
+		}
+	}
+	for name, w := range plan.Agents {
+		if p := agents[name]; w.Gateway.StateSync != nil && (p == nil || p.DeletionTimestamp != nil) {
+			allSynced = false
+		}
+	}
+	if allSynced {
+		if err := r.caShipped(ctx, ca, now); err != nil {
 			errs = append(errs, err)
 		}
 	}

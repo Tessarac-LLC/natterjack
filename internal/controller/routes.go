@@ -218,6 +218,12 @@ func planRoutes(in Input, p *Plan, byInstance map[string]*Node, e egressPlan) {
 					case !ok:
 						// Waited long enough, or the taker is gone: the
 						// route goes where it would without state sync.
+						// The clock is kept until it has moved, so a
+						// failed move is retried every pass.
+						if p.FollowWaiting == nil {
+							p.FollowWaiting = map[string]bool{}
+						}
+						p.FollowWaiting[s.ID] = true
 						reason = joinReason(why, "no longer waiting for the taker of its egress address: "+gaveUp)
 						giveUp = true
 					default:

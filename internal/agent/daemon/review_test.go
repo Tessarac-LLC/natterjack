@@ -115,3 +115,20 @@ func TestReviewRunningGaugeDropsWhenSyncStops(t *testing.T) {
 		t.Fatalf("running gauge %v after the pool turned state sync off", got)
 	}
 }
+
+// Third review, 2: a gateway coming home does not wait for the resync of
+// a holder the controller lists as dead.
+func TestReviewReadyForDoesNotWaitOnADeadHolder(t *testing.T) {
+	egress := netip.MustParseAddr("10.0.9.71")
+	s, d := lonelySyncer(t, egress)
+	if s.ReadyFor(egress) {
+		t.Fatal("ready before a live holder resynced")
+	}
+	p := d.Gateway.StateSync.Peers["gw-a"]
+	p.Down = true
+	d.Gateway.StateSync.Peers["gw-a"] = p
+	s.Update(d)
+	if !s.ReadyFor(egress) {
+		t.Fatal("waits for the resync of a holder listed dead")
+	}
+}

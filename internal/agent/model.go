@@ -153,6 +153,8 @@ type SyncPeer struct {
 	// Egress are the egress addresses it holds, sorted: the only ones whose
 	// flows it may send.
 	Egress []netip.Addr
+	// Down: its gateway died; its resync will not come.
+	Down bool
 }
 
 // EgressAway reports whether the slot has an egress address that is on
