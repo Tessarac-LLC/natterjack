@@ -129,6 +129,7 @@ type receiver struct {
 	cache *Cache
 	addr  string
 	stop  func()
+	srv   *Server
 }
 
 func startServer(t *testing.T, ca *TestCA, node string, allow func(string) []netip.Addr, ln net.Listener) *receiver {
@@ -167,7 +168,7 @@ func startServerWith(t *testing.T, ca *TestCA, node string, allow func(string) [
 			t.Errorf("serve: %v", err)
 		}
 	}()
-	r := &receiver{cache: cache, addr: ln.Addr().String()}
+	r := &receiver{cache: cache, addr: ln.Addr().String(), srv: s}
 	r.stop = sync.OnceFunc(func() { cancel(); <-done })
 	t.Cleanup(r.stop)
 	return r
