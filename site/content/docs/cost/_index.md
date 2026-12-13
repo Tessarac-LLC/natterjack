@@ -112,7 +112,11 @@ In `direct` mode none of this applies, and the first table holds.
   endpoint costs $0.01 per zone per hour and $0.01 per GB; the six the
   install guide lists cost $131.40 a month across three zones. The S3
   gateway endpoint is free. A cluster that installs Natterjack before
-  removing its NAT gateway needs none of them.
+  removing its NAT gateway needs none of them in `direct` mode. In
+  `gatewayLoadBalancer` mode keep an `elasticloadbalancing` endpoint
+  ($21.90 a month across three zones) once the NAT gateway is gone: after
+  a restart the controller reads the target group before any gateway
+  serves.
 - **Operating it.** Natterjack is software you run and upgrade. A managed
   NAT gateway is not.
 - **State sync, when a pool turns it on.** Nothing per hour: the egress
@@ -134,7 +138,14 @@ can:
   many gateways a zone needs so that it rarely happens.
 - **Routed traffic** stays in its zone. A route table's route moves to a
   slot in another zone only while its own zone has no serving slot, and
-  comes back when one serves.
+  comes back when one serves. In `gatewayLoadBalancer` mode each zone's
+  route tables point at that zone's own endpoint, the module turns the load
+  balancer's cross-zone load balancing off, and a stopped gateway's target
+  address moves only to another gateway of the same zone, so routed flows
+  never leave their zone. The cost of that: a zone with no serving gateway
+  left has no routed egress until one serves (see
+  [Concepts](../concepts/)), where Direct mode would move its routes to
+  another zone.
 - **Probes.** Every node probes every gateway, so that a source can leave a
   failed gateway within a second. A probe is 40 bytes, 76 on the wire in a
   GENEVE tunnel over IPv4 (more over WireGuard or IPv6). While a node's

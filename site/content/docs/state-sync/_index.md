@@ -258,7 +258,11 @@ expires or the controller stops granting it the address.
   peer about 57 KB/s. It stays in the zone, over private addresses, which
   AWS does not charge for between instances in one Availability Zone.
 - **API calls.** Two EC2 calls per moved address (the move and the
-  association), on a failure only.
+  association), on a failure only. In a cluster whose only egress is
+  Natterjack they go through the `ec2` interface endpoint it already
+  needs; a `gatewayLoadBalancer` pool also needs the
+  `elasticloadbalancing` one, with or without state sync (see
+  [Install](../install/)).
 - **Memory and CPU.** Each gateway holds its peers' connections in memory:
   bounded to 65,536 per egress address.
 
