@@ -106,6 +106,9 @@ language.
 | `ForeignSlots` | A slot is attached outside this cluster. |
 | `CloudAccess` | The controller can read the cloud. When false, the message names the failing call and the identity the controller used. |
 | `RouteTablesUntagged` | A route table sends traffic to one of the pool's slots without this cluster's routes tag, so that route never moves to another gateway. The message names each table, route and slot. |
+| `UntargetedSlots` | Gateway Load Balancer pools only: slots that cannot take the load balancer's traffic, having no target address tag, or a target address on no slot of the pool. The message names them. |
+| `TargetGroupShared` | Gateway Load Balancer pools only: an older pool names the same target group, so this one is refused and takes no load balancer traffic. |
+| `TargetGroupMissing` | Gateway Load Balancer pools only: the target group does not exist, or does not have IP targets over GENEVE, so the pool takes no load balancer traffic. Left as it was while the group cannot be read. |
 
 ```sh
 kubectl get egresspools
@@ -238,6 +241,37 @@ and as recovered only after it has stayed up for 10 seconds, so a gateway
 that flaps costs few API writes. Each move is an
 event on the pool (`RouteMoved`) and counts in
 `natterjack_route_moves_total`.
+
+Behind a Gateway Load Balancer (`routeMode: GatewayLoadBalancer`), routes
+point at the zone's endpoint and never move. The load balancer sends each
+flow to a target address, a secondary private address on a slot, and keeps
+sending it there. So the controller moves the address instead, on the same
+agreement as above:
+
+- **A dead gateway's target address moves to a live gateway** of the same
+  pool in the same zone, the one holding fewest addresses. Its flows reach
+  that gateway within a second or two; the ones open through the dead
+  gateway still break, because they carried its public address. With no
+  live gateway left in the zone, the address stays and is deregistered: the
+  load balancer does not cross zones.
+- **The address comes straight home.** As soon as the slot's own gateway
+  serves again, its address moves back to it, and the flows the stand-in
+  gateway carried for it since break the same way: they carry the
+  stand-in's public address, which the returning gateway does not have.
+  There is no hold-down before the return. A gateway that keeps failing and
+  recovering breaks its flows each time; the agents' 10-second hold before
+  they call a gateway recovered is the only damping.
+- **A target the load balancer lists as draining is registered again** once
+  its gateway serves, without waiting for the drain to end. An `unused`
+  target (no listener yet, or a zone the load balancer left) counts as
+  registered, and is deregistered like any other when its gateway goes.
+- **One target group per pool.** When two pools name the same target group,
+  the older keeps it and the other is refused (condition
+  `TargetGroupShared`). Deleting a pool, or taking it out of the mode,
+  deregisters only its own slots' targets.
+- **A slot without a target address is named** in the pool's
+  `UntargetedSlots` condition and a Warning event: its gateway may report
+  serving, but the load balancer sends it nothing.
 
 A planned disruption is gentler. When a gateway node is cordoned, or tainted
 for removal by Karpenter, the cluster autoscaler, the AWS Node Termination

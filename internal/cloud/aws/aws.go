@@ -55,6 +55,9 @@ type EC2 interface {
 	DescribeVpcs(context.Context, *ec2.DescribeVpcsInput, ...func(*ec2.Options)) (*ec2.DescribeVpcsOutput, error)
 	AttachNetworkInterface(context.Context, *ec2.AttachNetworkInterfaceInput, ...func(*ec2.Options)) (*ec2.AttachNetworkInterfaceOutput, error)
 	DetachNetworkInterface(context.Context, *ec2.DetachNetworkInterfaceInput, ...func(*ec2.Options)) (*ec2.DetachNetworkInterfaceOutput, error)
+	// AssignPrivateIpAddresses moves a Gateway Load Balancer target address
+	// between slots (LoadBalancerPolicy grants it).
+	AssignPrivateIpAddresses(context.Context, *ec2.AssignPrivateIpAddressesInput, ...func(*ec2.Options)) (*ec2.AssignPrivateIpAddressesOutput, error)
 }
 
 // Provider is the AWS cloud.Provider.
@@ -66,6 +69,8 @@ type Provider struct {
 	// pollInterval and detachTimeout bound the wait for a detach to finish.
 	pollInterval  time.Duration
 	detachTimeout time.Duration
+	// elb serves GatewayLoadBalancer pools; nil without one.
+	elb ELBv2
 }
 
 // New returns a provider for the cluster.
@@ -146,6 +151,12 @@ func (p *Provider) Slots(ctx context.Context, d cloud.Discovery) ([]cloud.Slot, 
 		}
 		if e.Association != nil {
 			s.PublicIP = aws.ToString(e.Association.PublicIp)
+		}
+		s.TargetIP = s.Tags[v1.TagTargetIP]
+		for _, a := range e.PrivateIpAddresses {
+			if !aws.ToBool(a.Primary) && aws.ToString(a.PrivateIpAddress) != "" {
+				s.SecondaryIPs = append(s.SecondaryIPs, aws.ToString(a.PrivateIpAddress))
+			}
 		}
 		if e.Attachment != nil && e.Attachment.Status != types.AttachmentStatusDetached {
 			s.Instance = aws.ToString(e.Attachment.InstanceId)

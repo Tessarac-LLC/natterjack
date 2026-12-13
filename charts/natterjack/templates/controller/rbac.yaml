@@ -19,6 +19,11 @@ rules:
   - apiGroups: [natterjack.io]
     resources: [egresspools/status]
     verbs: [patch]
+  # A Gateway Load Balancer pool's finalizer and target group annotation:
+  # it is held until its targets are deregistered.
+  - apiGroups: [natterjack.io]
+    resources: [egresspools]
+    verbs: [patch]
   - apiGroups: [natterjack.io]
     resources: [egresspolicies/status, clusteregresspolicies/status]
     verbs: [update]

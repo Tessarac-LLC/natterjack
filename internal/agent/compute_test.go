@@ -426,6 +426,53 @@ func TestGatewayRole(t *testing.T) {
 		}
 	}
 
+	// A Gateway Load Balancer: targets sorted and deduplicated, a bare
+	// source address is one host, and an unset health port is the default.
+	lbGateway := func(lb *v1.GatewayLoadBalancer) v1.Gateway {
+		return v1.Gateway{
+			Pool: "web", SlotID: "eni-1", MAC: "02:aa:00:00:00:01", PrivateIP: "10.0.9.20", SubnetCIDR: "10.0.9.0/24", PublicIP: "203.0.113.9",
+			LoadBalancer: lb,
+		}
+	}
+	self.Annotations[v1.AnnotationGateway] = gatewayAnnotation(t, lbGateway(&v1.GatewayLoadBalancer{
+		TargetIPs: []string{"10.0.9.31", "10.0.9.30", "10.0.9.31"}, Sources: []string{"10.0.32.0/28", "10.0.33.7", "10.0.34.9/24"},
+	}))
+	d, problems = Compute(s, mustMarks(t))
+	if len(problems) != 0 {
+		t.Fatal(problems)
+	}
+	wantLB := &LoadBalancer{
+		Targets:    []netip.Addr{ip("10.0.9.30"), ip("10.0.9.31")},
+		Sources:    []netip.Prefix{netip.MustParsePrefix("10.0.32.0/28"), netip.MustParsePrefix("10.0.33.7/32"), netip.MustParsePrefix("10.0.34.0/24")},
+		HealthPort: DefaultHealthCheckPort,
+	}
+	if d.Gateway == nil || !reflect.DeepEqual(d.Gateway.LoadBalancer, wantLB) {
+		t.Fatalf("load balancer %+v, want %+v", d.Gateway, wantLB)
+	}
+	self.Annotations[v1.AnnotationGateway] = gatewayAnnotation(t, lbGateway(&v1.GatewayLoadBalancer{TargetIPs: []string{"10.0.9.30"}, HealthCheckPort: 7000}))
+	if d, problems = Compute(s, mustMarks(t)); len(problems) != 0 || d.Gateway.LoadBalancer.HealthPort != 7000 || len(d.Gateway.LoadBalancer.Sources) != 0 {
+		t.Fatalf("health port 7000: %+v %v", d.Gateway, problems)
+	}
+	for name, lb := range map[string]v1.GatewayLoadBalancer{
+		"target outside the subnet": {TargetIPs: []string{"10.0.8.30"}},
+		"target is the slot":        {TargetIPs: []string{"10.0.9.20"}},
+		"target is the router":      {TargetIPs: []string{"10.0.9.1"}},
+		"IPv6 target":               {TargetIPs: []string{"fd00::1"}},
+		"mapped target":             {TargetIPs: []string{"::ffff:10.0.9.30"}},
+		"bad source":                {TargetIPs: []string{"10.0.9.30"}, Sources: []string{"10.0.32.0/33"}},
+		"IPv6 source":               {TargetIPs: []string{"10.0.9.30"}, Sources: []string{"2001:db8::/64"}},
+		"every source":              {TargetIPs: []string{"10.0.9.30"}, Sources: []string{"0.0.0.0/0"}},
+		"a source wider than a VPC": {TargetIPs: []string{"10.0.9.30"}, Sources: []string{"10.0.0.0/15"}},
+		"health port too high":      {TargetIPs: []string{"10.0.9.30"}, HealthCheckPort: 70000},
+		"negative health port":      {TargetIPs: []string{"10.0.9.30"}, HealthCheckPort: -1},
+	} {
+		self.Annotations[v1.AnnotationGateway] = gatewayAnnotation(t, lbGateway(&lb))
+		d, problems = Compute(s, mustMarks(t))
+		if d.Gateway != nil || len(problems) != 1 || !strings.Contains(problems[0], "gateway assignment for eni-1") {
+			t.Fatalf("%s: role %+v problems %v", name, d.Gateway, problems)
+		}
+	}
+
 	self.Annotations[v1.AnnotationGateway] = gatewayAnnotation(t, v1.Gateway{Pool: "web", SlotID: "eni-1", PrivateIP: "10.0.8.20", SubnetCIDR: "10.0.9.0/24", PublicIP: "203.0.113.9"})
 	d, problems = Compute(s, mustMarks(t))
 	if d.Gateway != nil || len(problems) != 1 || !strings.Contains(problems[0], "inconsistent") {

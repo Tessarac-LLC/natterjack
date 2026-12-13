@@ -58,6 +58,47 @@ To keep addresses others allow-list, adopt them with
 `slot_eip_allocation_ids` instead. In CloudFormation the pool applies when
 the slot stack is created.
 
+## The Gateway Load Balancer
+
+The Terraform module's default route mode, `gatewayLoadBalancer`, puts a
+Gateway Load Balancer between the route tables and the gateways (see
+[Installing](../install/#the-route-mode)). AWS charges for it and for its
+endpoints. Prices for US East (N. Virginia), read from the AWS price list
+behind [Elastic Load Balancing pricing](https://aws.amazon.com/elasticloadbalancing/pricing/)
+and [AWS PrivateLink pricing](https://aws.amazon.com/privatelink/pricing/)
+on 12 December 2026:
+
+| | Price |
+| --- | --- |
+| Gateway Load Balancer, per zone, per hour | $0.0125 |
+| Gateway Load Balancer capacity unit (GLCU), per hour | $0.004 |
+| Gateway Load Balancer endpoint, per zone, per hour | $0.01 |
+| Gateway Load Balancer endpoint, per GB processed | $0.0035 |
+
+AWS bills GLCUs on the largest of three measures, each hour: 1 GB
+processed, 600 new flows a second, or 60,000 active flows. For bulk traffic
+the GB measure is the largest, so each GB costs about $0.004 + $0.0035 =
+$0.0075, a sixth of a NAT gateway's $0.045. Many short flows can cost more
+GLCUs than their bytes.
+
+Only traffic that follows the route tables pays this: nodes before their
+agent runs, and anything no policy selects. Traffic a policy steers goes
+from the node straight to its gateway, in either mode, and pays nothing per
+GB.
+
+Three zones, a month (730 hours), if all of it follows the route tables:
+
+| Leaving the VPC per month | NAT gateways | Natterjack, `gatewayLoadBalancer` | Saved |
+| --- | ---: | ---: | ---: |
+| 1 TB | $154.50 | $78.68 | $75.82 |
+| 10 TB | $559.50 | $146.18 | $413.32 |
+| 100 TB | $4,609.50 | $821.18 | $3,788.32 |
+| 1 PB | $45,109.50 | $7,571.18 | $37,538.32 |
+
+Natterjack here: the slots' $21.90, the load balancer's 3 × $0.0125 × 730 =
+$27.38, the endpoints' 3 × $0.01 × 730 = $21.90, and $0.0075 for each GB.
+In `direct` mode none of this applies, and the first table holds.
+
 ## What Natterjack costs that the table does not show
 
 - **Node capacity.** A gateway forwards in the kernel, but the packets still

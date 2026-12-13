@@ -76,6 +76,28 @@ spec:
                 maximum: 3600
                 minimum: 0
                 type: integer
+              gatewayLoadBalancer:
+                description: GatewayLoadBalancer configures routeMode GatewayLoadBalancer.
+                properties:
+                  healthCheckPort:
+                    default: 6088
+                    description: |-
+                      HealthCheckPort is the TCP port each gateway answers the target
+                      group's HTTP health check on, at its target address: 200 while its
+                      datapath self-test passes. It must match the target group's.
+                    format: int32
+                    maximum: 65535
+                    minimum: 1
+                    type: integer
+                  targetGroupARN:
+                    description: |-
+                      TargetGroupARN is the Gateway Load Balancer's GENEVE target group,
+                      with IP targets, that the controller registers the pool's gateways in.
+                    pattern: ^arn:aws[a-z-]*:elasticloadbalancing:[a-z0-9-]+:[0-9]{12}:targetgroup/[A-Za-z0-9-]{1,32}/[0-9a-f]{16}$
+                    type: string
+                required:
+                - targetGroupARN
+                type: object
               gatewayNodeSelector:
                 additionalProperties:
                   type: string
@@ -180,6 +202,18 @@ spec:
                     minimum: 20
                     type: integer
                 type: object
+              routeMode:
+                default: Direct
+                description: |-
+                  RouteMode is how VPC route tables reach the pool's gateways: Direct,
+                  to one gateway's slot interface per route table, or
+                  GatewayLoadBalancer, through a Gateway Load Balancer that spreads
+                  routed flows over every gateway of the zone. Steered traffic, from
+                  nodes running the agent, never takes the load balancer.
+                enum:
+                - Direct
+                - GatewayLoadBalancer
+                type: string
               safetyChecks:
                 default: Enforce
                 description: |-
@@ -201,13 +235,19 @@ spec:
             x-kubernetes-validations:
             - message: maxGatewaysPerZone must be at least 1
               rule: '!has(self.maxGatewaysPerZone) || self.maxGatewaysPerZone >= 1'
+            - message: gatewayLoadBalancer is required with routeMode GatewayLoadBalancer,
+                and allowed only with it
+              rule: (has(self.routeMode) && self.routeMode == 'GatewayLoadBalancer')
+                == has(self.gatewayLoadBalancer)
           status:
             description: EgressPoolStatus is the observed state of an EgressPool.
             properties:
               conditions:
                 description: |-
                   Conditions: Ready, Degraded, CrossZoneEgress, SlotsQuarantined,
-                  SlotsUnschedulable, ForeignSlots, CloudAccess, RouteTablesUntagged.
+                  SlotsUnschedulable, ForeignSlots, CloudAccess, RouteTablesUntagged and,
+                  for a GatewayLoadBalancer pool, UntargetedSlots, TargetGroupShared and
+                  TargetGroupMissing.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.

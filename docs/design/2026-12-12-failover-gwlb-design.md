@@ -198,13 +198,104 @@ node-to-gateway tunnel moves to a new port in three releases:
 - a GENEVE target group with IP targets;
 - an endpoint per zone;
 - the route-table entries;
-- a security group allowing 6081 from the GWLB only;
+- a security group allowing 6081 from the GWLB's subnets (the slot
+  subnets; the agent narrows this to the GWLB's own addresses, section
+  5.5);
 - an IAM policy limited to `RegisterTargets` and `DeregisterTargets` on that
   one target group, plus the IP reassignment, scoped by tag.
 
 Every setting gets a comment saying what it does and why it has that value
 (cross-zone off, deregistration delay, health check interval, failover
 behaviour).
+
+### 5.5 What the controller trusts, and its limits
+
+Added after the adversarial review of the first implementation.
+
+**GENEVE sources are the GWLB's own addresses.** The agent's eBPF program
+takes GENEVE only from `Sources`, and keeps each flow's outer header from the
+newest packet. Sources were first the GWLB's whole subnets, which are the
+slot subnets; any host there could then send GENEVE carrying a victim's inner
+5-tuple and receive that flow's replies (reproduced by the reviewer). The
+controller now lists the GWLB's network interfaces with
+`DescribeNetworkInterfaces`, filters `interface-type=gateway_load_balancer`
+and `subnet-id` = the GWLB's subnets (AWS: "Each Gateway Load Balancer uses
+one network interface per zone"), with `IncludeManagedResources`, and gives
+each zone's gateways those interfaces' private IPv4 addresses as /32s. A
+zone whose interface is not listed gets no sources, and its gateways refuse
+GENEVE. The base controller policy already grants
+`ec2:DescribeNetworkInterfaces`. The security group rules stay at subnet
+width, as a second layer.
+
+Limit: AWS says only to "look for the name of the Gateway Load Balancer in
+the description field of the network interface", in no documented format,
+and documents no `requester-id` or `operator` value for these interfaces.
+The controller does not parse the description, so a second GWLB in the slot
+subnets would add its interfaces to `Sources`. The docs tell operators to
+keep other GWLBs out of the slot subnets.
+
+**A failed read keeps what the gateways have; a missing group does not.**
+If the target group, the load balancer or its interfaces cannot be read
+(throttling, a timeout, a denied call), the plan keeps each gateway's
+sources from its current assignment (same slot only), rather than emptying
+them and stopping its GWLB traffic for a resync. A target group that does
+not exist (ELBv2's `TargetGroupNotFound`) or cannot carry a pool (not IP
+targets over GENEVE) is no transient fault: its load balancer's addresses go
+back to the subnet, where another interface may take them, so the gateways'
+sources are cleared, nothing is registered, and the pool's
+`TargetGroupMissing` condition and a Warning event say why. Not-found also
+lets a deleted pool whose group is already gone release its finalizer.
+
+**Deregistered targets.** ELBv2 lists a deregistered target as `draining`
+(or `unhealthy.draining`) until the deregistration delay ends. Neither is in
+service: a serving gateway's target in one of them is registered again at
+once (AWS: "You can register the target with the target group again when
+you are ready for it to resume receiving traffic"), and one already leaving
+is not deregistered again. `unused` is not a sign of deregistration: ELBv2
+reports it, with reason `Target.NotInUse`, for a registered target of a
+group no listener uses yet or in a zone the load balancer has not enabled,
+and with `Target.InvalidState` or `Target.IpUnusable` for other registered
+targets. Such a target counts as registered, so it is neither registered
+again every pass nor left behind when its pool leaves. Only reason
+`Target.NotRegistered` marks a target that is not registered; the provider
+drops it. (`DescribeTargetHealth` without targets "describes the health of
+... all of your targets"; the reference does not say whether a fully
+deregistered target is still listed, so either way is handled.)
+
+**One target group per pool.** Two pools in one target group would hand each
+other's flows to gateways with the wrong public addresses, and one pool's
+deregistration would reach the other's targets. Of two pools naming one
+group, the older (creation time, then name) keeps it; the other gets the
+`TargetGroupShared` condition and a Warning event, nothing registered or
+moved, and its gateways take GENEVE from nobody. A pool that leaves the mode,
+changes target group or is deleted deregisters only targets of slots it
+alone claims.
+
+**Untargeted slots.** A slot with no `natterjack.io/target-ip` tag, or whose
+address is on no slot of the pool, takes no GWLB traffic though its gateway
+may report serving. The pool's `UntargetedSlots` condition and a Warning
+event name it.
+
+**The target address returns without hysteresis.** When the slot's own
+gateway serves again, its address moves straight back, and the flows the
+stand-in carried since break: they carry the stand-in's public address. A
+hold-down before the return would not save them, it would only damp a
+gateway that flaps. It was left out: the planner keeps no record of when a
+slot became live again (a probe-based "down" leaves no timestamp, and the
+gateway-ready condition does not change for it), and the agents already
+wait 10 s before they report a gateway recovered.
+
+**Upgrade.** `route_mode` defaults to `gatewayLoadBalancer` (owner's
+decision). An install that never set it switches mode on module upgrade
+while its pools still say Direct, and routed egress stops until the pools
+change. The module cannot read the pools; its check
+`route_mode_matches_existing_slots` reads the cluster's slot ENIs and warns
+in every plan when they are of the other mode. A load balancer slot carries
+`natterjack.io/route-mode=gatewayLoadBalancer`, set in the call that creates
+the ENI, and `natterjack.io/target-ip`, set by a separate `aws_ec2_tag`
+after it; either marks it, so an apply that stops between the two leaves no
+slot that looks Direct. The module README, the CloudFormation README and
+the install guide say so before the upgrade.
 
 ## 6. Prototype: what to measure before building
 

@@ -144,7 +144,9 @@ deny "$controller_sa" get secrets "$ns"
 deny "$controller_sa" get secrets
 deny "$controller_sa" patch nodes
 deny "$controller_sa" create pods/exec "$ns"
-deny "$controller_sa" patch egresspools.natterjack.io
+# A Gateway Load Balancer pool's finalizer and annotation: RBAC allows the
+# patch, and an admission policy confines it to natterjack.io/ metadata.
+allow "$controller_sa" patch egresspools.natterjack.io
 echo "ok"
 
 step "admission policies"
@@ -197,6 +199,38 @@ if out="$(as "$controller_token" -n "$ns" label pod "${controllers[0]}" natterja
 	fail "the controller labelled a pod that is not an agent"
 fi
 grep -q "only change agent pods" <<<"$out" || fail "denied for the wrong reason: $out"
+# The controller may change a pool's natterjack.io/ annotations and
+# finalizers, and nothing else of it.
+kubectl apply -f - >/dev/null <<'POOL'
+apiVersion: natterjack.io/v1alpha1
+kind: EgressPool
+metadata:
+  name: admission
+spec: {}
+POOL
+as "$controller_token" annotate egresspool admission natterjack.io/e2e=yes >/dev/null ||
+	fail "the controller may not annotate a pool natterjack.io/"
+as "$controller_token" patch egresspool admission --type=merge -p '{"metadata":{"finalizers":["natterjack.io/e2e"]}}' >/dev/null ||
+	fail "the controller may not add a natterjack.io/ finalizer to a pool"
+as "$controller_token" patch egresspool admission --type=json -p '[{"op":"remove","path":"/metadata/finalizers"}]' >/dev/null ||
+	fail "the controller may not remove its natterjack.io/ finalizer from a pool"
+if out="$(as "$controller_token" annotate egresspool admission example.com/e2e=yes 2>&1)"; then
+	fail "the controller set a pool annotation outside natterjack.io/"
+fi
+grep -q "natterjack.io/ annotations and finalizers" <<<"$out" || fail "denied for the wrong reason: $out"
+if out="$(as "$controller_token" patch egresspool admission --type=merge -p '{"metadata":{"finalizers":["example.com/e2e"]}}' 2>&1)"; then
+	fail "the controller added a finalizer outside natterjack.io/"
+fi
+grep -q "natterjack.io/ annotations and finalizers" <<<"$out" || fail "denied for the wrong reason: $out"
+if out="$(as "$controller_token" patch egresspool admission --type=merge -p '{"spec":{"drainSeconds":5}}' 2>&1)"; then
+	fail "the controller changed a pool's spec"
+fi
+grep -q "may not change a pool's spec" <<<"$out" || fail "denied for the wrong reason: $out"
+if out="$(as "$controller_token" label egresspool admission natterjack.io/e2e=yes 2>&1)"; then
+	fail "the controller labelled a pool"
+fi
+grep -q "may not change a pool's spec or labels" <<<"$out" || fail "denied for the wrong reason: $out"
+kubectl delete egresspool admission --wait=true --timeout=60s >/dev/null
 # Evictions are dry runs: admission decides, nothing is evicted.
 evict() { # token, pod; prints the response, fails unless 2xx
 	local code
@@ -255,6 +289,7 @@ expect '^\[ok\] +install +release e2e in namespace natterjack$'
 expect '^\[ok\] +controller leader +natterjack-e2e-controller-'
 expect '^\[ok\] +agents +data path applied on all [0-9]+ nodes$'
 expect '^\[ok\] +admission +controller policy '
+expect '^\[ok\] +admission +controller policy .*-controller-pools enforced'
 expect '^\[ok\] +admission +agent policy '
 expect '^\[FAIL\] +pool e2e +the controller cannot read the cloud: .*system:serviceaccount:natterjack:natterjack-e2e-controller'
 expect '^NO-GO: '

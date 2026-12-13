@@ -143,6 +143,48 @@ func Status(generation int64, slots []v1.SlotStatus, nodeZones []string, untagge
 	return st
 }
 
+// loadBalancerConditions sets a GatewayLoadBalancer pool's UntargetedSlots
+// and TargetGroupShared conditions from the plan, and removes them from any
+// other pool.
+func loadBalancerConditions(st *v1.EgressPoolStatus, pool *v1.EgressPool, plan Plan) {
+	lb := pool.Spec.GatewayLoadBalancer
+	if pool.Spec.RouteMode != v1.RouteModeGatewayLoadBalancer || lb == nil {
+		meta.RemoveStatusCondition(&st.Conditions, v1.ConditionUntargetedSlots)
+		meta.RemoveStatusCondition(&st.Conditions, v1.ConditionTargetGroupShared)
+		meta.RemoveStatusCondition(&st.Conditions, v1.ConditionTargetGroupMissing)
+		return
+	}
+	cond := func(t string, ok bool, reason, msg string) {
+		s := metav1.ConditionFalse
+		if ok {
+			s = metav1.ConditionTrue
+		}
+		meta.SetStatusCondition(&st.Conditions, metav1.Condition{Type: t, Status: s, Reason: reason, Message: msg, ObservedGeneration: pool.Generation})
+	}
+	if why, ok := plan.TargetGroupMissing[pool.Name]; ok {
+		cond(v1.ConditionTargetGroupMissing, true, "TargetGroupMissing",
+			"the pool's target group cannot be used, so its gateways take no load balancer traffic and nothing is registered: "+why)
+	} else if !plan.TargetGroupUnread[pool.Name] {
+		cond(v1.ConditionTargetGroupMissing, false, "TargetGroupFound", "the target group exists and carries IP targets over GENEVE")
+	}
+	// A group not read this pass is neither found nor missing: the
+	// condition stays as it was.
+	if owner := plan.TargetGroupShared[pool.Name]; owner != "" {
+		cond(v1.ConditionTargetGroupShared, true, "TargetGroupShared",
+			fmt.Sprintf("pool %s, older, also names target group %s, so this pool is refused: nothing of it is registered and its gateways take no load balancer traffic; give it a target group of its own", owner, lb.TargetGroupARN))
+		// Its targets are not planned, so nothing is known of them.
+		meta.RemoveStatusCondition(&st.Conditions, v1.ConditionUntargetedSlots)
+		return
+	}
+	cond(v1.ConditionTargetGroupShared, false, "OwnTargetGroup", "no other pool names this target group")
+	if ids := plan.Untargeted[pool.Name]; len(ids) > 0 {
+		cond(v1.ConditionUntargetedSlots, true, "NoTargetAddress",
+			"slots that cannot take the load balancer's traffic, though their gateways may report serving: "+strings.Join(ids, "; "))
+	} else {
+		cond(v1.ConditionUntargetedSlots, false, "None", "none")
+	}
+}
+
 // maxUntaggedListed is how many untagged routes the RouteTablesUntagged
 // condition names; at about 120 bytes each they stay far below the 32768
 // characters a condition message may hold.

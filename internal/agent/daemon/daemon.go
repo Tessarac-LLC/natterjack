@@ -66,6 +66,9 @@ type Dataplane interface {
 	// NodeIPv4 finds the node's IPv4 address on the host, given its
 	// InternalIP.
 	NodeIPv4(internal netip.Addr) (netip.Addr, error)
+	// SetHealthy sets what a Gateway Load Balancer's health check of this
+	// gateway answers.
+	SetHealthy(healthy bool)
 }
 
 // SelfTester checks that traffic dialed through dial leaves from want.
@@ -244,6 +247,7 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 	st, err := a.Dataplane.Apply(&d)
 	if err != nil {
 		applyFailures.Inc()
+		a.Dataplane.SetHealthy(false)
 		a.setCondition(ctx, s.Self, v1.ConditionDataplaneReady, true, corev1.ConditionFalse, "ApplyFailed", err.Error())
 		a.setCondition(ctx, s.Self, v1.ConditionGatewayReady, d.Gateway != nil, corev1.ConditionFalse, "ApplyFailed", err.Error())
 		return reconcile.Result{}, fmt.Errorf("apply data path: %w", err)
@@ -267,6 +271,7 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 	}
 	divertedPackets.Store(st.Diverted)
 	storeNAT64(st.NAT64)
+	storeGWLB(st.GWLB)
 	if st.NAT64Error != "" {
 		// IPv4 egress works; NAT64, which a pool asks for, does not.
 		a.setCondition(ctx, s.Self, v1.ConditionDataplaneReady, true, corev1.ConditionFalse, "NAT64Unavailable", "applied without NAT64: "+st.NAT64Error)
@@ -277,6 +282,10 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 	a.serve(d.Gateway, st)
 
 	status, reason, msg := a.gatewayCondition(d.Gateway, st)
+	// A Gateway Load Balancer sends new flows to this gateway while it says
+	// it is ready, and to others otherwise: serving, its self-test passing,
+	// not draining.
+	a.Dataplane.SetHealthy(status == corev1.ConditionTrue)
 	a.setCondition(ctx, s.Self, v1.ConditionGatewayReady, d.Gateway != nil, status, reason, msg)
 	return reconcile.Result{RequeueAfter: requeue}, nil
 }

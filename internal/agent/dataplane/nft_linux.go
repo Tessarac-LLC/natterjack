@@ -561,6 +561,33 @@ func gatewayRuleset(c *nftables.Conn, d *agent.Desired, cfg Config) error {
 	r.rule(input, ctEstablished(), verdict(expr.VerdictAccept))
 	r.rule(input, ifIs(true, "lo", true), verdict(expr.VerdictAccept))
 	r.rule(input, ifIs(true, VethGateway, true), addrIn(true, nodes, true), l4(unix.IPPROTO_UDP), dport(cfg.ProbePort), verdict(expr.VerdictAccept))
+	// A Gateway Load Balancer checks each target's health over plain TCP,
+	// from its addresses in the VPC. Its GENEVE never reaches these rules:
+	// the slot's ingress program takes it first. Decapsulated flows arrive
+	// on the slot from their VPC sources and meet the rules below like any
+	// routed flow.
+	if lb := d.Gateway.LoadBalancer; lb != nil && len(lb.Targets) > 0 {
+		targets, err := r.addrSet("lb_targets", lb.Targets)
+		if err != nil {
+			return err
+		}
+		lbSources, err := r.prefixSet("lb_sources", lb.Sources)
+		if err != nil {
+			return err
+		}
+		// From the load balancer's subnets; and from the VPC's blocks, as
+		// AWS does not say which of its addresses check a target, only that
+		// checks are distributed, and one refused here would fail it. Those
+		// may open a few connections a second in all (only a SYN counts),
+		// so that no flood from
+		// the VPC fills the queue the load balancer's own checks wait in
+		// (see healthServer for what happens once connected).
+		health := append(append(ifIs(true, EgressLink, true), addrIn(false, targets, true)...), append(l4(unix.IPPROTO_TCP), dport(lb.HealthPort)...)...)
+		r.rule(input, health, addrIn(true, lbSources, true), verdict(expr.VerdictAccept))
+		r.rule(input, health, addrIn(true, routed, true), tcpSyn(),
+			[]expr.Any{&expr.Limit{Type: expr.LimitTypePkts, Rate: healthOthersRate, Unit: expr.LimitTimeSecond, Burst: healthOthersRate}},
+			verdict(expr.VerdictAccept))
+	}
 
 	fwd := r.base("forward", nftables.ChainTypeFilter, nftables.ChainHookForward, prioFilter, &drop)
 	r.rule(fwd, ctEstablished(), verdict(expr.VerdictAccept))
@@ -581,6 +608,10 @@ func gatewayRuleset(c *nftables.Conn, d *agent.Desired, cfg Config) error {
 	r.rule(post, ifIs(false, EgressLink, true), addrIs(true, d.Gateway.Address.Addr(), false), snat(d.Gateway.Address.Addr()))
 	return nil
 }
+
+// healthOthersRate is how many new connections a second the health check
+// takes, in all, from the VPC outside the load balancer's subnets.
+const healthOthersRate = 20
 
 // gatewayLinks are the devices a serving gateway takes its tunneled flows
 // from: WireGuard's, or every GENEVE device.

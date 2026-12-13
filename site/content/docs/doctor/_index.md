@@ -55,6 +55,7 @@ Each line is `[ok]`, `[WARN]` or `[FAIL]`, the check, and what was found:
 [ok]    agents             data path applied on all 6 nodes
 [ok]    admission          agent policy natterjack-agent-own-pod enforced
 [ok]    admission          controller policy natterjack-controller-agent-pods enforced
+[ok]    admission          controller policy natterjack-controller-pools enforced
 [ok]    admission          controller policy natterjack-controller-evictions enforced
 [FAIL]  pool default       the controller cannot read the cloud: discover slots: ... (the controller authenticates as system:serviceaccount:natterjack:natterjack-controller; the cloud role must trust that subject and carry the Natterjack policy)
 
@@ -70,5 +71,5 @@ NO-GO: 2 problem(s) must be fixed before traffic moves; 0 warning(s).
 | `agents` | A node has no ready agent, or its data path failed to apply. The agent's own error is shown. |
 | `gateways` | Gateways hold slots they do not serve. A warning while some still serve. |
 | `admission` | An admission policy or its binding is missing. Reinstall the chart. |
-| `pool <name>` | The controller cannot read the cloud (the identity it uses is named), has not reconciled the pool, or the pool is not ready. |
+| `pool <name>` | The controller cannot read the cloud (the identity it uses is named), has not reconciled the pool, or the pool is not ready. Behind a Gateway Load Balancer, also when its target group is missing or of the wrong type (`TargetGroupMissing`): the pool then carries no load balancer traffic though its gateways are ready. A pool condition such as `Degraded`, `UntargetedSlots` or `TargetGroupShared` (the older pool keeps the routed traffic; selected traffic still reaches this pool's gateways) is a warning. |
 | `policies` | A policy is not in force; its message says why. |

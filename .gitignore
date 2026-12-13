@@ -20,3 +20,4 @@ cover.out
 .terraform.lock.hcl
 *.tfstate
 *.tfstate.*
+/fakecloud

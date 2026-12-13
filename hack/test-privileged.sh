@@ -5,7 +5,11 @@
 #      NAT64, and the NAT64 translator alone with its performance against
 #      IPv4 NAT.
 #   2. The eBPF fast path, with a CNI that bypasses netfilter emulated.
-#   3. Three containers on one network: a gateway node, a source node that
+#   3. A Gateway Load Balancer in front of the gateway: a fake one, in its own
+#      namespace, wraps a client's IPv4 and NAT64 flows in GENEVE with AWS's
+#      options and takes back only replies AWS would accept; and the
+#      programs alone on crafted packets.
+#   4. Three containers on one network: a gateway node, a source node that
 #      steers IPv4 and NAT64 flows through the tunnel (GENEVE, then
 #      WireGuard), and an outsider that tries to.
 set -euo pipefail
@@ -35,17 +39,21 @@ run() { # name, ip, env..., -- test args
 	shift
 	docker run --name "$name" --privileged --network "$net" ${ip:+--ip "$ip"} \
 		-v "$work:/t" -e NATTERJACK_PRIVILEGED_TESTS=1 "${envs[@]}" "$image" \
-		sh -c 'apk add -q --no-progress nftables iproute2 >/dev/null && exec /t/dataplane.test -test.v -test.count=1 "$@"' _ "$@"
+		sh -c 'apk add -q --no-progress nftables iproute2 ethtool >/dev/null && exec /t/dataplane.test -test.v -test.count=1 "$@"' _ "$@"
 }
 
 docker network create --subnet "$subnet" "$net" >/dev/null
 
 echo "--- one node"
-run "$net-gateway" "" -- -test.run 'TestSingleNodeGateway|TestPreparedGatewayNamespace|TestStaleFlowsAreFlushed|TestMarkUse|TestMarkUseJumps|TestOwnRulesStayInTheMask|TestMarkConflicts|TestRulesAhead'
+run "$net-gateway" "" -- -test.run 'TestSingleNodeGateway|TestGatewayFlowsRewrittenElsewhereAreFlushed|TestPreparedGatewayNamespace|TestStaleFlowsAreFlushed|TestMarkUse|TestMarkUseJumps|TestOwnRulesStayInTheMask|TestMarkConflicts|TestRulesAhead'
 docker rm "$net-gateway" >/dev/null
 
 echo "--- NAT64"
 run "$net-gateway" "" -- -test.run 'TestSingleNodeNAT64|TestNAT64Translator|TestTranslatorEdges|TestNAT64Performance|TestGatewayConntrackTimeouts'
+docker rm "$net-gateway" >/dev/null
+
+echo "--- Gateway Load Balancer"
+run "$net-gateway" "" -- -test.run 'TestGWLBPrograms|TestGatewayLoadBalancer|TestHealth|TestSavedMTU'
 docker rm "$net-gateway" >/dev/null
 
 echo "--- eBPF fast path"

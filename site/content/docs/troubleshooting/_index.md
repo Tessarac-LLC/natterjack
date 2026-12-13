@@ -163,6 +163,41 @@ detaches it, because it might be in use. Detach it yourself if that instance
 should not have it; the controller then takes it over. A foreign slot's
 address is left out of `status.publicIPs`.
 
+### UntargetedSlots
+
+Only on a `GatewayLoadBalancer` pool. `True` with reason `NoTargetAddress`
+names slots that cannot take the load balancer's traffic: one with no
+`natterjack.io/target-ip` tag, or one whose target address is on no slot of
+the pool (removed from the ENI by hand, or moved to an ENI of another pool).
+Such a slot's gateway may still report serving: it carries steered traffic,
+but the load balancer sends it nothing. The Terraform module and
+`slots.yaml` tag every slot they create; re-tag it with its secondary
+private address, or put the address back with
+`aws ec2 assign-private-ip-addresses --allow-reassignment`. A Warning event
+with the same text is recorded when the list changes.
+
+### TargetGroupMissing
+
+Only on a `GatewayLoadBalancer` pool. `True` with reason `TargetGroupMissing`:
+the pool's `targetGroupARN` names a target group that does not exist, or one
+that cannot carry a pool because it does not have IP targets over GENEVE.
+The message has the error. The pool's gateways take no load balancer traffic
+and nothing is registered until the spec names a usable group (the Terraform
+module's `target_group_arn` output). A Warning event is recorded when it
+starts. A group that merely failed to read (throttling, a denied call) does
+not set this: the gateways keep what they have, and a
+`TargetGroupUnreadable` event names the error.
+
+### TargetGroupShared
+
+Only on a `GatewayLoadBalancer` pool. `True` with reason `TargetGroupShared`:
+an older pool names the same `targetGroupARN`. A target group belongs to one
+pool, because the load balancer would otherwise hand either pool's flows to
+the other's gateways, with the other pool's public addresses. The older pool
+keeps the group; this one is refused: nothing of it is registered and its
+gateways take no load balancer traffic until its spec names a target group
+of its own. A Warning event is recorded when it starts.
+
 ### RouteTablesUntagged
 
 `True` with reason `MissingRoutesTag`: a route table sends traffic to one of
@@ -218,6 +253,14 @@ The controller records events on the pool:
 | `RouteTablesUntagged` | Warning | A route table sends traffic to the pool's slots without this cluster's routes tag; the message names the tables (cut at 1 kB; the condition has the full list) |
 | `RouteMoved` | Normal | A route-table entry moved off a slot whose gateway stopped serving, or back to its zone; the message names the table, the route, both slots and why |
 | `RouteMoveFailed` | Warning | The cloud refused to repoint a route; the message has its error |
+| `TargetMoved` | Normal | Behind a Gateway Load Balancer, a slot's target address moved off a slot whose gateway stopped serving, or back to its own slot; the message names the address, both slots and why |
+| `TargetMoveFailed` | Warning | The cloud refused to move a target address; the message has its error |
+| `TargetsRegistered`, `TargetsDeregistered` | Normal | Target addresses were registered in, or deregistered from, the pool's target group, with why; `TargetsDeregistered` also when the pool is deleted or leaves the mode or its target group |
+| `RegisterTargetsFailed`, `DeregisterTargetsFailed` | Warning | The cloud refused a registration change; the message has its error |
+| `TargetGroupUnreadable` | Warning | The pool's target group could not be read this pass (throttling, a denied call); its targets and the gateways' sources are left as they are |
+| `TargetGroupMissing` | Warning | The pool's target group does not exist or cannot carry a pool; see [TargetGroupMissing](#targetgroupmissing). Once per change |
+| `TargetGroupShared` | Warning | An older pool names the same target group; see [TargetGroupShared](#targetgroupshared). Once per change |
+| `NoTargetAddress` | Warning | Slots that cannot take the load balancer's traffic; see [UntargetedSlots](#untargetedslots). Once per change |
 
 And on its own pods, when one runs on a gateway node, where the node's death
 would also make route-table failover wait for a new leader:

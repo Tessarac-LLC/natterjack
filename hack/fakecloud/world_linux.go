@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/netip"
 	"os"
@@ -29,6 +30,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
@@ -54,6 +57,11 @@ type World struct {
 	cfg   *Config
 	world netns.NsHandle
 	inet  netns.NsHandle
+
+	// mu serializes moving slots; attached is each attached slot's node,
+	// by slot index.
+	mu       sync.Mutex
+	attached map[int]string
 }
 
 // NewWorld builds the network. It must run in the container's own
@@ -63,7 +71,7 @@ func NewWorld(ctx context.Context, cfg *Config) (*World, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open own namespace: %w", err)
 	}
-	w := &World{cfg: cfg, world: self}
+	w := &World{cfg: cfg, world: self, attached: map[int]string{}}
 	if err := os.WriteFile("/proc/sys/net/ipv4/ip_forward", []byte("1"), 0o600); err != nil {
 		return nil, fmt.Errorf("enable forwarding: %w", err)
 	}
@@ -89,6 +97,7 @@ func NewWorld(ctx context.Context, cfg *Config) (*World, error) {
 	if err := w.ipv6(ctx); err != nil {
 		return nil, err
 	}
+	go w.replug(ctx)
 	return w, nil
 }
 
@@ -172,6 +181,16 @@ func (w *World) ensurePair(i int) error {
 	}
 	if err := netlink.LinkAdd(veth); err != nil {
 		return fmt.Errorf("add slot %s: %w", s.ID, err)
+	}
+	// A VPC carries packets with finished checksums. A veth carries what
+	// its sender left to the hardware: a TCP checksum the kernel left for
+	// an offload a veth never does reaches the far end unfinished, and an
+	// encapsulated one stays so inside the payload, where nothing on the
+	// way fixes it. So the slot computes its own, as a kernel does before
+	// a device without the offload; the setting moves with the interface
+	// into the node.
+	if out, err := exec.Command("ethtool", "-K", slotName(i), "tx", "off", "tx-udp_tnl-segmentation", "off", "tx-udp_tnl-csum-segmentation", "off").CombinedOutput(); err != nil { //nolint:gosec,noctx // the fake's own command
+		return fmt.Errorf("slot %s: checksum offload off: %w: %s", s.ID, err, out)
 	}
 	peer, err := netlink.LinkByName(peerName(i))
 	if err != nil {
@@ -308,17 +327,29 @@ func (w *World) nat(ctx context.Context) error {
 
 // Attach implements Links: it moves the slot's near end into the node.
 func (w *World) Attach(s *Slot, in *Instance) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	i := w.slotIndex(s)
 	if err := w.reclaim(i); err != nil {
 		return err
 	}
-	pid, err := nodePID(in.Node)
+	if err := w.plug(i, in.Node); err != nil {
+		return err
+	}
+	w.attached[i] = in.Node
+	return nil
+}
+
+// plug moves slot i's near end, in the world, into node's namespace.
+func (w *World) plug(i int, node string) error {
+	s := w.cfg.Slots[i]
+	pid, err := nodePID(node)
 	if err != nil {
 		return err
 	}
 	ns, err := netns.GetFromPid(pid)
 	if err != nil {
-		return fmt.Errorf("open %s's namespace: %w", in.Node, err)
+		return fmt.Errorf("open %s's namespace: %w", node, err)
 	}
 	defer func() { _ = ns.Close() }()
 	l, err := netlink.LinkByName(slotName(i))
@@ -329,7 +360,7 @@ func (w *World) Attach(s *Slot, in *Instance) error {
 		return fmt.Errorf("slot %s down: %w", s.ID, err)
 	}
 	if err := netlink.LinkSetNsFd(l, int(ns)); err != nil {
-		return fmt.Errorf("move slot %s into %s: %w", s.ID, in.Node, err)
+		return fmt.Errorf("move slot %s into %s: %w", s.ID, node, err)
 	}
 	return nil
 }
@@ -337,7 +368,70 @@ func (w *World) Attach(s *Slot, in *Instance) error {
 // Detach implements Links: it takes the slot's near end back from
 // wherever the node put it.
 func (w *World) Detach(s *Slot) error {
-	return w.reclaim(w.slotIndex(s))
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	i := w.slotIndex(s)
+	delete(w.attached, i)
+	return w.reclaim(i)
+}
+
+// replug puts attached slots back into their nodes when they run again.
+// A stopped kind node's namespace goes, and the slot's veth with it; EC2
+// keeps a stopped instance's network interfaces attached and reattaches
+// them when it starts ("How EC2 instance stop and start works").
+func (w *World) replug(ctx context.Context) {
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+		w.mu.Lock()
+		for i, node := range w.attached {
+			if w.held(i) {
+				continue
+			}
+			if _, err := nodePID(node); err != nil {
+				continue // still stopped
+			}
+			err := w.ensurePair(i)
+			if err == nil {
+				err = w.plug(i, node)
+			}
+			if err != nil {
+				log.Printf("reattach slot %s to %s: %v", w.cfg.Slots[i].ID, node, err)
+				continue
+			}
+			log.Printf("slot %s reattached to %s, which runs again", w.cfg.Slots[i].ID, node)
+		}
+		w.mu.Unlock()
+	}
+}
+
+// held reports whether slot i's near end is in the world or in a node.
+func (w *World) held(i int) bool {
+	if _, err := netlink.LinkByName(slotName(i)); err == nil {
+		return true
+	}
+	mac := strings.ToLower(w.cfg.Slots[i].MAC)
+	found := false
+	for _, ns := range w.namespaces() {
+		if !found {
+			if h, err := netlink.NewHandleAt(ns); err == nil {
+				links, _ := h.LinkList()
+				for _, l := range links {
+					if l.Type() == "veth" && l.Attrs().HardwareAddr.String() == mac {
+						found = true
+					}
+				}
+				h.Close()
+			}
+		}
+		_ = ns.Close()
+	}
+	return found
 }
 
 // reclaim brings slot i's near end back into the world, or recreates it

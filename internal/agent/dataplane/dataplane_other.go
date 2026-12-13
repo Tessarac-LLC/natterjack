@@ -70,6 +70,9 @@ func (*Dataplane) DialGateway(context.Context, string, string) (net.Conn, error)
 // NodeIPv4 always fails off Linux.
 func (*Dataplane) NodeIPv4(netip.Addr) (netip.Addr, error) { return netip.Addr{}, errLinuxOnly }
 
+// SetHealthy does nothing off Linux.
+func (*Dataplane) SetHealthy(bool) {}
+
 // WireGuardKey is empty off Linux.
 func (*Dataplane) WireGuardKey() string { return "" }
 
