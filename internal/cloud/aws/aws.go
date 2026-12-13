@@ -63,6 +63,11 @@ type EC2 interface {
 	// of slots with an egress address (StateSyncPolicy grants them).
 	DescribeAddresses(context.Context, *ec2.DescribeAddressesInput, ...func(*ec2.Options)) (*ec2.DescribeAddressesOutput, error)
 	AssociateAddress(context.Context, *ec2.AssociateAddressInput, ...func(*ec2.Options)) (*ec2.AssociateAddressOutput, error)
+	// ModifyNetworkInterfaceAttribute adds a state sync slot's untracked
+	// security group while its gateway holds it, and takes it off
+	// otherwise (StateSyncPolicy grants it, on this cluster's egress ENIs
+	// and security groups only).
+	ModifyNetworkInterfaceAttribute(context.Context, *ec2.ModifyNetworkInterfaceAttributeInput, ...func(*ec2.Options)) (*ec2.ModifyNetworkInterfaceAttributeOutput, error)
 }
 
 // Provider is the AWS cloud.Provider.
@@ -120,6 +125,14 @@ func (p *Provider) Slots(ctx context.Context, d cloud.Discovery) ([]cloud.Slot, 
 	if err != nil {
 		return nil, err
 	}
+	untracked, err := p.untrackedGroups(ctx, d.ClusterName)
+	if err != nil {
+		return nil, err
+	}
+	ins.untracked = map[string]bool{}
+	for _, g := range untracked {
+		ins.untracked[g] = true
+	}
 	igw, routeTargets, managed, untagged, err := p.routes(ctx, enis, d.ClusterName)
 	if err != nil {
 		return nil, err
@@ -173,7 +186,9 @@ func (p *Provider) Slots(ctx context.Context, d cloud.Discovery) ([]cloud.Slot, 
 		}
 		egress := egressProblems(&s, eips, eipErr)
 		s.Problems = append(problems(e, ins, igw, cidrs, s.EgressIP != ""), egress...)
+		s.UntrackedGroup = untracked[aws.ToString(e.VpcId)]
 		for _, g := range e.Groups {
+			s.Groups = append(s.Groups, aws.ToString(g.GroupId))
 			if ins.untracked[aws.ToString(g.GroupId)] {
 				s.Untracked = true
 			}
@@ -330,8 +345,9 @@ type groupRules struct {
 	wide map[string]bool
 	// ruled holds the groups with any inbound rule.
 	ruled map[string]bool
-	// untracked holds the groups of exactly the untracked shape
-	// (untrackedShape).
+	// untracked holds this cluster's untracked groups (untrackedGroups),
+	// the only groups admitting traffic from outside the VPC that a slot
+	// may carry.
 	untracked map[string]bool
 	// blocks are the IPv4 blocks of the ruled groups' VPCs.
 	blocks map[string][]netip.Prefix
@@ -368,7 +384,7 @@ func (p *Provider) inboundRules(ctx context.Context, enis []types.NetworkInterfa
 	}
 	ids = unique(ids)
 	out := map[string]bool{}
-	in := groupRules{wide: out, ruled: map[string]bool{}, untracked: map[string]bool{}}
+	in := groupRules{wide: out, ruled: map[string]bool{}}
 	if len(ids) == 0 {
 		return in, nil
 	}
@@ -381,7 +397,6 @@ func (p *Provider) inboundRules(ctx context.Context, enis []types.NetworkInterfa
 		}
 		for _, g := range page.SecurityGroups {
 			out[aws.ToString(g.GroupId)] = false
-			in.untracked[aws.ToString(g.GroupId)] = untrackedShape(g)
 			if len(g.IpPermissions) > 0 {
 				withRules = append(withRules, g)
 				in.ruled[aws.ToString(g.GroupId)] = true
@@ -468,6 +483,72 @@ func prefixStrings(ps []netip.Prefix) []string {
 // withinVPC reports whether every inbound source is an IPv4 or IPv6 CIDR
 // inside one of the VPC's blocks of its family. Prefix lists and group
 // references never are.
+// untrackedGroups finds this cluster's untracked security group in each
+// VPC: tagged natterjack.io/cluster and natterjack.io/untracked=true, and
+// of exactly the untracked shape. With several in one VPC (one per
+// CloudFormation slots stack), the lowest ID; any will do, as they are
+// alike. A tagged group of another shape is not one.
+func (p *Provider) untrackedGroups(ctx context.Context, cluster string) (map[string]string, error) {
+	out := map[string]string{}
+	pager := ec2.NewDescribeSecurityGroupsPaginator(p.ec2, &ec2.DescribeSecurityGroupsInput{Filters: []types.Filter{
+		{Name: aws.String("tag:" + v1.TagCluster), Values: []string{cluster}},
+		{Name: aws.String("tag:" + v1.TagUntracked), Values: []string{"true"}},
+	}})
+	for pager.HasMorePages() {
+		page, err := pager.NextPage(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("describe the untracked security groups: %w", err)
+		}
+		for _, g := range page.SecurityGroups {
+			id, vpc := aws.ToString(g.GroupId), aws.ToString(g.VpcId)
+			if !untrackedShape(g) {
+				continue
+			}
+			if cur, ok := out[vpc]; !ok || id < cur {
+				out[vpc] = id
+			}
+		}
+	}
+	return out, nil
+}
+
+// SetUntracked implements cloud.Untracker: it adds group to, or takes it
+// off, the slot's security groups, leaving the others as they are.
+func (p *Provider) SetUntracked(ctx context.Context, slotID, group string, on bool) error {
+	res, err := p.ec2.DescribeNetworkInterfaces(ctx, &ec2.DescribeNetworkInterfacesInput{NetworkInterfaceIds: []string{slotID}})
+	if err != nil {
+		return fmt.Errorf("describe %s: %w", slotID, err)
+	}
+	if len(res.NetworkInterfaces) != 1 {
+		return fmt.Errorf("describe %s: %d interfaces", slotID, len(res.NetworkInterfaces))
+	}
+	var groups []string
+	has := false
+	for _, g := range res.NetworkInterfaces[0].Groups {
+		id := aws.ToString(g.GroupId)
+		if id == group {
+			has = true
+			if !on {
+				continue
+			}
+		}
+		groups = append(groups, id)
+	}
+	if has == on {
+		return nil
+	}
+	if on {
+		groups = append(groups, group)
+	}
+	if len(groups) == 0 {
+		return fmt.Errorf("taking %s off %s would leave it no security group", group, slotID)
+	}
+	if _, err := p.ec2.ModifyNetworkInterfaceAttribute(ctx, &ec2.ModifyNetworkInterfaceAttributeInput{NetworkInterfaceId: aws.String(slotID), Groups: groups}); err != nil {
+		return fmt.Errorf("set the security groups of %s: %w", slotID, err)
+	}
+	return nil
+}
+
 // untrackedShape reports whether a security group admits all traffic, of
 // every protocol, from everywhere, and nothing narrower or else, and lets
 // all traffic out everywhere: the shape that makes EC2 not track the
@@ -507,6 +588,9 @@ func untrackedShape(g types.SecurityGroup) bool {
 	return v4 && out
 }
 
+// withinVPC reports whether every inbound source is an IPv4 or IPv6 CIDR
+// inside one of the VPC's blocks of its family. Prefix lists and group
+// references never are.
 func withinVPC(perms []types.IpPermission, blocks []netip.Prefix) bool {
 	inside := func(cidr string) bool {
 		src, err := netip.ParsePrefix(cidr)

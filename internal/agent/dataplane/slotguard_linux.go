@@ -17,13 +17,17 @@ limitations under the License.
 package dataplane
 
 import (
+	"bytes"
 	"fmt"
 	"net"
+	"slices"
 
 	"github.com/google/nftables"
 	"github.com/google/nftables/binaryutil"
 	"github.com/google/nftables/expr"
 	"golang.org/x/sys/unix"
+
+	"github.com/Tessarac-LLC/natterjack/internal/agent"
 )
 
 // SlotGuardTable is the host namespace's inet table that drops whatever
@@ -47,8 +51,8 @@ func slotGuard(c *nftables.Conn, macs []net.HardwareAddr) error {
 	c.AddTable(t)
 	set := &nftables.Set{Table: t, Name: "slots", KeyType: nftables.TypeEtherAddr}
 	elems := make([]nftables.SetElement, 0, len(macs))
-	for _, m := range macs {
-		if len(m) != 6 {
+	for i, m := range macs {
+		if len(m) != 6 || slices.ContainsFunc(macs[:i], func(o net.HardwareAddr) bool { return bytes.Equal(o, m) }) {
 			continue
 		}
 		elems = append(elems, nftables.SetElement{Key: append([]byte(nil), m...)})
@@ -69,6 +73,29 @@ func slotGuard(c *nftables.Conn, macs []net.HardwareAddr) error {
 		&expr.Counter{},
 		&expr.Verdict{Kind: expr.VerdictDrop},
 	}})
+	return nil
+}
+
+// applySlotGuard applies the slot guard for want, alone in its own
+// transaction: every slot of every pool (SlotMACs), and the slot this
+// node's gateway was given, whatever the pools' status says yet.
+func applySlotGuard(want *agent.Desired) error {
+	macs := slices.Clone(want.SlotMACs)
+	if want.Gateway != nil {
+		if m, err := net.ParseMAC(want.Gateway.MAC); err == nil && len(m) == 6 {
+			macs = append(macs, m)
+		}
+	}
+	c, err := nftables.New()
+	if err != nil {
+		return fmt.Errorf("nftables: %w", err)
+	}
+	if err := slotGuard(c, macs); err != nil {
+		return err
+	}
+	if err := c.Flush(); err != nil {
+		return fmt.Errorf("apply the slot guard: %w", err)
+	}
 	return nil
 }
 

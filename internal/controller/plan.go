@@ -83,6 +83,9 @@ type Agent struct {
 	// (AssignmentHash); GatewayRaw is the assignment written on its pod.
 	Held                []string
 	HeldFor, GatewayRaw string
+	// SlotHeld is the slot whose interface the agent says its gateway
+	// namespace holds (ConditionSlotHeld), or "".
+	SlotHeld string
 	// EgressAway is the slot whose gateway this agent runs with its data
 	// path up while the slot's egress address is on another slot
 	// (ReasonEgressAway), or "".
@@ -226,6 +229,10 @@ type Plan struct {
 	// EgressMissing names, by pool with stateSync, the slots whose egress
 	// address cannot be used, each as "<slot>: <why>".
 	EgressMissing map[string][]string
+	// UntrackedChanges add a state sync slot's untracked security group
+	// while its gateway holds it, and take it off otherwise. Removals run
+	// first, before anything else in a pass, additions last.
+	UntrackedChanges []UntrackedChange
 	// MovedRoutes is, by pool, what AnnotationMovedRoutes should hold once
 	// every route move of this pass succeeded: nil or empty clears it.
 	// routeAdds are the routes it starts remembering this pass (moving
@@ -285,7 +292,6 @@ func Compute(in Input) Plan {
 	p := Plan{Agents: map[string]AgentWant{}, Pools: map[string][]v1.SlotStatus{}, UntaggedRoutes: map[string][]UntaggedRoute{}}
 	owners, unmatched := matchPools(in.Pools, in.Slots)
 	p.Unmatched = unmatched
-	in.Slots = untrackedOnlyWithStateSync(in.Pools, in.Slots, owners)
 
 	byInstance := map[string]*Node{}
 	for i := range in.Nodes {
@@ -327,6 +333,7 @@ func Compute(in Input) Plan {
 		p.Detaches = append(p.Detaches, d)
 	}
 	e := planEgress(in, &p, byInstance)
+	planUntracked(in, &p, byInstance)
 	planRoutes(in, &p, byInstance, e)
 	planMovedRoutes(in, &p, e)
 	planLoadBalancers(in, &p, byInstance, e)
@@ -366,35 +373,6 @@ func Compute(in Input) Plan {
 	}
 	p.syncPeers()
 	return p
-}
-
-// untrackedOnlyWithStateSync refuses an untracked security group (all
-// inbound traffic from everywhere: cloud.Slot.Untracked) on a slot that a
-// pool without stateSync claims. Only a state sync slot needs it, and the
-// gateway namespace's default-drop input and forward chains are what keep
-// such a slot closed; any other slot's group must admit only the VPC.
-func untrackedOnlyWithStateSync(pools []Pool, slots []cloud.Slot, owners map[string][]string) []cloud.Slot {
-	sync := map[string]bool{}
-	for _, p := range pools {
-		sync[p.Name] = p.Spec.StateSyncEnabled()
-	}
-	out := slices.Clone(slots)
-	for i, s := range out {
-		if !s.Untracked {
-			continue
-		}
-		var without []string
-		for _, o := range owners[s.ID] {
-			if !sync[o] {
-				without = append(without, o)
-			}
-		}
-		if len(without) == 0 {
-			continue
-		}
-		out[i].Problems = append(slices.Clone(s.Problems), fmt.Sprintf("a security group admits all inbound traffic from everywhere (untracked), which only a slot of a pool with stateSync Enabled may have; pool %s does not sync", strings.Join(without, ", ")))
-	}
-	return out
 }
 
 // untaggedRoutes lists the routes to slots in route tables not tagged for

@@ -90,6 +90,13 @@ const (
 	// the slot's Elastic IP, which the controller associates with the
 	// egress address wherever that address is.
 	TagEgressEIP = Group + "/egress-eip"
+	// TagUntracked marks, with TagCluster, the security group a state sync
+	// slot carries while its gateway holds it: all traffic in and out, so
+	// that EC2 tracks none of its connections. The deployment creates it
+	// and attaches it nowhere; the controller adds it to a slot only while
+	// the slot's gateway holds the interface in its gateway namespace, and
+	// takes it off otherwise.
+	TagUntracked = Group + "/untracked"
 )
 
 // TunnelType selects the encapsulation between source nodes and gateways.

@@ -415,6 +415,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 	// bundle is written to that pod all the same, and one bad request must
 	// not hold a rotation up.
 	allSynced := ca != nil
+	// A slot that is not held loses its untracked security group: after
+	// the route and address moves, the fastest repairs, which it must not
+	// delay, and before any slot is detached, so a slot never leaves its
+	// gateway namespace with it. A failure is retried next pass.
+	errs = append(errs, r.setUntracked(ctx, plan, false, poolsByName)...)
 	for _, d := range plan.Detaches {
 		if a := agentOn(nodes, d.Node); a != "" {
 			if err := r.setAgent(ctx, agents[a], nil); err != nil {
@@ -473,6 +478,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 		}
 	}
 
+	// Last, a held slot gets its untracked security group.
+	errs = append(errs, r.setUntracked(ctx, plan, true, poolsByName)...)
 	associated, failedAssoc := r.associateEgress(ctx, plan, poolsByName, unmoved)
 	if associated {
 		changed = true
@@ -737,6 +744,7 @@ func agentOf(p *corev1.Pod) *Agent {
 	}
 	a.Down, a.Probed, a.Reported = v1.GatewaysDown(p)
 	a.Held, a.HeldFor = v1.EgressHeld(p)
+	a.SlotHeld = v1.SlotHeld(p)
 	a.GatewayRaw = p.Annotations[v1.AnnotationGateway]
 	if raw := p.Annotations[v1.AnnotationDrainStarted]; raw != "" {
 		if t, err := time.Parse(time.RFC3339, raw); err == nil {

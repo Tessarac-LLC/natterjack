@@ -49,6 +49,9 @@ func TestReviewVanishedEgressAddressIsAssignedBack(t *testing.T) {
 			spec.StateSync = mode
 			for i := range slots {
 				slots[i].Untracked = mode == v1.StateSyncEnabled
+				if mode != v1.StateSyncEnabled {
+					slots[i].UntrackedGroup = ""
+				}
 			}
 			p := runEgress(spec, slots, nodes...)
 			if got := egressMovesOf(p); !slices.Equal(got, []string{"10.0.1.201 ->eni-1"}) {
@@ -380,7 +383,7 @@ func newEgressScene(t *testing.T, prefix string, mode v1.StateSync) *egressScene
 	mk := func(id, mac, priv, egress string) *cloud.Slot {
 		return &cloud.Slot{
 			ID: id, Zone: "us-east-2a", SubnetID: "subnet-a", PublicIP: "203.0.113." + id[4:], MAC: mac, PrivateIP: priv, SubnetCIDR: "10.0.0.0/24",
-			EgressIP: egress, EgressAllocationID: "eipalloc-" + id, SecondaryIPs: []string{egress}, Tags: map[string]string{}, Untracked: mode == v1.StateSyncEnabled,
+			EgressIP: egress, EgressAllocationID: "eipalloc-" + id, SecondaryIPs: []string{egress}, Tags: map[string]string{}, UntrackedGroup: "sg-untracked",
 		}
 	}
 	h.cloud.slots["eni-1"] = mk("eni-1", "02:00:00:00:00:01", "10.0.0.5", "10.0.0.51")
@@ -645,29 +648,76 @@ func TestReviewNotReadyHolderIsWaitedFor(t *testing.T) {
 	}
 }
 
-// Untracked security groups: a state sync slot whose groups let EC2 track
-// its connections is named (its TCP connections end with its gateway); an
-// untracked group on a slot of a pool without stateSync is refused.
-func TestUntrackedSecurityGroupOnlyWithStateSync(t *testing.T) {
+// Untracked security groups: a state sync slot gets its pool's untracked
+// group only while its gateway holds it in its gateway namespace, and
+// loses it otherwise (its node not ready or seen down, its agent not
+// running or not holding it, the slot leaving); a slot of a pool without
+// stateSync loses it and is named, not quarantined; a state sync slot in a
+// VPC without the group is named.
+func TestUntrackedGroupOnlyWhileHeld(t *testing.T) {
+	changes := func(p Plan) []string {
+		var out []string
+		for _, c := range p.UntrackedChanges {
+			out = append(out, c.Slot+"="+onOff(c.On))
+		}
+		slices.Sort(out)
+		return out
+	}
+	// Steady: every slot held and carrying it, nothing changes.
 	slots, nodes := egressCluster()
+	if got := changes(runEgress(syncSpec, slots, nodes...)); len(got) != 0 {
+		t.Fatalf("changes %v in the steady state", got)
+	}
+	// Held, without it yet: added.
 	slots[0].Untracked = false
-	p := runEgress(syncSpec, slots, nodes...)
-	if m := strings.Join(p.EgressMissing["default"], "; "); !strings.Contains(m, "eni-1: its security groups let EC2 track its connections") || strings.Contains(m, "eni-2:") {
-		t.Fatalf("missing %q; want eni-1 named as tracked, and only it", m)
+	if got := changes(runEgress(syncSpec, slots, nodes...)); !slices.Equal(got, []string{"eni-1=on"}) {
+		t.Fatalf("changes %v; want eni-1's group added", got)
 	}
-	if !slots[1].Usable() {
-		t.Fatal("fixture: eni-2 has problems")
+	for name, set := range map[string]func(n []Node){
+		"its node not ready":    func(n []Node) { byName(n, "gw1").Ready = false },
+		"agents see it down":    func(n []Node) { sees(n, byName(n, "gw1").Addr, "w5", "w6") },
+		"its agent not running": func(n []Node) { byName(n, "gw1").Agent.Ready = false },
+		"its agent restarting": func(n []Node) {
+			g := byName(n, "gw1")
+			g.Agent, g.AgentGone, g.LastServed = nil, t0.Add(-time.Second), "eni-1"
+		},
+		"the gateway does not hold it":  func(n []Node) { byName(n, "gw1").Agent.SlotHeld = "" },
+		"the gateway holds another one": func(n []Node) { byName(n, "gw1").Agent.SlotHeld = "eni-9" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			slots, nodes := egressCluster()
+			set(nodes)
+			p := Compute(Input{Pools: pool(syncSpec), Slots: slots, Nodes: nodes, Now: t0, AgentGrace: time.Minute})
+			if got := changes(p); !slices.Equal(got, []string{"eni-1=off"}) {
+				t.Fatalf("changes %v; want eni-1's group taken off at once", got)
+			}
+			slots[0].Untracked = false
+			p = Compute(Input{Pools: pool(syncSpec), Slots: slots, Nodes: nodes, Now: t0, AgentGrace: time.Minute})
+			if got := changes(p); len(got) != 0 {
+				t.Fatalf("changes %v; a slot not held must not get the group", got)
+			}
+		})
 	}
+	// A pool without stateSync: taken off, named, not quarantined.
 	spec := syncSpec
 	spec.StateSync = v1.StateSyncDisabled
 	slots, nodes = egressCluster()
-	p = runEgress(spec, slots, nodes...)
-	st := state(t, p, "default", "eni-1")
-	if st.State != v1.SlotQuarantined || !strings.Contains(st.Reason, "untracked") {
-		t.Fatalf("eni-1 in a pool without stateSync: %s %q; want quarantined for its untracked group", st.State, st.Reason)
+	p := runEgress(spec, slots, nodes...)
+	if got := changes(p); len(got) != 4 {
+		t.Fatalf("changes %v; want every slot's group taken off", got)
 	}
-	if len(p.EgressMissing["default"]) != 0 {
-		t.Fatalf("a pool without stateSync names tracked slots: %v", p.EgressMissing["default"])
+	if st := state(t, p, "default", "eni-1"); st.State == v1.SlotQuarantined {
+		t.Fatalf("eni-1 quarantined for its untracked group: %q", st.Reason)
+	}
+	if m := strings.Join(p.EgressMissing["default"], "; "); !strings.Contains(m, "eni-1: it carries the untracked security group") {
+		t.Fatalf("missing %q", m)
+	}
+	// No group in the VPC: named.
+	slots, nodes = egressCluster()
+	slots[0].Untracked, slots[0].UntrackedGroup = false, ""
+	p = runEgress(syncSpec, slots, nodes...)
+	if m := strings.Join(p.EgressMissing["default"], "; "); !strings.Contains(m, "eni-1: no untracked security group") || strings.Contains(m, "eni-2:") {
+		t.Fatalf("missing %q; want eni-1 named, and only it", m)
 	}
 }
 
@@ -683,5 +733,70 @@ func TestSlotStatusCarriesItsMAC(t *testing.T) {
 	}
 	if got := state(t, p, "default", "eni-1").MAC; got != slots[0].MAC {
 		t.Fatalf("eni-1's MAC %q, want %q", got, slots[0].MAC)
+	}
+}
+
+// The reconciler gives a held state sync slot its untracked group, takes it
+// off before the slot is detached when its node fails, and still detaches
+// it when taking it off fails (retried later, with a Warning).
+func TestReconcilerUntrackedGroupFollowsTheHold(t *testing.T) {
+	sc := newEgressScene(t, "runtracked", v1.StateSyncEnabled)
+	for _, id := range []string{"eni-1", "eni-2"} {
+		sc.h.cloud.slots[id].UntrackedGroup = "sg-untracked"
+	}
+	sc.h.cloud.ops = nil
+	sc.h.reconcile()
+	if slices.ContainsFunc(sc.h.cloud.ops, func(o string) bool { return strings.HasPrefix(o, "untracked") }) {
+		t.Fatalf("ops %v; a slot whose gateway does not say it holds it got the group", sc.h.cloud.ops)
+	}
+	for _, id := range []string{"eni-1", "eni-2"} {
+		sc.condition(id, corev1.PodCondition{Type: v1.ConditionSlotHeld, Status: corev1.ConditionTrue, Reason: "InGatewayNamespace", Message: id})
+	}
+	sc.h.reconcile()
+	for _, id := range []string{"eni-1", "eni-2"} {
+		if !sc.h.cloud.slots[id].Untracked {
+			t.Fatalf("held slot %s has no untracked group: ops %v", id, sc.h.cloud.ops)
+		}
+	}
+	// eni-1's node goes not ready: the group comes off, before the detach.
+	sc.h.cloud.ops = nil
+	n := &corev1.Node{}
+	if err := k8s.Get(sc.h.ctx, client.ObjectKey{Name: sc.nodeOf["eni-1"]}, n); err != nil {
+		t.Fatal(err)
+	}
+	n.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}
+	if err := k8s.Status().Update(sc.h.ctx, n); err != nil {
+		t.Fatal(err)
+	}
+	sc.h.reconcile()
+	off, det := slices.Index(sc.h.cloud.ops, "untracked eni-1 off"), slices.Index(sc.h.cloud.ops, "detach eni-1")
+	if off < 0 || det < 0 || off > det {
+		t.Fatalf("ops %v; want eni-1's group off before its detach", sc.h.cloud.ops)
+	}
+	if !sc.h.cloud.slots["eni-2"].Untracked {
+		t.Fatal("the still-held eni-2 lost its group")
+	}
+	// Taking it off fails: the detach goes on all the same.
+	sc.h.cloud.slots["eni-2"].Instance, sc.h.cloud.slots["eni-2"].InstanceInCluster = "i-"+sc.nodeOf["eni-2"], true
+	n2 := &corev1.Node{}
+	if err := k8s.Get(sc.h.ctx, client.ObjectKey{Name: sc.nodeOf["eni-2"]}, n2); err != nil {
+		t.Fatal(err)
+	}
+	n2.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}
+	if err := k8s.Status().Update(sc.h.ctx, n2); err != nil {
+		t.Fatal(err)
+	}
+	sc.h.cloud.ops = nil
+	sc.h.cloud.failUntracked = errors.New("RequestLimitExceeded")
+	if _, err := sc.h.r.Reconcile(sc.h.ctx, request); err == nil || !strings.Contains(err.Error(), "security groups") {
+		t.Fatalf("a failed removal: %v", err)
+	}
+	if !slices.Contains(sc.h.cloud.ops, "detach eni-2") {
+		t.Fatalf("ops %v; a failed removal held up the detach", sc.h.cloud.ops)
+	}
+	sc.h.cloud.failUntracked = nil
+	sc.h.reconcile()
+	if sc.h.cloud.slots["eni-2"].Untracked {
+		t.Fatal("the failed removal was not retried")
 	}
 }

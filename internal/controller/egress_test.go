@@ -48,7 +48,7 @@ func egressCluster() ([]cloud.Slot, []Node) {
 		s.SubnetID, s.EgressIP, s.EgressAllocationID = subnet, egress, "eipalloc-"+id
 		s.SecondaryIPs = []string{egress}
 		s.EgressAssociation = cloud.Association{Slot: id, PrivateIP: egress}
-		s.Untracked = true
+		s.Untracked, s.UntrackedGroup = true, "sg-untracked"
 		return s
 	}
 	s1 := mk("eni-1", "a", "subnet-a", "i-gw1", "10.0.1.201")
@@ -193,6 +193,9 @@ func mapsEqual(a, b map[string]string) bool {
 // elsewhere goes home.
 func TestEgressWithoutStateSync(t *testing.T) {
 	slots, nodes := egressCluster()
+	for i := range slots {
+		slots[i].Untracked = false // a pool without state sync never has it on
+	}
 	sees(nodes, byName(nodes, "gw1").Addr, "w5", "w6")
 	spec := syncSpec
 	spec.StateSync = v1.StateSyncDisabled
@@ -201,6 +204,9 @@ func TestEgressWithoutStateSync(t *testing.T) {
 		t.Fatalf("moves %v moved routes %v; want none", egressMovesOf(p), p.MovedRoutes)
 	}
 	slots, nodes = egressCluster()
+	for i := range slots {
+		slots[i].Untracked = false
+	}
 	slots[0].SecondaryIPs, slots[1].SecondaryIPs = nil, []string{"10.0.1.201", "10.0.1.202"}
 	p = runEgress(spec, slots, nodes...)
 	if got := egressMovesOf(p); !slices.Equal(got, []string{"10.0.1.201 eni-2->eni-1"}) || !strings.Contains(p.EgressMoves[0].Reason, "stateSync is off") {
@@ -450,7 +456,7 @@ func TestReconcilerMovesEgressInOrder(t *testing.T) {
 	mk := func(id, mac, priv, egress string) *cloud.Slot {
 		return &cloud.Slot{
 			ID: id, Zone: "us-east-2a", SubnetID: "subnet-a", PublicIP: "203.0.113." + id[4:], MAC: mac, PrivateIP: priv, SubnetCIDR: "10.0.0.0/24",
-			EgressIP: egress, EgressAllocationID: "eipalloc-" + id, SecondaryIPs: []string{egress}, Tags: map[string]string{}, Untracked: true,
+			EgressIP: egress, EgressAllocationID: "eipalloc-" + id, SecondaryIPs: []string{egress}, Tags: map[string]string{}, Untracked: true, UntrackedGroup: "sg-untracked",
 		}
 	}
 	h.cloud.slots["eni-1"] = mk("eni-1", "02:00:00:00:00:01", "10.0.0.5", "10.0.0.51")

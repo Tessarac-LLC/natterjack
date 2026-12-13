@@ -132,6 +132,8 @@ type fakeCloud struct {
 	staleSecondary map[string][]string
 	// onRoute, when set, runs at each route move, before it.
 	onRoute func()
+	// failUntracked fails every SetUntracked.
+	failUntracked error
 }
 
 func (f *fakeCloud) MoveEgressIP(_ context.Context, ip, slot string) error {
@@ -163,6 +165,18 @@ func (f *fakeCloud) AssignEgressIP(_ context.Context, ip, slot string) error {
 	}
 	f.ops = append(f.ops, "assign "+ip+" "+slot)
 	f.slots[slot].SecondaryIPs = append(f.slots[slot].SecondaryIPs, ip)
+	return nil
+}
+
+// SetUntracked sets whether the slot carries the untracked group.
+func (f *fakeCloud) SetUntracked(_ context.Context, slot, _ string, on bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failUntracked != nil {
+		return f.failUntracked
+	}
+	f.ops = append(f.ops, "untracked "+slot+" "+onOff(on))
+	f.slots[slot].Untracked = on
 	return nil
 }
 
@@ -312,6 +326,7 @@ func (f *fakeCloud) Detach(_ context.Context, slot string, _ bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.detaches = append(f.detaches, slot)
+	f.ops = append(f.ops, "detach "+slot)
 	s := f.slots[slot]
 	s.Instance, s.InstanceInCluster = "", false
 	return nil

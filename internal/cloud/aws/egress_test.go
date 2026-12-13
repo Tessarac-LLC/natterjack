@@ -223,37 +223,84 @@ func TestDescribeAddressesDeniedIsMarked(t *testing.T) {
 	}
 }
 
-// Untracked security groups: a group admitting all traffic from everywhere,
-// and letting it all out, and nothing else, is the untracked shape a state
-// sync slot needs: it is no problem here, and marks the slot Untracked (the
-// controller refuses it for pools without stateSync). Anything wider or
-// narrower than exactly that shape stays a problem.
+// Untracked security groups: this cluster's group tagged
+// natterjack.io/untracked, admitting all traffic from everywhere and
+// letting it all out and nothing else, is the only group admitting the
+// internet a slot may carry: no problem here, and it marks the slot
+// Untracked (the controller manages it). Anything wider or narrower than
+// exactly that shape, or an open group not tagged as this cluster's
+// untracked one, stays a problem.
 func TestUntrackedSecurityGroupShape(t *testing.T) {
 	all4 := types.IpPermission{IpProtocol: aws.String("-1"), IpRanges: []types.IpRange{{CidrIp: aws.String("0.0.0.0/0")}}}
 	all6 := types.IpPermission{IpProtocol: aws.String("-1"), Ipv6Ranges: []types.Ipv6Range{{CidrIpv6: aws.String("::/0")}}}
 	tcp4 := types.IpPermission{IpProtocol: aws.String("tcp"), FromPort: aws.Int32(0), ToPort: aws.Int32(65535), IpRanges: []types.IpRange{{CidrIp: aws.String("0.0.0.0/0")}}}
 	half := types.IpPermission{IpProtocol: aws.String("-1"), IpRanges: []types.IpRange{{CidrIp: aws.String("0.0.0.0/1")}}}
+	ours := []types.Tag{tag(v1.TagCluster, cluster), tag(v1.TagUntracked, "true")}
 	for name, tc := range map[string]struct {
 		in, out   []types.IpPermission
+		tags      []types.Tag
 		untracked bool
 	}{
-		"all in and out":               {[]types.IpPermission{all4}, []types.IpPermission{all4}, true},
-		"all in and out, IPv6 too":     {[]types.IpPermission{all4, all6}, []types.IpPermission{all4, all6}, true},
-		"no egress rule":               {[]types.IpPermission{all4}, nil, false},
-		"TCP only":                     {[]types.IpPermission{tcp4}, []types.IpPermission{all4}, false},
-		"half the internet":            {[]types.IpPermission{half}, []types.IpPermission{all4}, false},
-		"IPv6 only":                    {[]types.IpPermission{all6}, []types.IpPermission{all4}, false},
-		"all, and SSH from everywhere": {[]types.IpPermission{all4, tcp4}, []types.IpPermission{all4}, false},
+		"all in and out":               {[]types.IpPermission{all4}, []types.IpPermission{all4}, ours, true},
+		"all in and out, IPv6 too":     {[]types.IpPermission{all4, all6}, []types.IpPermission{all4, all6}, ours, true},
+		"not tagged as ours":           {[]types.IpPermission{all4}, []types.IpPermission{all4}, nil, false},
+		"another cluster's":            {[]types.IpPermission{all4}, []types.IpPermission{all4}, []types.Tag{tag(v1.TagCluster, "other"), tag(v1.TagUntracked, "true")}, false},
+		"no egress rule":               {[]types.IpPermission{all4}, nil, ours, false},
+		"TCP only":                     {[]types.IpPermission{tcp4}, []types.IpPermission{all4}, ours, false},
+		"half the internet":            {[]types.IpPermission{half}, []types.IpPermission{all4}, ours, false},
+		"IPv6 only":                    {[]types.IpPermission{all6}, []types.IpPermission{all4}, ours, false},
+		"all, and SSH from everywhere": {[]types.IpPermission{all4, tcp4}, []types.IpPermission{all4}, ours, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := egressENI("10.0.1.30")
 			e.Groups = append(e.Groups, types.GroupIdentifier{GroupId: aws.String("sg-untracked")})
 			f := withEIP(newFake(e), nil)
-			f.sgs["sg-untracked"] = types.SecurityGroup{GroupId: aws.String("sg-untracked"), VpcId: aws.String("vpc-1"), IpPermissions: tc.in, IpPermissionsEgress: tc.out}
+			f.sgs["sg-untracked"] = types.SecurityGroup{GroupId: aws.String("sg-untracked"), VpcId: aws.String("vpc-1"), IpPermissions: tc.in, IpPermissionsEgress: tc.out, Tags: tc.tags}
 			got := slots(t, f)["eni-a"]
 			if got.Untracked != tc.untracked || got.Usable() != tc.untracked {
 				t.Fatalf("untracked %v problems %v; want untracked and usable %v", got.Untracked, got.Problems, tc.untracked)
 			}
+			want := ""
+			if tc.untracked {
+				want = "sg-untracked"
+			}
+			if got.UntrackedGroup != want {
+				t.Fatalf("untracked group %q, want %q", got.UntrackedGroup, want)
+			}
 		})
+	}
+}
+
+// SetUntracked adds the untracked group to a slot, or takes it off,
+// leaving its other groups, and calls EC2 only for a change.
+func TestSetUntracked(t *testing.T) {
+	e := egressENI("10.0.1.30")
+	f := withEIP(newFake(e), nil)
+	p := newProvider(f)
+	groups := func() []string {
+		var out []string
+		for _, g := range f.enis["eni-a"].Groups {
+			out = append(out, aws.ToString(g.GroupId))
+		}
+		return out
+	}
+	if err := p.SetUntracked(t.Context(), "eni-a", "sg-untracked", true); err != nil {
+		t.Fatal(err)
+	}
+	if got := groups(); !slices.Equal(got, []string{"sg-egress", "sg-untracked"}) {
+		t.Fatalf("groups %v after adding", got)
+	}
+	if err := p.SetUntracked(t.Context(), "eni-a", "sg-untracked", true); err != nil || len(f.modified) != 1 {
+		t.Fatalf("adding again: %v, %d calls", err, len(f.modified))
+	}
+	if err := p.SetUntracked(t.Context(), "eni-a", "sg-untracked", false); err != nil {
+		t.Fatal(err)
+	}
+	if got := groups(); !slices.Equal(got, []string{"sg-egress"}) {
+		t.Fatalf("groups %v after taking off", got)
+	}
+	f.enis["eni-a"].Groups = []types.GroupIdentifier{{GroupId: aws.String("sg-untracked")}}
+	if err := p.SetUntracked(t.Context(), "eni-a", "sg-untracked", false); err == nil {
+		t.Fatal("took a slot's only security group off")
 	}
 }
