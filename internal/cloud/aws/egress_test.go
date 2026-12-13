@@ -285,25 +285,35 @@ func TestSetUntracked(t *testing.T) {
 		}
 		return out
 	}
-	if err := p.SetUntracked(t.Context(), "eni-a", []string{"sg-untracked"}, true); err != nil {
+	if err := p.SetUntracked(t.Context(), "eni-a", []string{"sg-untracked"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := groups(); !slices.Equal(got, []string{"sg-egress", "sg-untracked"}) {
 		t.Fatalf("groups %v after adding", got)
 	}
-	if err := p.SetUntracked(t.Context(), "eni-a", []string{"sg-untracked"}, true); err != nil || len(f.modified) != 1 {
+	if err := p.SetUntracked(t.Context(), "eni-a", []string{"sg-untracked"}, nil); err != nil || len(f.modified) != 1 {
 		t.Fatalf("adding again: %v, %d calls", err, len(f.modified))
 	}
-	if err := p.SetUntracked(t.Context(), "eni-a", []string{"sg-untracked"}, false); err != nil {
+	if err := p.SetUntracked(t.Context(), "eni-a", nil, []string{"sg-untracked"}); err != nil {
 		t.Fatal(err)
 	}
 	if got := groups(); !slices.Equal(got, []string{"sg-egress"}) {
 		t.Fatalf("groups %v after taking off", got)
 	}
+	// A swap is one change: the new group in, the old out.
+	f.enis["eni-a"].Groups = append(f.enis["eni-a"].Groups, types.GroupIdentifier{GroupId: aws.String("sg-other")})
+	calls := len(f.modified)
+	if err := p.SetUntracked(t.Context(), "eni-a", []string{"sg-untracked"}, []string{"sg-other"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := groups(); !slices.Equal(got, []string{"sg-egress", "sg-untracked"}) || len(f.modified) != calls+1 {
+		t.Fatalf("groups %v, %d calls, after swapping", got, len(f.modified)-calls)
+	}
+	f.enis["eni-a"].Groups = f.enis["eni-a"].Groups[:1]
 	// EC2 refusing (an untagged group on the slot fails the policy's
 	// tag condition, say) is an error, the groups unchanged.
 	f.failModify = errors.New("UnauthorizedOperation")
-	if err := p.SetUntracked(t.Context(), "eni-a", []string{"sg-untracked"}, true); err == nil || !strings.Contains(err.Error(), "UnauthorizedOperation") {
+	if err := p.SetUntracked(t.Context(), "eni-a", []string{"sg-untracked"}, nil); err == nil || !strings.Contains(err.Error(), "UnauthorizedOperation") {
 		t.Fatalf("a refused change: %v", err)
 	}
 	if got := groups(); !slices.Equal(got, []string{"sg-egress"}) {
@@ -311,7 +321,7 @@ func TestSetUntracked(t *testing.T) {
 	}
 	f.failModify = nil
 	f.enis["eni-a"].Groups = []types.GroupIdentifier{{GroupId: aws.String("sg-untracked")}}
-	if err := p.SetUntracked(t.Context(), "eni-a", []string{"sg-untracked"}, false); err == nil {
+	if err := p.SetUntracked(t.Context(), "eni-a", nil, []string{"sg-untracked"}); err == nil {
 		t.Fatal("took a slot's only security group off")
 	}
 }
@@ -346,7 +356,7 @@ func TestSeveralUntrackedGroups(t *testing.T) {
 	if got := slots(t, f)["eni-a"].UntrackedGroup; got != "sg-eeee" {
 		t.Fatalf("given %q; want sg-eeee, tagged for the slot's subnet", got)
 	}
-	if err := newProvider(f).SetUntracked(t.Context(), "eni-a", s.UntrackedOn, false); err != nil {
+	if err := newProvider(f).SetUntracked(t.Context(), "eni-a", nil, s.UntrackedOn); err != nil {
 		t.Fatal(err)
 	}
 	s = slots(t, f)["eni-a"]

@@ -462,7 +462,7 @@ func TestReconcilerMovesEgressInOrder(t *testing.T) {
 	mk := func(id, mac, priv, egress string) *cloud.Slot {
 		return &cloud.Slot{
 			ID: id, Zone: "us-east-2a", SubnetID: "subnet-a", PublicIP: "203.0.113." + id[4:], MAC: mac, PrivateIP: priv, SubnetCIDR: "10.0.0.0/24",
-			EgressIP: egress, EgressAllocationID: "eipalloc-" + id, SecondaryIPs: []string{egress}, Tags: map[string]string{}, Untracked: true, UntrackedGroup: "sg-untracked", UntrackedOn: []string{"sg-untracked"},
+			EgressIP: egress, EgressAllocationID: "eipalloc-" + id, SecondaryIPs: []string{egress}, Tags: map[string]string{}, UntrackedGroup: "sg-untracked",
 		}
 	}
 	h.cloud.slots["eni-1"] = mk("eni-1", "02:00:00:00:00:01", "10.0.0.5", "10.0.0.51")

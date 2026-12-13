@@ -172,10 +172,10 @@ func TestProviderAgainstFake(t *testing.T) {
 	}
 	// The controller adds the group to a held slot and takes it off: the
 	// fake applies the slot's groups to the addresses it holds.
-	if err := p.SetUntracked(ctx, "eni-a1", []string{"sg-untracked"}, true); err != nil {
+	if err := p.SetUntracked(ctx, "eni-a1", []string{"sg-untracked"}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.SetUntracked(ctx, "eni-a1", []string{"sg-untracked"}, false); err != nil {
+	if err := p.SetUntracked(ctx, "eni-a1", nil, []string{"sg-untracked"}); err != nil {
 		t.Fatal(err)
 	}
 	var groups []string

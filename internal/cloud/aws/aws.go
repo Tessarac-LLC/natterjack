@@ -552,7 +552,7 @@ func pickUntracked(gs []untrackedGroup, vpc, subnet string) string {
 // they are. It reads the groups and writes them whole (EC2 has no call
 // that adds or removes one), so a change another writer makes in between
 // is undone; only the controller's leader writes a slot's groups.
-func (p *Provider) SetUntracked(ctx context.Context, slotID string, change []string, on bool) error {
+func (p *Provider) SetUntracked(ctx context.Context, slotID string, add, remove []string) error {
 	res, err := p.ec2.DescribeNetworkInterfaces(ctx, &ec2.DescribeNetworkInterfacesInput{NetworkInterfaceIds: []string{slotID}})
 	if err != nil {
 		return fmt.Errorf("describe %s: %w", slotID, err)
@@ -564,24 +564,22 @@ func (p *Provider) SetUntracked(ctx context.Context, slotID string, change []str
 	changed := false
 	for _, g := range res.NetworkInterfaces[0].Groups {
 		id := aws.ToString(g.GroupId)
-		if !on && slices.Contains(change, id) {
+		if slices.Contains(remove, id) {
 			changed = true
 			continue
 		}
 		groups = append(groups, id)
 	}
-	if on {
-		for _, g := range change {
-			if !slices.Contains(groups, g) {
-				groups, changed = append(groups, g), true
-			}
+	for _, g := range add {
+		if !slices.Contains(groups, g) {
+			groups, changed = append(groups, g), true
 		}
 	}
 	if !changed {
 		return nil
 	}
 	if len(groups) == 0 {
-		return fmt.Errorf("taking %s off %s would leave it no security group", strings.Join(change, ", "), slotID)
+		return fmt.Errorf("taking %s off %s would leave it no security group", strings.Join(remove, ", "), slotID)
 	}
 	if _, err := p.ec2.ModifyNetworkInterfaceAttribute(ctx, &ec2.ModifyNetworkInterfaceAttributeInput{NetworkInterfaceId: aws.String(slotID), Groups: groups}); err != nil {
 		return fmt.Errorf("set the security groups of %s: %w", slotID, err)

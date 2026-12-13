@@ -168,19 +168,28 @@ func (f *fakeCloud) AssignEgressIP(_ context.Context, ip, slot string) error {
 	return nil
 }
 
-// SetUntracked adds the groups to the slot, or takes them off.
-func (f *fakeCloud) SetUntracked(_ context.Context, slot string, groups []string, on bool) error {
+// SetUntracked adds add to the slot's untracked groups and takes remove
+// off.
+func (f *fakeCloud) SetUntracked(_ context.Context, slot string, add, remove []string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.failUntracked != nil {
 		return f.failUntracked
 	}
-	f.ops = append(f.ops, "untracked "+slot+" "+onOff(on))
 	s := f.slots[slot]
-	if on {
-		s.UntrackedOn = slices.Clone(groups)
-	} else {
-		s.UntrackedOn = slices.DeleteFunc(s.UntrackedOn, func(g string) bool { return slices.Contains(groups, g) })
+	switch {
+	case len(add) > 0 && len(remove) > 0:
+		f.ops = append(f.ops, "untracked "+slot+" swap")
+	case len(add) > 0:
+		f.ops = append(f.ops, "untracked "+slot+" on")
+	default:
+		f.ops = append(f.ops, "untracked "+slot+" off")
+	}
+	s.UntrackedOn = slices.DeleteFunc(s.UntrackedOn, func(g string) bool { return slices.Contains(remove, g) })
+	for _, g := range add {
+		if !slices.Contains(s.UntrackedOn, g) {
+			s.UntrackedOn = append(s.UntrackedOn, g)
+		}
 	}
 	s.Untracked = len(s.UntrackedOn) > 0
 	return nil
