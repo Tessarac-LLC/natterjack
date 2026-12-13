@@ -30,8 +30,9 @@ resource "aws_network_interface" "slot_gwlb" {
   security_groups    = [aws_security_group.slot.id]
   source_dest_check  = false
   ipv6_address_count = local.slot_ipv6 ? 1 : null
-  # One secondary address: the slot's target address.
-  private_ips_count = 1
+  # One secondary address: the slot's target address; with state_sync, a
+  # second, its egress address (statesync.tf).
+  private_ips_count = var.state_sync ? 2 : 1
   description       = "Natterjack egress slot for ${var.cluster_name}"
   # natterjack.io/route-mode is set with the ENI, in the same call, so a slot
   # of this mode is known as one even if an apply stops before its
@@ -69,7 +70,8 @@ resource "aws_network_interface" "slot_gwlb" {
 resource "terraform_data" "slot_target_ip" {
   for_each = local.gwlb ? local.slots : {}
 
-  input = try(one(setsubtract(aws_network_interface.slot_gwlb[each.key].private_ips, [aws_network_interface.slot_gwlb[each.key].private_ip])), null)
+  # Of two (state_sync), the lower as text; the other is the egress address.
+  input = try(sort(setsubtract(aws_network_interface.slot_gwlb[each.key].private_ips, [aws_network_interface.slot_gwlb[each.key].private_ip]))[0], null)
 
   lifecycle {
     ignore_changes       = [input]

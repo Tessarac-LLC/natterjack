@@ -118,6 +118,42 @@ type fakeCloud struct {
 	// lbErr, when set, is what every LoadBalancerState returns: a
 	// transient fault.
 	lbErr error
+	// ops records the egress moves and associations, in order, as
+	// "move <ip> <slot>" and "associate <alloc> <ip> <slot>".
+	ops []string
+	// onAssociate, when set, runs at each association.
+	onAssociate func(alloc, ip, slot string)
+	// failMoveEgress fails every egress move.
+	failMoveEgress error
+}
+
+func (f *fakeCloud) MoveEgressIP(_ context.Context, ip, slot string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failMoveEgress != nil {
+		return f.failMoveEgress
+	}
+	f.ops = append(f.ops, "move "+ip+" "+slot)
+	for _, s := range f.slots {
+		s.SecondaryIPs = slices.DeleteFunc(s.SecondaryIPs, func(x string) bool { return x == ip })
+	}
+	f.slots[slot].SecondaryIPs = append(f.slots[slot].SecondaryIPs, ip)
+	return nil
+}
+
+func (f *fakeCloud) AssociateEgressIP(_ context.Context, alloc, ip, slot string) error {
+	if f.onAssociate != nil {
+		f.onAssociate(alloc, ip, slot)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ops = append(f.ops, "associate "+alloc+" "+ip+" "+slot)
+	for _, s := range f.slots {
+		if s.EgressAllocationID == alloc {
+			s.EgressAssociation = cloud.Association{Slot: slot, PrivateIP: ip}
+		}
+	}
+	return nil
 }
 
 const (

@@ -20,6 +20,7 @@ package agent
 
 import (
 	"net/netip"
+	"slices"
 )
 
 // Buckets is the number of hash buckets per pool. New flows hash into a
@@ -102,6 +103,15 @@ type GatewayRole struct {
 	Router netip.Addr
 	// Public is the address traffic leaves from, checked by the self-test.
 	Public netip.Addr
+	// Egress is the slot's own egress address, which carries Public: new
+	// flows are translated to it while the slot interface holds it.
+	// Invalid for a slot without one, whose flows are translated to
+	// Address.
+	Egress netip.Addr
+	// Held are the egress addresses on the slot interface, sorted: Egress
+	// while it is home, and any moved here from a slot whose gateway died,
+	// whose flows this gateway carries on.
+	Held []netip.Addr
 	// Routed are the only sources a route table may send through the slot,
 	// IPv4 and (for NAT64) IPv6. Traffic arriving on the slot from anywhere
 	// else is dropped, so a packet with a forged source is never translated
@@ -124,6 +134,20 @@ type GatewayRole struct {
 	// LoadBalancer is set when the pool's route tables send to a Gateway
 	// Load Balancer, which encapsulates the routed flows to this gateway.
 	LoadBalancer *LoadBalancer
+}
+
+// EgressAway reports whether the slot has an egress address that is on
+// another slot now: the gateway then has no public address of its own.
+func (g *GatewayRole) EgressAway() bool {
+	return g.Egress.IsValid() && !slices.Contains(g.Held, g.Egress)
+}
+
+// SNATTo is the address new flows leaving the slot are translated to.
+func (g *GatewayRole) SNATTo() netip.Addr {
+	if g.Egress.IsValid() && !g.EgressAway() {
+		return g.Egress
+	}
+	return g.Address.Addr()
 }
 
 // DefaultHealthCheckPort is where a gateway answers the load balancer's

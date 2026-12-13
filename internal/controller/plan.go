@@ -78,6 +78,10 @@ type Agent struct {
 	// the pod: a restarted agent serves its saved assignment before the
 	// controller writes it again.
 	Serves string
+	// EgressAway is the slot whose gateway this agent runs with its data
+	// path up while the slot's egress address is on another slot
+	// (ReasonEgressAway), or "".
+	EgressAway string
 	// Pending reports whether the agent has yet to say whether it serves:
 	// no gateway condition yet, or waiting for its self-tests to settle.
 	Pending bool
@@ -97,6 +101,8 @@ type Pool struct {
 	// Created is when the pool was created: of two pools naming one target
 	// group, the older keeps it.
 	Created time.Time
+	// MovedRoutes is the pool's AnnotationMovedRoutes.
+	MovedRoutes map[string]string
 }
 
 // Input is everything the planner looks at.
@@ -177,6 +183,18 @@ type Plan struct {
 	// UntaggedRoutes are, per pool, the routes to its slots in route tables
 	// not tagged for this cluster, sorted: they never move.
 	UntaggedRoutes map[string][]UntaggedRoute
+	// EgressMoves move egress addresses between slots; they run with the
+	// route and target moves, before the agents are told.
+	EgressMoves []EgressMove
+	// EgressAssociations associate Elastic IPs with their egress addresses
+	// where those end up; they run after the agents are told.
+	EgressAssociations []EgressAssociation
+	// EgressMissing names, by pool with stateSync, the slots whose egress
+	// address cannot be used, each as "<slot>: <why>".
+	EgressMissing map[string][]string
+	// MovedRoutes is, by pool, what AnnotationMovedRoutes should hold: nil
+	// or empty clears it.
+	MovedRoutes map[string]map[string]string
 }
 
 // UntaggedRoute is a route to a slot in a route table the controller may not
@@ -238,8 +256,10 @@ func Compute(in Input) Plan {
 		}
 		p.Detaches = append(p.Detaches, d)
 	}
-	planRoutes(in, &p, byInstance)
-	planLoadBalancers(in, &p, byInstance)
+	e := planEgress(in, &p, byInstance)
+	planRoutes(in, &p, byInstance, e)
+	planMovedRoutes(in, &p, e)
+	planLoadBalancers(in, &p, byInstance, e)
 	return p
 }
 
@@ -517,7 +537,7 @@ func (pp *planner) gateway(s cloud.Slot) v1.Gateway {
 	if tunnel == "" {
 		tunnel = v1.TunnelGeneve
 	}
-	return v1.Gateway{Pool: pp.pool.Name, SlotID: s.ID, MAC: s.MAC, PrivateIP: s.PrivateIP, SubnetCIDR: s.SubnetCIDR, PublicIP: s.PublicIP, Tunnel: tunnel, RoutedSources: s.RoutedSources, RoutedSources6: s.RoutedSources6, Router6: s.Router6}
+	return v1.Gateway{Pool: pp.pool.Name, SlotID: s.ID, MAC: s.MAC, PrivateIP: s.PrivateIP, SubnetCIDR: s.SubnetCIDR, PublicIP: s.PublicIP, Tunnel: tunnel, RoutedSources: s.RoutedSources, RoutedSources6: s.RoutedSources6, Router6: s.Router6, EgressIP: s.EgressIP}
 }
 
 // choose picks the node for a free slot: an eligible node in the slot's zone

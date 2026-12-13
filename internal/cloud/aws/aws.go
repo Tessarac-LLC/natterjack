@@ -55,9 +55,14 @@ type EC2 interface {
 	DescribeVpcs(context.Context, *ec2.DescribeVpcsInput, ...func(*ec2.Options)) (*ec2.DescribeVpcsOutput, error)
 	AttachNetworkInterface(context.Context, *ec2.AttachNetworkInterfaceInput, ...func(*ec2.Options)) (*ec2.AttachNetworkInterfaceOutput, error)
 	DetachNetworkInterface(context.Context, *ec2.DetachNetworkInterfaceInput, ...func(*ec2.Options)) (*ec2.DetachNetworkInterfaceOutput, error)
-	// AssignPrivateIpAddresses moves a Gateway Load Balancer target address
-	// between slots (LoadBalancerPolicy grants it).
+	// AssignPrivateIpAddresses moves a Gateway Load Balancer target address,
+	// or an egress address, between slots (LoadBalancerPolicy and
+	// StateSyncPolicy grant it).
 	AssignPrivateIpAddresses(context.Context, *ec2.AssignPrivateIpAddressesInput, ...func(*ec2.Options)) (*ec2.AssignPrivateIpAddressesOutput, error)
+	// DescribeAddresses and AssociateAddress read and move the Elastic IPs
+	// of slots with an egress address (StateSyncPolicy grants them).
+	DescribeAddresses(context.Context, *ec2.DescribeAddressesInput, ...func(*ec2.Options)) (*ec2.DescribeAddressesOutput, error)
+	AssociateAddress(context.Context, *ec2.AssociateAddressInput, ...func(*ec2.Options)) (*ec2.AssociateAddressOutput, error)
 }
 
 // Provider is the AWS cloud.Provider.
@@ -127,6 +132,10 @@ func (p *Provider) Slots(ctx context.Context, d cloud.Discovery) ([]cloud.Slot, 
 	if err != nil {
 		return nil, err
 	}
+	eips, err := p.egressEIPs(ctx, enis)
+	if err != nil {
+		return nil, err
+	}
 
 	slots := make([]cloud.Slot, 0, len(enis))
 	for i := range enis {
@@ -162,7 +171,8 @@ func (p *Provider) Slots(ctx context.Context, d cloud.Discovery) ([]cloud.Slot, 
 			s.Instance = aws.ToString(e.Attachment.InstanceId)
 			s.InstanceInCluster = inCluster[s.Instance]
 		}
-		s.Problems = problems(e, ins.wide, igw, cidrs)
+		egress := egressProblems(&s, eips)
+		s.Problems = append(problems(e, ins.wide, igw, cidrs, s.EgressIP != ""), egress...)
 		slots = append(slots, s)
 	}
 	sort.Slice(slots, func(i, j int) bool { return slots[i].ID < slots[j].ID })
@@ -175,7 +185,7 @@ func (p *Provider) Slots(ctx context.Context, d cloud.Discovery) ([]cloud.Slot, 
 const Router6 = "fe80:ec2::1"
 
 // problems returns every failed safety check for an ENI (design section 7.4).
-func problems(e *types.NetworkInterface, inbound, igw map[string]bool, cidrs map[string]string) []string {
+func problems(e *types.NetworkInterface, inbound, igw map[string]bool, cidrs map[string]string, egress bool) []string {
 	var out []string
 	if e.InterfaceType != "" && e.InterfaceType != types.NetworkInterfaceTypeInterface {
 		out = append(out, fmt.Sprintf("interface type is %q; only a plain ENI can be a slot", e.InterfaceType))
@@ -183,7 +193,9 @@ func problems(e *types.NetworkInterface, inbound, igw map[string]bool, cidrs map
 	if aws.ToBool(e.RequesterManaged) {
 		out = append(out, "the ENI is managed by an AWS service")
 	}
-	if e.Association == nil || aws.ToString(e.Association.PublicIp) == "" {
+	// A slot with an egress address has its Elastic IP there, wherever the
+	// address is: egressProblems checks it.
+	if !egress && (e.Association == nil || aws.ToString(e.Association.PublicIp) == "") {
 		out = append(out, "no Elastic IP is associated with the ENI")
 	}
 	if e.SourceDestCheck == nil || *e.SourceDestCheck {
@@ -207,6 +219,73 @@ func problems(e *types.NetworkInterface, inbound, igw map[string]bool, cidrs map
 		out = append(out, fmt.Sprintf("subnet %s has no 0.0.0.0/0 route to an internet gateway", aws.ToString(e.SubnetId)))
 	}
 	return out
+}
+
+// egressEIP is a slot's Elastic IP as DescribeAddresses reports it.
+type egressEIP struct {
+	publicIP string
+	assoc    cloud.Association
+}
+
+// egressEIPs reads the Elastic IPs the slots' natterjack.io/egress-eip tags
+// name, by allocation ID. One that does not exist is missing from the map.
+func (p *Provider) egressEIPs(ctx context.Context, enis []types.NetworkInterface) (map[string]egressEIP, error) {
+	var ids []string
+	for i := range enis {
+		for _, t := range enis[i].TagSet {
+			if aws.ToString(t.Key) == v1.TagEgressEIP && aws.ToString(t.Value) != "" {
+				ids = append(ids, aws.ToString(t.Value))
+			}
+		}
+	}
+	out := map[string]egressEIP{}
+	if ids = unique(ids); len(ids) == 0 {
+		return out, nil
+	}
+	// By filter, not AllocationIds: an ID that does not exist is then left
+	// out rather than failing the read of every slot.
+	res, err := p.ec2.DescribeAddresses(ctx, &ec2.DescribeAddressesInput{
+		Filters: []types.Filter{{Name: aws.String("allocation-id"), Values: ids}},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("describe addresses: %w", err)
+	}
+	for _, a := range res.Addresses {
+		out[aws.ToString(a.AllocationId)] = egressEIP{
+			publicIP: aws.ToString(a.PublicIp),
+			assoc:    cloud.Association{Slot: aws.ToString(a.NetworkInterfaceId), PrivateIP: aws.ToString(a.PrivateIpAddress)},
+		}
+	}
+	return out, nil
+}
+
+// egressProblems fills in s's egress address and Elastic IP from its tags
+// and returns what keeps them from being used. A slot whose egress tags
+// are wrong is quarantined: its gateway could translate to no public
+// address of its own.
+func egressProblems(s *cloud.Slot, eips map[string]egressEIP) []string {
+	ip, hasIP := s.Tags[v1.TagEgressIP]
+	alloc, hasAlloc := s.Tags[v1.TagEgressEIP]
+	if !hasIP && !hasAlloc {
+		return nil
+	}
+	if !hasIP || !hasAlloc {
+		return []string{fmt.Sprintf("a slot with an egress address needs both the %s and %s tags", v1.TagEgressIP, v1.TagEgressEIP)}
+	}
+	a, err := netip.ParseAddr(ip)
+	subnet, serr := netip.ParsePrefix(s.SubnetCIDR)
+	if err != nil || serr != nil || !a.Is4() || !subnet.Contains(a) || a.String() == s.PrivateIP || a == subnet.Masked().Addr() {
+		return []string{fmt.Sprintf("tag %s=%q is not a secondary IPv4 address in the slot's subnet %s", v1.TagEgressIP, ip, s.SubnetCIDR)}
+	}
+	s.EgressIP = a.String()
+	s.EgressAllocationID = alloc
+	eip, ok := eips[alloc]
+	if !ok || eip.publicIP == "" {
+		return []string{fmt.Sprintf("Elastic IP %s, named in tag %s, does not exist", alloc, v1.TagEgressEIP)}
+	}
+	s.PublicIP = eip.publicIP
+	s.EgressAssociation = eip.assoc
+	return nil
 }
 
 func hasTag(tags []types.Tag, key, value string) bool {

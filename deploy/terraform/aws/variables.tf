@@ -265,3 +265,20 @@ variable "permissions_boundary" {
   type        = string
   default     = null
 }
+
+variable "state_sync" {
+  description = "Give each slot an egress address: a second secondary private IP, carrying the slot's Elastic IP, that the controller moves with a dead gateway's flows to a live slot of the zone (EgressPool spec.stateSync Enabled). Also grants the controller the moves and Elastic IP associations, and opens state_sync_port between node_security_group_ids. Turning it on or off on existing slots needs them replaced: the plan's check says how."
+  type        = bool
+  default     = false
+}
+
+variable "state_sync_port" {
+  description = "TCP port of the agents' state sync between gateway nodes, the chart's agent.stateSyncPort, opened between node_security_group_ids when state_sync is on."
+  type        = number
+  default     = 6087
+
+  validation {
+    condition     = var.state_sync_port >= 1 && var.state_sync_port <= 65535 && floor(var.state_sync_port) == var.state_sync_port
+    error_message = "state_sync_port must be a TCP port, 1-65535."
+  }
+}

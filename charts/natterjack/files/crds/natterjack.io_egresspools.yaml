@@ -223,6 +223,21 @@ spec:
                 - Enforce
                 - Warn
                 type: string
+              stateSync:
+                default: Disabled
+                description: |-
+                  StateSync replicates each gateway's established flows to the other
+                  gateways of the pool in its zone, so that when a gateway dies without
+                  warning its flows continue through another with the same public
+                  address and port, after a pause of seconds. It needs every slot of
+                  the pool to have an egress address (the natterjack.io/egress-ip and
+                  natterjack.io/egress-eip tags, which the Terraform module and the
+                  CloudFormation template create with state_sync / StateSync), and TCP
+                  on the agents' state sync port between the gateway nodes.
+                enum:
+                - Enabled
+                - Disabled
+                type: string
               tunnel:
                 default: Geneve
                 description: Tunnel selects the encapsulation from source nodes to
@@ -245,9 +260,10 @@ spec:
               conditions:
                 description: |-
                   Conditions: Ready, Degraded, CrossZoneEgress, SlotsQuarantined,
-                  SlotsUnschedulable, ForeignSlots, CloudAccess, RouteTablesUntagged and,
-                  for a GatewayLoadBalancer pool, UntargetedSlots, TargetGroupShared and
-                  TargetGroupMissing.
+                  SlotsUnschedulable, ForeignSlots, CloudAccess, RouteTablesUntagged,
+                  for a GatewayLoadBalancer pool UntargetedSlots, TargetGroupShared and
+                  TargetGroupMissing, and for a pool with stateSync Enabled
+                  EgressAddressMissing.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.

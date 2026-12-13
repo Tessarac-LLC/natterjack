@@ -1,0 +1,163 @@
+/*
+Copyright 2026 Tessarac, LLC.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package aws
+
+import (
+	"context"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/ec2/types"
+
+	v1 "github.com/Tessarac-LLC/natterjack/api/v1alpha1"
+	"github.com/Tessarac-LLC/natterjack/internal/cloud"
+)
+
+// egressENI is a slot with an egress address whose Elastic IP, as the
+// Terraform module leaves it, is associated with nothing yet.
+func egressENI(egress string) *types.NetworkInterface {
+	const alloc = "eipalloc-a"
+	e := goodENI("eni-a", "us-east-2a")
+	e.Association = nil
+	e.PrivateIpAddress = aws.String("10.0.1.10")
+	e.TagSet = append(e.TagSet, tag(v1.TagEgressIP, egress), tag(v1.TagEgressEIP, alloc))
+	e.PrivateIpAddresses = []types.NetworkInterfacePrivateIpAddress{
+		{PrivateIpAddress: e.PrivateIpAddress, Primary: aws.Bool(true)},
+		{PrivateIpAddress: aws.String(egress), Primary: aws.Bool(false)},
+	}
+	return e
+}
+
+func withEIP(f *fakeEC2, assoc *cloud.Association) *fakeEC2 {
+	const alloc, public = "eipalloc-a", "198.51.100.7"
+	if f.addresses == nil {
+		f.addresses = map[string]*types.Address{}
+	}
+	a := &types.Address{AllocationId: aws.String(alloc), PublicIp: aws.String(public)}
+	if assoc != nil {
+		a.NetworkInterfaceId, a.PrivateIpAddress = aws.String(assoc.Slot), aws.String(assoc.PrivateIP)
+	}
+	f.addresses[alloc] = a
+	return f
+}
+
+// A slot's Elastic IP on its egress address, wherever that address is, is
+// its public IP: the slot is usable without an association on its primary
+// address, and reports where the Elastic IP is associated now.
+func TestSlotEgressAddress(t *testing.T) {
+	f := withEIP(newFake(egressENI("10.0.1.30")),
+		&cloud.Association{Slot: "eni-b", PrivateIP: "10.0.1.30"})
+	got := slots(t, f)["eni-a"]
+	if !got.Usable() {
+		t.Fatalf("problems on a slot whose Elastic IP is on its egress address: %v", got.Problems)
+	}
+	if got.EgressIP != "10.0.1.30" || got.EgressAllocationID != "eipalloc-a" || got.PublicIP != "198.51.100.7" {
+		t.Fatalf("egress %q alloc %q public %q", got.EgressIP, got.EgressAllocationID, got.PublicIP)
+	}
+	if got.EgressAssociation != (cloud.Association{Slot: "eni-b", PrivateIP: "10.0.1.30"}) {
+		t.Fatalf("association %+v", got.EgressAssociation)
+	}
+	if !slices.Contains(got.SecondaryIPs, "10.0.1.30") {
+		t.Fatalf("secondary %v", got.SecondaryIPs)
+	}
+	// Unassociated: the public IP is still the slot's.
+	f = withEIP(newFake(egressENI("10.0.1.30")), nil)
+	if got := slots(t, f)["eni-a"]; !got.Usable() || got.PublicIP != "198.51.100.7" || got.EgressAssociation != (cloud.Association{}) {
+		t.Fatalf("unassociated: %+v", got)
+	}
+}
+
+// A slot without egress tags reads no Elastic IPs at all, and keeps the
+// association check on its primary address.
+func TestSlotWithoutEgressAddress(t *testing.T) {
+	f := newFake(goodENI("eni-a", "us-east-2a"))
+	if got := slots(t, f)["eni-a"]; !got.Usable() || got.EgressIP != "" || got.PublicIP != "203.0.113.10" {
+		t.Fatalf("%+v", got)
+	}
+	if f.addressCalls != 0 {
+		t.Fatalf("%d DescribeAddresses calls for slots without egress tags", f.addressCalls)
+	}
+}
+
+// Wrong egress tags quarantine the slot, each with its reason.
+func TestSlotEgressProblems(t *testing.T) {
+	for name, tc := range map[string]struct {
+		eni  func() *types.NetworkInterface
+		want string
+	}{
+		"allocation not found": {func() *types.NetworkInterface {
+			e := egressENI("10.0.1.30")
+			e.TagSet = append(slices.DeleteFunc(e.TagSet, func(t types.Tag) bool { return aws.ToString(t.Key) == v1.TagEgressEIP }), tag(v1.TagEgressEIP, "eipalloc-gone"))
+			return e
+		}, "does not exist"},
+		"no allocation tag": {func() *types.NetworkInterface {
+			e := egressENI("10.0.1.30")
+			e.TagSet = slices.DeleteFunc(e.TagSet, func(t types.Tag) bool { return aws.ToString(t.Key) == v1.TagEgressEIP })
+			return e
+		}, "needs both"},
+		"no address tag": {func() *types.NetworkInterface {
+			e := egressENI("10.0.1.30")
+			e.TagSet = slices.DeleteFunc(e.TagSet, func(t types.Tag) bool { return aws.ToString(t.Key) == v1.TagEgressIP })
+			return e
+		}, "needs both"},
+		"outside the subnet":   {func() *types.NetworkInterface { return egressENI("10.9.1.30") }, "not a secondary IPv4 address"},
+		"the primary address":  {func() *types.NetworkInterface { return egressENI("10.0.1.10") }, "not a secondary IPv4 address"},
+		"not an address":       {func() *types.NetworkInterface { return egressENI("pick-one") }, "not a secondary IPv4 address"},
+		"an IPv6 address":      {func() *types.NetworkInterface { return egressENI("2001:db8::1") }, "not a secondary IPv4 address"},
+		"the subnet's network": {func() *types.NetworkInterface { return egressENI("10.0.1.0") }, "not a secondary IPv4 address"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := withEIP(newFake(tc.eni()), nil)
+			got := slots(t, f)["eni-a"]
+			if got.Usable() || !strings.Contains(strings.Join(got.Problems, "; "), tc.want) {
+				t.Fatalf("problems %v; want one saying %q", got.Problems, tc.want)
+			}
+			if got.EgressIP != "" && tc.want != "does not exist" {
+				t.Fatalf("a refused egress address is still reported: %q", got.EgressIP)
+			}
+		})
+	}
+}
+
+// Moving an egress address reassigns it in one call; associating its
+// Elastic IP takes it from wherever it was.
+func TestMoveAndAssociateEgressIP(t *testing.T) {
+	from, to := egressENI("10.0.1.30"), goodENI("eni-b", "us-east-2a")
+	f := withEIP(newFake(from, to), &cloud.Association{Slot: "eni-a", PrivateIP: "10.0.1.30"})
+	p := newProvider(f)
+	if err := p.MoveEgressIP(context.Background(), "10.0.1.30", "eni-b"); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.assigned) != 1 || !aws.ToBool(f.assigned[0].AllowReassignment) || aws.ToString(f.assigned[0].NetworkInterfaceId) != "eni-b" {
+		t.Fatalf("assigned %+v", f.assigned)
+	}
+	if err := p.AssociateEgressIP(context.Background(), "eipalloc-a", "10.0.1.30", "eni-b"); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.associated) != 1 || !aws.ToBool(f.associated[0].AllowReassociation) || aws.ToString(f.associated[0].PrivateIpAddress) != "10.0.1.30" {
+		t.Fatalf("associated %+v", f.associated)
+	}
+	got := slots(t, f)
+	if got["eni-a"].EgressAssociation != (cloud.Association{Slot: "eni-b", PrivateIP: "10.0.1.30"}) || !slices.Contains(got["eni-b"].SecondaryIPs, "10.0.1.30") {
+		t.Fatalf("after the move: %+v, %+v", got["eni-a"], got["eni-b"])
+	}
+	if err := p.AssociateEgressIP(context.Background(), "eipalloc-gone", "10.0.1.30", "eni-b"); err == nil {
+		t.Fatal("associating an allocation that does not exist succeeded")
+	}
+}

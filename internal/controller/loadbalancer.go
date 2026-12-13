@@ -71,7 +71,11 @@ type TargetChange struct {
 // A target group belongs to one pool. Of several pools naming it, the oldest
 // keeps it; the others get nothing registered or moved, and their gateways
 // take GENEVE from nobody, until their spec names another.
-func planLoadBalancers(in Input, p *Plan, byInstance map[string]*Node) {
+//
+// With stateSync, a slot's target address goes wherever its egress address
+// goes (planEgress), so the flows the load balancer sends to it meet the
+// state cached for them, and comes home with it.
+func planLoadBalancers(in Input, p *Plan, byInstance map[string]*Node, e egressPlan) {
 	l := newLiveness(in, p, byInstance)
 	draining := map[string]bool{}
 	for _, w := range p.Agents {
@@ -189,7 +193,13 @@ func planLoadBalancers(in Input, p *Plan, byInstance map[string]*Node) {
 			to := from
 			reason := ""
 			h := byID[from]
+			follow, follows := e.to[s.ID]
+			follows = follows && pool.Spec.StateSyncEnabled()
 			switch {
+			case follows:
+				if follow != from {
+					to, reason = follow, "with the slot's egress address"
+				}
 			case live(s) && from != s.ID:
 				to, reason = s.ID, "back on its own slot, whose gateway serves again"
 			case live(h):
@@ -207,7 +217,7 @@ func planLoadBalancers(in Input, p *Plan, byInstance map[string]*Node) {
 				p.TargetMoves = append(p.TargetMoves, TargetMove{Pool: pool.Name, IP: ip, From: from, To: to, Reason: reason})
 			}
 			final[ip] = to
-			want := live(byID[to])
+			want := live(byID[to]) || follows && e.home[to]
 			if !known {
 				continue
 			}

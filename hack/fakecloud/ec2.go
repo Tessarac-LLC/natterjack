@@ -107,7 +107,18 @@ type Slot struct {
 	// TargetIP is a secondary private IP the slot starts with, its Gateway
 	// Load Balancer target address (tag it natterjack.io/target-ip).
 	TargetIP string `json:"targetIP,omitempty"`
+	// EgressIP is a secondary private IP the slot starts with, its egress
+	// address, and EgressEIP the Elastic IP that belongs on it, whose
+	// allocation ID is "eipalloc-" and the slot's ID (tag them
+	// natterjack.io/egress-ip and natterjack.io/egress-eip). The Elastic IP
+	// starts unassociated, as the Terraform module leaves it: the
+	// controller associates it.
+	EgressIP  string `json:"egressIP,omitempty"`
+	EgressEIP string `json:"egressEIP,omitempty"`
 }
+
+// EgressAllocationID is the allocation ID of a slot's egress Elastic IP.
+func EgressAllocationID(slotID string) string { return "eipalloc-" + slotID }
 
 // Instance is a node's machine. Node is the kind node container's hostname.
 type Instance struct {
@@ -130,6 +141,10 @@ type Links interface {
 	// MoveAddress delivers a secondary private IP to slot s, as EC2 does
 	// once AssignPrivateIpAddresses moves it there.
 	MoveAddress(ip string, s *Slot) error
+	// SetEgress says whether egress address ip reaches the internet from
+	// its Elastic IP: only while the Elastic IP is associated with it on
+	// the interface that holds it.
+	SetEgress(ip string, live bool) error
 }
 
 // attachment is a slot's current attachment.
@@ -171,6 +186,14 @@ type EC2 struct {
 	health     map[string]string
 	// lbDrops counts replies the load balancer dropped.
 	lbDrops int
+	// associated maps each egress Elastic IP's allocation ID to where it is
+	// associated: the interface and private IP. Missing: not associated.
+	associated map[string]association
+}
+
+type association struct {
+	Slot      string `json:"slot"`
+	PrivateIP string `json:"privateIP"`
 }
 
 // NewEC2 returns the fake for cfg.
@@ -182,6 +205,7 @@ func NewEC2(cfg Config, links Links) (*EC2, error) {
 		cfg: cfg, links: links, DetachDelay: time.Second,
 		attached: map[string]*attachment{}, faults: map[string]*fault{}, calls: map[string]int{}, nat64: map[string]string{},
 		secondary: initialSecondary(cfg), registered: map[string]bool{}, health: map[string]string{},
+		associated: map[string]association{},
 	}, nil
 }
 
@@ -191,6 +215,9 @@ func initialSecondary(cfg Config) map[string]string {
 	for _, s := range cfg.Slots {
 		if s.TargetIP != "" {
 			out[s.TargetIP] = s.ID
+		}
+		if s.EgressIP != "" {
+			out[s.EgressIP] = s.ID
 		}
 	}
 	return out
@@ -213,6 +240,9 @@ func (c *Config) validate() error {
 		if s.TargetIP != "" {
 			taken[s.TargetIP] = s.ID
 		}
+	}
+	if err := c.validateEgress(); err != nil {
+		return err
 	}
 	for _, s := range c.Subnets {
 		subnets[s.ID] = true
@@ -362,6 +392,10 @@ func (f *EC2) handle(action string, form map[string][]string) (any, error) {
 		return f.replaceRoute(q)
 	case "AssignPrivateIpAddresses":
 		return f.assignPrivateIPs(q)
+	case "DescribeAddresses":
+		return f.describeAddresses(q)
+	case "AssociateAddress":
+		return f.associateAddress(q)
 	case "DescribeTargetGroups", "DescribeTargetGroupAttributes", "DescribeTargetHealth", "DescribeLoadBalancers", "RegisterTargets", "DeregisterTargets":
 		return f.loadBalancing(action, q)
 	}
@@ -1031,6 +1065,9 @@ type State struct {
 	Secondary map[string]string `json:"secondary,omitempty"`
 	// LoadBalancerDrops counts replies the load balancer dropped.
 	LoadBalancerDrops int `json:"loadBalancerDrops,omitempty"`
+	// Associations are where each egress Elastic IP is associated, by
+	// allocation ID.
+	Associations map[string]association `json:"associations,omitempty"`
 }
 
 // admin serves GET /_fake/state and POST /_fake/fault?action=&code=&count=.
@@ -1040,7 +1077,7 @@ func (f *EC2) admin(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == "/_fake/state" && r.Method == http.MethodGet:
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(State{Attached: f.attached, Calls: f.calls, Targets: f.targetStates(), Secondary: f.secondary, LoadBalancerDrops: f.lbDrops})
+		_ = json.NewEncoder(w).Encode(State{Attached: f.attached, Calls: f.calls, Targets: f.targetStates(), Secondary: f.secondary, LoadBalancerDrops: f.lbDrops, Associations: f.associated})
 	case r.URL.Path == "/_fake/fault" && r.Method == http.MethodPost:
 		n, err := strconv.Atoi(r.URL.Query().Get("count"))
 		if err != nil || r.URL.Query().Get("action") == "" || r.URL.Query().Get("code") == "" {

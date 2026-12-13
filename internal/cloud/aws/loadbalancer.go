@@ -235,3 +235,35 @@ func (p *Provider) MoveTargetIP(ctx context.Context, ip, slotID string) error {
 	}
 	return nil
 }
+
+var _ cloud.EgressMover = (*Provider)(nil)
+
+// MoveEgressIP implements cloud.EgressMover: the address leaves whichever
+// interface of the subnet holds it in the same call. Its Elastic IP stays
+// where it was associated until AssociateEgressIP moves it (measured on
+// AWS: test/gwlb-proto/RESULTS.md, sections 5 and 6).
+func (p *Provider) MoveEgressIP(ctx context.Context, ip, slotID string) error {
+	_, err := p.ec2.AssignPrivateIpAddresses(ctx, &ec2.AssignPrivateIpAddressesInput{
+		NetworkInterfaceId: aws.String(slotID),
+		PrivateIpAddresses: []string{ip},
+		AllowReassignment:  aws.Bool(true),
+	})
+	if err != nil {
+		return fmt.Errorf("assign %s to %s: %w", ip, slotID, err)
+	}
+	return nil
+}
+
+// AssociateEgressIP implements cloud.EgressMover.
+func (p *Provider) AssociateEgressIP(ctx context.Context, allocationID, ip, slotID string) error {
+	_, err := p.ec2.AssociateAddress(ctx, &ec2.AssociateAddressInput{
+		AllocationId:       aws.String(allocationID),
+		NetworkInterfaceId: aws.String(slotID),
+		PrivateIpAddress:   aws.String(ip),
+		AllowReassociation: aws.Bool(true),
+	})
+	if err != nil {
+		return fmt.Errorf("associate %s with %s on %s: %w", allocationID, ip, slotID, err)
+	}
+	return nil
+}

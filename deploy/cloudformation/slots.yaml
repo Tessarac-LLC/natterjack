@@ -5,7 +5,8 @@ Description: >-
   Elastic IPs, the source/destination check off, the tags the controller and
   the VPC CNI read, and a security group that admits nothing from the
   internet. In route mode gatewayLoadBalancer, also the zone's Gateway Load
-  Balancer endpoint and a target address on each slot. Optionally, the
+  Balancer endpoint and a target address on each slot. With StateSync, an
+  egress address on each slot carrying its Elastic IP. Optionally, the
   zone's bootstrap and NAT64 routes. Deploy one stack per zone.
 
 Parameters:
@@ -107,6 +108,18 @@ Parameters:
       pool, so create a new slot stack instead. Empty allocates Amazon's
       addresses.
     AllowedPattern: "^$|^ipv4pool-ec2-[0-9a-f]+$"
+  StateSync:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      "true" gives each slot an egress address: a second secondary private
+      IP carrying the slot's Elastic IP, named in its natterjack.io/egress-ip
+      and natterjack.io/egress-eip tags, which the controller moves to a
+      live slot of the zone with the flows of a gateway that dies (EgressPool
+      spec.stateSync Enabled). The controller associates the Elastic IP, so
+      the controller stack needs StateSync "true" too. Changing it replaces
+      the slots.
   IpamPoolId:
     Type: String
     Default: ""
@@ -126,6 +139,10 @@ Conditions:
   HasDirectNat64Route: !And [!Condition IsDirect, !Condition HasNat64Route]
   HasPublicIpv4Pool: !Not [!Equals [!Ref PublicIpv4Pool, ""]]
   HasIpamPool: !Not [!Equals [!Ref IpamPoolId, ""]]
+  HasStateSync: !Equals [!Ref StateSync, "true"]
+  NoStateSync: !Not [!Condition HasStateSync]
+  NeedsTagger: !Or [!Condition IsGatewayLoadBalancer, !Condition HasStateSync]
+  GatewayLoadBalancerAndStateSync: !And [!Condition IsGatewayLoadBalancer, !Condition HasStateSync]
 
 Rules:
   OneAddressPool:
@@ -262,12 +279,15 @@ Resources:
         - !Ref SubnetId
       IpAddressType: !If [HasNat64Route, dualstack, ipv4]
 
-  # Tags each slot with its own target address, which an ENI cannot name in
-  # its own tags. It tags each ENI once, when it is new: later reads of the
-  # ENI show wherever the controller has moved the addresses since.
+  # Tags each slot with its own target address and egress address, which an
+  # ENI cannot name in its own tags. It tags each ENI once, when it is new:
+  # later reads of the ENI show wherever the controller has moved the
+  # addresses since. Of two secondary addresses, the lower (as text) is the
+  # target address and the higher the egress address, as in the Terraform
+  # module.
   TargetIpTaggerRole:
     Type: AWS::IAM::Role
-    Condition: IsGatewayLoadBalancer
+    Condition: NeedsTagger
     Properties:
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
@@ -291,13 +311,13 @@ Resources:
                     aws:ResourceTag/natterjack.io/egress: "true"
                     aws:ResourceTag/natterjack.io/cluster: !Ref ClusterName
                   ForAllValues:StringEquals:
-                    aws:TagKeys: [natterjack.io/target-ip]
+                    aws:TagKeys: [natterjack.io/target-ip, natterjack.io/egress-ip, natterjack.io/egress-eip]
 
   TargetIpTagger:
     Type: AWS::Lambda::Function
-    Condition: IsGatewayLoadBalancer
+    Condition: NeedsTagger
     Properties:
-      Description: Tags a Natterjack slot with its Gateway Load Balancer target address.
+      Description: Tags a Natterjack slot with its target and egress addresses.
       Runtime: python3.13
       Handler: index.handler
       Timeout: 60
@@ -307,8 +327,6 @@ Resources:
           import boto3
           import cfnresponse
 
-          KEY = "natterjack.io/target-ip"
-
           def handler(event, context):
               props = event["ResourceProperties"]
               eni = props.get("NetworkInterfaceId", "")
@@ -316,14 +334,21 @@ Resources:
               try:
                   kind = event["RequestType"]
                   # Read once per ENI: on a later update of the same ENI the
-                  # controller may have moved addresses, so keep the tag.
+                  # controller may have moved addresses, so keep the tags.
                   if kind == "Create" or (kind == "Update" and old != eni):
-                      ips = [ip for ip in props.get("TargetIps", "").split(",") if ip]
-                      if len(ips) != 1:
-                          raise ValueError(f"{eni} has {len(ips)} secondary addresses, want 1")
-                      boto3.client("ec2").create_tags(
-                          Resources=[eni], Tags=[{"Key": KEY, "Value": ips[0]}]
-                      )
+                      ips = sorted(ip for ip in props.get("TargetIps", "").split(",") if ip)
+                      target = props.get("Target") == "true"
+                      eip = props.get("EgressAllocationId", "")
+                      want = int(target) + int(bool(eip))
+                      if len(ips) != want:
+                          raise ValueError(f"{eni} has {len(ips)} secondary addresses, want {want}")
+                      tags = []
+                      if target:
+                          tags.append({"Key": "natterjack.io/target-ip", "Value": ips.pop(0)})
+                      if eip:
+                          tags.append({"Key": "natterjack.io/egress-ip", "Value": ips.pop(0)})
+                          tags.append({"Key": "natterjack.io/egress-eip", "Value": eip})
+                      boto3.client("ec2").create_tags(Resources=[eni], Tags=tags)
                   # Delete: the tag goes with the ENI.
                   cfnresponse.send(event, context, cfnresponse.SUCCESS, {}, eni)
               except Exception as e:
@@ -341,8 +366,12 @@ Resources:
             - !Ref SlotSecurityGroup
           SourceDestCheck: false
           Ipv6AddressCount: !If [HasNat64Route, 1, !Ref AWS::NoValue]
-          # In gatewayLoadBalancer mode, the slot's target address.
-          SecondaryPrivateIpAddressCount: !If [IsGatewayLoadBalancer, 1, !Ref AWS::NoValue]
+          # In gatewayLoadBalancer mode, the slot's target address; with
+          # StateSync, its egress address.
+          SecondaryPrivateIpAddressCount: !If
+            - GatewayLoadBalancerAndStateSync
+            - 2
+            - !If [NeedsTagger, 1, !Ref AWS::NoValue]
           Tags:
             - Key: Name
               Value: !Sub natterjack-${ClusterName}-${Index}
@@ -358,22 +387,34 @@ Resources:
           Domain: vpc
           PublicIpv4Pool: !If [HasPublicIpv4Pool, !Ref PublicIpv4Pool, !Ref AWS::NoValue]
           IpamPoolId: !If [HasIpamPool, !Ref IpamPoolId, !Ref AWS::NoValue]
+          # The controller's role may associate only this cluster's
+          # Elastic IPs (StateSync).
           Tags:
             - Key: Name
               Value: !Sub natterjack-${ClusterName}-${Index}
+            - Key: natterjack.io/cluster
+              Value: !Ref ClusterName
+      # With StateSync the controller associates the Elastic IP with the
+      # egress address, wherever that address is.
       Association${Index}:
         Type: AWS::EC2::EIPAssociation
+        Condition: NoStateSync
         Properties:
           AllocationId: !GetAtt [!Sub "Address${Index}", AllocationId]
           NetworkInterfaceId: !Ref
             Fn::Sub: Slot${Index}
       TargetIp${Index}:
         Type: Custom::NatterjackTargetIp
-        Condition: IsGatewayLoadBalancer
+        Condition: NeedsTagger
         Properties:
           ServiceToken: !GetAtt TargetIpTagger.Arn
           NetworkInterfaceId: !Ref
             Fn::Sub: Slot${Index}
+          Target: !If [IsGatewayLoadBalancer, "true", "false"]
+          EgressAllocationId: !If
+            - HasStateSync
+            - !GetAtt [!Sub "Address${Index}", AllocationId]
+            - ""
           # Joined, not selected: an ENI holding no secondary address (its
           # own moved away) must not fail the stack; the tagger reads it only
           # for a new ENI.

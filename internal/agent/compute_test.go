@@ -738,3 +738,51 @@ func TestTunnelPortsOfAnAgentNotReadyYetKeepRemembered(t *testing.T) {
 		t.Fatalf("a1, whose agent is not ready yet, has ports %v; want the remembered 6081,6181", got)
 	}
 }
+
+// Egress addresses must be other addresses of the slot's subnet, and never
+// a load balancer target as well.
+func TestGatewayRoleEgressAddresses(t *testing.T) {
+	base := v1.Gateway{Pool: "p", SlotID: "eni-1", MAC: "02:00:00:00:00:01", PrivateIP: "10.0.9.20", SubnetCIDR: "10.0.9.0/24", PublicIP: "203.0.113.9"}
+	role := func(g v1.Gateway) (*GatewayRole, error) {
+		raw, err := json.Marshal(g)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{v1.LabelGateway: "true"}, Annotations: map[string]string{v1.AnnotationGateway: string(raw)}}}
+		return gatewayRole(p)
+	}
+	g := base
+	g.EgressIP, g.EgressIPs = "10.0.9.30", []string{"10.0.9.31", "10.0.9.30", "10.0.9.31"}
+	r, err := role(g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Egress != netip.MustParseAddr("10.0.9.30") || len(r.Held) != 2 || r.Held[0] != r.Egress || r.EgressAway() || r.SNATTo() != r.Egress {
+		t.Fatalf("role %+v", r)
+	}
+	g.EgressIPs = []string{"10.0.9.31"}
+	if r, err = role(g); err != nil || !r.EgressAway() || r.SNATTo() != netip.MustParseAddr("10.0.9.20") {
+		t.Fatalf("away: %+v %v", r, err)
+	}
+	if r, err = role(base); err != nil || r.Egress.IsValid() || r.EgressAway() || r.SNATTo() != netip.MustParseAddr("10.0.9.20") {
+		t.Fatalf("without an egress address: %+v %v", r, err)
+	}
+	for _, bad := range []string{"10.0.8.30", "10.0.9.20", "10.0.9.0", "10.0.9.1", "2001:db8::1", "x"} {
+		g := base
+		g.EgressIP = bad
+		if _, err := role(g); err == nil {
+			t.Errorf("egress address %q accepted", bad)
+		}
+		g = base
+		g.EgressIPs = []string{bad}
+		if _, err := role(g); err == nil {
+			t.Errorf("held address %q accepted", bad)
+		}
+	}
+	g = base
+	g.EgressIPs = []string{"10.0.9.40"}
+	g.LoadBalancer = &v1.GatewayLoadBalancer{TargetIPs: []string{"10.0.9.40"}, Sources: []string{"10.0.9.5"}}
+	if _, err := role(g); err == nil {
+		t.Error("an address both a target and an egress address accepted")
+	}
+}

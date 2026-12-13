@@ -385,14 +385,58 @@ func gatewayRole(p *corev1.Pod) (*GatewayRole, error) {
 	if err != nil {
 		return nil, err
 	}
+	egress, held, err := egressAddrs(g, priv, subnet)
+	if err != nil {
+		return nil, err
+	}
+	if lb != nil {
+		for _, t := range lb.Targets {
+			if t == egress || slices.Contains(held, t) {
+				return nil, fmt.Errorf("gateway assignment for %s has %s as both a load balancer target and an egress address", g.SlotID, t)
+			}
+		}
+	}
 	// Every supported cloud puts the subnet router at the first host
 	// address.
 	router := subnet.Masked().Addr().Next()
 	return &GatewayRole{
 		Pool: g.Pool, SlotID: g.SlotID, MAC: strings.ToLower(g.MAC), Address: netip.PrefixFrom(priv, subnet.Bits()),
 		Router: router, Router6: router6, Public: pub, Routed: routed, Draining: p.Annotations[v1.AnnotationDrainStarted] != "",
-		WireGuard: g.Tunnel == v1.TunnelWireGuard, LoadBalancer: lb,
+		WireGuard: g.Tunnel == v1.TunnelWireGuard, LoadBalancer: lb, Egress: egress, Held: held,
 	}, nil
+}
+
+// egressAddrs reads the assignment's egress addresses: each must be another
+// IPv4 address of the slot's subnet, as a secondary address of its
+// interface is.
+func egressAddrs(g v1.Gateway, priv netip.Addr, subnet netip.Prefix) (netip.Addr, []netip.Addr, error) {
+	parse := func(s string) (netip.Addr, error) {
+		a, err := netip.ParseAddr(s)
+		if err != nil || !a.Is4() || !subnet.Contains(a) || a == priv || a == subnet.Masked().Addr() || a == subnet.Masked().Addr().Next() {
+			return netip.Addr{}, fmt.Errorf("gateway assignment for %s has an invalid egress address %q: it must be another IPv4 address in the slot's subnet %s", g.SlotID, s, subnet)
+		}
+		return a, nil
+	}
+	var own netip.Addr
+	if g.EgressIP != "" {
+		a, err := parse(g.EgressIP)
+		if err != nil {
+			return netip.Addr{}, nil, err
+		}
+		own = a
+	}
+	var held []netip.Addr
+	for _, s := range g.EgressIPs {
+		a, err := parse(s)
+		if err != nil {
+			return netip.Addr{}, nil, err
+		}
+		if !slices.Contains(held, a) {
+			held = append(held, a)
+		}
+	}
+	slices.SortFunc(held, netip.Addr.Compare)
+	return own, held, nil
 }
 
 // minSourceBits is the widest load balancer source prefix taken: the widest

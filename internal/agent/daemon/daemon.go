@@ -587,7 +587,9 @@ func (a *Agent) serve(role *agent.GatewayRole, st dataplane.Status) {
 		a.stopSelfTest()
 		return
 	}
-	if st.Serving {
+	// A slot whose egress address is on another slot has no public address
+	// of its own to test.
+	if st.Serving && !role.EgressAway() {
 		a.startSelfTest(role)
 	} else {
 		a.stopSelfTest()
@@ -606,6 +608,10 @@ func (a *Agent) gatewayCondition(role *agent.GatewayRole, st dataplane.Status) (
 	}
 	if !st.Serving {
 		return corev1.ConditionFalse, "NotServing", st.Reason
+	}
+	if role.EgressAway() {
+		// The data path is up; the controller brings the address home.
+		return corev1.ConditionFalse, v1.ReasonEgressAway, v1.EgressAwayMessage(role.SlotID)
 	}
 	a.mu.Lock()
 	passed, failures, err := a.test.passed, a.test.failures, a.test.err
@@ -666,7 +672,7 @@ func (a *Agent) setCondition(ctx context.Context, self *corev1.Pod, typ corev1.P
 // startSelfTest tests the slot now and every interval, until the slot or
 // its public IP changes. Called with a.mu held.
 func (a *Agent) startSelfTest(role *agent.GatewayRole) {
-	key := role.SlotID + "/" + role.Public.String() + "/" + role.NAT64.String()
+	key := role.SlotID + "/" + role.Public.String() + "/" + role.NAT64.String() + "/" + role.SNATTo().String()
 	if a.test.key == key {
 		return
 	}

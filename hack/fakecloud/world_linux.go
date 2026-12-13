@@ -97,6 +97,14 @@ func NewWorld(ctx context.Context, cfg *Config) (*World, error) {
 	if err := w.ipv6(ctx); err != nil {
 		return nil, err
 	}
+	// The VPC delivers each egress address to the slot holding it.
+	for _, s := range cfg.Slots {
+		if s.EgressIP != "" {
+			if err := w.MoveAddress(s.EgressIP, &s); err != nil {
+				return nil, err
+			}
+		}
+	}
 	go w.replug(ctx)
 	return w, nil
 }
@@ -288,6 +296,18 @@ func setAddr(link, cidr string) error {
 func (w *World) nat(ctx context.Context) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "table ip fakecloud {\n")
+	var egress []string
+	for _, s := range w.cfg.Slots {
+		if s.EgressIP != "" {
+			egress = append(egress, s.EgressIP)
+		}
+	}
+	fmt.Fprintf(&b, "  set egress_live { type ipv4_addr; }\n")
+	if len(egress) > 0 {
+		fmt.Fprintf(&b, "  set egress_all { type ipv4_addr; elements = { %s }; }\n", strings.Join(egress, ", "))
+	} else {
+		fmt.Fprintf(&b, "  set egress_all { type ipv4_addr; }\n")
+	}
 	fmt.Fprintf(&b, "  chain postrouting {\n    type nat hook postrouting priority srcnat; policy accept;\n")
 	var subnets []string
 	for _, sn := range w.cfg.Subnets {
@@ -297,11 +317,20 @@ func (w *World) nat(ctx context.Context) error {
 		if s.PublicIP != "" {
 			fmt.Fprintf(&b, "    oifname %q ip saddr %s snat to %s\n", internetLink, s.PrivateIP, s.PublicIP)
 		}
+		// An egress address leaves from its Elastic IP while that is
+		// associated where the address is (egress_live, kept by SetEgress).
+		if s.EgressIP != "" {
+			fmt.Fprintf(&b, "    oifname %q ip saddr %s ip saddr @egress_live snat to %s\n", internetLink, s.EgressIP, s.EgressEIP)
+		}
 	}
 	if w.cfg.NodePublicIP != "" {
 		fmt.Fprintf(&b, "    oifname %q ip saddr != { %s } snat to %s\n", internetLink, strings.Join(subnets, ", "), w.cfg.NodePublicIP)
 	}
 	fmt.Fprintf(&b, "  }\n  chain forward {\n    type filter hook forward priority filter; policy accept;\n")
+	// Nothing reaches or leaves an egress address whose Elastic IP is not
+	// associated where it is, replies to its flows included.
+	fmt.Fprintf(&b, "    iifname %q ct original ip saddr @egress_all ct original ip saddr != @egress_live drop\n", internetLink)
+	fmt.Fprintf(&b, "    oifname %q ip saddr @egress_all ip saddr != @egress_live drop\n", internetLink)
 	fmt.Fprintf(&b, "    iifname %q ct state established,related accept\n", internetLink)
 	fmt.Fprintf(&b, "    iifname %q drop\n", internetLink)
 	// A slot without an Elastic IP has no way out; nor has a subnet
@@ -321,6 +350,20 @@ func (w *World) nat(ctx context.Context) error {
 	cmd.Stdin = strings.NewReader(b.String())
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("nft: %w: %s\n%s", err, out, b.String())
+	}
+	return nil
+}
+
+// SetEgress implements Links.
+func (w *World) SetEgress(ip string, live bool) error {
+	op := "delete"
+	if live {
+		op = "add"
+	}
+	out, err := exec.Command("nft", op, "element", "ip", "fakecloud", "egress_live", "{", ip, "}").CombinedOutput() //nolint:gosec,noctx // the fake's own command
+	// Deleting an element that is not there is not a failure here.
+	if err != nil && (live || !strings.Contains(string(out), "No such file")) {
+		return fmt.Errorf("egress %s live=%v: %w: %s", ip, live, err, out)
 	}
 	return nil
 }

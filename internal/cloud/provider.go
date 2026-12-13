@@ -70,9 +70,21 @@ type Slot struct {
 	// natterjack.io/target-ip tag. Empty when the slot has none.
 	TargetIP string
 	// SecondaryIPs are the secondary private IPv4 addresses on the slot
-	// interface now: its own target address, and any moved here from a slot
-	// whose gateway died.
+	// interface now: its own target and egress addresses, and any moved here
+	// from a slot whose gateway died.
 	SecondaryIPs []string
+	// EgressIP is the slot's egress address: a secondary private IP created
+	// with it and named in its natterjack.io/egress-ip tag, which carries
+	// its Elastic IP and may float to another slot of the subnet. Empty for
+	// a slot without one, whose Elastic IP is on its primary address.
+	EgressIP string
+	// EgressAllocationID is the allocation ID of the slot's Elastic IP,
+	// named in its natterjack.io/egress-eip tag. The controller associates
+	// it with EgressIP wherever that address is.
+	EgressAllocationID string
+	// EgressAssociation is where that Elastic IP is associated now; zero
+	// when it is not associated, or the slot has no egress address.
+	EgressAssociation Association
 	// UntaggedRoutes are the routes that target this slot in route tables
 	// not tagged for this cluster. They never move: their traffic waits for
 	// the slot itself to move. Zone is not set.
@@ -82,6 +94,13 @@ type Slot struct {
 	// Problems are failed safety checks, in plain language. A slot with any
 	// problem is quarantined and never attached.
 	Problems []string
+}
+
+// Association is an Elastic IP's association: the interface and private IP
+// it is associated with.
+type Association struct {
+	Slot      string
+	PrivateIP string
 }
 
 // Route is one route-table entry whose target is a slot.
@@ -155,6 +174,18 @@ type LoadBalancer interface {
 	// MoveTargetIP moves a secondary private IP to slotID's interface,
 	// from whichever interface of the subnet holds it.
 	MoveTargetIP(ctx context.Context, ip, slotID string) error
+}
+
+// EgressMover is implemented by providers whose slots can have egress
+// addresses (spec.stateSync).
+type EgressMover interface {
+	// MoveEgressIP moves a secondary private IP to slotID's interface, from
+	// whichever interface of the subnet holds it. The Elastic IP
+	// associated with it does not follow: AssociateEgressIP moves it.
+	MoveEgressIP(ctx context.Context, ip, slotID string) error
+	// AssociateEgressIP associates the Elastic IP allocationID with ip on
+	// slotID's interface, taking it from wherever it is associated.
+	AssociateEgressIP(ctx context.Context, allocationID, ip, slotID string) error
 }
 
 // LoadBalancerState is a target group as the cloud reports it.

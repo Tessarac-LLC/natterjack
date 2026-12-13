@@ -239,7 +239,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 	}
 	pools.Items = live
 	for i := range pools.Items {
-		in.Pools = append(in.Pools, Pool{Name: pools.Items[i].Name, Spec: pools.Items[i].Spec, Created: pools.Items[i].CreationTimestamp.Time})
+		pl := &pools.Items[i]
+		in.Pools = append(in.Pools, Pool{
+			Name: pl.Name, Spec: pl.Spec, Created: pl.CreationTimestamp.Time,
+			MovedRoutes: parseMovedRoutes(pl.Annotations[AnnotationMovedRoutes]),
+		})
 	}
 	poolsByName := map[string]*v1.EgressPool{}
 	for i := range pools.Items {
@@ -298,6 +302,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 			}
 		}
 	}
+	// Egress addresses move with the routes and targets, before their new
+	// gateways are told; their Elastic IPs follow once they are.
+	unmoved, egressErrs := r.moveEgress(ctx, plan, poolsByName)
+	plan.keepUnmoved(unmoved)
+	if len(plan.EgressMoves) > len(unmoved) {
+		changed = true
+	}
+	errs = append(errs, egressErrs...)
 	for _, d := range plan.Detaches {
 		if a := agentOn(nodes, d.Node); a != "" {
 			if err := r.setAgent(ctx, agents[a], nil); err != nil {
@@ -342,6 +354,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 			errs = append(errs, err)
 		}
 	}
+
+	associated, failedAssoc := r.associateEgress(ctx, plan, poolsByName, unmoved)
+	if associated {
+		changed = true
+	}
+	errs = append(errs, failedAssoc...)
+	errs = append(errs, r.rememberMovedRoutes(ctx, plan, poolsByName)...)
 
 	zones := nodeZones(nodes)
 	for _, pool := range poolsByName {
@@ -583,6 +602,9 @@ func agentOf(p *corev1.Pod) *Agent {
 			a.Ready = c.Status == corev1.ConditionTrue
 		case v1.ConditionGatewayReady:
 			a.Pending = c.Reason == v1.ReasonSelfTestPending
+			if c.Reason == v1.ReasonEgressAway {
+				a.EgressAway, _ = strings.CutPrefix(c.Message, v1.EgressAwayMessage(""))
+			}
 			if slot, ok := strings.CutPrefix(c.Message, v1.GatewayReadyMessage("")); ok && c.Status == corev1.ConditionTrue {
 				a.Serves = slot
 			}
@@ -732,9 +754,10 @@ func diff(have, want map[string]string, keys ...string) map[string]any {
 func (r *Reconciler) updateStatus(ctx context.Context, pool *v1.EgressPool, slots []v1.SlotStatus, untagged []UntaggedRoute, zones []string, plan Plan) error {
 	st := Status(pool.Generation, slots, zones, untagged, pool.Status.Conditions)
 	loadBalancerConditions(&st, pool, plan)
+	egressConditions(&st, pool, plan)
 	r.transitions(pool, slots)
 	r.untaggedTransition(pool, st)
-	r.conditionWarnings(pool, st, v1.ConditionUntargetedSlots, v1.ConditionTargetGroupShared, v1.ConditionTargetGroupMissing)
+	r.conditionWarnings(pool, st, v1.ConditionUntargetedSlots, v1.ConditionTargetGroupShared, v1.ConditionTargetGroupMissing, v1.ConditionEgressAddressMissing)
 	if equality.Semantic.DeepEqual(ignoreTimes(pool.Status), ignoreTimes(st)) {
 		return nil
 	}

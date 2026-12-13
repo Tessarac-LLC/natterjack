@@ -18,6 +18,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -65,6 +66,13 @@ func (l *recordLinks) MoveAddress(ip string, s *Slot) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.calls = append(l.calls, "address "+ip+" "+s.ID)
+	return nil
+}
+
+func (l *recordLinks) SetEgress(ip string, live bool) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.calls = append(l.calls, fmt.Sprintf("egress %s %v", ip, live))
 	return nil
 }
 

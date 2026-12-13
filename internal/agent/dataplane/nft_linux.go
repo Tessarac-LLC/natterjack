@@ -604,8 +604,17 @@ func gatewayRuleset(c *nftables.Conn, d *agent.Desired, cfg Config) error {
 	mss := r.base("mss", nftables.ChainTypeFilter, nftables.ChainHookForward, prioMangle, nil)
 	r.rule(mss, ifIs(false, EgressLink, true), tcpSyn(), clampTo(cfg.MSS))
 
+	// New flows are translated to the slot's egress address while the slot
+	// holds it, and to its own address otherwise. Packets the gateway sends
+	// from one of its own addresses keep it. The flows of an egress address
+	// taken over from a dead gateway were written to conntrack with their
+	// translation (state sync), so they never meet this rule.
+	own, err := r.addrSet("own", append([]netip.Addr{d.Gateway.Address.Addr()}, d.Gateway.Held...))
+	if err != nil {
+		return err
+	}
 	post := r.base("postrouting", nftables.ChainTypeNAT, nftables.ChainHookPostrouting, prioSrcNAT, nil)
-	r.rule(post, ifIs(false, EgressLink, true), addrIs(true, d.Gateway.Address.Addr(), false), snat(d.Gateway.Address.Addr()))
+	r.rule(post, ifIs(false, EgressLink, true), addrIn(true, own, false), snat(d.Gateway.SNATTo()))
 	return nil
 }
 

@@ -4,7 +4,7 @@ output "controller_role_arn" {
 }
 
 output "slots" {
-  description = "Every slot: ENI ID, zone, public IP, IPv6 address (null unless slot_ipv6), and Gateway Load Balancer target address (null in Direct mode)."
+  description = "Every slot: ENI ID, zone, public IP, IPv6 address (null unless slot_ipv6), Gateway Load Balancer target address (null in Direct mode), and egress address (null without state_sync)."
   value = {
     for k, eni in local.slot_enis : k => {
       network_interface_id = eni.id
@@ -13,6 +13,8 @@ output "slots" {
       ipv6_address         = local.slot_ipv6 ? one(eni.ipv6_addresses) : null
       # The slot's own Gateway Load Balancer target address; null in Direct mode.
       target_ip = local.gwlb ? terraform_data.slot_target_ip[k].output : null
+      # The slot's own egress address; null without state_sync.
+      egress_ip = var.state_sync ? terraform_data.slot_egress_ip[k].output : null
     }
   }
 }
@@ -39,8 +41,8 @@ output "egress_pool_route" {
     "gatewayLoadBalancer:",
     "  targetGroupARN: ${aws_lb_target_group.gwlb[0].arn}",
     "  healthCheckPort: ${var.health_check_port}",
-    "",
-  ]) : "routeMode: Direct\n"
+    var.state_sync ? "stateSync: Enabled\n" : "",
+  ]) : "routeMode: Direct\n${var.state_sync ? "stateSync: Enabled\n" : ""}"
 }
 
 output "nat64_prefix" {

@@ -131,7 +131,11 @@ func (l liveness) serving(s cloud.Slot) (string, bool) {
 	return "", true
 }
 
-func planRoutes(in Input, p *Plan, byInstance map[string]*Node) {
+// planRoutes moves routes off slots whose gateway is not serving (see the
+// comment above liveness). With stateSync, a dead slot's routes homed in
+// its zone go where its egress addresses go (planEgress), so its flows meet
+// their cached state.
+func planRoutes(in Input, p *Plan, byInstance map[string]*Node, e egressPlan) {
 	type live struct {
 		slot cloud.Slot
 		pool string
@@ -186,7 +190,17 @@ func planRoutes(in Input, p *Plan, byInstance map[string]*Node) {
 				}
 				reason = "back to a serving slot in its zone, " + home
 			default:
-				if to = pick(poolOf[s.ID], s.ID, home, true); to == nil {
+				if t := e.taker[s.ID]; t != "" && home == s.Zone {
+					for i := range candidates {
+						if candidates[i].slot.ID == t {
+							to = &candidates[i].slot
+						}
+					}
+				}
+				if to == nil {
+					to = pick(poolOf[s.ID], s.ID, home, true)
+				}
+				if to == nil {
 					to = pick(poolOf[s.ID], s.ID, home, false)
 				}
 				if to == nil {

@@ -79,6 +79,17 @@ const (
 	// address. The controller registers it and moves it between the pool's
 	// slots; it never creates or deletes one.
 	TagTargetIP = Group + "/target-ip"
+	// TagEgressIP names, on a slot, the secondary private IP created with
+	// it as its egress address: the address its gateway translates flows
+	// to, which carries the slot's Elastic IP. With it, the address and its
+	// Elastic IP can float to another slot of the subnet without the slot
+	// itself moving (spec.stateSync). The controller moves it and
+	// associates the Elastic IP to it; it never creates or deletes one.
+	TagEgressIP = Group + "/egress-ip"
+	// TagEgressEIP names, on a slot with TagEgressIP, the allocation ID of
+	// the slot's Elastic IP, which the controller associates with the
+	// egress address wherever that address is.
+	TagEgressEIP = Group + "/egress-eip"
 )
 
 // TunnelType selects the encapsulation between source nodes and gateways.
@@ -118,6 +129,22 @@ const (
 	// Balancer endpoint, which spreads routed flows over every serving
 	// gateway of the zone. The controller registers the gateways as targets.
 	RouteModeGatewayLoadBalancer RouteMode = "GatewayLoadBalancer"
+)
+
+// StateSync selects whether a pool's gateways replicate their connection
+// state to each other.
+// +kubebuilder:validation:Enum=Enabled;Disabled
+type StateSync string
+
+const (
+	// StateSyncEnabled replicates each gateway's flows to the other
+	// gateways of its pool in its zone, and moves a dead gateway's egress
+	// address and Elastic IP to one of them, which carries its established
+	// flows on with the same public address and port.
+	StateSyncEnabled StateSync = "Enabled"
+	// StateSyncDisabled replicates nothing: a dead gateway's established
+	// flows end, and new flows take another gateway (default).
+	StateSyncDisabled StateSync = "Disabled"
 )
 
 // GatewayLoadBalancerSpec configures RouteModeGatewayLoadBalancer.
@@ -200,7 +227,22 @@ type EgressPoolSpec struct {
 	// GatewayLoadBalancer configures routeMode GatewayLoadBalancer.
 	// +optional
 	GatewayLoadBalancer *GatewayLoadBalancerSpec `json:"gatewayLoadBalancer,omitempty"`
+
+	// StateSync replicates each gateway's established flows to the other
+	// gateways of the pool in its zone, so that when a gateway dies without
+	// warning its flows continue through another with the same public
+	// address and port, after a pause of seconds. It needs every slot of
+	// the pool to have an egress address (the natterjack.io/egress-ip and
+	// natterjack.io/egress-eip tags, which the Terraform module and the
+	// CloudFormation template create with state_sync / StateSync), and TCP
+	// on the agents' state sync port between the gateway nodes.
+	// +optional
+	// +kubebuilder:default=Disabled
+	StateSync StateSync `json:"stateSync,omitempty"`
 }
+
+// StateSyncEnabled reports whether the pool's gateways sync their flows.
+func (s *EgressPoolSpec) StateSyncEnabled() bool { return s.StateSync == StateSyncEnabled }
 
 // NAT64 configures a pool's IPv6 to IPv4 translation.
 type NAT64 struct {
@@ -344,6 +386,13 @@ const (
 	// gateways then take no load balancer traffic. Set on
 	// GatewayLoadBalancer pools only.
 	ConditionTargetGroupMissing = "TargetGroupMissing"
+	// ConditionEgressAddressMissing is true, naming them, while slots of a
+	// pool with stateSync Enabled have no egress address the controller can
+	// use: no natterjack.io/egress-ip or natterjack.io/egress-eip tag, an
+	// Elastic IP that is not found, or an egress address on no slot of the
+	// pool. Such a slot's gateway translates to its primary address, and its
+	// flows do not survive its death. Set on such pools only.
+	ConditionEgressAddressMissing = "EgressAddressMissing"
 )
 
 // EgressPoolStatus is the observed state of an EgressPool.
@@ -368,9 +417,10 @@ type EgressPoolStatus struct {
 	// +listMapKey=id
 	Slots []SlotStatus `json:"slots,omitempty"`
 	// Conditions: Ready, Degraded, CrossZoneEgress, SlotsQuarantined,
-	// SlotsUnschedulable, ForeignSlots, CloudAccess, RouteTablesUntagged and,
-	// for a GatewayLoadBalancer pool, UntargetedSlots, TargetGroupShared and
-	// TargetGroupMissing.
+	// SlotsUnschedulable, ForeignSlots, CloudAccess, RouteTablesUntagged,
+	// for a GatewayLoadBalancer pool UntargetedSlots, TargetGroupShared and
+	// TargetGroupMissing, and for a pool with stateSync Enabled
+	// EgressAddressMissing.
 	// +optional
 	// +listType=map
 	// +listMapKey=type

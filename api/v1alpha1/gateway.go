@@ -70,6 +70,16 @@ type Gateway struct {
 	// the gateway also takes routed flows the load balancer encapsulates. A
 	// field of its own, ignored by agents that predate the mode.
 	LoadBalancer *GatewayLoadBalancer `json:"loadBalancer,omitempty"`
+	// EgressIP is the slot's own egress address, which carries its Elastic
+	// IP (natterjack.io/egress-ip): the gateway translates new flows to it
+	// rather than to PrivateIP. Empty for a slot without one.
+	EgressIP string `json:"egressIP,omitempty"`
+	// EgressIPs are the egress addresses on the slot interface now: the
+	// slot's own while it is home, and any the controller moved here from a
+	// slot of the pool whose gateway died, whose flows this gateway carries
+	// on. A gateway whose own EgressIP is not among them is waiting for it
+	// to come home, and serves nothing meanwhile.
+	EgressIPs []string `json:"egressIPs,omitempty"`
 }
 
 // GatewayLoadBalancer is what a gateway needs to serve a Gateway Load
@@ -89,6 +99,17 @@ type GatewayLoadBalancer struct {
 	// HealthCheckPort is the TCP port the gateway answers the load
 	// balancer's health check on, at each target address.
 	HealthCheckPort int32 `json:"healthCheckPort"`
+}
+
+// ReasonEgressAway is the gateway-ready reason of a gateway whose slot's
+// egress address is on another slot, which carries its flows: its data path
+// is applied, and the controller brings the address home to it.
+const ReasonEgressAway = "EgressAway"
+
+// EgressAwayMessage is the message of a ReasonEgressAway condition; it
+// names the slot, as GatewayReadyMessage does.
+func EgressAwayMessage(slotID string) string {
+	return "waiting for the egress address of slot " + slotID
 }
 
 // GatewayReadyMessage is the message of a true ConditionGatewayReady. It

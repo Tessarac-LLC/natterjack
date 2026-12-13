@@ -997,7 +997,8 @@ func (d *Dataplane) configureSlot(nh *netlink.Handle, slot netlink.Link, want *a
 	if err := nh.AddrReplace(slot, addr); err != nil {
 		return fmt.Errorf("address %s on %s: %w", addr, EgressLink, err)
 	}
-	// A load balancer's targets, one host each: no route of their own.
+	// A load balancer's targets and the egress addresses held, one host
+	// each: no route of their own.
 	keep := []net.IP{addr.IP}
 	if lb := g.LoadBalancer; lb != nil {
 		for _, t := range lb.Targets {
@@ -1007,6 +1008,13 @@ func (d *Dataplane) configureSlot(nh *netlink.Handle, slot netlink.Link, want *a
 			}
 			keep = append(keep, ta.IP)
 		}
+	}
+	for _, e := range g.Held {
+		ea := &netlink.Addr{IPNet: hostPrefix(e)}
+		if err := nh.AddrReplace(slot, ea); err != nil {
+			return fmt.Errorf("egress address %s on %s: %w", e, EgressLink, err)
+		}
+		keep = append(keep, ea.IP)
 	}
 	have, err := nh.AddrList(slot, netlink.FAMILY_V4)
 	if err != nil {

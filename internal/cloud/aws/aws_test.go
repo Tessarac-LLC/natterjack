@@ -57,6 +57,40 @@ type fakeEC2 struct {
 	attachErr error
 	replaced  []ec2.ReplaceRouteInput
 	assigned  []ec2.AssignPrivateIpAddressesInput
+	// addresses are the Elastic IPs, by allocation ID; associated records
+	// the AssociateAddress calls.
+	addresses    map[string]*types.Address
+	associated   []ec2.AssociateAddressInput
+	addressCalls int
+}
+
+func (f *fakeEC2) DescribeAddresses(_ context.Context, in *ec2.DescribeAddressesInput, _ ...func(*ec2.Options)) (*ec2.DescribeAddressesOutput, error) {
+	f.addressCalls++
+	out := &ec2.DescribeAddressesOutput{}
+	for _, flt := range in.Filters {
+		if aws.ToString(flt.Name) != "allocation-id" {
+			return nil, &smithy.GenericAPIError{Code: "InvalidParameterValue", Message: "unknown filter " + aws.ToString(flt.Name)}
+		}
+		for _, id := range flt.Values {
+			if a, ok := f.addresses[id]; ok {
+				out.Addresses = append(out.Addresses, *a)
+			}
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeEC2) AssociateAddress(_ context.Context, in *ec2.AssociateAddressInput, _ ...func(*ec2.Options)) (*ec2.AssociateAddressOutput, error) {
+	a, ok := f.addresses[aws.ToString(in.AllocationId)]
+	if !ok {
+		return nil, notFound("InvalidAllocationID.NotFound")
+	}
+	if a.NetworkInterfaceId != nil && !aws.ToBool(in.AllowReassociation) {
+		return nil, &smithy.GenericAPIError{Code: "Resource.AlreadyAssociated", Message: "already associated"}
+	}
+	a.NetworkInterfaceId, a.PrivateIpAddress = in.NetworkInterfaceId, in.PrivateIpAddress
+	f.associated = append(f.associated, *in)
+	return &ec2.AssociateAddressOutput{}, nil
 }
 
 func (f *fakeEC2) AssignPrivateIpAddresses(_ context.Context, in *ec2.AssignPrivateIpAddressesInput, _ ...func(*ec2.Options)) (*ec2.AssignPrivateIpAddressesOutput, error) { //nolint:revive // the EC2 SDK names it

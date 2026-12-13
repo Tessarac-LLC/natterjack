@@ -96,13 +96,18 @@ resource "aws_network_interface" "slot" {
   security_groups    = [aws_security_group.slot.id]
   source_dest_check  = false
   ipv6_address_count = local.slot_ipv6 ? 1 : null
-  description        = "Natterjack egress slot for ${var.cluster_name}"
-  tags               = merge(var.tags, { Name = "natterjack-${var.cluster_name}-${each.key}" }, local.slot_tags)
+  # With state_sync, one secondary address: the slot's egress address.
+  private_ips_count = var.state_sync ? 1 : null
+  description       = "Natterjack egress slot for ${var.cluster_name}"
+  tags              = merge(var.tags, { Name = "natterjack-${var.cluster_name}-${each.key}" }, local.slot_tags)
 
-  # The controller attaches and detaches slots. An attachment block here would
-  # fight it.
+  # The controller attaches and detaches slots, and with state_sync moves
+  # egress addresses between them: an attachment block here would fight it,
+  # and so would Terraform "repairing" a slot whose address another holds.
+  # Turning state_sync on adds no address to an existing slot: replace it
+  # (statesync.tf says how).
   lifecycle {
-    ignore_changes = [attachment]
+    ignore_changes = [attachment, private_ips, private_ip_list, private_ip_list_enabled, private_ips_count]
 
     # Keying by zone keeps it to one subnet per zone, as long as the key is
     # the subnet's own zone.
@@ -120,7 +125,9 @@ resource "aws_eip" "slot" {
   # The customer's own addresses (BYOIP), when given; Amazon's otherwise.
   public_ipv4_pool = var.eip_public_ipv4_pool
   ipam_pool_id     = var.eip_ipam_pool_id
-  tags             = merge(var.tags, { Name = "natterjack-${var.cluster_name}-${each.key}" })
+  # natterjack.io/cluster: the controller may associate only this cluster's
+  # Elastic IPs (state_sync).
+  tags = merge(var.tags, { Name = "natterjack-${var.cluster_name}-${each.key}" }, { "natterjack.io/cluster" = var.cluster_name })
 }
 
 # The BYOIP pool is looked up first: an ID that names no pool in this
@@ -142,8 +149,11 @@ locals {
   )
 }
 
+# With state_sync the controller associates each Elastic IP with its slot's
+# egress address, wherever that address is (statesync.tf), so Terraform
+# holds no association that would fight it.
 resource "aws_eip_association" "slot" {
-  for_each = local.slots
+  for_each = var.state_sync ? {} : local.slots
 
   allocation_id        = local.slot_eips[each.key].allocation_id
   network_interface_id = local.slot_enis[each.key].id

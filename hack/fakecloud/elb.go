@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -187,9 +188,14 @@ func (f *EC2) assignPrivateIPs(q query) (any, error) {
 		return nil, notFound("InvalidNetworkInterfaceID.NotFound", q.get("NetworkInterfaceId"))
 	}
 	ips := q.list("PrivateIpAddress")
+	subnet, _ := netip.ParsePrefix(f.subnet(to.Subnet).CIDR)
 	for _, ip := range ips {
 		if from, ok := f.secondary[ip]; ok && from != to.ID && q.get("AllowReassignment") != "true" {
 			return nil, &apiError{http.StatusBadRequest, "PrivateIpAddressInUse", fmt.Sprintf("%s is in use by %s", ip, from)}
+		}
+		// EC2 assigns an interface only addresses of its own subnet.
+		if a, err := netip.ParseAddr(ip); err != nil || !subnet.Contains(a) {
+			return nil, invalid(fmt.Sprintf("%s is not in the subnet of %s", ip, to.ID))
 		}
 	}
 	for _, ip := range ips {
@@ -197,6 +203,13 @@ func (f *EC2) assignPrivateIPs(q query) (any, error) {
 			return nil, &apiError{http.StatusInternalServerError, "InternalError", err.Error()}
 		}
 		f.secondary[ip] = to.ID
+		// An Elastic IP does not follow its private address to another
+		// interface (measured on AWS: test/gwlb-proto/RESULTS.md, sections
+		// 5 and 6): it stops reaching the internet until it is associated
+		// again where the address now is.
+		if err := f.syncEgress(ip); err != nil {
+			return nil, &apiError{http.StatusInternalServerError, "InternalError", err.Error()}
+		}
 	}
 	return struct {
 		XMLName   xml.Name `xml:"AssignPrivateIpAddressesResponse"`
