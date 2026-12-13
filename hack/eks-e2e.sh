@@ -730,7 +730,7 @@ gap_fail() {
 	# the failure, and the controller's decisions: the slot moves, readiness
 	# and ring changes that explain a gap.
 	local src p
-	src="$(kubectl -n e2e get pod "$1" -o jsonpath='{.spec.nodeName}')"
+	src="$(kubectl -n e2e get pod "$1" -o jsonpath='{.spec.nodeName}' 2>/dev/null)" || true
 	for p in $(kubectl -n "$ns" get pods -l app.kubernetes.io/component=agent -o name); do
 		if [[ "$(kubectl -n "$ns" get "$p" -o jsonpath='{.spec.nodeName}')" == "$src" ]] ||
 			[[ -n "$(kubectl -n "$ns" get "$p" -o jsonpath='{.metadata.labels.natterjack\.io/gateway}')" ]]; then
@@ -738,7 +738,7 @@ gap_fail() {
 			kubectl -n "$ns" logs "$p" --since=3m >&2 || true
 		fi
 	done
-	kubectl get events -A --field-selector involvedObject.kind=EgressPool --sort-by=.lastTimestamp >&2 || true
+	kubectl get events -A --field-selector involvedObject.kind=EgressPool --sort-by=.metadata.creationTimestamp >&2 || true
 	fail "$2"
 }
 # flows_in_zone POD ZONE: whether every answered request left from a slot in
