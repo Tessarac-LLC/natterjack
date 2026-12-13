@@ -224,10 +224,12 @@ deregistered=false
 while kill -0 "$drainer" 2>/dev/null; do
 	tries=$((tries + 1))
 	from "$i" $((44000 + tries)) 3 >/dev/null 2>&1 || fails=$((fails + 1))
-	[[ "$(health "$drain_ip")" =~ ^(draining|)$ ]] && deregistered=true
+	h="$(health "$drain_ip")"
+	[[ -z "$h" || "$h" == draining ]] && deregistered=true
 done
 wait "$drainer" || true
-$deregistered || [[ "$(health "$drain_ip")" =~ ^(draining|unused|)$ ]] || fail "$drain_ip was never deregistered while $drain_node drained"
+h="$(health "$drain_ip")"
+$deregistered || [[ -z "$h" || "$h" == draining || "$h" == unused ]] || fail "$drain_ip was never deregistered while $drain_node drained"
 ((fails == 0)) || fail "$fails of $tries routed requests failed while $drain_node drained"
 record "planned: $drain_node drained; $drain_ip deregistered first; $tries routed requests during the drain, none failed"
 kubectl uncordon "$drain_node" >/dev/null
