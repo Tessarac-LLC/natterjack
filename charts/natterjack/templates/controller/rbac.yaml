@@ -43,7 +43,7 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: {{ include "natterjack.controller.serviceAccount" . }}
-    namespace: {{ .Release.Namespace }}
+    namespace: {{ .Release.Namespace | quote }}
 ---
 # In the release namespace: label agent pods as gateways (the admission
 # policy limits this to agent pods), hold the leader lease, record events
@@ -52,7 +52,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: {{ $name }}
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- $labels | nindent 4 }}
 rules:
@@ -83,7 +83,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: {{ $name }}
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   labels:
     {{- $labels | nindent 4 }}
 roleRef:
@@ -93,7 +93,7 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: {{ include "natterjack.controller.serviceAccount" . }}
-    namespace: {{ .Release.Namespace }}
+    namespace: {{ .Release.Namespace | quote }}
 {{- if ne .Release.Namespace "default" }}
 ---
 # Events about cluster-scoped objects (pools) are recorded in "default".
@@ -123,6 +123,6 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: {{ include "natterjack.controller.serviceAccount" . }}
-    namespace: {{ .Release.Namespace }}
+    namespace: {{ .Release.Namespace | quote }}
 {{- end }}
 {{- end }}

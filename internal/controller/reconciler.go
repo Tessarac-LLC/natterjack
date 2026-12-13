@@ -32,6 +32,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -97,9 +98,18 @@ type Reconciler struct {
 
 	mu    sync.Mutex
 	avoid map[string]avoided
-	// evicted is when a controller replica was last evicted off a gateway.
-	evicted time.Time
-	strays  string
+	// evictNext is when a controller replica may next be evicted off a
+	// gateway node, and evictWait the wait after the next attempt: it
+	// doubles while misplaced replicas keep turning up, as when a
+	// replacement lands on a gateway again, and resets only once none has
+	// been seen for evictMaxWait. lastMisplaced is when one was last seen.
+	evictNext     time.Time
+	evictWait     time.Duration
+	lastMisplaced time.Time
+	// stuck is the replica and reason last reported as not movable, so the
+	// report is made once, not every pass.
+	stuck  string
+	strays string
 	// agents remembers, per node, the slot its agent last served and since
 	// when it has had no running agent.
 	agents map[string]agentSeen
@@ -119,6 +129,17 @@ type avoided struct {
 	until  time.Time
 }
 
+// watched reports whether a pod's events start a reconcile: agent pods, and
+// the controller's own, whose placement decides whether one is moved off a
+// gateway node.
+func (r *Reconciler) watched(o client.Object) bool {
+	if o.GetNamespace() != r.Namespace {
+		return false
+	}
+	set := labels.Set(o.GetLabels())
+	return r.AgentSelector.Matches(set) || (r.ControllerSelector != nil && !r.ControllerSelector.Empty() && r.ControllerSelector.Matches(set))
+}
+
 // request is the single key every event maps to.
 var request = reconcile.Request{NamespacedName: types.NamespacedName{Name: "natterjack"}}
 
@@ -127,9 +148,7 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	all := handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []reconcile.Request {
 		return []reconcile.Request{request}
 	})
-	agents := predicate.NewPredicateFuncs(func(o client.Object) bool {
-		return o.GetNamespace() == r.Namespace && r.AgentSelector.Matches(labels.Set(o.GetLabels()))
-	})
+	agents := predicate.NewPredicateFuncs(r.watched)
 	err := ctrl.NewControllerManagedBy(mgr).
 		Named("egresspool").
 		Watches(&v1.EgressPool{}, all, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
@@ -177,9 +196,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 		return reconcile.Result{}, fmt.Errorf("list agent pods: %w", err)
 	}
 
+	// Where the controller's own pods run only refines placement: failing
+	// to read it must never hold up the rest, failover above all.
 	controllers, err := r.controllerPods(ctx)
+	controllersKnown := err == nil
 	if err != nil {
-		return reconcile.Result{}, err
+		log.Error(err, "cannot read where the controller's pods run; slots ignore it and no replica is moved this pass")
 	}
 
 	slots, err := r.Provider.Slots(ctx, cloud.Discovery{ClusterName: r.ClusterName})
@@ -200,7 +222,6 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 	for i := range nodes {
 		nodes[i].Controller = onNode[nodes[i].Name]
 	}
-	r.evictMisplaced(ctx, controllers, nodes, now)
 	in := Input{Slots: slots, Nodes: nodes, Now: now, Avoid: r.avoided(now), AgentGrace: AgentRestartGrace}
 	for i := range pools.Items {
 		in.Pools = append(in.Pools, Pool{Name: pools.Items[i].Name, Spec: pools.Items[i].Spec})
@@ -278,6 +299,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 	}
 	r.reportStrays(poolsByName, plan.Unmatched, strays)
 	record(plan, strays)
+	// Last, once every route move and attachment is done, failed or not: the
+	// replica evicted may be this one, and its shutdown then interrupts
+	// nothing; and a fault elsewhere, such as a route move the cloud
+	// refuses, must not keep the leader on a gateway node.
+	// Not knowing where the replicas run is not knowing none is misplaced:
+	// leave the gauge, the reports and the backoff as they are.
+	if controllersKnown {
+		r.evictMisplaced(ctx, controllers, nodes, now)
+	}
 
 	if len(errs) > 0 {
 		return reconcile.Result{}, errors.Join(errs...)
@@ -294,9 +324,16 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 	return reconcile.Result{RequeueAfter: after}, nil
 }
 
-// evictEvery spaces evictions of controller replicas, so an evicted pod is
-// rescheduled and ready before another is considered.
-const evictEvery = time.Minute
+// evictEvery is the least time between attempts to evict a controller
+// replica, so an evicted pod is rescheduled and ready before another is
+// considered; evictMaxWait is the most, while attempts keep being needed.
+const (
+	evictEvery   = time.Minute
+	evictMaxWait = 30 * time.Minute
+)
+
+// evictTimeout bounds one eviction call; a variable for tests.
+var evictTimeout = 10 * time.Second
 
 // controllerPods returns the controller's own running pods.
 func (r *Reconciler) controllerPods(ctx context.Context) ([]Replica, error) {
@@ -311,7 +348,7 @@ func (r *Reconciler) controllerPods(ctx context.Context) ([]Replica, error) {
 	for i := range pods.Items {
 		p := &pods.Items[i]
 		if p.DeletionTimestamp == nil && p.Status.Phase == corev1.PodRunning && p.Spec.NodeName != "" {
-			out = append(out, Replica{Name: p.Name, Node: p.Spec.NodeName, Ready: podReady(p)})
+			out = append(out, Replica{Name: p.Name, Node: p.Spec.NodeName, Ready: podReady(p), NodeSelector: p.Spec.NodeSelector, Tolerations: p.Spec.Tolerations})
 		}
 	}
 	return out, nil
@@ -326,41 +363,103 @@ func podReady(p *corev1.Pod) bool {
 	return false
 }
 
-// evictMisplaced evicts a controller replica that runs on a gateway node,
-// when another is ready elsewhere (see misplacedController). Placement
-// cannot always prevent this: during a rollout a replica can be scheduled
-// onto a node after a slot went there. The eviction goes through the
-// Eviction API, so the controller's PodDisruptionBudget is respected. A
-// failure is logged and retried later: it never blocks the reconcile.
+// evictMisplaced evicts a controller replica that runs on a gateway node
+// (see planMove). Placement cannot always prevent this: during a rollout a
+// replica can be scheduled onto a node after a slot went there. The
+// eviction goes through the Eviction API, so the controller's
+// PodDisruptionBudget applies. Attempts, made or refused, are spaced by a
+// wait that doubles while misplaced replicas keep turning up. A refusal,
+// and a replica that cannot be moved, are reported as Warning events and
+// metrics; neither blocks the reconcile.
 func (r *Reconciler) evictMisplaced(ctx context.Context, pods []Replica, nodes []Node, now time.Time) {
+	log := logf.FromContext(ctx)
+	p, verdict := planMove(pods, nodes)
 	r.mu.Lock()
-	recent := now.Sub(r.evicted) < evictEvery
-	r.mu.Unlock()
-	if recent {
-		return
-	}
-	gateways := map[string]bool{}
-	for i := range nodes {
-		if a := nodes[i].Agent; a != nil && (a.Gateway != nil || a.Serves != "") {
-			gateways[nodes[i].Name] = true
+	if verdict == noneMisplaced {
+		controllersOnGateways.Set(0)
+		if quietLongEnough(now, r.lastMisplaced) {
+			r.evictWait, r.evictNext = 0, time.Time{}
 		}
-	}
-	p, ok := misplacedController(pods, gateways)
-	if !ok {
+		r.stuck = ""
+		r.mu.Unlock()
 		return
 	}
-	log := logf.FromContext(ctx).WithValues("pod", p.Name, "node", p.Node)
+	controllersOnGateways.Set(1)
+	r.lastMisplaced = now
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: p.Name, Namespace: r.Namespace}}
-	ev := &policyv1.Eviction{ObjectMeta: metav1.ObjectMeta{Name: p.Name, Namespace: r.Namespace}}
-	if err := r.Client.SubResource("eviction").Create(ctx, pod, ev); err != nil {
-		log.Info("could not evict a controller replica from a gateway node; will retry", "error", err.Error())
+	if verdict != moveIt {
+		report := p.Name + "/" + verdict.String()
+		first := r.stuck != report
+		r.stuck = report
+		r.mu.Unlock()
+		if first {
+			log.Info("a controller replica runs on a gateway node and cannot be moved: if that node dies, route-table failover also waits for a new leader", "pod", p.Name, "node", p.Node, "reason", verdict.String())
+			r.Recorder.Eventf(pod, nil, corev1.EventTypeWarning, "ControllerOnGateway", "Evict",
+				"runs on gateway node %s and is not moved: %s; if the node dies, route-table failover also waits for a new leader", p.Node, verdict)
+		}
 		return
 	}
-	r.mu.Lock()
-	r.evicted = now
+	r.stuck = ""
+	if now.Before(r.evictNext) {
+		r.mu.Unlock()
+		return
+	}
+	r.evictWait = nextWait(r.evictWait)
+	r.evictNext = now.Add(r.evictWait)
+	wait := r.evictWait
 	r.mu.Unlock()
+
+	log = log.WithValues("pod", p.Name, "node", p.Node)
+	ev := &policyv1.Eviction{ObjectMeta: metav1.ObjectMeta{Name: p.Name, Namespace: r.Namespace}}
+	// Bounded: an eviction the API server does not answer, as while a
+	// disruption budget's status is not yet computed, must not hold up the
+	// reconciles that follow.
+	evictCtx, cancel := context.WithTimeout(ctx, evictTimeout)
+	defer cancel()
+	err := r.Client.SubResource("eviction").Create(evictCtx, pod, ev)
+	if apierrors.IsNotFound(err) {
+		// Gone since the list: nothing on that gateway node any more.
+		log.V(1).Info("the controller replica on a gateway node is already gone")
+		return
+	}
+	if err != nil {
+		result := evictionRefusal(err)
+		controllerEvictions.WithLabelValues(result).Inc()
+		log.Info("could not evict a controller replica from a gateway node", "result", result, "error", err.Error(), "retryIn", wait)
+		r.Recorder.Eventf(pod, nil, corev1.EventTypeWarning, "ControllerMoveRefused", "Evict",
+			"could not evict from gateway node %s (%s), so it and the controller leader may die together; retrying in %s: %v", p.Node, result, wait, err)
+		return
+	}
+	controllerEvictions.WithLabelValues("evicted").Inc()
 	log.Info("evicted a controller replica from a gateway node, so the gateway and the leader cannot die together")
 	r.Recorder.Eventf(pod, nil, corev1.EventTypeNormal, "ControllerMoved", "Evict", "evicted from gateway node %s; another replica is ready on a node with no gateway", p.Node)
+}
+
+// nextWait is the wait after an eviction attempt, given the last one: a
+// minute at first, doubling, at most evictMaxWait.
+func nextWait(last time.Duration) time.Duration {
+	return min(max(2*last, evictEvery), evictMaxWait)
+}
+
+// quietLongEnough reports whether no replica has been misplaced since last
+// for evictMaxWait, so the wait starts over.
+func quietLongEnough(now, last time.Time) bool {
+	return now.Sub(last) >= evictMaxWait
+}
+
+// evictionRefusal names why an eviction failed, for the metric: the
+// disruption budget (expected while a replica is not ready), a denial (an
+// admission policy or RBAC refusing it, a configuration fault), or another
+// error, such as a timeout.
+func evictionRefusal(err error) string {
+	switch {
+	case apierrors.IsTooManyRequests(err):
+		return "budget"
+	case apierrors.IsForbidden(err), apierrors.IsInvalid(err):
+		return "denied"
+	default:
+		return "error"
+	}
 }
 
 // observe turns nodes and agent pods into the planner's view. Nodes the

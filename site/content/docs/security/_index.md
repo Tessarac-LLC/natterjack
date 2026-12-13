@@ -104,7 +104,14 @@ Two `ValidatingAdmissionPolicies` ship with the chart, both with
   It moves a replica off a gateway node, so that one node's death cannot take
   both a gateway and the controller leader that would repoint its routes. The
   eviction goes through the Eviction API, so the controller's
-  PodDisruptionBudget applies.
+  PodDisruptionBudget applies. Kubernetes runs no pod-deletion policy for an
+  eviction, so this policy is the only limit on it. An eviction names a pod
+  but not its labels, so the policy checks the name the controller's
+  Deployment gives its pods; `make chart-lint` tests it on an API server for
+  short release names and for long ones, whose pod names Kubernetes cuts.
+  Anyone allowed to create pods in Natterjack's namespace could name a pod to
+  match, or label one as a controller or agent pod; keep that right to
+  cluster administrators, as for any controller's namespace.
 
 All three rely on Kubernetes 1.34, where these policies and the pod-name claim are
 generally available. `natterjack doctor` fails when any of them is missing

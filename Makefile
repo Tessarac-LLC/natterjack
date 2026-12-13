@@ -90,8 +90,9 @@ test-privileged: ## Data path tests in throwaway privileged containers (needs Do
 	./hack/test-privileged.sh
 
 .PHONY: chart-lint
-chart-lint: chart-tools ## Lint the chart, validate every rendering, check bad input is refused
-	PATH="$(CHART_PATH)" ./hack/chart-lint.sh
+chart-lint: chart-tools $(SETUP_ENVTEST) ## Lint the chart, validate every rendering, check bad input is refused, test its admission policies
+	KUBEBUILDER_ASSETS="$$($(SETUP_ENVTEST) use -p path $(ENVTEST_K8S_VERSION) --bin-dir $(BIN)/k8s)" \
+		PATH="$(CHART_PATH)" ./hack/chart-lint.sh
 
 .PHONY: chart-docs
 chart-docs: chart-tools ## Regenerate the chart README's and the site's values reference

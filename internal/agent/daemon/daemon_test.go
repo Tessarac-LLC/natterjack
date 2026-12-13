@@ -562,8 +562,8 @@ func TestReportRingsLogsChanges(t *testing.T) {
 	var lines []string
 	a := &Agent{Log: funcr.New(func(_, args string) { lines = append(lines, args) }, funcr.Options{})}
 	a1, b1 := netip.MustParseAddr("10.0.1.10"), netip.MustParseAddr("10.0.2.10")
-	both := agent.Ring(map[netip.Addr]uint32{a1: 1, b1: 2})
-	one := agent.Ring(map[netip.Addr]uint32{a1: 1})
+	both := agent.Ring(map[netip.Addr]uint32{a1: 1, b1: 2}, netip.Addr{})
+	one := agent.Ring(map[netip.Addr]uint32{a1: 1}, netip.Addr{})
 	gws := map[uint32]netip.Addr{1: a1, 2: b1}
 
 	a.reportRings(&agent.Desired{Rings: map[string][agent.Buckets]uint32{"default": both}, Gateways: gws})

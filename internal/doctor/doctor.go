@@ -97,6 +97,9 @@ type run struct {
 	partOf    labels.Selector
 	release   labels.Set
 	installed map[string]bool
+	// evicts is set when the controller is given its own pods' selector, so
+	// it may evict them: only then must the eviction policy confine it.
+	evicts bool
 }
 
 // Run performs every check and returns the report. It fails only when it
@@ -231,6 +234,11 @@ func (r *run) controller(ctx context.Context) {
 		return
 	}
 	r.installed["controller"] = true
+	for _, c := range deps.Items[0].Spec.Template.Spec.Containers {
+		if flagValue(append(slices.Clone(c.Command), c.Args...), "controller-selector") != "" {
+			r.evicts = true
+		}
+	}
 	pods, err := r.pods(ctx, "controller")
 	if err != nil {
 		r.add("controller", Fail, "cannot list controller pods: %v", err)
@@ -397,8 +405,31 @@ func (r *run) agents(ctx context.Context) {
 // admission policies, each of which must be installed and enforced.
 var admissionPolicies = map[string][]string{
 	"agent":      {"-agent-own-pod"},
-	"controller": {"-controller-agent-pods", "-controller-evictions"},
+	"controller": {"-controller-agent-pods", evictionPolicy},
 }
+
+// flagValue is the value args give flag name, in any form Go's flag package
+// accepts (-name=v, --name=v, -name v, --name v), or empty.
+func flagValue(args []string, name string) string {
+	for i, a := range args {
+		f, ok := strings.CutPrefix(a, "--")
+		if !ok {
+			if f, ok = strings.CutPrefix(a, "-"); !ok {
+				continue
+			}
+		}
+		if v, ok := strings.CutPrefix(f, name+"="); ok {
+			return v
+		}
+		if f == name && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+			return args[i+1]
+		}
+	}
+	return ""
+}
+
+// evictionPolicy confines the controller's evictions to its own replicas.
+const evictionPolicy = "-controller-evictions"
 
 func (r *run) admission(ctx context.Context) {
 	var policies admissionv1.ValidatingAdmissionPolicyList
@@ -422,6 +453,10 @@ func (r *run) admission(ctx context.Context) {
 			continue
 		}
 		for _, suffix := range admissionPolicies[component] {
+			if suffix == evictionPolicy && !r.evicts {
+				// A controller from an older chart never evicts.
+				continue
+			}
 			i := slices.IndexFunc(policies.Items, func(p admissionv1.ValidatingAdmissionPolicy) bool {
 				return p.Labels["app.kubernetes.io/component"] == component && strings.HasSuffix(p.Name, suffix)
 			})
