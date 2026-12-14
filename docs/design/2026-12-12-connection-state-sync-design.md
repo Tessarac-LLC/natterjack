@@ -711,6 +711,210 @@ docs; release v1.2.0.
 
 - Moving flows between zones. The load balancer and the routes keep each
   zone's flows in the zone; a zone's last gateway dying loses its flows.
-- Steered traffic's established flows. They already go to whichever
-  gateway the source picks per flow; making them survive needs the same
-  cache on the source side and comes after.
+- Steered traffic's established flows: delivered since, in section 3.
+
+## 3. Steered connections follow their egress address (2026-12-14)
+
+### Goal
+
+With `stateSync: Enabled`, a connection a source node steers (a pod or the
+node selected by a policy) keeps its public address and port when its
+gateway dies without warning, and again when the dead slot's address comes
+home, as a routed connection does. New connections keep the usual re-deal.
+Without `stateSync`, nothing changes.
+
+### Why they end today
+
+A source node picks a gateway per new flow from its ring and writes that
+gateway's mark into the flow's conntrack entry (`pick_*`); every later
+packet restores the mark (`set_*`), and the mark's routing table tunnels it
+to that gateway's node. When the node's probes lose the gateway, its mark
+joins `Desired.Failed`, the dataplane deletes every conntrack entry with
+the mark (`flushStale`), and each flow's next packet is dealt afresh from
+the ring of live gateways. The gateway that gets it is any of the zone's,
+not the taker, and translates it from its own address: the server resets
+it. The taker already has the flow committed: a steered flow reaches its
+gateway from the source node's address, so the gateway's conntrack entry
+(source a cluster node, translated to the egress address) is synced and
+committed at takeover like a routed one (`Policy.admit` takes node sources
+and, for NAT64, the nodes' `NodeAddr6`). Only the source side is missing.
+
+### The source node: a mark stands for an egress address
+
+On a state sync pool every flow a gateway translates for steering leaves
+from one address, the slot's own egress address (`SNATTo`): a gateway
+whose own address is away serves no new flows. So the source node already
+names each steered flow's public address, by the mark it chose: the mark
+of gateway `g` means "the egress address `g` served when the flow began".
+The design keeps that meaning when `g` dies, and changes only where the
+mark's table sends packets:
+
+- **Remember.** While `g` serves a pool with `stateSync` (ready, not seen
+  down, its assignment naming its own `EgressIP` among its `EgressIPs`),
+  the agent remembers, by `g`'s node address: the pool, that egress
+  address, and whether the assignment named any state sync peer (without
+  one no gateway can take the address over).
+- **Arm.** When this node's probes call `g` down and it is remembered with
+  peers, its mark is armed: it is not added to `Failed`, so its flows are
+  not flushed, and it is left out of the ring as before, so new flows go
+  elsewhere at once. A gateway lost without warning is the only case:
+  one drained, unassigned or deleted while serving is not armed, and its
+  flows go as before. Armed, the mark stays armed until its address is
+  back on `g` (below) or the wait ends.
+- **Follow.** An armed mark's packets go to the address's *holder*: the
+  gateway pod of the same pool, not seen down by this node, whose
+  controller-written assignment lists the address in `EgressIPs` and whose
+  agent publishes it held (`natterjack.io/egress-held`, reason naming the
+  hash of that same assignment). The mark's table is built as the
+  holder's mark's table is (`Desired.Redirects`: mark to mark): GENEVE to
+  the holder's node, or the holder's WireGuard device, or the veth into
+  this node's own gateway namespace when this node holds it. The packet's
+  mark, the flow's conntrack entry and the source node's own translation
+  are untouched: the flow reaches the holder exactly as it reached `g`.
+  When `g` itself holds the address again (the same node back, its
+  stand-in's flows committed), the mark is disarmed and routes to `g`.
+- **Wait.** An armed mark with no holder (before the controller moves the
+  address; between a stand-in letting it go and its home gateway holding
+  it) keeps its own table: the tunnel to `g`'s node, where packets are
+  lost as they are today before the flush, or a blackhole when no such
+  route can be built (a WireGuard gateway whose key is gone). It never
+  falls through to the node's own routes, which would send the packet out
+  untranslated and have the server reset it. TCP retransmits; UDP loses
+  what it sends meanwhile. The wait is bounded by `--steered-takeover-wait`
+  (chart `agent.steeredTakeoverWait`, 60 s: the controller moves the
+  address after the agents agree, about 3 s, or once the node is not
+  ready, about 40 s), counted from when the mark lost its holder. When it
+  ends, the mark joins `Failed` and is flushed, as without state sync, and
+  `natterjack_agent_steered_waits_expired_total` counts it.
+- **Ghosts.** `g`'s pod leaves the gateways when the controller unassigns
+  its dead node (after the agent hold), and then `Marks.Assign` would free
+  its mark, `flushStale` would flush its flows and a new gateway could get
+  the mark. An armed gateway with no pod stays in the mark allocation as a
+  *ghost*: never in a ring, not probed, its mark routed as above. A ghost
+  goes when the node holds no conntrack entry with its mark: the agent
+  asks the kernel every 30 s while it has ghosts, by a conntrack dump
+  filtered in the kernel on the mark (`CTA_MARK`, `CTA_MARK_MASK`), IPv4
+  and IPv6; nothing new can take a ghost's mark, so once none is left none
+  comes back. An error or an interrupted dump keeps the ghost.
+
+Why not the alternatives:
+
+- *Rewrite the flows' marks to the holder's* (conntrack update on the
+  source node): no ghost marks, but the flows then share the holder's mark
+  with its own flows, and when the address goes home only some of them may
+  follow it. The source node cannot tell them apart: only the gateway
+  knows a flow's translation.
+- *Key every mark by egress address instead of node*: the same routing,
+  but a gateway's mark would change when `stateSync` is turned on or an
+  agent is upgraded, and `flushStale` would end every steered connection
+  in the cluster on that upgrade; the WireGuard devices, one per mark with
+  one peer, would need re-keying by node. The ghost keeps today's marks.
+- *The controller publishes who holds each address for source nodes* (on
+  the pool's status): it already does, per gateway, in the assignments,
+  and the held condition is the only signal that the taker committed;
+  another field would duplicate both and widen the merge with the
+  controller's takeover ordering.
+
+### What a source node trusts
+
+Only what the controller asserts, and a gateway's word about itself:
+
+- The remembered egress address comes from `g`'s own assignment
+  (`AnnotationGateway`), and the holder must be named by its assignment:
+  both are written by the controller alone (the agent admission policy
+  refuses an agent any change to its pod's labels or annotations).
+- The pool comes from the controller's `natterjack.io/pool` label; a holder
+  must be in the pool `g` was in, so no node can draw another pool's flows,
+  and egress addresses are not shared between pools.
+- `natterjack.io/egress-held` is the holder agent's claim about its own data
+  path, counted only for an address its assignment already names and only
+  under that assignment's hash. A compromised holder can claim early and
+  lose the flows of an address it was given anyway; it cannot draw flows
+  of any address the controller did not give it. Nothing on the tunnel
+  changes: the holder sees a steered flow from a cluster node, as from any
+  source node.
+
+### Races and timing
+
+- **Before the commit.** A holder says it holds an address only after its
+  takeover tried to commit the dead gateway's flows of it, and the source
+  node follows only then: no packet of a synced flow reaches the taker
+  before its entry, the guarantee routed flows have (c0070f4). With the
+  controller's commit-before-move ordering (branch `commit-before-move`),
+  the taker says so before the cloud moves the address: packets that reach
+  it in the second or two before the move find their entries and leave
+  from an address its interface does not have yet, so they are lost, not
+  translated anew. Either order is safe.
+- **Probes first.** The source node's probes call `g` down in about 0.3 s
+  (in-zone defaults); the takeover takes the controller's agreement
+  (agents in two zones), the taker's commit and its held condition: a few
+  seconds. The armed mark waits through it, which is the pause the
+  connection sees.
+- **A probe blip.** `g` seen down for a moment and then up holding its
+  address: the mark is disarmed with nothing moved, where today its flows
+  are flushed and reset.
+- **Coming home.** The controller brings the address home only once the
+  home gateway has its stand-in's flows (`StateSyncPending`, then
+  `EgressAway`) and its slot carries the untracked group; the stand-in
+  then drops the address, the home gateway commits and says it holds it.
+  Between the two the mark has no holder and waits; then it follows the
+  address home. The home gateway is often a new node, whose own new flows
+  get a mark of their own; old flows keep `g`'s.
+- **A holder's agent restarting.** Its pod is held (`Hold`) without an
+  assignment; a holder kept from the last pass whose current pod names no
+  egress addresses at all (a hold stand-in) stays the holder while it is
+  not seen down. One whose assignment no longer names the address is not.
+- **This node's agent restarting.** The remembered gateways, armed or not,
+  are saved in the state directory (`steered.json`) on every change and
+  read at start before the first apply, with the marks (`marks.json`): a
+  restart during a takeover keeps the ghosts and their routes.
+- **Double failure.** A holder that dies hands every address it holds to
+  one taker; each armed mark finds the new holder of its own address.
+
+### Tunnels, families and marks
+
+- **GENEVE and WireGuard.** The redirected table is the holder mark's
+  table: the same device and encapsulation, the same next-port choice by
+  the holder's published ports, and its throw route for the holder's
+  address. An encrypted holder without a key yet is not a holder.
+- **NAT64 and IPv6.** A steered NAT64 flow carries the same mark in the
+  source node's IPv6 conntrack; `applyRoutes6` follows the same redirects.
+  The taker commits the flow's NAT66 leg before its NAT44 leg (section 2),
+  so the redirected packet finds both.
+- **Mark bits.** None new: redirects and ghosts use marks the agent
+  already allocates within `--mark-mask` (default 0x00ff0000, 255 marks).
+  A ghost holds its mark until its flows end; a cluster that loses
+  gateways faster than their flows end can fill the mask, and
+  `Marks.Assign` already reports a gateway it cannot mark.
+- **eBPF steering** diverts packets into nftables, which chooses the mark,
+  so it needs nothing.
+
+### Scope and changes
+
+Agent only: `agent.Compute` (with the remembered gateways in the snapshot
+and out of `Desired`), the dataplane's routes and a conntrack existence
+check, the daemon's state file, a flag, two metrics. No API, CRD or
+controller change, so it does not touch the controller's takeover ordering.
+In-zone like the rest of state sync: the address moves within its subnet;
+a source node in another zone, whose ring crossed zones, follows it the
+same way.
+
+### Tests
+
+- Unit (`internal/agent`): remember, arm, follow, wait and expiry, ghost
+  and its end, coming home, the same node back, a probe blip, a holder
+  restarting, double failure, wrong pool, a claim without the assignment
+  and an assignment without the claim, an old assignment's claim, a pool
+  without state sync or a gateway without peers (unchanged), WireGuard
+  without a key, and the state file round trip.
+- Privileged (`hack/test-privileged.sh`): a redirected mark's tables
+  (GENEVE, WireGuard, this node's own namespace, IPv6), a waiting mark
+  never falling through, no flush of an armed mark, and the kernel's
+  mark-filtered dump.
+- Kind (`hack/datapath-e2e.sh`, `STATE_SYNC=true`, Direct, Gateway Load
+  Balancer and NAT64): a steered pod's TCP connection and UDP flow through
+  the gateway that dies keep one public address and port, and are answered
+  to their end, through the takeover and the slot coming home on another
+  node.
+- EKS (`hack/eks-statesync.sh`): the same steered flows beside the routed
+  ones.
