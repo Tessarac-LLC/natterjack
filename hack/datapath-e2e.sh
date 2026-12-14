@@ -870,15 +870,18 @@ steered_done() {
 	done
 }
 # steered_survived PUBLIC SECONDS: both steered flows kept one source, on
-# PUBLIC, and were answered until their end, as streams_survived asks of
-# the routed ones.
+# PUBLIC, and were answered until their end, within the EKS suite's bounds
+# (their path does not depend on the load balancer): UDP's longest gap
+# under 5 s, TCP's under what its retransmission backoff makes of that.
 steered_survived() {
-	local p r
-	for p in tcp udp; do
+	local p r udp_gap
+	for p in udp tcp; do
 		r="$(kubectl -n steer logs "stream-$p" | tail -n 1)"
-		jq -e --arg pub "$1:" --argjson end $((($2 - 3) * 1000)) \
-			'(.partial | not) and (.sources | length) == 1 and (.sources[0] | startswith($pub)) and .lastMs >= $end and .maxGapMs < 15000 and (.proto == "udp" or (.err == null and .received == .sent))' <<<"$r" >/dev/null ||
-			fail "the steered $p flow did not survive its gateway's death: $r; $(steered_state)"
+		[[ "$p" == udp ]] && udp_gap="$(jq -r '.maxGapMs' <<<"$r")"
+		jq -e --arg pub "$1:" --argjson end $((($2 - 3) * 1000)) --argjson udpgap "${udp_gap:-0}" \
+			'(.partial | not) and (.sources | length) == 1 and (.sources[0] | startswith($pub)) and .lastMs >= $end and
+				(if .proto == "udp" then .maxGapMs < 5000 else .err == null and .received == .sent and .maxGapMs < 2 * ($udpgap + 1000) + 1000 end)' <<<"$r" >/dev/null ||
+			fail "the steered $p flow did not survive its gateway's death (UDP gap bound 5000 ms, TCP's 2 x (UDP gap + 1000) + 1000, as on EKS): $r; $(steered_state)"
 		echo "steered $p: one source, $(jq -r '.sources[0]' <<<"$r"), $(jq -r '.received' <<<"$r") of $(jq -r '.sent' <<<"$r") answered, longest gap $(jq -r '.maxGapMs' <<<"$r") ms"
 	done
 	kubectl delete namespace steer --wait=false >/dev/null
