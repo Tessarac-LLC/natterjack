@@ -102,6 +102,7 @@ func run() error {
 		prepare            = flag.Bool("prepare", false, "mount the BPF filesystem and pin the gateway namespace, then exit: the agent pod's privileged init container")
 		syncPort           = flag.Uint("state-sync-port", daemon.DefaultStateSyncPort, "TCP port gateways of pools with stateSync exchange connection state on, over mutual TLS; 0 turns state sync off on this node")
 		syncWait           = flag.Duration("state-sync-wait", daemon.DefaultStateSyncWait, "how long a gateway whose egress address is on a stand-in waits for the stand-in to sync it that address's flows before taking the address back anyway (those flows end); 0 or less is the default")
+		steeredWait        = flag.Duration("steered-takeover-wait", agent.DefaultFollowWait, "how long the steered flows of a gateway of a pool with stateSync, lost without warning, wait for a gateway to take over its egress address before they are flushed (and end, as without state sync); 0 or less is the default")
 		selfTestURL        = flag.String("self-test-url", "https://checkip.amazonaws.com", "URL that answers with the caller's public IPv4 address")
 		selfTestEvery      = flag.Duration("self-test-interval", 30*time.Second, "how often a gateway tests its slot")
 		resync             = flag.Duration("resync", 30*time.Second, "how often the data path is re-applied when nothing changes")
@@ -194,6 +195,12 @@ func run() error {
 	}
 	marks.Restore(saved)
 	dp.SetMarks(saved)
+	// Lost gateways whose steered flows wait for, or follow, their egress
+	// address keep doing so across the restart.
+	follows, err := dataplane.LoadFollows(cfg.StateDir)
+	if err != nil {
+		log.Error(err, "the remembered state sync gateways are lost; the steered flows of a lost gateway may end")
+	}
 	inherited, err := dataplane.LoadRole(cfg.StateDir)
 	if err != nil {
 		return err //nolint:wrapcheck // names the file
@@ -280,6 +287,8 @@ func run() error {
 		StateDir:         cfg.StateDir,
 		Inherited:        inherited,
 		InheritUntil:     time.Now().Add(inheritFor),
+		Follows:          follows,
+		FollowWait:       *steeredWait,
 		Recorder:         mgr.GetEventRecorder("natterjack-agent"),
 	}
 	if *syncPort != 0 {

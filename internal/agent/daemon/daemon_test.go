@@ -99,6 +99,21 @@ type fakeDataplane struct {
 	healthy, healthSet bool
 	// onApply, if set, runs at each Apply, before it returns.
 	onApply func()
+	// inUse are the marks MarksInUse says flows carry; marksAsked what it
+	// was asked.
+	inUse      map[uint32]bool
+	marksAsked [][]uint32
+}
+
+func (f *fakeDataplane) MarksInUse(marks []uint32) (map[uint32]bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.marksAsked = append(f.marksAsked, slices.Clone(marks))
+	out := map[uint32]bool{}
+	for _, m := range marks {
+		out[m] = f.inUse[m]
+	}
+	return out, nil
 }
 
 func (f *fakeDataplane) SetHealthy(h bool) {

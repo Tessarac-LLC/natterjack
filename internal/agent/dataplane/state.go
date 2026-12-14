@@ -24,11 +24,14 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+
+	"github.com/Tessarac-LLC/natterjack/internal/agent"
 )
 
 const (
-	marksFile = "marks.json"
-	roleFile  = "gateway.json"
+	marksFile   = "marks.json"
+	roleFile    = "gateway.json"
+	followsFile = "steered.json"
 )
 
 // LoadMarks reads the mark table the last Apply saved. Conntrack entries
@@ -57,6 +60,38 @@ func SaveMarks(dir string, m map[uint32]netip.Addr) error {
 	}
 	if err := writeAtomic(dir, marksFile, b); err != nil {
 		return fmt.Errorf("save mark table: %w", err)
+	}
+	return nil
+}
+
+// LoadFollows reads what the agent last remembered of state sync gateways
+// (agent.Follow): a restart in the middle of a takeover keeps the steered
+// flows of a dead gateway waiting for, or following, its egress address.
+// A file that does not parse is reported and forgotten, which costs only
+// those flows.
+func LoadFollows(dir string) (map[netip.Addr]agent.Follow, error) {
+	b, err := os.ReadFile(filepath.Join(dir, followsFile)) //nolint:gosec // under the configured state directory
+	if errors.Is(err, fs.ErrNotExist) {
+		return map[netip.Addr]agent.Follow{}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read remembered gateways: %w", err)
+	}
+	var m map[netip.Addr]agent.Follow
+	if err := json.Unmarshal(b, &m); err != nil {
+		return map[netip.Addr]agent.Follow{}, fmt.Errorf("parse remembered gateways %s: %w", filepath.Join(dir, followsFile), err)
+	}
+	return m, nil
+}
+
+// SaveFollows replaces the saved remembered gateways atomically.
+func SaveFollows(dir string, m map[netip.Addr]agent.Follow) error {
+	b, err := json.Marshal(m)
+	if err != nil {
+		return fmt.Errorf("encode remembered gateways: %w", err)
+	}
+	if err := writeAtomic(dir, followsFile, b); err != nil {
+		return fmt.Errorf("save remembered gateways: %w", err)
 	}
 	return nil
 }

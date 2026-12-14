@@ -25,6 +25,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -89,6 +90,17 @@ type Snapshot struct {
 	// by node: a node's peers keep sending on its next port while its agent
 	// pod is replaced and the new one has not published yet.
 	RememberedPorts map[string][]uint16
+	// Follows is what this node remembered of state sync gateways after
+	// its last pass (Desired.Follows).
+	Follows map[netip.Addr]Follow
+	// Idle are the gateways whose ghost marks no flow on this node carries
+	// any more.
+	Idle map[netip.Addr]bool
+	// Now is the time of the pass; zero is the clock's.
+	Now time.Time
+	// FollowWait bounds how long an armed mark waits with no holder of
+	// its egress address; 0 is DefaultFollowWait.
+	FollowWait time.Duration
 }
 
 // Compute derives the node's data path. Problems are reported, not fatal:
@@ -223,6 +235,25 @@ func Compute(s *Snapshot, marks *Marks) (Desired, []string) {
 		}
 		byPool[pool] = append(byPool[pool], gw{ip: ip, zone: zoneOf[p.Spec.NodeName], ready: ready})
 	}
+	// State sync gateways lost without warning keep their marks, and
+	// their flows wait for and then follow their egress address.
+	now, wait := s.Now, s.FollowWait
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if wait <= 0 {
+		wait = DefaultFollowWait
+	}
+	stoppingIP := map[netip.Addr]bool{}
+	for name, ip := range ipOf {
+		stoppingIP[ip] = stopping[name]
+	}
+	fo := follow(followIn{
+		s: s, now: now, wait: wait, sync: syncPools(s.Pools), gateways: followGateways(s.Gateways, ipOf), stopping: stoppingIP,
+		usable: func(ip netip.Addr) bool { k, encrypted := wg[ip]; return !encrypted || k != "" },
+	})
+	d.Follows, d.Expired, d.FollowNext = fo.follows, fo.expired, fo.next
+	all = append(all, fo.ghosts...)
 	gateways, full := marks.Assign(all)
 	for _, ip := range full {
 		problems = append(problems, fmt.Sprintf("gateway %s has no free packet mark; widen --mark-mask", ip))
@@ -237,11 +268,29 @@ func Compute(s *Snapshot, marks *Marks) (Desired, []string) {
 			}
 			d.WireGuard[m] = k
 		}
-		if s.Down[ip] {
+		if f := fo.follows[ip]; s.Down[ip] && !f.Armed {
 			d.Failed = append(d.Failed, m)
 		}
 	}
 	slices.Sort(d.Failed)
+	for ip, f := range fo.follows {
+		m, ok := markOf[ip]
+		if !f.Armed || !ok {
+			continue
+		}
+		d.Armed = append(d.Armed, m)
+		if slices.Contains(fo.ghosts, ip) {
+			d.Ghosts = append(d.Ghosts, m)
+		}
+		if h, ok := markOf[f.Holder]; ok && f.Holder.IsValid() && f.Holder != ip {
+			if d.Redirects == nil {
+				d.Redirects = map[uint32]uint32{}
+			}
+			d.Redirects[m] = h
+		}
+	}
+	slices.Sort(d.Armed)
+	slices.Sort(d.Ghosts)
 	myZone := zoneOf[s.Node.Name]
 	for pool, gws := range byPool {
 		local, anyZone := map[netip.Addr]uint32{}, map[netip.Addr]uint32{}

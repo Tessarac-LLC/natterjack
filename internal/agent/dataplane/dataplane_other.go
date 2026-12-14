@@ -50,6 +50,9 @@ func (*Dataplane) Apply(*agent.Desired) (Status, error) { return Status{}, errLi
 // Gateway is always nil off Linux.
 func (*Dataplane) Gateway() *GatewayNS { return nil }
 
+// MarksInUse always fails off Linux.
+func (*Dataplane) MarksInUse([]uint32) (map[uint32]bool, error) { return nil, errLinuxOnly }
+
 // SetMarks does nothing off Linux.
 func (*Dataplane) SetMarks(map[uint32]netip.Addr) {}
 

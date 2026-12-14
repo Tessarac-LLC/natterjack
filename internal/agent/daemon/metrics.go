@@ -59,6 +59,14 @@ var (
 		Name: "natterjack_agent_statesync_waits_expired_total",
 		Help: "Times this gateway stopped waiting for the peer holding its own egress address to resync to it (the state sync wait passed) and said it is ready for the address anyway: the flows that peer carried for the address end when it comes home.",
 	})
+	steeredFollowing = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "natterjack_agent_steered_followed_gateways",
+		Help: "State sync gateways lost without warning whose steered flows on this node wait for their egress address (state=\"waiting\": no gateway holds it yet) or follow it to the gateway that holds it (state=\"following\"); ghost=\"true\" for those whose pod is gone, kept until no flow carries their mark.",
+	}, []string{"state", "ghost"})
+	steeredWaitsExpired = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "natterjack_agent_steered_waits_expired_total",
+		Help: "State sync gateways lost without warning whose steered flows on this node stopped waiting for a gateway to hold their egress address (the steered takeover wait passed): those flows were flushed, as without state sync, and end.",
+	})
 	tableFallbacks = prometheus.NewCounterFunc(prometheus.CounterOpts{
 		Name: "natterjack_agent_nftables_refresh_fallbacks_total",
 		Help: "Applies whose nftables tables the kernel would not update in place, so the agent replaced them whole; each may drop a new connection. Above 0, the kernel refuses an in-place update the agent relies on: report it with the kernel version and the agent's log.",
@@ -77,7 +85,7 @@ var (
 
 func init() {
 	metrics.Registry.MustRegister(gatewaysDown, gatewayServing, problemCount, applyFailures, selfTestFailuresTotal, steeringMode, divertedTotal,
-		stateSyncRunning, stateSyncWaitsExpired, tableFallbacks,
+		stateSyncRunning, stateSyncWaitsExpired, steeredFollowing, steeredWaitsExpired, tableFallbacks,
 		nat64Collector{}, gwlbCollector{})
 }
 
