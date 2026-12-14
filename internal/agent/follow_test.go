@@ -958,3 +958,68 @@ func TestFollowIgnoresAHeldCopysClaim(t *testing.T) {
 		t.Fatalf("redirects %v armed %v ring %v: a held copy's claim was taken", d.Redirects, d.Armed, ringGateways(d))
 	}
 }
+
+// A gateway whose instance shuts down stops forwarding, goes not ready at
+// once, and answers probes for seconds more (EKS: 15 s). The controller
+// moves its address on the not-ready node meanwhile; the source node takes
+// the stand-in holding it as the proof the gateway is lost, without
+// waiting for its probes, and follows at once.
+func TestFollowArmsWhenAnotherGatewayHoldsItsAddress(t *testing.T) {
+	m := mustMarks(t)
+	s := syncWorld(t)
+	d := pass(t, s, m)
+	m1, m2 := markOf(t, d, a1), markOf(t, d, a2)
+	// Not seen down; its node shutting down; e1 moved to a2, which holds it.
+	s.Nodes[0].Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse, Message: "node is shutting down"}}
+	setGateway(s, syncGateway(t, "web", "a2", e2, []string{e1, e2}, "a1"))
+	d = pass(t, s, m)
+	if !slices.Equal(d.Armed, []uint32{m1}) || d.Redirects[m1] != m2 || slices.Contains(d.Failed, m1) {
+		t.Fatalf("armed %v redirects %v failed %v: a1's address is held elsewhere, its flows follow it", d.Armed, d.Redirects, d.Failed)
+	}
+	// The controller unassigned a1's pod: a ghost, still following.
+	dropGateway(s, "a1")
+	if d = pass(t, s, m); d.Redirects[m1] != m2 || !slices.Equal(d.Ghosts, []uint32{m1}) {
+		t.Fatalf("redirects %v ghosts %v", d.Redirects, d.Ghosts)
+	}
+	// Only a claim under the holder's own assignment counts.
+	s = syncWorld(t)
+	m = mustMarks(t)
+	pass(t, s, m)
+	setGateway(s, withHeld(syncGateway(t, "web", "a2", e2, []string{e1, e2}, "a1"), e2))
+	if d = pass(t, s, m); len(d.Armed) != 0 {
+		t.Fatalf("armed %v on an assignment without the holder's claim", d.Armed)
+	}
+}
+
+// The controller rewrites a holder's assignment several times in a
+// takeover (its peers, its target addresses): each changes the hash its
+// claim must carry, and its agent republishes the claim a moment later.
+// The holder keeps its place meanwhile, while its assignment still names
+// the address; a copy held while its agent restarts too.
+func TestFollowHolderThroughAnAssignmentRewrite(t *testing.T) {
+	m := mustMarks(t)
+	s := syncWorld(t)
+	d := pass(t, s, m)
+	m1, m2 := markOf(t, d, a1), markOf(t, d, a2)
+	s.Down = map[netip.Addr]bool{a1: true}
+	pass(t, s, m)
+	held := syncGateway(t, "web", "a2", e2, []string{e1, e2}, "a1")
+	setGateway(s, held)
+	if d = pass(t, s, m); d.Redirects[m1] != m2 {
+		t.Fatalf("redirects %v", d.Redirects)
+	}
+	// Peers rewritten: a new assignment, the claim still of the old one.
+	rewritten := syncGateway(t, "web", "a2", e2, []string{e1, e2}, "a1", "a3")
+	rewritten.Status.Conditions = held.Status.Conditions
+	setGateway(s, rewritten)
+	if d = pass(t, s, m); d.Redirects[m1] != m2 || d.FollowNext != 0 {
+		t.Fatalf("redirects %v next %v through an assignment rewrite", d.Redirects, d.FollowNext)
+	}
+	// Its agent restarts: the hold's copy carries the assignment, no claim.
+	copied := *rewritten.DeepCopy()
+	copied.Status.Conditions = slices.DeleteFunc(copied.Status.Conditions, func(c corev1.PodCondition) bool { return c.Type == v1.ConditionEgressHeld })
+	setGateway(s, copied)
+	if d = pass(t, s, m); d.Redirects[m1] != m2 {
+		t.Fatalf("redirects %v through the holder's restart", d.Redirects)
+	}
+}

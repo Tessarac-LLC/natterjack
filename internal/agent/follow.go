@@ -188,7 +188,13 @@ func follow(in followIn) followOut {
 	for a, f := range out.follows {
 		_, present := in.gateways[a]
 		switch {
-		case !f.Armed && in.s.Down[a] && f.Peers:
+		case !f.Armed && (in.s.Down[a] && f.Peers || takenOver(a, f, in)):
+			// Lost: this node's probes lost it, or another gateway holds
+			// its address, which the controller moves only off a gateway
+			// that died. The latter is often first: a gateway whose
+			// instance shuts down goes on answering probes for seconds
+			// (measured on EKS: 15 s) after it stopped forwarding, while
+			// the controller acts on its node going not ready at once.
 			f.Armed, f.Lost = true, in.now
 		case !f.Armed && !present:
 			// Gone without being lost: nothing to follow.
@@ -289,15 +295,11 @@ func serving(a netip.Addr, gi gatewayInfo, in followIn) (bool, netip.Addr) {
 // moved it there (a move that fails is taken back out of the assignment in
 // the same pass), and moves it away only by writing another assignment,
 // whose hash a claim made of the old one does not carry: so a claim never
-// outlives the address. The holder of the last pass stays one while its
-// pod says nothing of addresses (a hold's stand-in, its agent restarting),
-// for as long as this node does not see it down.
+// outlives the address. The holder of the last pass keeps its place
+// while its word lags (below).
 func holder(a netip.Addr, f Follow, in followIn) (netip.Addr, bool) {
 	usable := func(h netip.Addr, gi gatewayInfo) bool {
 		return gi.pool == f.Pool && !in.s.Down[h] && in.usable(h)
-	}
-	if gi, present := in.gateways[a]; present && usable(a, gi) && gi.holds(f.Egress) {
-		return a, true
 	}
 	var found []netip.Addr
 	for h, gi := range in.gateways {
@@ -308,10 +310,35 @@ func holder(a netip.Addr, f Follow, in followIn) (netip.Addr, bool) {
 	if len(found) > 0 {
 		return slices.MinFunc(found, netip.Addr.Compare), true
 	}
-	if gi, present := in.gateways[f.Holder]; f.Holder.IsValid() && f.Holder != a && present && usable(f.Holder, gi) && !gi.egressInfo() {
+	// The holder of the last pass stays one while the controller still
+	// names the address in its assignment, or its pod says nothing of
+	// addresses: its flows were committed, and only its word lags, while
+	// its agent applies a rewritten assignment (each rewrite changes the
+	// hash its claim must carry: a few per takeover, as peers and target
+	// addresses change) or restarts (a hold's copy carries no claim).
+	if gi, present := in.gateways[f.Holder]; f.Holder.IsValid() && f.Holder != a && present && usable(f.Holder, gi) &&
+		(!gi.egressInfo() || slices.Contains(gi.g.EgressIPs, f.Egress.String())) {
 		return f.Holder, true
 	}
+	// The gateway itself, only when no other holds the address: a lost
+	// gateway still answering its probes keeps its claim, under an
+	// assignment this node may not yet have seen the controller clear.
+	if gi, present := in.gateways[a]; present && usable(a, gi) && gi.holds(f.Egress) {
+		return a, true
+	}
 	return netip.Addr{}, false
+}
+
+// takenOver reports whether another gateway of a's pool holds the egress
+// address remembered for a: assigned it by the controller, and saying it
+// holds it under that assignment.
+func takenOver(a netip.Addr, f Follow, in followIn) bool {
+	for h, gi := range in.gateways {
+		if h != a && gi.pool == f.Pool && !in.s.Down[h] && gi.holds(f.Egress) {
+			return true
+		}
+	}
+	return false
 }
 
 // followGateways reads the gateway pods for follow, by node address.

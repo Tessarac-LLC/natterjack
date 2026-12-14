@@ -755,7 +755,9 @@ mark's table sends packets:
   egress address, and whether the assignment named any state sync peer
   (without one no gateway can take the address over).
 - **Arm.** When this node's probes call `g` down and it is remembered with
-  peers, its mark is armed: it is not added to `Failed`, so its flows are
+  peers, or another gateway of its pool holds its address (assigned it,
+  and saying so under that assignment; the controller moves the address
+  only off a gateway that died), its mark is armed: it is not added to `Failed`, so its flows are
   not flushed, and it is left out of the ring, so new flows go elsewhere
   at once; an armed mark never carries a new flow. A gateway lost without warning is the only case:
   one drained, unassigned or deleted while serving is not armed, and its
@@ -876,11 +878,39 @@ Only what the controller asserts, and a gateway's word about itself:
   taker commit before the address moved was dropped; under it the
   assignment would have named the address first, and the redirect would
   have needed the address's real place from the controller.)
-- **Probes first.** The source node's probes call `g` down in about 0.3 s
-  (in-zone defaults); the takeover takes the controller's agreement
+- **Probes first, or the taker first.** When `g`'s instance dies at once
+  (power lost), the source node's probes call it down in about 0.3 s
+  (in-zone defaults), and the takeover takes the controller's agreement
   (agents in two zones), the taker's commit and its held condition: a few
   seconds. The armed mark waits through it, which is the pause the
-  connection sees.
+  connection sees. When the instance shuts down (terminated), the EKS
+  runs showed the other order: `g`'s kubelet said "node is shutting down"
+  at once and the controller took over on it, while `g` stopped
+  forwarding and still answered probes, for 15 s; source nodes that
+  waited for their probes stalled the flows 10 to 13 s more than the
+  routed ones. The taker holding the address arms the mark too, so the
+  flows follow it as soon as it holds it.
+- **Through the holder's rewrites.** In one takeover the controller
+  rewrites the taker's assignment several times (its peers, its target
+  addresses, its certificate bundle), and each rewrite changes the hash
+  its claim must carry until its agent applies it and says so again, a
+  second later. The holder of the last pass keeps its place meanwhile,
+  while its assignment still names the address (or, held while its agent
+  restarts, names no address at all): only its word lags, its flows
+  committed. Before this, each rewrite made the mark a blackhole for that
+  second, and TCP's backoff stretched each into more.
+- **The controller tells the taker before it detaches.** The pass that
+  takes over a gateway whose node is not ready also detaches its slot,
+  and a detach waits until the cloud lets the interface go: about 20 s
+  for a terminating instance on EKS. The agents were told their
+  assignments after the detaches, so the taker committed, said it held
+  the address and drew the routes 20 s late (the Direct run: routed and
+  steered TCP both stalled 28 s). Every agent a pass's detaches and
+  attaches do not touch is now told before them; the rest after, as before. The kind suite's fake
+  cloud now takes as long to detach, and its state sync runs end a
+  gateway as EKS terminates one (`die_like_eks`): the node goes not
+  ready at once, its gateway stops forwarding and goes on answering
+  probes for 15 s.
 - **A probe blip.** `g` seen down for a moment and then up holding its
   address: the mark is disarmed with nothing moved, where today its flows
   are flushed and reset. Its packets in the blip are blackholed.
