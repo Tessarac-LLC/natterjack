@@ -529,9 +529,13 @@ run "plans_with_subnets_created_in_the_same_apply" {
     source = "./tests/new-vpc"
   }
 
+  variables {
+    route_mode = "gatewayLoadBalancer"
+  }
+
   assert {
-    condition     = length(module.natterjack.slots) == 4
-    error_message = "Two zones with two slots each, in gatewayLoadBalancer mode by default."
+    condition     = length(module.natterjack.slots) == 4 && module.natterjack.route_mode == "GatewayLoadBalancer"
+    error_message = "Two zones with two slots each, in gatewayLoadBalancer mode."
   }
 }
 

@@ -480,8 +480,8 @@ run "plans_with_subnets_created_in_the_same_apply" {
   }
 
   assert {
-    condition     = length(module.natterjack.slots) == 4
-    error_message = "Two zones with two slots each."
+    condition     = length(module.natterjack.slots) == 4 && module.natterjack.route_mode == "Direct"
+    error_message = "Two zones with two slots each, in direct mode."
   }
 }
 
