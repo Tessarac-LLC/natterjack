@@ -261,8 +261,24 @@ func (r *Replicator) dial(ctx context.Context, p Peer) (net.Conn, error) {
 	if err != nil {
 		return nil, fmt.Errorf("connect to %s at %s: %w", p.Node, p.Addr, err)
 	}
+	if tc, ok := c.(*tls.Conn).NetConn().(*net.TCPConn); ok {
+		if err := tc.SetWriteBuffer(sendBuffer); err != nil {
+			r.cfg.Log.Info("could not bound the send buffer to a peer", "peer", p.Node, "error", err.Error())
+		}
+	}
 	return c, nil
 }
+
+// sendBuffer bounds the kernel's send buffer of a connection to a
+// peer. Left to itself, Linux grows it to megabytes under sustained load,
+// and a write that finds it full returns only when the peer has worked
+// through much of that backlog: a peer that reads steadily, only slower
+// than flows come, missed WriteTimeout and was cut off and fully resynced,
+// which loaded it more. A small buffer keeps the backlog in the queue,
+// where it is dropped and resynced (QueueLen), and leaves WriteTimeout to
+// catch a peer that takes nothing. Peers are in one zone: 64 KiB per round
+// trip is far more than a gateway's flows need.
+const sendBuffer = 64 << 10
 
 // stream sends a resync, then batches as they come, with a resync every
 // interval and whenever one is asked for. It reports whether at least one
