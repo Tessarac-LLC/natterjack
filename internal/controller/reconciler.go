@@ -130,6 +130,8 @@ type Reconciler struct {
 	// target address started waiting for a taker (Input).
 	recentEgress map[string]RecentEgress
 	followSince  map[string]time.Time
+	// untrackedFailed is Input.UntrackedFailed.
+	untrackedFailed map[string]time.Time
 }
 
 type agentSeen struct {
@@ -274,9 +276,20 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 		}
 	}
 	r.recentEgress = recent
+	carrying := map[string]bool{}
+	for _, s := range slots {
+		carrying[s.ID] = s.Untracked
+	}
+	for id := range r.untrackedFailed {
+		if on, ok := carrying[id]; !ok || on {
+			// It carries the group now, or it is gone.
+			delete(r.untrackedFailed, id)
+		}
+	}
 	in := Input{
 		Slots: slots, Nodes: nodes, Now: now, Avoid: avoid, AgentGrace: AgentRestartGrace,
 		RecentEgress: maps.Clone(recent), FollowSince: maps.Clone(r.followSince), TakeoverTimeout: r.TakeoverTimeout,
+		UntrackedFailed: maps.Clone(r.untrackedFailed),
 	}
 	r.mu.Unlock()
 	var errs []error

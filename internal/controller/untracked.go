@@ -21,6 +21,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 
@@ -169,6 +170,16 @@ func (r *Reconciler) setUntracked(ctx context.Context, plan Plan, on bool, pools
 			errs = append(errs, r.cloudError("set the security groups of "+c.Slot, err))
 			r.event(poolsByName, plan, c.Slot, corev1.EventTypeWarning, "UntrackedGroupFailed", "SetSecurityGroups", "could not set the untracked security group %s on slot %s (on: %v): %v", strings.Join(append(slices.Clone(c.Add), c.Remove...), ", "), c.Slot, c.On, err)
 			untrackedChanges.WithLabelValues(c.Pool, "failed").Inc()
+			if c.On {
+				// Its egress address no longer waits for the group
+				// (Input.UntrackedFailed).
+				r.mu.Lock()
+				if r.untrackedFailed == nil {
+					r.untrackedFailed = map[string]time.Time{}
+				}
+				r.untrackedFailed[c.Slot] = r.Now()
+				r.mu.Unlock()
+			}
 			continue
 		}
 		untrackedChanges.WithLabelValues(c.Pool, onOff(c.On)).Inc()

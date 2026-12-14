@@ -146,6 +146,10 @@ type Input struct {
 	// zero) before going to another serving slot without its flows.
 	FollowSince     map[string]time.Time
 	TakeoverTimeout time.Duration
+	// UntrackedFailed is, by slot, when adding its untracked security
+	// group last failed (cleared once it is on): its egress address comes
+	// home without waiting for the group.
+	UntrackedFailed map[string]time.Time
 }
 
 // RecentEgress is an egress address move this controller made.
