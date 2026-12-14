@@ -52,7 +52,7 @@
 #
 # Usage: OUT=dir TF_VAR_run_id=... TF_VAR_api_allowed_cidrs=... \
 #   [STATESYNC_CASES=terminate,stop,control] [STREAM_SECONDS=600] [CONTROL_SECONDS=180] \
-#   [MAX_GAP_MS=5000 Direct, 20000 load balancer] [RUN_BUDGET=9000] [KEEP_ON_FAIL=1] hack/eks-statesync.sh
+#   [MAX_GAP_MS=5000 Direct, 20000 load balancer] [MAX_STEERED_GAP_MS=5000] [RUN_BUDGET=9000] [KEEP_ON_FAIL=1] hack/eks-statesync.sh
 set -euo pipefail
 ((BASH_VERSINFO[0] >= 4)) || {
 	echo "hack/eks-statesync.sh needs bash 4 or later (associative arrays); macOS: brew install bash" >&2
@@ -67,6 +67,7 @@ cases="${STATESYNC_CASES:-terminate,stop,control}"
 stream_secs="${STREAM_SECONDS:-600}"
 control_secs="${CONTROL_SECONDS:-180}"
 max_gap_ms="${MAX_GAP_MS:-}"
+steered_gap_ms="${MAX_STEERED_GAP_MS:-5000}"
 budget="${RUN_BUDGET:-9000}"
 keep="${KEEP_ON_FAIL:-0}"
 whole() {
@@ -78,6 +79,7 @@ whole() {
 whole STREAM_SECONDS "$stream_secs"
 whole CONTROL_SECONDS "$control_secs"
 [[ -z "$max_gap_ms" ]] || whole MAX_GAP_MS "$max_gap_ms"
+whole MAX_STEERED_GAP_MS "$steered_gap_ms"
 whole RUN_BUDGET "$budget"
 # The flows must outlast a failure, a move and a coming home.
 ((stream_secs >= 240)) || {
@@ -197,6 +199,11 @@ if [[ -z "$max_gap_ms" ]]; then
 	max_gap_ms=5000
 	$lb && max_gap_ms=20000
 fi
+# Steered flows never pass the load balancer: the source node tunnels them
+# to a gateway, which sends them out of its slot. Their path is back once
+# the stand-in holds the address, in either route mode, so their UDP gap
+# has the Direct bound in both (MAX_STEERED_GAP_MS, 5000 by default); their
+# TCP gap, as the routed one's, follows from it.
 # Where the flows go: outside's stream port, over NAT64 on the IPv6 variant,
 # and which route a Direct zone sends them by.
 target="$outside_ip:7000"
@@ -750,17 +757,19 @@ progress() {
 # TCP 1.78 and 1.74 s against UDP 1.3 and 1.1 s, load balancer 27.7 s
 # against 13.9 s; on 21aa943 load balancer 9.2 s against 4.0 s.
 survived() {
-	local p r udp_gap
+	local p r udp_gap gap
 	for p in udp tcp steered-udp steered-tcp; do
 		# Each TCP flow's bound is its own UDP twin's gap: the routed and
 		# the steered path are back at different moments.
 		[[ "$p" == *udp ]] && udp_gap="$(jq -r '.maxGapMs' "$work/$1-$p.json")"
 		r="$(cat "$work/$1-$p.json")"
+		gap="$max_gap_ms"
+		[[ "$p" == steered-* ]] && gap="$steered_gap_ms"
 		record "$1: $p's longest gap: $(gap_when "$r" "$start")"
-		jq -e --arg pub "$2:" --argjson end $((($3 - 3) * 1000)) --argjson gap "$max_gap_ms" --argjson udpgap "$udp_gap" \
+		jq -e --arg pub "$2:" --argjson end $((($3 - 3) * 1000)) --argjson gap "$gap" --argjson udpgap "$udp_gap" \
 			'(.sources | length) == 1 and (.sources[0] | startswith($pub)) and .lastMs >= $end and
 				(if .proto == "udp" then .maxGapMs < $gap else .err == null and .received == .sent and .maxGapMs < 2 * ($udpgap + 1000) + 1000 end)' <<<"$r" >/dev/null ||
-			fail "$1: the $p flow did not survive its gateway's death (UDP gap bound $max_gap_ms ms; TCP gap bound 2 x (UDP gap $udp_gap ms + 1000) + 1000): $r"
+			fail "$1: the $p flow did not survive its gateway's death (UDP gap bound $gap ms; TCP gap bound 2 x (UDP gap $udp_gap ms + 1000) + 1000): $r"
 		record "$1: $p kept one source, $(jq -r '.sources[0]' <<<"$r"); $(jq -r '.received' <<<"$r") of $(jq -r '.sent' <<<"$r") answered; longest gap $(jq -r '.maxGapMs' <<<"$r") ms; last answer at $(jq -r '.lastMs' <<<"$r") ms of ${3}s; error: $(jq -r '.err // "none"' <<<"$r")"
 	done
 }
@@ -934,16 +943,26 @@ run_case() {
 		home_node="$(slot "$victim" node)"
 		diag_nodes+=("$home_node")
 		eventually 120 "$victim carries the untracked group again, held on $home_node (EC2)" untracked "$victim"
-		# Never on while the slot was on no gateway or its dead one: every
-		# timeline sample since the death showing it on no node, or on
+		# Off once the death is known, and never on again while the slot is
+		# on no gateway or its dead one: from the first timeline sample
+		# since the death that shows the group off, which comes within
+		# untracked_off_s, every sample showing the slot on no node, or on
 		# $victim_node (unless that node is its home again), shows the
-		# group off.
-		local died unheld bad
+		# group off. A sample is stamped when it starts and reads EC2 for
+		# seconds, so the first after the death can see the moment before
+		# the controller knew (an EKS run sampled at the death's second and
+		# read the group still on; the next, 6 s later, read it off).
+		local died unheld bad off untracked_off_s=30
 		died="$(date -u -d "@$start" +%H:%M:%S 2>/dev/null || date -u -r "$start" +%H:%M:%S)"
 		unheld="untracked=yes slot=[^@]*@\$"
 		[[ "$home_node" == "$victim_node" ]] || unheld="untracked=yes slot=[^@]*@($victim_node)?\$"
-		bad="$(awk -v d="$died" '$1 >= d' "$tl" | grep -E "$unheld" || true)"
-		[[ -z "$bad" ]] || fail "$c: $victim carried the untracked group while on no gateway or its dead node: $bad (see $tl)"
+		off="$(awk -v d="$died" '$1 >= d && / untracked=no / {print $1; exit}' "$tl")"
+		[[ -n "$off" ]] || fail "$c: $victim's untracked group never came off after its node died (see $tl)"
+		(($(date -u -d "1970-01-01T$off" +%s 2>/dev/null || date -u -j -f %H:%M:%S "$off" +%s) - $(date -u -d "1970-01-01T$died" +%s 2>/dev/null || date -u -j -f %H:%M:%S "$died" +%s) <= untracked_off_s)) ||
+			fail "$c: $victim's untracked group came off at $off, more than ${untracked_off_s}s after its node died at $died (see $tl)"
+		bad="$(awk -v o="$off" '$1 >= o' "$tl" | grep -E "$unheld" || true)"
+		[[ -z "$bad" ]] || fail "$c: $victim carried the untracked group again while on no gateway or its dead node: $bad (see $tl)"
+		record "$c: $victim's untracked group off by the sample at $off (died $died), and not on again until held on its new node"
 		# Attached to its new node without the group: the first sample on
 		# that instance, and every sample still attaching, carry none of the
 		# cluster's untracked groups; it comes on only once the gateway holds
