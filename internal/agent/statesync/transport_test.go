@@ -36,6 +36,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/go-logr/logr/testr"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 )
@@ -537,6 +538,151 @@ func stalledPeer(t *testing.T, ca *TestCA, node string) string {
 	return ln.Addr().String()
 }
 
+// bigBatch is n distinct TCP flows, about 34 bytes each on the wire.
+func bigBatch(n int) []Record {
+	recs := make([]Record, n)
+	for i := range recs {
+		recs[i] = tcpRecord(fmt.Sprintf("10.%d.%d.%d:40000", i/62500, i/250%250, i%250+1), "198.51.100.1:443", fmt.Sprintf("192.0.2.1:%d", 1024+i))
+	}
+	return recs
+}
+
+// A peer that keeps reading, only slower than flows come, keeps its
+// connection: what it cannot take waits in its queue, which drops it and
+// resyncs, and the write timeout is for a peer that takes nothing. So the
+// kernel must not hold a backlog of its own: a write that finds the socket
+// full waits for the peer to work through it. On Linux the send buffer
+// grew to megabytes under this load, and a busy but healthy peer missed
+// the write timeout, was cut off, and got a full resync.
+func TestBusyPeerBacklogStaysInTheQueue(t *testing.T) {
+	const batch = 2000
+	big := bigBatch(batch)
+	frame, _ := AppendFrame(nil, FrameRecords, big)
+	frameLen := int64(4 + len(frame))
+	// The sender's buffers, measured with a peer whose receive buffer is
+	// bounded and which reads 16 KiB every 25 ms.
+	t.Run("send", func(t *testing.T) {
+		ca := mustCA(t)
+		var read atomic.Int64
+		addr := readingPeer(t, ca, "node-busy", 25*time.Millisecond, &read)
+		backlog := floodBusyPeer(t, ca, Peer{Node: "node-busy", Addr: addr}, big, read.Load)
+		// The writer's buffer and a send and a receive buffer, with room
+		// to spare: 90 to 260 KB on Linux and 610 KB on macOS, against 2.0
+		// to 2.7 MB before the send buffer was bounded.
+		if backlog > 1<<20 {
+			t.Fatalf("%d bytes were sent and not yet read", backlog)
+		}
+	})
+	// A server that takes 100 ms over every records frame keeps its
+	// connection too. Its receive buffer is the kernel's to size, so what
+	// waits there is only logged: up to 950 KB, measured under load.
+	t.Run("receive", func(t *testing.T) {
+		ca := mustCA(t)
+		rx := startServerWith(t, ca, "node-busy", newAllow("node-a").allow, nil, func(c *ServerConfig) {
+			// The policy is read for every records frame.
+			c.Policy = func() Policy {
+				time.Sleep(100 * time.Millisecond)
+				return testPolicy()
+			}
+		})
+		before := testutil.ToFloat64(receivedRecords)
+		_ = floodBusyPeer(t, ca, Peer{Node: "node-busy", Addr: rx.addr}, big, func() int64 {
+			return int64(testutil.ToFloat64(receivedRecords)-before) / batch * frameLen
+		})
+	})
+}
+
+// floodBusyPeer publishes batch, one frame each, every 5 ms for 4 seconds
+// to a peer slower than that, checks that the peer kept its connection,
+// and returns what was sent and not yet read, as read reports it.
+func floodBusyPeer(t *testing.T, ca *TestCA, peer Peer, batch []Record, read func() int64) int64 {
+	t.Helper()
+	var mu sync.Mutex
+	var interrupted []string
+	r := startReplicator(t, mustCred(t, ca, "node-a"), &fakeSource{}, []Peer{peer}, func(c *ReplicatorConfig) {
+		c.Log = funcr.New(func(_, args string) {
+			if strings.Contains(args, "interrupted") {
+				mu.Lock()
+				interrupted = append(interrupted, args)
+				mu.Unlock()
+			}
+		}, funcr.Options{Verbosity: 1})
+		c.QueueLen = 4
+		c.ResyncInterval = time.Hour
+	})
+	eventually(t, "the peer", func() bool { return r.Connected(peer) })
+	frame, _ := AppendFrame(nil, FrameRecords, batch)
+	sentBefore, droppedBefore := testutil.ToFloat64(sentRecords), testutil.ToFloat64(peerDropped)
+	for end := time.Now().Add(4 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		r.Publish(batch)
+	}
+	// Every records frame sent was one batch; the resync before them sent
+	// a few bytes, which the peer has read.
+	sent := int64(testutil.ToFloat64(sentRecords)-sentBefore) / int64(len(batch)) * int64(4+len(frame))
+	backlog := sent - read()
+	t.Logf("%d bytes sent and not yet read", backlog)
+	if testutil.ToFloat64(peerDropped) <= droppedBefore {
+		t.Fatal("the peer took every batch: it was not slower than the flows")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if n := r.connects(peer); n != 1 || len(interrupted) > 0 {
+		t.Fatalf("the busy peer was connected %d times: %q", n, interrupted)
+	}
+	return backlog
+}
+
+// readingPeer completes TLS handshakes and then reads one TLS record (16
+// KiB at most) every interval, counting what it reads in read: a peer
+// that keeps taking data at a steady rate. Its receive buffer is bounded,
+// so the backlog a sender builds is in its own buffers.
+func readingPeer(t *testing.T, ca *TestCA, node string, every time.Duration, read *atomic.Int64) string {
+	t.Helper()
+	cred := mustCred(t, ca, node)
+	ln, err := listen("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := serverTLS(cred, func(string) bool { return true })
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var conns []net.Conn
+	wg.Go(func() {
+		for {
+			raw, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = raw.(*net.TCPConn).SetReadBuffer(sendBuffer)
+			c := tls.Server(raw, cfg)
+			mu.Lock()
+			conns = append(conns, c)
+			mu.Unlock()
+			wg.Go(func() {
+				buf := make([]byte, 16<<10)
+				for {
+					n, err := c.Read(buf)
+					read.Add(int64(n))
+					if err != nil {
+						return
+					}
+					time.Sleep(every)
+				}
+			})
+		}
+	})
+	t.Cleanup(func() {
+		_ = ln.Close()
+		mu.Lock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		mu.Unlock()
+		wg.Wait()
+	})
+	return ln.Addr().String()
+}
+
 // A slow peer and a dead one never block the source: Publish returns at
 // once, drops what their queues cannot hold, and counts it, while a healthy
 // peer gets every flow.
@@ -554,21 +700,20 @@ func TestBackpressure(t *testing.T) {
 	src := &fakeSource{}
 	peers := []Peer{{Node: "node-ok", Addr: rx.addr}, {Node: "node-slow", Addr: stalled}, {Node: "node-dead", Addr: deadAddr}}
 	r := startReplicator(t, mustCred(t, ca, "node-a"), src, peers, func(c *ReplicatorConfig) {
+		// A reconnection says why in the test's log.
+		c.Log = testr.NewWithOptions(t, testr.Options{Verbosity: 1})
 		c.QueueLen = 4
-		// Long enough that the healthy peer, decoding this flood under
-		// the race detector and coverage on a busy CI runner, never
-		// misses it (at 200 ms it did, in CI only); a fifth of the
-		// default, so the stalled peer is still cut off quickly.
-		c.WriteTimeout = time.Second
+		// Longer than the healthy peer takes, under the race detector on a
+		// starved runner, to apply the few frames the connection's bounded
+		// buffers hold (64 << 10): up to a second, measured; less than
+		// the default, so the stalled peer is still cut off quickly.
+		c.WriteTimeout = 2 * time.Second
 		c.ResyncInterval = time.Hour
 	})
 	eventually(t, "the healthy peer", func() bool { return r.Connected(peers[0]) })
 
 	// Big batches fill the stalled peer's socket buffers and its queue.
-	big := make([]Record, 2000)
-	for i := range big {
-		big[i] = tcpRecord(fmt.Sprintf("10.%d.%d.%d:40000", i/62500, i/250%250, i%250+1), "198.51.100.1:443", fmt.Sprintf("192.0.2.1:%d", 1024+i))
-	}
+	big := bigBatch(2000)
 	before := testutil.ToFloat64(peerDropped)
 	start := time.Now()
 	for range 200 {
