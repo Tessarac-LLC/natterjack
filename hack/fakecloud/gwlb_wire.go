@@ -20,6 +20,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"net/netip"
 
 	"golang.org/x/sys/unix"
@@ -35,6 +36,30 @@ type flowKey struct {
 	proto        uint8
 	src, dst     netip.Addr
 	sport, dport uint16
+}
+
+// hash spreads flows over targets, as the load balancer's 5-tuple
+// stickiness does. FNV-1a's low bits depend only on the low bits of each
+// byte (it multiplies by an odd prime), so the target of two picked by its
+// lowest bit was decided by the parity of the ports' two bytes: Linux
+// gives a host's successive connections to one destination ports two
+// apart, of one high byte, so every TCP connection of a test went to the
+// same gateway. The finalizer (MurmurHash3's) mixes every bit into every
+// other.
+func (k flowKey) hash() uint32 {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte{k.proto})
+	_, _ = h.Write(k.src.AsSlice())
+	_, _ = h.Write(k.dst.AsSlice())
+	_ = binary.Write(h, binary.BigEndian, k.sport)
+	_ = binary.Write(h, binary.BigEndian, k.dport)
+	x := h.Sum32()
+	x ^= x >> 16
+	x *= 0x85ebca6b
+	x ^= x >> 13
+	x *= 0xc2b2ae35
+	x ^= x >> 16
+	return x
 }
 
 // parseInner reads an IP packet's flow; ok is false for anything else.

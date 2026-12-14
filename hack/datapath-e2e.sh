@@ -735,6 +735,15 @@ took_over() {
 	((n >= $2)) || fail "gateways recorded committing $1's flows $n times, not $2: $evs"
 	grep -E "egress address $1:" <<<"$evs"
 }
+# cloud_rm PATTERN: removes the fake cloud's files matching PATTERN, a path
+# under /fakecloud, from inside its container. A file the container writes
+# must not be deleted from the host: Docker Desktop's file sharing then
+# leaves the container a stale entry for it, and the container's next
+# attempt to create a file of that name fails ("nonexistent directory"),
+# here and for several attempts after (measured on Docker 29.7.2). A
+# stream client's first-answer file was lost that way, and every flow
+# after the first one ended looked unanswered.
+cloud_rm() { docker exec "$cloud" sh -c "rm -f $1"; }
 # start_streams NS TARGET SECONDS PUBLIC: a TCP connection and a UDP flow
 # from the VPC instance in namespace NS to the internet host's stream port
 # at TARGET, for SECONDS, in the background, each through the gateway that
@@ -744,11 +753,11 @@ took_over() {
 # from, how many answers came back, the longest gap between two, when the
 # last came, and any error.
 start_streams() {
-	rm -f "$work/out/stream-"*
+	cloud_rm '/fakecloud/out/stream-*'
 	local p first
 	for p in tcp udp; do
 		for _ in $(seq 20); do
-			rm -f "$work/out/stream-$p.first"
+			cloud_rm "/fakecloud/out/stream-$p.first"
 			docker exec -d "$cloud" sh -c "ip netns exec $1 /fakecloud/fakecloud stream -proto $p -target '$2' -duration ${3}s -first /fakecloud/out/stream-$p.first >/fakecloud/out/stream-$p.part 2>&1; mv /fakecloud/out/stream-$p.part /fakecloud/out/stream-$p.json"
 			for _ in $(seq 75); do
 				[[ -s "$work/out/stream-$p.first" ]] && break

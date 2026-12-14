@@ -97,3 +97,22 @@ func TestSubnetHost(t *testing.T) {
 		t.Fatalf("got %s", got)
 	}
 }
+
+// Successive connections from one host to one destination, ports two
+// apart as Linux gives them, are spread over two targets: with the bare
+// FNV-1a hash, the target chosen by its lowest bit was the same for all of
+// them, and a test that waited for a flow through one gateway never got
+// one.
+func TestFlowHashSpreadsSuccessivePorts(t *testing.T) {
+	src, dst := netip.MustParseAddr("10.250.1.100"), netip.MustParseAddr("203.0.113.1")
+	for _, base := range []uint16{40000, 40192, 51200} {
+		seen := map[uint32]int{}
+		for i := range uint16(16) {
+			k := flowKey{proto: 6, src: src, dst: dst, sport: base + 2*i, dport: 7000}
+			seen[k.hash()%2]++
+		}
+		if len(seen) != 2 || seen[0] < 3 || seen[1] < 3 {
+			t.Fatalf("16 connections from port %d up, two apart: targets %v", base, seen)
+		}
+	}
+}
