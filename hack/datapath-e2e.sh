@@ -804,6 +804,9 @@ streams_broke() {
 # is ended and opened again, from another port. Each flow is its pod's only
 # process (namespace steer, pod stream-tcp or stream-udp), which waits a
 # few seconds first so its node's agent steers it from its first packet;
+# its arguments are in another order than start_streams' clients', whose
+# retries pkill "stream -proto P " in the fake cloud, in the host's process
+# namespace, where these run too;
 # its records are the pod's log, a partial one every 5 seconds and the
 # final one last.
 start_steered() {
@@ -832,7 +835,7 @@ spec:
     - name: c
       image: natterjack-e2e/stream:test
       imagePullPolicy: Never
-      command: [sh, -c, "sleep 5; exec /fakecloud stream -proto $p -target '$(at 203.0.113.1):7000' -duration ${secs}s -progress 5s"]
+      command: [sh, -c, "sleep 5; exec /fakecloud stream -target '$(at 203.0.113.1):7000' -proto $p -duration ${secs}s -progress 5s"]
 EOF
 			first=""
 			for _ in $(seq 100); do
@@ -846,6 +849,13 @@ EOF
 		done
 		[[ -n "$first" ]] || fail "no steered $p flow from $node left from $pub in 20 tries"
 		echo "steered $p flow from a pod on $node leaves from $first"
+	done
+}
+# steered_state: each steered flow's pod, its phase and its last record.
+steered_state() {
+	local p
+	for p in tcp udp; do
+		printf '%s: %s %s; ' "stream-$p" "$(kubectl -n steer get pod "stream-$p" -o jsonpath='{.status.phase} {.status.reason} {.status.startTime}' 2>&1)" "$(kubectl -n steer logs "stream-$p" 2>&1 | tail -n 1)"
 	done
 }
 # steered_done: both steered flows' pods have ended.
@@ -864,7 +874,7 @@ steered_survived() {
 		r="$(kubectl -n steer logs "stream-$p" | tail -n 1)"
 		jq -e --arg pub "$1:" --argjson end $((($2 - 3) * 1000)) \
 			'(.partial | not) and (.sources | length) == 1 and (.sources[0] | startswith($pub)) and .lastMs >= $end and .maxGapMs < 15000 and (.proto == "udp" or .err == null)' <<<"$r" >/dev/null ||
-			fail "the steered $p flow did not survive its gateway's death: $r"
+			fail "the steered $p flow did not survive its gateway's death: $r; $(steered_state)"
 		echo "steered $p: one source, $(jq -r '.sources[0]' <<<"$r"), $(jq -r '.received' <<<"$r") of $(jq -r '.sent' <<<"$r") answered, longest gap $(jq -r '.maxGapMs' <<<"$r") ms"
 	done
 	kubectl delete namespace steer --wait=false >/dev/null
@@ -1158,7 +1168,7 @@ lb_checks() {
 		# eni-a1 comes back.
 		src="$(zone_a_spare "$gw" "$gw2")"
 		[[ -n "$src" ]] || fail "zone a has no worker besides its gateways $gw and $gw2 for the steered flows"
-		start_steered "$src" 198.51.100.11 $((secs + 60))
+		start_steered "$src" 198.51.100.11 $((secs + 180))
 	fi
 	start_streams vpc-subnet-a 203.0.113.1:7000 "$secs" 198.51.100.11
 	if synced; then
@@ -1200,11 +1210,11 @@ lb_checks() {
 		home() { [[ "$(holder 10.250.1.20)" == eni-a1 && "$(holder 10.250.1.30)" == eni-a1 && "$(associated eipalloc-eni-a1)" == eni-a1 ]] && slot_is eni-a1 Active; }
 		eventually 180 "eni-a1 serves again and its target and egress addresses come home" home
 		streams_done && fail "the flows ended before eni-a1 came home: lengthen them"
-		steered_done && fail "the steered flows ended before eni-a1 came home: lengthen them"
+		steered_done && fail "the steered flows ended before eni-a1 came home: lengthen them: $(steered_state)"
 		eventually $((secs + 60)) "the long flows finish" streams_done
 		streams_survived 198.51.100.11 "$secs"
-		eventually 120 "the steered flows finish" steered_done
-		steered_survived 198.51.100.11 $((secs + 60))
+		eventually 240 "the steered flows finish" steered_done
+		steered_survived 198.51.100.11 $((secs + 180))
 		took_over 10.250.1.30 2
 		no_invalid "$gw2" "$(slot eni-a1 node)"
 		if [[ "$slot_sg" == untracked ]]; then
@@ -1263,7 +1273,7 @@ state_sync_checks() {
 	# comes back.
 	src="$(zone_a_spare "$gw" "$gw2")"
 	[[ -n "$src" ]] || fail "zone a has no worker besides its gateways $gw and $gw2 for the steered flows"
-	start_steered "$src" "${public[$x]}" 300
+	start_steered "$src" "${public[$x]}" 420
 	start_streams "$inst" "$(at 203.0.113.1):7000" 240 "${public[$x]}"
 	eventually 90 "$gw2 caches the flows of $x's egress address" caches "$gw2" 4
 	watch_invalid
@@ -1292,11 +1302,11 @@ state_sync_checks() {
 	home() { [[ "$(holder "${egress[$x]}")" == "$x" && "$(associated "eipalloc-$x")" == "$x" ]] && slot_is "$x" Active && route_on "$x"; }
 	eventually 180 "$x serves again, with its egress address, Elastic IP and route" home
 	streams_done && fail "the flows ended before $x came home: lengthen them"
-	steered_done && fail "the steered flows ended before $x came home: lengthen them"
+	steered_done && fail "the steered flows ended before $x came home: lengthen them: $(steered_state)"
 	eventually 300 "the long flows finish" streams_done
 	streams_survived "${public[$x]}" 240
-	eventually 120 "the steered flows finish" steered_done
-	steered_survived "${public[$x]}" 300
+	eventually 240 "the steered flows finish" steered_done
+	steered_survived "${public[$x]}" 420
 	took_over "${egress[$x]}" 2
 	no_invalid "$gw2" "$(slot "$x" node)"
 	if [[ "$slot_sg" == untracked ]]; then
