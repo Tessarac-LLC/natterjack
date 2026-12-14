@@ -838,19 +838,19 @@ func newFollowRoutes(want *agent.Desired) followRoutes {
 
 // target is the mark whose gateway mark m's packets go to, and that
 // gateway's node address: m's own, or for a redirected mark the holder of
-// its egress address. ok is false for a ghost with no holder: its gateway
-// is gone, and its tunnel, which may have been encrypted, is not known.
+// its egress address. ok is false for an armed mark with no holder: its
+// packets go nowhere until one holds its address, not even to its own
+// gateway, which may be up again and not have committed the flows yet.
 func (f followRoutes) target(want *agent.Desired, m uint32) (to uint32, ip netip.Addr, ok bool) {
-	to = m
-	if r, redirected := want.Redirects[m]; redirected && f.armed[m] {
+	if !f.armed[m] {
+		return m, want.Gateways[m], true
+	}
+	if r, redirected := want.Redirects[m]; redirected {
 		if a, known := want.Gateways[r]; known {
 			return r, a, true
 		}
 	}
-	if f.ghost[m] {
-		return m, netip.Addr{}, false
-	}
-	return to, want.Gateways[m], true
+	return m, netip.Addr{}, false
 }
 
 // SetMarks seeds the previous mark table after a restart, so gateways that

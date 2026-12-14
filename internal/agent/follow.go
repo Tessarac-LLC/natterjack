@@ -44,12 +44,17 @@ const DefaultFollowWait = 60 * time.Second
 // node's probes lose the gateway, its mark is armed: its flows are not
 // flushed, and its table sends them to whichever gateway holds the address
 // (the controller's assignment lists it, and that gateway's agent says it
-// holds it, its flows committed), or nowhere while none does, for at most
-// the wait. A gateway whose pod is gone stays allocated a mark (a ghost)
-// until no flow on this node carries it.
+// holds it, its flows committed), or into a blackhole while none does, for
+// at most the wait. An armed mark never carries a new flow. A gateway whose
+// pod is gone stays allocated a mark (a ghost) until no flow on this node
+// carries it.
 type Follow struct {
 	// Pool is the gateway's pool.
 	Pool string `json:"pool"`
+	// Slot is the slot the gateway served: a pod at the same node address
+	// serving another slot or pool is another gateway, whose flows its mark
+	// carries from then on.
+	Slot string `json:"slot"`
 	// Egress is the address the gateway's new flows leave from.
 	Egress netip.Addr `json:"egress"`
 	// Peers is set when the gateway had state sync peers: without one, no
@@ -129,14 +134,22 @@ func follow(in followIn) followOut {
 	for a, gi := range in.gateways {
 		f, known := out.follows[a]
 		e, own := serving(a, gi, in)
+		other := known && gi.ok && (gi.pool != f.Pool || gi.g.SlotID != f.Slot || gi.egressInfo() && gi.g.EgressIP != f.Egress.String())
 		switch {
-		case f.Armed && (!e || own == f.Egress):
-			// Lost: what it served is what its flows follow. (Serving
-			// another address, it is another gateway at that node address,
-			// whose new flows its mark carries now: remembered afresh.)
+		case f.Armed && other:
+			// Another gateway at the node address (reused for a new node,
+			// or given another slot or pool): the lost one's flows end, as
+			// without state sync, before its mark carries the new one's.
+			delete(out.follows, a)
+			out.expired = append(out.expired, a)
+			if e {
+				out.follows[a] = Follow{Pool: gi.pool, Slot: gi.g.SlotID, Egress: own, Peers: gi.g.StateSync != nil && len(gi.g.StateSync.Peers) > 0}
+			}
+		case f.Armed:
+			// Lost: what it served is what its flows follow.
 		case own.IsValid() && e:
-			out.follows[a] = Follow{Pool: gi.pool, Egress: own, Peers: gi.g.StateSync != nil && len(gi.g.StateSync.Peers) > 0}
-		case known && gi.egressInfo() && (gi.pod.Annotations[v1.AnnotationDrainStarted] != "" || gi.g.EgressIP != f.Egress.String() || gi.pool != f.Pool):
+			out.follows[a] = Follow{Pool: gi.pool, Slot: gi.g.SlotID, Egress: own, Peers: gi.g.StateSync != nil && len(gi.g.StateSync.Peers) > 0}
+		case known && (other || gi.pod.Annotations[v1.AnnotationDrainStarted] != ""):
 			// Drained on purpose, or another slot now: its flows go as
 			// without state sync. (A hold's stand-in, which says nothing
 			// of addresses, changes nothing.)
@@ -165,7 +178,7 @@ func follow(in followIn) followOut {
 		switch {
 		case ok && h == a:
 			// The gateway holds its address again: disarmed.
-			f = Follow{Pool: f.Pool, Egress: f.Egress, Peers: f.Peers}
+			f = Follow{Pool: f.Pool, Slot: f.Slot, Egress: f.Egress, Peers: f.Peers}
 		case ok:
 			f.Holder, f.Since = h, time.Time{}
 		default:

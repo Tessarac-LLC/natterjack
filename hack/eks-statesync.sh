@@ -537,6 +537,9 @@ kubectl -n "$ns" rollout status deploy/natterjack-controller --timeout=300s >/de
 kubectl -n "$ns" rollout status ds/natterjack-agent --timeout=600s >/dev/null || fail "agents did not become ready"
 # Only the suite's own policy may steer: another could steer the routed
 # flows, or steer the steered ones to another pool.
+# A run's own policy, left by a run before (its namespace is deleted
+# without waiting), is not another.
+kubectl -n e2e delete egresspolicy statesync-steered --ignore-not-found >/dev/null 2>&1 || true
 policies="$(kubectl get egresspolicies -A -o name 2>/dev/null; kubectl get clusteregresspolicies -o name 2>/dev/null)"
 [[ -z "$policies" ]] || fail "policies would steer the test's flows; remove them first: $policies"
 # The pool's route settings and stateSync come from the module's output.
@@ -575,7 +578,7 @@ step "test pods and metrics access"
 kubectl create namespace e2e --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 sa_ready() { kubectl -n e2e get serviceaccount default >/dev/null 2>&1; }
 # The steered flows' pods, and no others, are selected: the routed ones
-# carry no steer label.
+# carry steer: "off".
 kubectl apply -f - >/dev/null <<EOF
 apiVersion: natterjack.io/v1alpha1
 kind: EgressPolicy

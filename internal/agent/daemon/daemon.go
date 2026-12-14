@@ -457,6 +457,7 @@ func (a *Agent) checkGhosts(d *agent.Desired, now time.Time) time.Duration {
 	used, err := a.Dataplane.MarksInUse(d.Ghosts)
 	if err != nil {
 		a.Log.Error(err, "read whether lost gateways' marks still carry flows; keeping them")
+		return ghostCheckEvery
 	}
 	idle := map[netip.Addr]bool{}
 	for _, m := range d.Ghosts {

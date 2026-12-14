@@ -109,6 +109,9 @@ func (f *fakeDataplane) MarksInUse(marks []uint32) (map[uint32]bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.marksAsked = append(f.marksAsked, slices.Clone(marks))
+	if f.fail != nil {
+		return nil, f.fail
+	}
 	out := map[uint32]bool{}
 	for _, m := range marks {
 		out[m] = f.inUse[m]

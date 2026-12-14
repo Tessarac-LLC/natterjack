@@ -751,13 +751,13 @@ mark's table sends packets:
 
 - **Remember.** While `g` serves a pool with `stateSync` (ready, not seen
   down, its assignment naming its own `EgressIP` among its `EgressIPs`),
-  the agent remembers, by `g`'s node address: the pool, that egress
-  address, and whether the assignment named any state sync peer (without
-  one no gateway can take the address over).
+  the agent remembers, by `g`'s node address: the pool, the slot, that
+  egress address, and whether the assignment named any state sync peer
+  (without one no gateway can take the address over).
 - **Arm.** When this node's probes call `g` down and it is remembered with
   peers, its mark is armed: it is not added to `Failed`, so its flows are
-  not flushed, and it is left out of the ring as before, so new flows go
-  elsewhere at once. A gateway lost without warning is the only case:
+  not flushed, and it is left out of the ring, so new flows go elsewhere
+  at once; an armed mark never carries a new flow. A gateway lost without warning is the only case:
   one drained, unassigned or deleted while serving is not armed, and its
   flows go as before. Armed, the mark stays armed until its address is
   back on `g` (below) or the wait ends.
@@ -775,12 +775,14 @@ mark's table sends packets:
   stand-in's flows committed), the mark is disarmed and routes to `g`.
 - **Wait.** An armed mark with no holder (before the controller moves the
   address; between a stand-in letting it go and its home gateway holding
-  it) keeps its own table: the tunnel to `g`'s node, where packets are
-  lost as they are today before the flush, or a blackhole when no such
-  route can be built (a WireGuard gateway whose key is gone). It never
-  falls through to the node's own routes, which would send the packet out
-  untranslated and have the server reset it. TCP retransmits; UDP loses
-  what it sends meanwhile. The wait is bounded by `--steered-takeover-wait`
+  it) is a blackhole. Not `g`'s own tunnel: `g` may be up again (the same
+  node back) without the flows committed, and a ghost's tunnel, perhaps
+  WireGuard, is no longer known. It never falls through to the node's own
+  routes, which would send the packet out untranslated and have the
+  server reset it. TCP retransmits; UDP loses what it sends meanwhile; a
+  host-network sender (a policy's `nodeTraffic`) gets an error from the
+  blackhole for each send in the window. A holder this node has no mark
+  for (the mask is full) is no holder: the wait goes on and ends. The wait is bounded by `--steered-takeover-wait`
   (chart `agent.steeredTakeoverWait`, 60 s: the controller moves the
   address after the agents agree, about 3 s, or once the node is not
   ready, about 40 s), counted from when the mark lost its holder. When it
@@ -795,7 +797,19 @@ mark's table sends packets:
   asks the kernel every 30 s while it has ghosts, by a conntrack dump
   filtered in the kernel on the mark (`CTA_MARK`, `CTA_MARK_MASK`), IPv4
   and IPv6; nothing new can take a ghost's mark, so once none is left none
-  comes back. An error or an interrupted dump keeps the ghost.
+  comes back. An error or an interrupted dump keeps the ghost. A kernel that does
+  not filter dumps by mark (none supported) returns every entry and keeps
+  every ghost; 5.8 kernels without the stable fix 6c0d95d1 skip masked
+  entries and could free a ghost early, which flushes its flows as without
+  state sync. `natterjack_agent_steered_followed_gateways{ghost="true"}`
+  counts ghosts.
+- **Another gateway at the address.** A pod at a remembered node address
+  that serves another slot, pool or egress address (the address reused for
+  a new node) is another gateway: an armed entry for it ends at once, its
+  flows flushed (`Expired` and `Failed` in the same pass), before its mark
+  carries the new gateway's flows. The dead slot itself back on a new
+  node at the same address is the same gateway: it takes no new flow until
+  it holds its address with its stand-in's flows committed.
 
 Why not the alternatives:
 
@@ -852,7 +866,7 @@ Only what the controller asserts, and a gateway's word about itself:
   connection sees.
 - **A probe blip.** `g` seen down for a moment and then up holding its
   address: the mark is disarmed with nothing moved, where today its flows
-  are flushed and reset.
+  are flushed and reset. Its packets in the blip are blackholed.
 - **Coming home.** The controller brings the address home only once the
   home gateway has its stand-in's flows (`StateSyncPending`, then
   `EgressAway`) and its slot carries the untracked group; the stand-in
@@ -906,7 +920,8 @@ same way.
   restarting, double failure, wrong pool, a claim without the assignment
   and an assignment without the claim, an old assignment's claim, a pool
   without state sync or a gateway without peers (unchanged), WireGuard
-  without a key, and the state file round trip.
+  without a key, the node address reused by another pool's gateway or by
+  the slot itself, and the state file round trip.
 - Privileged (`hack/test-privileged.sh`): a redirected mark's tables
   (GENEVE, WireGuard, this node's own namespace, IPv6), a waiting mark
   never falling through, no flush of an armed mark, and the kernel's

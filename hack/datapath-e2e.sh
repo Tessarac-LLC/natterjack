@@ -1134,7 +1134,7 @@ lb_checks() {
 
 	# A TCP connection and a UDP flow through eni-a1's gateway stay open
 	# across its death with state sync, and break without.
-	local gw start ok gw2
+	local gw start ok gw2 src
 	gw="$(slot eni-a1 node)" gw2="$(slot eni-a2 node)"
 	if synced; then
 		for s in eni-a1 eni-a2 eni-b1; do
@@ -1156,7 +1156,9 @@ lb_checks() {
 		secs=240
 		# Two flows are steered, from a pod on zone a's third node, where
 		# eni-a1 comes back.
-		start_steered "$(zone_a_spare "$gw" "$gw2")" 198.51.100.11 $((secs + 60))
+		src="$(zone_a_spare "$gw" "$gw2")"
+		[[ -n "$src" ]] || fail "zone a has no worker besides its gateways $gw and $gw2 for the steered flows"
+		start_steered "$src" 198.51.100.11 $((secs + 60))
 	fi
 	start_streams vpc-subnet-a 203.0.113.1:7000 "$secs" 198.51.100.11
 	if synced; then
@@ -1260,6 +1262,7 @@ state_sync_checks() {
 	# them are steered, from a pod on zone a's third node, where the slot
 	# comes back.
 	src="$(zone_a_spare "$gw" "$gw2")"
+	[[ -n "$src" ]] || fail "zone a has no worker besides its gateways $gw and $gw2 for the steered flows"
 	start_steered "$src" "${public[$x]}" 300
 	start_streams "$inst" "$(at 203.0.113.1):7000" 240 "${public[$x]}"
 	eventually 90 "$gw2 caches the flows of $x's egress address" caches "$gw2" 4

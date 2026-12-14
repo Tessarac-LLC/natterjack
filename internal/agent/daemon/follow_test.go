@@ -17,6 +17,7 @@ limitations under the License.
 package daemon
 
 import (
+	"errors"
 	"net/netip"
 	"testing"
 	"time"
@@ -80,6 +81,13 @@ func TestGhostMarksAreCheckedForFlows(t *testing.T) {
 	if next := a.checkGhosts(d, now.Add(31*time.Second)); next != time.Millisecond || !a.idle[ghost] || len(a.idle) != 1 {
 		t.Fatalf("next %v idle %v: the ghost has no flow left", next, a.idle)
 	}
+	// A read that fails frees nothing.
+	dp.inUse, dp.fail = nil, errors.New("netlink: interrupted")
+	a.idle = nil
+	if next := a.checkGhosts(d, now.Add(time.Hour)); next != ghostCheckEvery || len(a.idle) != 0 {
+		t.Fatalf("next %v idle %v after a failed read", next, a.idle)
+	}
+	dp.fail = nil
 	if next := a.checkGhosts(&agent.Desired{}, now.Add(time.Hour)); next != 0 {
 		t.Fatalf("next %v with no ghost", next)
 	}

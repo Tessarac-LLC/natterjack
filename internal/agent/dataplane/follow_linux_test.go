@@ -124,12 +124,15 @@ func TestFollowedMarks(t *testing.T) {
 		t.Fatalf("lost's table %q: the holder's own address must be thrown past it", r)
 	}
 
-	// Waiting with its pod present: its own tunnel, as before the flush.
+	// Waiting with its pod present: a blackhole too, not its own gateway,
+	// which may be up again without the flows committed.
 	want.Redirects = nil
 	_, err = dp.Apply(want)
 	must(t, err)
-	if r := routesOf(t, dp, "-4", lost); !strings.Contains(r, "dst "+dead) {
-		t.Fatalf("waiting lost's table %q; want its own gateway's tunnel", r)
+	for _, family := range []string{"-4", "-6"} {
+		if r := routesOf(t, dp, family, lost); !strings.Contains(r, "blackhole default") || strings.Contains(r, dead) {
+			t.Fatalf("%s: waiting lost's table %q; want a blackhole", family, r)
+		}
 	}
 
 	// The holder is this node, whose gateway does not serve: never through

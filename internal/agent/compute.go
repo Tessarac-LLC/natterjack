@@ -254,6 +254,16 @@ func Compute(s *Snapshot, marks *Marks) (Desired, []string) {
 	})
 	d.Follows, d.Expired, d.FollowNext = fo.follows, fo.expired, fo.next
 	all = append(all, fo.ghosts...)
+	// An armed mark carries a lost gateway's flows: never new ones, even
+	// while a gateway at that node address is ready again but does not
+	// hold the address yet.
+	for pool, gws := range byPool {
+		for i := range gws {
+			if fo.follows[gws[i].ip].Armed {
+				byPool[pool][i].ready = false
+			}
+		}
+	}
 	gateways, full := marks.Assign(all)
 	for _, ip := range full {
 		problems = append(problems, fmt.Sprintf("gateway %s has no free packet mark; widen --mark-mask", ip))
@@ -268,7 +278,9 @@ func Compute(s *Snapshot, marks *Marks) (Desired, []string) {
 			}
 			d.WireGuard[m] = k
 		}
-		if f := fo.follows[ip]; s.Down[ip] && !f.Armed {
+		// Flushed: a gateway seen down whose flows do not wait, and one
+		// whose wait ended this pass.
+		if f := fo.follows[ip]; s.Down[ip] && !f.Armed || slices.Contains(fo.expired, ip) && !f.Armed {
 			d.Failed = append(d.Failed, m)
 		}
 	}
@@ -282,11 +294,24 @@ func Compute(s *Snapshot, marks *Marks) (Desired, []string) {
 		if slices.Contains(fo.ghosts, ip) {
 			d.Ghosts = append(d.Ghosts, m)
 		}
-		if h, ok := markOf[f.Holder]; ok && f.Holder.IsValid() && f.Holder != ip {
+		h, ok := markOf[f.Holder]
+		switch {
+		case ok && f.Holder.IsValid() && f.Holder != ip:
 			if d.Redirects == nil {
 				d.Redirects = map[uint32]uint32{}
 			}
 			d.Redirects[m] = h
+		case f.Holder.IsValid():
+			// A holder this node has no mark for (the mask is full) is no
+			// holder: the wait goes on, and ends.
+			f.Holder = netip.Addr{}
+			if f.Since.IsZero() {
+				f.Since = now
+			}
+			d.Follows[ip] = f
+			if left := f.Since.Add(wait).Sub(now); d.FollowNext == 0 || left < d.FollowNext {
+				d.FollowNext = max(left, time.Millisecond)
+			}
 		}
 	}
 	slices.Sort(d.Armed)

@@ -170,8 +170,8 @@ func TestFollowRemembersOnlyServingStateSyncGateways(t *testing.T) {
 	s := syncWorld(t)
 	d := pass(t, s, m)
 	want := map[netip.Addr]Follow{
-		a1: {Pool: "web", Egress: ip(e1), Peers: true},
-		a2: {Pool: "web", Egress: ip(e2), Peers: true},
+		a1: {Pool: "web", Slot: "eni-a1", Egress: ip(e1), Peers: true},
+		a2: {Pool: "web", Slot: "eni-a2", Egress: ip(e2), Peers: true},
 	}
 	if !equalFollows(d.Follows, want) {
 		t.Fatalf("remembered %+v, want %+v", d.Follows, want)
@@ -649,7 +649,77 @@ func TestFollowNodeAddressReused(t *testing.T) {
 	if len(d.Redirects) != 0 || len(d.Armed) != 0 || d.Follows[a1].Egress != ip("10.0.100.36") {
 		t.Fatalf("redirects %v armed %v follows %+v: the new gateway's flows must go to it", d.Redirects, d.Armed, d.Follows)
 	}
+	if !slices.Contains(d.Failed, m1) || !slices.Equal(d.Expired, []netip.Addr{a1}) {
+		t.Fatalf("failed %v expired %v: the lost gateway's flows must be flushed before its mark carries the new one's", d.Failed, d.Expired)
+	}
 	if !slices.Contains(ringGateways(d), a1) {
 		t.Fatal("the new gateway takes no new flows")
+	}
+}
+
+// A gateway of another pool at a lost gateway's node address (reused for a
+// new node), whose pool does not sync: the lost gateway's flows are
+// flushed at once, and the new pool's new flows on that mark go to the new
+// gateway, never after the old pool's address.
+func TestFollowNodeAddressReusedByAnotherPool(t *testing.T) {
+	m := mustMarks(t)
+	s := syncWorld(t)
+	s.Pools = append(s.Pools, syncPool("api", false))
+	d := pass(t, s, m)
+	m1, m2 := markOf(t, d, a1), markOf(t, d, a2)
+	s.Down = map[netip.Addr]bool{a1: true}
+	pass(t, s, m)
+	setGateway(s, syncGateway(t, "web", "a2", e2, []string{e1, e2}, "a1"))
+	dropGateway(s, "a1")
+	if d = pass(t, s, m); d.Redirects[m1] != m2 {
+		t.Fatalf("redirects %v", d.Redirects)
+	}
+	s.Down = nil
+	api := gatewayPod("a1", true)
+	api.Labels[v1.LabelPool] = "api"
+	api.Annotations[v1.AnnotationGateway] = `{"pool":"api","slotID":"eni-api"}`
+	api.Status.Conditions[1].Message = v1.GatewayReadyMessage("eni-api")
+	setGateway(s, api)
+	d = pass(t, s, m)
+	if len(d.Redirects) != 0 || len(d.Armed) != 0 || !slices.Contains(d.Failed, m1) || markOf(t, d, a1) != m1 {
+		t.Fatalf("redirects %v armed %v failed %v gateways %v", d.Redirects, d.Armed, d.Failed, d.Gateways)
+	}
+	if _, ok := d.Follows[a1]; ok {
+		t.Fatalf("follows %+v: a gateway of a pool without state sync is remembered", d.Follows)
+	}
+	var api0 []netip.Addr
+	for _, mk := range d.Rings["api"] {
+		api0 = append(api0, d.Gateways[mk])
+	}
+	if !slices.Contains(api0, a1) {
+		t.Fatalf("api's ring %v without its gateway", api0)
+	}
+}
+
+// The dead slot back on a new node that reused the node address: one
+// gateway, so nothing is flushed, but it takes no new flows, and the lost
+// flows go nowhere, until it holds the address with its stand-in's flows
+// committed.
+func TestFollowSameSlotAtAReusedAddressTakesNoNewFlowsUntilItHolds(t *testing.T) {
+	m := mustMarks(t)
+	s := syncWorld(t)
+	d := pass(t, s, m)
+	m1 := markOf(t, d, a1)
+	s.Down = map[netip.Addr]bool{a1: true}
+	pass(t, s, m)
+	s.Down = nil
+	// Ready (its own claim), assigned e1, not yet held: the stand-in let
+	// e1 go, this one has not committed.
+	back := withHeld(syncGateway(t, "web", "a1", e1, []string{e1}, "a2"))
+	setGateway(s, syncGateway(t, "web", "a2", e2, []string{e2}, "a1"))
+	setGateway(s, back)
+	d = pass(t, s, m)
+	if slices.Contains(ringGateways(d), a1) || !slices.Equal(d.Armed, []uint32{m1}) || len(d.Redirects) != 0 || slices.Contains(d.Failed, m1) {
+		t.Fatalf("ring %v armed %v redirects %v failed %v", ringGateways(d), d.Armed, d.Redirects, d.Failed)
+	}
+	setGateway(s, syncGateway(t, "web", "a1", e1, []string{e1}, "a2"))
+	d = pass(t, s, m)
+	if !slices.Contains(ringGateways(d), a1) || len(d.Armed) != 0 || slices.Contains(d.Failed, m1) {
+		t.Fatalf("ring %v armed %v failed %v once it holds e1", ringGateways(d), d.Armed, d.Failed)
 	}
 }

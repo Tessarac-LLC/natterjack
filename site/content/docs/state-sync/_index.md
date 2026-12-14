@@ -198,8 +198,9 @@ gateway's own; when the address comes home, they follow it home the same
 way. The source node trusts only what the controller writes (the pool and
 the address in each gateway's assignment) and each gateway's word about
 its own data path. Meanwhile, and between the stand-in and the home
-gateway, their packets are held back, never sent out of the node's own
-routes. After `agent.steeredTakeoverWait` (60 seconds; it cannot be 0)
+gateway, their packets are dropped (TCP sends them again; a host-network
+sender gets an error), never sent out of the node's own routes, and the
+dead gateway's mark takes no new connection. After `agent.steeredTakeoverWait` (60 seconds; it cannot be 0)
 with no gateway holding the address, they are flushed as without state
 sync, and end (`natterjack_agent_steered_waits_expired_total`). A dead
 gateway whose agent pod is gone keeps its packet mark on each source node
