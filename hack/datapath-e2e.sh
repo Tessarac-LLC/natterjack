@@ -109,6 +109,10 @@ case "$state_sync" in true | false) ;; *)
 	;;
 esac
 synced() { [[ "$state_sync" == true ]]; }
+# With state sync a detach takes as long as EKS's of a terminating
+# instance's slot (about 20 s): the controller waits for it in its pass.
+detach_delay=1s
+if [[ "$state_sync" == true ]]; then detach_delay=20s; fi
 slot_sg="${SLOT_SG:-untracked}"
 case "$slot_sg" in untracked | tracked) ;; *)
 	echo "SLOT_SG must be untracked or tracked, not $slot_sg" >&2
@@ -615,7 +619,7 @@ mkdir -p "$work/out"
 packages="nftables iproute2 tcpdump ethtool curl"
 docker run -d --name "$cloud" --privileged --pid=host --network kind \
 	-v "$work:/fakecloud" "$alpine" \
-	sh -c "apk add -q --no-progress $packages >/dev/null && exec /fakecloud/fakecloud" >/dev/null
+	sh -c "apk add -q --no-progress $packages >/dev/null && exec /fakecloud/fakecloud -detach-delay $detach_delay" >/dev/null
 cloud_ip="$(docker inspect -f '{{.NetworkSettings.Networks.kind.IPAddress}}' "$cloud")"
 eventually 120 "fake cloud ready" test -f "$work/out/ready"
 for n in $(kind get nodes --name "$cluster"); do
@@ -878,6 +882,32 @@ steered_survived() {
 		echo "steered $p: one source, $(jq -r '.sources[0]' <<<"$r"), $(jq -r '.received' <<<"$r") of $(jq -r '.sent' <<<"$r") answered, longest gap $(jq -r '.maxGapMs' <<<"$r") ms"
 	done
 	kubectl delete namespace steer --wait=false >/dev/null
+}
+# die_like_eks NODE: NODE's instance is terminated as EKS terminates one:
+# its kubelet says at once that the node is shutting down, its gateway
+# stops forwarding, and it goes on answering probes (EKS: some 15 s,
+# measured) until it is gone. Here: the kubelet stops, the node's Ready
+# condition says it is shutting down, the gateway namespace drops every
+# forwarded packet (probes are answered before netfilter), and the node is
+# killed 15 s later. A docker kill alone fails probes at once and leaves
+# the node ready for 40 s: neither what a source node sees nor what the
+# controller does on EKS.
+die_like_eks() {
+	local n="$1" now
+	now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+	docker exec "$n" systemctl stop kubelet
+	kubectl patch node "$n" --subresource=status --type=strategic -p "{\"status\":{\"conditions\":[{\"type\":\"Ready\",\"status\":\"False\",\"reason\":\"KubeletNotReady\",\"message\":\"node is shutting down\",\"lastHeartbeatTime\":\"$now\",\"lastTransitionTime\":\"$now\"}]}}" >/dev/null
+	docker exec -i "$n" nsenter --net=/run/natterjack/netns/gateway nft -f - <<'NFT'
+table inet njdying {
+	chain forward {
+		type filter hook forward priority -300; policy drop;
+	}
+}
+NFT
+	(
+		sleep 15
+		docker kill "$n" >/dev/null 2>&1
+	) &
 }
 # zone_a_spare NODE...: the first zone-a worker that is none of NODE...: with
 # zone a's two gateways named, the only one left, where the steered flows
@@ -1178,8 +1208,8 @@ lb_checks() {
 	sleep 5
 
 	# Without warning: the node serving eni-a1 dies.
-	docker kill "$gw" >/dev/null
 	start=$(date +%s)
+	if synced; then die_like_eks "$gw"; else docker kill "$gw" >/dev/null; fi
 	moved() { [[ "$(holder 10.250.1.20)" == eni-a2 ]]; }
 	eventually 60 "eni-a1's target address moves to eni-a2" moved
 	all_ok() {
@@ -1280,7 +1310,7 @@ state_sync_checks() {
 	sleep 5
 
 	start=$(date +%s)
-	docker kill "$gw" >/dev/null
+	die_like_eks "$gw"
 	eventually 60 "$x's egress address moves to $y" holder_is "${egress[$x]}" "$y"
 	eventually 30 "its Elastic IP follows" associated_is "eipalloc-$x" "$y"
 	eventually 30 "the route goes with it, not across zones" route_on "$y"
