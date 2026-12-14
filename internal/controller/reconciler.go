@@ -500,6 +500,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 		changed = true
 	}
 	errs = append(errs, failedAssoc...)
+	detaching := map[string]bool{}
 	for _, d := range plan.Detaches {
 		if a := agentOn(nodes, d.Node); a != "" {
 			if err := r.setAgent(ctx, agents[a], nil); err != nil {
@@ -507,7 +508,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 				continue
 			}
 		}
-		if err := r.Provider.Detach(ctx, d.Slot, d.Force); err != nil {
+		if err := r.Provider.Detach(ctx, d.Slot, d.Force); errors.Is(err, cloud.ErrDetaching) {
+			// The cloud has not let it go yet (a terminating instance's
+			// slot can take 20 s): the pass does not wait for it, so the
+			// next one, which moves the routes and target addresses to a
+			// taker once it holds its addresses, is not held up. A later
+			// pass finds it free and attaches it.
+			detaching[d.Slot] = true
+			continue
+		} else if err != nil {
 			errs = append(errs, r.cloudError("detach "+d.Slot, err))
 			r.event(poolsByName, plan, d.Slot, corev1.EventTypeWarning, "DetachFailed", "Detach", "detaching slot %s: %v", d.Slot, err)
 			continue
@@ -517,6 +526,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 		r.event(poolsByName, plan, d.Slot, corev1.EventTypeNormal, "SlotDetached", "Detach", "detached slot %s from node %s: %s", d.Slot, d.Node, d.Reason)
 	}
 	for _, a := range plan.Attaches {
+		if detaching[a.Slot] {
+			// Not free yet: its new node is told nothing this pass.
+			delete(plan.Agents, agentOn(nodes, a.Node))
+			continue
+		}
 		err := r.Provider.Attach(ctx, a.Slot, a.Instance)
 		if err != nil {
 			delete(plan.Agents, agentOn(nodes, a.Node))
@@ -588,6 +602,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 	if changed {
 		// Observe the attachments the cloud just made.
 		after = min(after, 5*time.Second)
+	}
+	if len(detaching) > 0 {
+		// Attach the slots still detaching once they are free.
+		after = min(after, 2*time.Second)
 	}
 	if len(untrackedErrs) > 0 {
 		after = min(after, untrackedRetry)

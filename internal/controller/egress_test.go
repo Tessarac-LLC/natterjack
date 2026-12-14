@@ -931,3 +931,54 @@ func TestTakerIsToldBeforeTheDeadSlotIsDetached(t *testing.T) {
 		t.Fatalf("ops at eni-1's detach %v; want its Elastic IP already on eni-2", opsAtDetach)
 	}
 }
+
+// A detach the cloud is slow to finish (20 s for a terminating instance's
+// slot on EKS) does not hold the pass up: the next pass, which moves the
+// routes to the taker once it holds the address, comes within seconds, and
+// the slot is detached and attached elsewhere once it is free.
+func TestSlowDetachDoesNotHoldThePassUp(t *testing.T) {
+	h := newHarness(t, "slowdetach")
+	h.create(&v1.EgressPool{ObjectMeta: metav1.ObjectMeta{Name: "slowdetach"}, Spec: v1.EgressPoolSpec{StateSync: v1.StateSyncEnabled}})
+	for name, zone := range map[string]string{"sd-1": "us-east-2a", "sd-2": "us-east-2a", "sd-3": "us-east-2a"} {
+		h.node(name, zone)
+		h.agent("slowdetach", name)
+	}
+	h.cloud.slots["eni-1"] = &cloud.Slot{ID: "eni-1", Zone: "us-east-2a", SubnetID: "subnet-a", PublicIP: "203.0.113.1", MAC: "02:00:00:00:00:01", PrivateIP: "10.0.0.5", SubnetCIDR: "10.0.0.0/24", Tags: map[string]string{}}
+	h.reconcile()
+	gw := strings.TrimPrefix(h.cloud.instanceOf("eni-1"), "i-")
+	if gw == "" {
+		t.Fatal("eni-1 was not attached")
+	}
+	n := &corev1.Node{}
+	if err := k8s.Get(h.ctx, client.ObjectKey{Name: gw}, n); err != nil {
+		t.Fatal(err)
+	}
+	n.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse, Reason: "KubeletNotReady", Message: "node is shutting down", LastHeartbeatTime: metav1.Now(), LastTransitionTime: metav1.Now()}}
+	if err := k8s.Status().Update(h.ctx, n); err != nil {
+		t.Fatal(err)
+	}
+	h.cloud.slowDetach = map[string]int{"eni-1": 1}
+	h.cloud.ops = nil
+	res, err := h.r.Reconcile(h.ctx, request)
+	if err != nil {
+		t.Fatalf("a detach still in progress failed the pass: %v", err)
+	}
+	if res.RequeueAfter == 0 || res.RequeueAfter > 2*time.Second {
+		t.Fatalf("requeue %s; want the pass back within 2 s to attach the slot once free", res.RequeueAfter)
+	}
+	if slices.ContainsFunc(h.cloud.ops, func(o string) bool { return strings.HasPrefix(o, "attach ") }) {
+		t.Fatalf("ops %v: attached while still detaching", h.cloud.ops)
+	}
+	for _, name := range []string{"sd-1", "sd-2", "sd-3"} {
+		p := h.pod("agent-" + name)
+		if name != gw && p.Annotations[v1.AnnotationGateway] != "" {
+			t.Fatalf("%s was told eni-1 before it is free", name)
+		}
+	}
+	h.cloud.ops = nil
+	h.reconcile() // free now: detached
+	h.reconcile() // attached elsewhere
+	if to := strings.TrimPrefix(h.cloud.instanceOf("eni-1"), "i-"); to == "" || to == gw {
+		t.Fatalf("eni-1 on %q once free (ops %v); want another node", to, h.cloud.ops)
+	}
+}

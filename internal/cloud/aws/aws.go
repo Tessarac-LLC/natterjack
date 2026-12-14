@@ -76,16 +76,18 @@ type Provider struct {
 	// clusterName identifies this cluster's instances by their EKS or
 	// Kubernetes cluster tag.
 	clusterName string
-	// pollInterval and detachTimeout bound the wait for a detach to finish.
-	pollInterval  time.Duration
-	detachTimeout time.Duration
+	// pollInterval is how often a detach is read back, and detachWait how
+	// long one Detach waits for it to finish: a pass of the controller
+	// must not stall on one (a terminating instance's slot can take 20 s).
+	pollInterval time.Duration
+	detachWait   time.Duration
 	// elb serves GatewayLoadBalancer pools; nil without one.
 	elb ELBv2
 }
 
 // New returns a provider for the cluster.
 func New(client EC2, clusterName string) *Provider {
-	return &Provider{ec2: client, clusterName: clusterName, pollInterval: 2 * time.Second, detachTimeout: 2 * time.Minute}
+	return &Provider{ec2: client, clusterName: clusterName, pollInterval: time.Second, detachWait: 3 * time.Second}
 }
 
 var _ cloud.Provider = (*Provider)(nil)
@@ -965,7 +967,7 @@ func (p *Provider) Detach(ctx context.Context, slotID string, force bool) error 
 			return fmt.Errorf("detach %s: %w", slotID, err)
 		}
 	}
-	deadline := time.Now().Add(p.detachTimeout)
+	deadline := time.Now().Add(p.detachWait)
 	for {
 		eni, err = p.eni(ctx, slotID)
 		if err != nil {
@@ -975,7 +977,7 @@ func (p *Provider) Detach(ctx context.Context, slotID string, force bool) error 
 			return nil
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("detach %s: still %s after %s", slotID, eni.Status, p.detachTimeout)
+			return fmt.Errorf("detach %s: still %s after %s: %w", slotID, eni.Status, p.detachWait, cloud.ErrDetaching)
 		}
 		select {
 		case <-ctx.Done():

@@ -424,7 +424,7 @@ func instance(id, zone string, tags ...types.Tag) types.Instance {
 func newProvider(f *fakeEC2) *Provider {
 	p := New(f, cluster)
 	p.pollInterval = time.Millisecond
-	p.detachTimeout = time.Second
+	p.detachWait = time.Second
 	return p
 }
 
@@ -785,16 +785,22 @@ func TestDetachWaitsUntilAvailable(t *testing.T) {
 	}
 }
 
+// A detach the cloud has not finished within the short wait is reported
+// as still detaching, not failed: a later Detach waits for it again, and
+// issues no second detach.
 func TestDetachTimesOut(t *testing.T) {
 	f := newFake(goodENI("eni-a", "us-east-2a"))
 	p := newProvider(f)
-	p.detachTimeout = 20 * time.Millisecond
+	p.detachWait = 20 * time.Millisecond
 	if err := p.Attach(context.Background(), "eni-a", "i-0a"); err != nil {
 		t.Fatal(err)
 	}
 	f.detachPolls = 1 << 30
-	if err := p.Detach(context.Background(), "eni-a", false); err == nil || !strings.Contains(err.Error(), "still") {
-		t.Fatalf("want a timeout error, got %v", err)
+	if err := p.Detach(context.Background(), "eni-a", false); !errors.Is(err, cloud.ErrDetaching) {
+		t.Fatalf("want cloud.ErrDetaching, got %v", err)
+	}
+	if err := p.Detach(context.Background(), "eni-a", false); !errors.Is(err, cloud.ErrDetaching) || len(f.detaches) != 1 {
+		t.Fatalf("again: %v, %d detach calls; want still detaching, one call", err, len(f.detaches))
 	}
 }
 
