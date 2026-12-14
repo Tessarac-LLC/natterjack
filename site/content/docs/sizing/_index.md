@@ -82,6 +82,36 @@ run measures the burst rate. Over minutes a `large` gateway falls back to
 the baseline in the table above. The test writes these figures to
 `bench.json`, so each run can be checked against them.
 
+### CPU and memory
+
+Forwarding runs in the kernel, as softirq on the gateway node, so it does
+not show in the agent pod's usage and no request reserves it. Measured on EKS
+on 14 December 2026, with steered TCP through a gateway to a host outside
+the VPC:
+
+| Gateway node | Node CPU per Gbps forwarded | At the 5 Gbps cap |
+| --- | ---: | ---: |
+| `m7i.large` | 0.12–0.17 cores | 0.22–0.24 cores |
+| `m7i.xlarge` | 0.18–0.24 cores | 0.43 cores |
+
+Plan on about 0.25 cores per Gbps, and up to 0.45 at the cap, on top of
+what the node's own pods use. The source node spends 0.10–0.12 cores per
+Gbps it sends through the tunnel.
+
+The agent itself is small: 3–6m CPU idle, up to about 35m sustained on a
+gateway at 5 Gbps, one-second bursts to about 230m during a burst of new
+connections or a state-sync takeover, and 20–25 MiB of memory. With state
+sync, each gateway also caches its peers' connections, about 0.55 KiB each:
+58 MiB was the most measured, at 54,000 cached connections. The chart
+requests 25m CPU and 96 MiB, with a 256 MiB memory limit and no CPU limit;
+with state sync and more than five gateways in a zone, raise the limit by
+about 40 MiB for each further gateway. The controller's leader used 2m CPU
+and 27 MiB on a nine-node cluster.
+
+Not measured yet: arm64 and Bottlerocket gateways, sustained load after a
+`large` instance's burst credits run out, small packets, WireGuard pools,
+and Gateway Load Balancer mode.
+
 ## How many gateways a zone needs
 
 A zone's selected traffic is spread across its gateways by flow: each

@@ -239,12 +239,19 @@ agent:
   seLinuxOptions:
     type: spc_t
     level: s0
-  # -- Agent container resources. A gateway node's forwarding happens in the
-  # kernel and is not counted here.
+  # -- Agent container resources. Measured on EKS (m7i.large and m7i.xlarge,
+  # 14 December 2026): 3-6m CPU idle, up to 35m sustained on a gateway at
+  # 5 Gbps, one-second bursts to about 230m under connection churn or a
+  # takeover; 20-25 MiB of memory, plus about 0.55 KiB per connection a
+  # gateway caches for its peers with state sync (58 MiB measured at 54k
+  # flows). No CPU limit, so a takeover is never throttled. With state sync,
+  # add about 40Mi to the limit for each gateway per zone beyond five. A
+  # gateway node's forwarding happens in the kernel and is not counted here
+  # (see the sizing docs).
   resources:
     requests:
-      cpu: 10m
-      memory: 64Mi
+      cpu: 25m
+      memory: 96Mi
     limits:
       memory: 256Mi
   # -- The agent runs on every Linux node. Narrow this only if some nodes
