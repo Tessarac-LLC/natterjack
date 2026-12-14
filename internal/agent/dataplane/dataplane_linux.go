@@ -557,6 +557,12 @@ func (d *Dataplane) applyRoutes(want *agent.Desired, tun tunnels, serving bool) 
 			// untranslated, and the server would reset them.
 			routes[t] = append(routes[t], netlink.Route{Table: t, Dst: defaultDst(), Type: unix.RTN_BLACKHOLE})
 		}
+		if follow.armed[m] && !follow.ghost[m] {
+			// Its probes still go to its own gateway, whatever its flows
+			// do: probes carry the mark too, and redirected they would be
+			// answered by the holder, and the lost gateway seen up.
+			routes[t] = append(routes[t], d.probeRoute(want, tun, serving, veth, gwAddr, m)...)
+		}
 		rule := netlink.NewRule()
 		rule.Priority, rule.Table, rule.Mark = d.cfg.RulePriority+2, t, m
 		mask := d.cfg.MarkMask
@@ -817,6 +823,31 @@ func (d *Dataplane) flushStale(want *agent.Desired) {
 		}
 		d.log.Info("flushed flows of stale gateways", "flows", n, "marks", len(stale), "family", f)
 	}
+}
+
+// probeRoute is the route of armed mark m's table for its probes (to the
+// gateway address), to m's own gateway whatever its flows' route: GENEVE,
+// its WireGuard device, or this node's own namespace; a blackhole when
+// there is none, which fails the probes, as a dead tunnel would.
+func (d *Dataplane) probeRoute(want *agent.Desired, tun tunnels, serving bool, veth int, gwAddr net.IP, m uint32) []netlink.Route {
+	t, ip := d.table(m), want.Gateways[m]
+	dst := hostPrefix(d.cfg.GatewayAddr())
+	_, encrypted := want.WireGuard[m]
+	switch {
+	case ip == want.NodeIP && serving:
+		return []netlink.Route{{Table: t, Dst: dst, LinkIndex: veth, Gw: gwAddr}}
+	case ip == want.NodeIP:
+	case encrypted:
+		if l, ok := tun.wireGuard[m]; ok {
+			return []netlink.Route{{Table: t, Dst: dst, LinkIndex: l.Attrs().Index}}
+		}
+	default:
+		return []netlink.Route{
+			{Table: t, Dst: dst, LinkIndex: d.geneveTo(tun, want, ip).Attrs().Index, Encap: &tunnelEncap{ID: VNI, Dst: ip}},
+			{Table: t, Dst: hostPrefix(ip), Type: unix.RTN_THROW},
+		}
+	}
+	return []netlink.Route{{Table: t, Dst: dst, Type: unix.RTN_BLACKHOLE}}
 }
 
 // followRoutes says where each mark's table sends its packets when state

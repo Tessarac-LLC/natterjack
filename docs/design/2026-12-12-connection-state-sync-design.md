@@ -788,6 +788,15 @@ mark's table sends packets:
   ready, about 40 s), counted from when the mark lost its holder. When it
   ends, the mark joins `Failed` and is flushed, as without state sync, and
   `natterjack_agent_steered_waits_expired_total` counts it.
+- **Probes stay home.** A probe carries its gateway's mark and is routed
+  by the mark's table, so a redirected table would send the lost
+  gateway's probes to the holder, which answers them: the first kind run
+  saw exactly that, the lost gateway called up again every ten seconds,
+  and the controller moving its address back to the dead slot and away
+  again until Kubernetes marked the node not ready. An armed mark's table
+  keeps a route for the gateway address (the probes' destination) to its
+  own gateway, over its own tunnel, or a blackhole when there is none; a
+  steered flow never has that destination (link-local is never steered).
 - **Ghosts.** `g`'s pod leaves the gateways when the controller unassigns
   its dead node (after the agent hold), and then `Marks.Assign` would free
   its mark, `flushStale` would flush its flows and a new gateway could get

@@ -21,6 +21,7 @@ import (
 	"net"
 	"net/netip"
 	"os/exec"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -42,6 +43,16 @@ func routesOf(t *testing.T, dp *Dataplane, family string, mark uint32) string {
 		t.Fatalf("ip %s route show table %d: %v: %s", family, dp.table(mark), err, out)
 	}
 	return string(out)
+}
+
+// defaultOf is the default route's line of a table as routesOf prints it.
+func defaultOf(table string) string {
+	for _, l := range strings.Split(table, "\n") {
+		if strings.HasPrefix(l, "default") || strings.HasPrefix(l, "blackhole default") {
+			return l
+		}
+	}
+	return ""
 }
 
 // markFlow creates a UDP conntrack entry of family carrying mark.
@@ -112,7 +123,7 @@ func TestFollowedMarks(t *testing.T) {
 		t.Fatalf("marks in use %v; want lost's (IPv4) and ghost's (IPv6) flows, none of idle's", used)
 	}
 	for _, family := range []string{"-4", "-6"} {
-		r := routesOf(t, dp, family, lost)
+		r := defaultOf(routesOf(t, dp, family, lost))
 		if !strings.Contains(r, "encap ip id ") || !strings.Contains(r, "dst "+taker) || strings.Contains(r, dead) {
 			t.Fatalf("%s: lost's table %q; want it tunneled to the holder %s", family, r, taker)
 		}
@@ -123,6 +134,16 @@ func TestFollowedMarks(t *testing.T) {
 	if r := routesOf(t, dp, "-4", lost); !strings.Contains(r, "throw "+taker) {
 		t.Fatalf("lost's table %q: the holder's own address must be thrown past it", r)
 	}
+	// Its probes still go to its own gateway: answered by the holder, they
+	// would call the lost gateway up.
+	probe := cfg.GatewayAddr().String()
+	probeRe := regexp.MustCompile(regexp.QuoteMeta(probe) + `\s+encap ip id \d+ (src \S+ )?dst ` + regexp.QuoteMeta(dead) + ` `)
+	if r := routesOf(t, dp, "-4", lost); !probeRe.MatchString(r) || !strings.Contains(r, "throw "+dead) {
+		t.Fatalf("lost's table %q: its probes (to %s) must be tunneled to its own gateway %s", r, probe, dead)
+	}
+	if g := routesOf(t, dp, "-4", ghost); strings.Contains(g, probe) {
+		t.Fatalf("the ghost's table %q routes probes: a ghost is not probed", g)
+	}
 
 	// Waiting with its pod present: a blackhole too, not its own gateway,
 	// which may be up again without the flows committed.
@@ -130,7 +151,7 @@ func TestFollowedMarks(t *testing.T) {
 	_, err = dp.Apply(want)
 	must(t, err)
 	for _, family := range []string{"-4", "-6"} {
-		if r := routesOf(t, dp, family, lost); !strings.Contains(r, "blackhole default") || strings.Contains(r, dead) {
+		if r := defaultOf(routesOf(t, dp, family, lost)); !strings.Contains(r, "blackhole default") || strings.Contains(r, dead) {
 			t.Fatalf("%s: waiting lost's table %q; want a blackhole", family, r)
 		}
 	}
@@ -159,8 +180,8 @@ func TestFollowedMarks(t *testing.T) {
 	dev := dp.wireGuardName(holder)
 	for _, family := range []string{"-4", "-6"} {
 		r := routesOf(t, dp, family, lost)
-		if !strings.Contains(r, "dev "+dev) || strings.Contains(r, "encap") {
-			t.Fatalf("%s: lost's table %q; want the holder's WireGuard device %s and no GENEVE", family, r, dev)
+		if !strings.Contains(r, "default dev "+dev) || strings.Contains(r, "encap ip id 1 dst "+taker) {
+			t.Fatalf("%s: lost's table %q; want the holder's WireGuard device %s and no GENEVE to it", family, r, dev)
 		}
 	}
 
