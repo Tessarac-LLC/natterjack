@@ -797,6 +797,91 @@ streams_broke() {
 		echo "$p broke, as it does without state sync: $r"
 	done
 }
+# start_steered NODE PUBLIC SECONDS: a TCP connection and a UDP flow from a
+# pod on NODE that an EgressPolicy selects, so its node's agent steers them,
+# to the internet host's stream port, for SECONDS, each through the gateway
+# that leaves from PUBLIC: a flow the node's ring deals to another gateway
+# is ended and opened again, from another port. Each flow is its pod's only
+# process (namespace steer, pod stream-tcp or stream-udp), which waits a
+# few seconds first so its node's agent steers it from its first packet;
+# its records are the pod's log, a partial one every 5 seconds and the
+# final one last.
+start_steered() {
+	local node="$1" pub="$2" secs="$3" p first
+	kubectl create namespace steer --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+	kubectl apply -f - >/dev/null <<EOF
+apiVersion: natterjack.io/v1alpha1
+kind: EgressPolicy
+metadata: {name: stream, namespace: steer}
+spec:
+  poolName: default
+  podSelector: {matchLabels: {app: stream}}
+EOF
+	for p in tcp udp; do
+		for _ in $(seq 20); do
+			kubectl -n steer delete pod "stream-$p" --ignore-not-found --grace-period=0 --force --wait=true >/dev/null 2>&1 || true
+			kubectl -n steer apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: stream-$p, labels: {app: stream}}
+spec:
+  nodeName: $node
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 0
+  containers:
+    - name: c
+      image: natterjack-e2e/stream:test
+      imagePullPolicy: Never
+      command: [sh, -c, "sleep 5; exec /fakecloud stream -proto $p -target '$(at 203.0.113.1):7000' -duration ${secs}s -progress 5s"]
+EOF
+			first=""
+			for _ in $(seq 100); do
+				first="$(kubectl -n steer logs "stream-$p" 2>/dev/null | head -n 1 | jq -r '.sources[0] // empty' 2>/dev/null || true)"
+				[[ -n "$first" ]] && break
+				sleep 0.2
+			done
+			[[ "$first" == "$pub:"* ]] && break
+			echo "steered $p flow from $node left from \"$first\", not $pub; again" >&2
+			first=""
+		done
+		[[ -n "$first" ]] || fail "no steered $p flow from $node left from $pub in 20 tries"
+		echo "steered $p flow from a pod on $node leaves from $first"
+	done
+}
+# steered_done: both steered flows' pods have ended.
+steered_done() {
+	local p
+	for p in tcp udp; do
+		case "$(kubectl -n steer get pod "stream-$p" -o jsonpath='{.status.phase}' 2>/dev/null)" in Succeeded | Failed) ;; *) return 1 ;; esac
+	done
+}
+# steered_survived PUBLIC SECONDS: both steered flows kept one source, on
+# PUBLIC, and were answered until their end, as streams_survived asks of
+# the routed ones.
+steered_survived() {
+	local p r
+	for p in tcp udp; do
+		r="$(kubectl -n steer logs "stream-$p" | tail -n 1)"
+		jq -e --arg pub "$1:" --argjson end $((($2 - 3) * 1000)) \
+			'(.partial | not) and (.sources | length) == 1 and (.sources[0] | startswith($pub)) and .lastMs >= $end and .maxGapMs < 15000 and (.proto == "udp" or .err == null)' <<<"$r" >/dev/null ||
+			fail "the steered $p flow did not survive its gateway's death: $r"
+		echo "steered $p: one source, $(jq -r '.sources[0]' <<<"$r"), $(jq -r '.received' <<<"$r") of $(jq -r '.sent' <<<"$r") answered, longest gap $(jq -r '.maxGapMs' <<<"$r") ms"
+	done
+	kubectl delete namespace steer --wait=false >/dev/null
+}
+# zone_a_spare NODE...: the first zone-a worker that is none of NODE...: with
+# zone a's two gateways named, the only one left, where the steered flows
+# start and the dead gateway's slot comes back.
+zone_a_spare() {
+	local i n
+	for i in "${!workers[@]}"; do
+		n="$(node "${workers[$i]}")"
+		if [[ "${zones[$i]}" == zone-a && " $* " != *" $n "* ]]; then
+			printf '%s' "$n"
+			return
+		fi
+	done
+}
 [[ "$(whoami_from "$(node worker)")" == 198.51.100.200 ]] || fail "a node does not reach the fake internet through the fake NAT"
 # at IPV4: where a client dials an IPv4 internet address: the address
 # itself, or on IPv6 its NAT64 address, as DNS64 synthesizes it.
@@ -838,6 +923,14 @@ done
 # whose other platforms the Docker host never pulled.
 printf 'FROM %s\n' "$alpine" | docker build -q --provenance=false --platform="$platform" -t natterjack-e2e/alpine:test - >/dev/null
 kind load docker-image --name "$cluster" natterjack-e2e/alpine:test
+if synced; then
+	# The stream client in a pod of its own, for steered flows.
+	mkdir -p "$work/stream-image"
+	cp "$work/fakecloud" "$work/stream-image/fakecloud"
+	printf 'FROM %s\nCOPY fakecloud /fakecloud\n' "$alpine" |
+		docker build -q --provenance=false --platform="$platform" -t natterjack-e2e/stream:test -f - "$work/stream-image" >/dev/null
+	kind load docker-image --name "$cluster" natterjack-e2e/stream:test
+fi
 
 step "install"
 helm install "$release" "$root/charts/natterjack" -n "$ns" --create-namespace \
@@ -1059,10 +1152,15 @@ lb_checks() {
 	# With state sync the flows run until eni-a1 is home again, on another
 	# node, so that coming home is proven with them open too.
 	local secs=90
-	if synced; then secs=240; fi
+	if synced; then
+		secs=240
+		# Two flows are steered, from a pod on zone a's third node, where
+		# eni-a1 comes back.
+		start_steered "$(zone_a_spare "$gw" "$gw2")" 198.51.100.11 $((secs + 60))
+	fi
 	start_streams vpc-subnet-a 203.0.113.1:7000 "$secs" 198.51.100.11
 	if synced; then
-		eventually 90 "$gw2 caches the flows of eni-a1's egress address" caches "$gw2" 2
+		eventually 90 "$gw2 caches the flows of eni-a1's egress address" caches "$gw2" 4
 		watch_invalid
 	fi
 	sleep 5
@@ -1100,8 +1198,11 @@ lb_checks() {
 		home() { [[ "$(holder 10.250.1.20)" == eni-a1 && "$(holder 10.250.1.30)" == eni-a1 && "$(associated eipalloc-eni-a1)" == eni-a1 ]] && slot_is eni-a1 Active; }
 		eventually 180 "eni-a1 serves again and its target and egress addresses come home" home
 		streams_done && fail "the flows ended before eni-a1 came home: lengthen them"
+		steered_done && fail "the steered flows ended before eni-a1 came home: lengthen them"
 		eventually $((secs + 60)) "the long flows finish" streams_done
 		streams_survived 198.51.100.11 "$secs"
+		eventually 120 "the steered flows finish" steered_done
+		steered_survived 198.51.100.11 $((secs + 60))
 		took_over 10.250.1.30 2
 		no_invalid "$gw2" "$(slot eni-a1 node)"
 		if [[ "$slot_sg" == untracked ]]; then
@@ -1129,7 +1230,7 @@ lb_checks() {
 # shellcheck disable=SC2329 # its checks run through eventually
 state_sync_checks() {
 	step "state sync"
-	local inst table gw gw2 start s x y
+	local inst table gw gw2 start s x y src
 	inst=vpc-subnet-a-private table=defaults
 	if v6; then inst=vpc-subnet-a table=nat64; fi
 	route() { fake_state | jq -r --arg s "${inst#vpc-}" ".${table}[\$s] // \"\""; }
@@ -1155,9 +1256,13 @@ state_sync_checks() {
 		done
 		probe_slots "$inst"
 	fi
-	# The flows run until the slot is home again, on another node.
+	# The flows run until the slot is home again, on another node. Two of
+	# them are steered, from a pod on zone a's third node, where the slot
+	# comes back.
+	src="$(zone_a_spare "$gw" "$gw2")"
+	start_steered "$src" "${public[$x]}" 300
 	start_streams "$inst" "$(at 203.0.113.1):7000" 240 "${public[$x]}"
-	eventually 90 "$gw2 caches the flows of $x's egress address" caches "$gw2" 2
+	eventually 90 "$gw2 caches the flows of $x's egress address" caches "$gw2" 4
 	watch_invalid
 	sleep 5
 
@@ -1184,8 +1289,11 @@ state_sync_checks() {
 	home() { [[ "$(holder "${egress[$x]}")" == "$x" && "$(associated "eipalloc-$x")" == "$x" ]] && slot_is "$x" Active && route_on "$x"; }
 	eventually 180 "$x serves again, with its egress address, Elastic IP and route" home
 	streams_done && fail "the flows ended before $x came home: lengthen them"
+	steered_done && fail "the steered flows ended before $x came home: lengthen them"
 	eventually 300 "the long flows finish" streams_done
 	streams_survived "${public[$x]}" 240
+	eventually 120 "the steered flows finish" steered_done
+	steered_survived "${public[$x]}" 300
 	took_over "${egress[$x]}" 2
 	no_invalid "$gw2" "$(slot "$x" node)"
 	if [[ "$slot_sg" == untracked ]]; then
