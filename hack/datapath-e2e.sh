@@ -782,7 +782,7 @@ streams_survived() {
 	for p in tcp udp; do
 		r="$(cat "$work/out/stream-$p.json")"
 		jq -e --arg pub "$1:" --argjson end $((($2 - 3) * 1000)) \
-			'(.sources | length) == 1 and (.sources[0] | startswith($pub)) and .lastMs >= $end and .maxGapMs < 15000 and (.proto == "udp" or .err == null)' <<<"$r" >/dev/null ||
+			'(.sources | length) == 1 and (.sources[0] | startswith($pub)) and .lastMs >= $end and .maxGapMs < 15000 and (.proto == "udp" or (.err == null and .received == .sent))' <<<"$r" >/dev/null ||
 			fail "the $p flow did not survive its gateway's death: $r"
 		echo "$p: one source, $(jq -r '.sources[0]' <<<"$r"), $(jq -r '.received' <<<"$r") of $(jq -r '.sent' <<<"$r") answered, longest gap $(jq -r '.maxGapMs' <<<"$r") ms"
 	done
@@ -873,7 +873,7 @@ steered_survived() {
 	for p in tcp udp; do
 		r="$(kubectl -n steer logs "stream-$p" | tail -n 1)"
 		jq -e --arg pub "$1:" --argjson end $((($2 - 3) * 1000)) \
-			'(.partial | not) and (.sources | length) == 1 and (.sources[0] | startswith($pub)) and .lastMs >= $end and .maxGapMs < 15000 and (.proto == "udp" or .err == null)' <<<"$r" >/dev/null ||
+			'(.partial | not) and (.sources | length) == 1 and (.sources[0] | startswith($pub)) and .lastMs >= $end and .maxGapMs < 15000 and (.proto == "udp" or (.err == null and .received == .sent))' <<<"$r" >/dev/null ||
 			fail "the steered $p flow did not survive its gateway's death: $r; $(steered_state)"
 		echo "steered $p: one source, $(jq -r '.sources[0]' <<<"$r"), $(jq -r '.received' <<<"$r") of $(jq -r '.sent' <<<"$r") answered, longest gap $(jq -r '.maxGapMs' <<<"$r") ms"
 	done

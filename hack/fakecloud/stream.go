@@ -110,6 +110,9 @@ type StreamResult struct {
 const (
 	stallTimeout  = time.Second
 	shutdownGrace = 3 * time.Second
+	// readerStop is how long the reader has to return once its deadline
+	// is set, after the answers were awaited.
+	readerStop = 500 * time.Millisecond
 )
 
 // streamOptions are the client's hooks: onFirst is told the first answer's
@@ -157,8 +160,10 @@ func runStream(args []string, out io.Writer) error {
 	return nil
 }
 
-// streamFlow streams for duration, and returns by then (and shutdownGrace)
-// whatever the network does.
+// streamFlow streams for duration, and returns by then (and shutdownGrace
+// and readerStop) whatever the network does: once the duration is up it
+// sends nothing more and waits, up to shutdownGrace, for the answers still
+// on their way.
 func streamFlow(proto, target string, duration, every time.Duration, opts streamOptions) StreamResult {
 	res := StreamResult{Proto: proto}
 	ctx, cancel := context.WithTimeout(context.Background(), duration)
@@ -273,10 +278,26 @@ func streamFlow(proto, target string, duration, every time.Duration, opts stream
 	for n := 1; ; n++ {
 		select {
 		case <-ctx.Done():
+			// Nothing more is sent. The answers still on their way are
+			// awaited, up to shutdownGrace, before the reader is stopped:
+			// cutting it at once counted the last message unanswered.
+			end := time.Now().Add(shutdownGrace)
+			for time.Now().Before(end) {
+				mu.Lock()
+				answered := res.Received >= res.Sent
+				mu.Unlock()
+				if answered {
+					break
+				}
+				select {
+				case <-readDone:
+				case <-time.After(10 * time.Millisecond):
+				}
+			}
 			_ = c.SetDeadline(time.Now())
 			select {
 			case <-readDone:
-			case <-time.After(shutdownGrace):
+			case <-time.After(readerStop):
 				mu.Lock()
 				if res.Err == "" {
 					res.Err = "the reader did not stop"
