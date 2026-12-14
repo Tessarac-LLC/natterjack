@@ -278,9 +278,18 @@ func streamFlow(proto, target string, duration, every time.Duration, opts stream
 	for n := 1; ; n++ {
 		select {
 		case <-ctx.Done():
-			// Nothing more is sent. The answers still on their way are
-			// awaited, up to shutdownGrace, before the reader is stopped:
-			// cutting it at once counted the last message unanswered.
+			// Nothing more is sent. The gap since the last answer counts
+			// to here, the end of the stream, not to the end of the wait
+			// below: with a UDP datagram lost the wait never sees every
+			// answer and would add itself to the gap. The answers still on
+			// their way are awaited, up to shutdownGrace, before the reader
+			// is stopped: cutting it at once counted the last message
+			// unanswered.
+			mu.Lock()
+			if gap := time.Since(last).Milliseconds(); gap > res.MaxGapMs {
+				res.MaxGapMs, res.MaxGapAtMs = gap, last.Sub(start).Milliseconds()
+			}
+			mu.Unlock()
 			end := time.Now().Add(shutdownGrace)
 			for time.Now().Before(end) {
 				mu.Lock()
@@ -306,9 +315,6 @@ func streamFlow(proto, target string, duration, every time.Duration, opts stream
 			}
 			mu.Lock()
 			defer mu.Unlock()
-			if gap := time.Since(last).Milliseconds(); gap > res.MaxGapMs {
-				res.MaxGapMs, res.MaxGapAtMs = gap, last.Sub(start).Milliseconds()
-			}
 			r := res
 			r.Sources = slices.Clone(res.Sources)
 			return r
