@@ -109,16 +109,21 @@ MESH ?=
 IPFAMILY ?= ipv4
 TUNNEL ?= geneve
 ROUTE_MODE ?= direct
+STATE_SYNC ?= false
 
 .PHONY: datapath-e2e
-datapath-e2e: chart-tools ## Send real egress traffic through a kind cluster and a fake EC2 under CNI=kindnet|cilium|calico, optionally MESH=istio|ambient|linkerd, or IPFAMILY=ipv6 for NAT64 on an IPv6 cluster, and TUNNEL=wireguard for an encrypted pool, or ROUTE_MODE=gatewayLoadBalancer behind a fake Gateway Load Balancer (needs Docker)
+datapath-e2e: chart-tools ## Send real egress traffic through a kind cluster and a fake EC2 under CNI=kindnet|cilium|calico, optionally MESH=istio|ambient|linkerd, or IPFAMILY=ipv6 for NAT64 on an IPv6 cluster, and TUNNEL=wireguard for an encrypted pool, or ROUTE_MODE=gatewayLoadBalancer behind a fake Gateway Load Balancer, and STATE_SYNC=true for a pool with stateSync Enabled (needs Docker)
 	PATH="$(CHART_PATH)" CILIUM_VERSION=$(CILIUM_VERSION) CALICO_VERSION=$(CALICO_VERSION) \
 		ISTIO_VERSION=$(ISTIO_VERSION) LINKERD_VERSION=$(LINKERD_VERSION) GATEWAY_API_VERSION=$(GATEWAY_API_VERSION) \
-		MESH=$(MESH) IPFAMILY=$(IPFAMILY) TUNNEL=$(TUNNEL) ROUTE_MODE=$(ROUTE_MODE) ./hack/datapath-e2e.sh $(CNI) $(KIND_NODE_IMAGE)
+		MESH=$(MESH) IPFAMILY=$(IPFAMILY) TUNNEL=$(TUNNEL) ROUTE_MODE=$(ROUTE_MODE) STATE_SYNC=$(STATE_SYNC) ./hack/datapath-e2e.sh $(CNI) $(KIND_NODE_IMAGE)
 
 .PHONY: eks-e2e
 eks-e2e: chart-tools ## Run the end-to-end suite on the EKS cluster test/eks built (needs AWS credentials, OUT, TF_VAR_run_id, TF_VAR_api_allowed_cidrs)
 	PATH="$(CHART_PATH)" ./hack/eks-e2e.sh
+
+.PHONY: eks-statesync
+eks-statesync: chart-tools ## Prove connection state sync on the EKS cluster test/eks built with TF_VAR_state_sync=true: flows survive a gateway's death and its slot's return (needs AWS credentials, OUT, TF_VAR_run_id; STATESYNC_CASES, STREAM_SECONDS, MAX_GAP_MS, KEEP_ON_FAIL optional)
+	PATH="$(CHART_PATH)" ./hack/eks-statesync.sh
 
 .PHONY: chart-tools
 chart-tools: $(HELM) $(KUBECONFORM) $(KIND) $(KO) $(HELM_DOCS) $(CRANE)

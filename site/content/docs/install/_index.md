@@ -25,7 +25,10 @@ creates, for one cluster:
 
 - `slots_per_subnet` slots (default 2) in each public subnet you give: an ENI
   with an Elastic IP, the source/destination check off, the Natterjack tags,
-  and a security group that admits nothing from the internet;
+  and a security group that admits nothing from the internet (with
+  `state_sync`, a second one that admits all traffic, attached to no slot:
+  the controller adds it to a slot only while its gateway holds it; see
+  [State sync](../state-sync/#untracked-security-group));
 - the controller's IAM role, which may attach and detach only this cluster's
   slots, and only on this cluster's instances;
 - in the default route mode, a Gateway Load Balancer and an endpoint in each
@@ -38,7 +41,7 @@ creates, for one cluster:
 
 ```hcl
 module "natterjack" {
-  source = "github.com/Tessarac-LLC/natterjack//deploy/terraform/aws?ref=v1.1.0"
+  source = "github.com/Tessarac-LLC/natterjack//deploy/terraform/aws?ref=v1.2.0"
 
   cluster_name            = "prod-east"
   slot_subnets            = zipmap(module.vpc.azs, module.vpc.public_subnets)
@@ -123,7 +126,7 @@ much, is in [Sizing](../sizing/).
 
 ```sh
 helm install natterjack oci://ghcr.io/tessarac-llc/charts/natterjack \
-  --version 1.1.0 --namespace natterjack --create-namespace \
+  --version 1.2.0 --namespace natterjack --create-namespace \
   --set clusterName=prod-east --set controller.aws.region=us-east-1
 ```
 
@@ -302,17 +305,20 @@ internet:
    `eks-auth` (Pod Identity). In `gatewayLoadBalancer` mode add
    `elasticloadbalancing` too: the controller reads the target group before
    any gateway serves, and through the load balancer's own route that read
-   would wait for a gateway that is waiting for it. Add `ssm`,
-   `ssmmessages` and `ec2messages` to reach nodes with Session Manager.
+   would wait for a gateway that is waiting for it. A pool with
+   [state sync](../state-sync/) needs no more: its address moves and
+   Elastic IP associations go through the `ec2` endpoint, and gateways
+   sync over the nodes' private addresses. Add `ssm`, `ssmmessages` and
+   `ec2messages` to reach nodes with Session Manager.
 2. **Images in the VPC's reach.** Copy the chart and images to ECR in the
    cluster's account and region, after [verifying](../security/verify/) them
    on GHCR. A copy keeps each image's digest, which the chart pins:
 
    ```sh
    for i in natterjack-controller natterjack-agent natterjack; do
-     crane copy ghcr.io/tessarac-llc/$i:v1.1.0 <account>.dkr.ecr.<region>.amazonaws.com/$i:v1.1.0
+     crane copy ghcr.io/tessarac-llc/$i:v1.2.0 <account>.dkr.ecr.<region>.amazonaws.com/$i:v1.2.0
    done
-   crane copy ghcr.io/tessarac-llc/charts/natterjack:1.1.0 <account>.dkr.ecr.<region>.amazonaws.com/charts/natterjack:1.1.0
+   crane copy ghcr.io/tessarac-llc/charts/natterjack:1.2.0 <account>.dkr.ecr.<region>.amazonaws.com/charts/natterjack:1.2.0
    ```
 
    Install from there, pointing `controller.image.repository`,

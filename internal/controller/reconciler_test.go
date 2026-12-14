@@ -118,6 +118,96 @@ type fakeCloud struct {
 	// lbErr, when set, is what every LoadBalancerState returns: a
 	// transient fault.
 	lbErr error
+	// ops records the egress moves and associations, in order, as
+	// "move <ip> <slot>" and "associate <alloc> <ip> <slot>".
+	ops []string
+	// onAssociate, when set, runs at each association.
+	onAssociate func(alloc, ip, slot string)
+	// failMoveEgress fails every egress move, failAssignEgress every
+	// assignment of an address no slot holds, and failRoute every route
+	// move.
+	failMoveEgress, failAssignEgress, failRoute error
+	// staleSecondary, when set, is what the next Slots reports as slots'
+	// secondary addresses, once: an eventually consistent read.
+	staleSecondary map[string][]string
+	// onRoute, when set, runs at each route move, before it.
+	onRoute func()
+	// failUntracked fails every SetUntracked.
+	failUntracked error
+}
+
+func (f *fakeCloud) MoveEgressIP(_ context.Context, ip, slot string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failMoveEgress != nil {
+		return f.failMoveEgress
+	}
+	f.ops = append(f.ops, "move "+ip+" "+slot)
+	for _, s := range f.slots {
+		s.SecondaryIPs = slices.DeleteFunc(s.SecondaryIPs, func(x string) bool { return x == ip })
+	}
+	f.slots[slot].SecondaryIPs = append(f.slots[slot].SecondaryIPs, ip)
+	return nil
+}
+
+// AssignEgressIP assigns an address no slot holds; with failAssignEgress
+// set it fails, as AWS does for an address something else uses.
+func (f *fakeCloud) AssignEgressIP(_ context.Context, ip, slot string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failAssignEgress != nil {
+		return f.failAssignEgress
+	}
+	for _, s := range f.slots {
+		if slices.Contains(s.SecondaryIPs, ip) {
+			return errors.New("InvalidParameterValue: [" + ip + "] assigned, but move is not allowed.")
+		}
+	}
+	f.ops = append(f.ops, "assign "+ip+" "+slot)
+	f.slots[slot].SecondaryIPs = append(f.slots[slot].SecondaryIPs, ip)
+	return nil
+}
+
+// SetUntracked adds add to the slot's untracked groups and takes remove
+// off.
+func (f *fakeCloud) SetUntracked(_ context.Context, slot string, add, remove []string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failUntracked != nil {
+		return f.failUntracked
+	}
+	s := f.slots[slot]
+	switch {
+	case len(add) > 0 && len(remove) > 0:
+		f.ops = append(f.ops, "untracked "+slot+" swap")
+	case len(add) > 0:
+		f.ops = append(f.ops, "untracked "+slot+" on")
+	default:
+		f.ops = append(f.ops, "untracked "+slot+" off")
+	}
+	s.UntrackedOn = slices.DeleteFunc(s.UntrackedOn, func(g string) bool { return slices.Contains(remove, g) })
+	for _, g := range add {
+		if !slices.Contains(s.UntrackedOn, g) {
+			s.UntrackedOn = append(s.UntrackedOn, g)
+		}
+	}
+	s.Untracked = len(s.UntrackedOn) > 0
+	return nil
+}
+
+func (f *fakeCloud) AssociateEgressIP(_ context.Context, alloc, ip, slot string) error {
+	if f.onAssociate != nil {
+		f.onAssociate(alloc, ip, slot)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ops = append(f.ops, "associate "+alloc+" "+ip+" "+slot)
+	for _, s := range f.slots {
+		if s.EgressAllocationID == alloc {
+			s.EgressAssociation = cloud.Association{Slot: slot, PrivateIP: ip}
+		}
+	}
+	return nil
 }
 
 const (
@@ -138,8 +228,13 @@ func (f *fakeCloud) Slots(context.Context, cloud.Discovery) ([]cloud.Slot, error
 	}
 	var out []cloud.Slot
 	for _, s := range f.slots {
-		out = append(out, *s)
+		c := *s
+		if st, ok := f.staleSecondary[s.ID]; ok {
+			c.SecondaryIPs = st
+		}
+		out = append(out, c)
 	}
+	f.staleSecondary = nil
 	return out, nil
 }
 
@@ -147,8 +242,14 @@ func (f *fakeCloud) Strays(context.Context, string) ([]cloud.Stray, error) { ret
 
 // ReplaceRoute moves the route from whichever slot carries it to slot.
 func (f *fakeCloud) ReplaceRoute(_ context.Context, table, dest, slot string) error {
+	if f.onRoute != nil {
+		f.onRoute()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.failRoute != nil {
+		return f.failRoute
+	}
 	f.routes = append(f.routes, table+" "+dest+" "+slot)
 	r := cloud.Route{Table: table, Destination: dest}
 	for _, s := range f.slots {
@@ -233,6 +334,7 @@ func (f *fakeCloud) Attach(_ context.Context, slot, instance string) error {
 	}
 	s := f.slots[slot]
 	s.Instance, s.InstanceInCluster = instance, true
+	f.ops = append(f.ops, "attach "+slot)
 	return nil
 }
 
@@ -240,6 +342,7 @@ func (f *fakeCloud) Detach(_ context.Context, slot string, _ bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.detaches = append(f.detaches, slot)
+	f.ops = append(f.ops, "detach "+slot)
 	s := f.slots[slot]
 	s.Instance, s.InstanceInCluster = "", false
 	return nil

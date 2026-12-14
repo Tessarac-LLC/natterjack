@@ -2,7 +2,10 @@
 # "outside": answers from the internet side. GET / returns the caller's
 # address; GET /stream?seconds=N writes "<address> <n>" every 200 ms for N
 # seconds, so a test can tell whether a long connection survived; iperf3
-# measures throughput.
+# measures throughput. Port 7000, TCP and UDP, answers each line or datagram
+# "N" with "N <address>:<port>" it came from: the stream server of
+# hack/fakecloud's stream client, which hack/eks-statesync.sh holds open
+# across a gateway's death.
 set -euxo pipefail
 dnf -y install iperf3
 cat >/usr/local/bin/whoami.py <<'PY'
@@ -50,6 +53,38 @@ Restart=always
 [Install]
 WantedBy=multi-user.target
 UNIT
+cat >/usr/local/bin/streamsrv.py <<'PY'
+import socket, socketserver, threading
+
+class T(socketserver.StreamRequestHandler):
+    def handle(self):
+        src = ("%s:%d" % self.client_address[:2]).encode()
+        for line in self.rfile:
+            self.wfile.write(line.strip() + b" " + src + b"\n")
+
+class S(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+def udp():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("0.0.0.0", 7000))
+    while True:
+        data, frm = s.recvfrom(64)
+        s.sendto(data + (" %s:%d" % frm).encode(), frm)
+
+threading.Thread(target=udp, daemon=True).start()
+S(("0.0.0.0", 7000), T).serve_forever()
+PY
+cat >/etc/systemd/system/streamsrv.service <<'UNIT'
+[Unit]
+After=network-online.target
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/bin/streamsrv.py
+Restart=always
+[Install]
+WantedBy=multi-user.target
+UNIT
 cat >/etc/systemd/system/iperf3.service <<'UNIT'
 [Unit]
 After=network-online.target
@@ -60,5 +95,5 @@ Restart=always
 WantedBy=multi-user.target
 UNIT
 systemctl daemon-reload
-systemctl enable --now whoami iperf3
+systemctl enable --now whoami streamsrv iperf3
 touch /var/run/natterjack-e2e-ready

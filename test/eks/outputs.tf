@@ -104,3 +104,13 @@ output "target_group_arn" {
   description = "The Gateway Load Balancer's target group, in gatewayLoadBalancer mode."
   value       = module.natterjack.target_group_arn
 }
+
+output "state_sync" {
+  description = "Whether the slots were built for connection state sync."
+  value       = var.state_sync
+}
+
+output "egress_pool_route" {
+  description = "The module's route settings for an EgressPool, as YAML to merge into its spec: the route mode, the load balancer's target group, and stateSync."
+  value       = module.natterjack.egress_pool_route
+}

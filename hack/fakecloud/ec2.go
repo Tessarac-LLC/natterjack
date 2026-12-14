@@ -66,6 +66,12 @@ type Subnet struct {
 	NoInternet bool `json:"noInternet,omitempty"`
 	// IPv6CIDR is the subnet's IPv6 block, a /64 inside the VPC's.
 	IPv6CIDR string `json:"ipv6CIDR,omitempty"`
+	// DefaultRoute makes the subnet a private one whose route table, of its
+	// own and tagged natterjack.io/routes, sends 0.0.0.0/0 to this slot, as
+	// a Direct install's bootstrap route does: its instance, in namespace
+	// vpc-<subnet ID> at host 100, reaches the internet through the slot,
+	// and the controller may repoint the route.
+	DefaultRoute string `json:"defaultRoute,omitempty"`
 	// GWLBAddress is the private IPv4 address of the load balancer's own
 	// network interface in this subnet, where it sends GENEVE and health
 	// checks from. DescribeNetworkInterfaces lists that interface as EC2
@@ -79,11 +85,20 @@ type Subnet struct {
 // SecurityGroup is a security group. Inbound gives it an inbound rule from
 // anywhere; InboundIPv6 one from every IPv6 address; InboundFromVPC one from
 // the VPC's own IPv4 and IPv6 blocks, as a bootstrap or NAT64 route needs.
+// Untracked gives it all protocols in from and out to 0.0.0.0/0, the shape
+// that makes EC2 not track the connections of the interfaces it is on: the
+// fake VPC then admits all inbound internet traffic to their addresses,
+// where for any other slot it admits only replies to flows that started on
+// that slot (World.nat).
 type SecurityGroup struct {
 	ID             string `json:"id"`
 	Inbound        bool   `json:"inbound,omitempty"`
 	InboundIPv6    bool   `json:"inboundIPv6,omitempty"`
 	InboundFromVPC bool   `json:"inboundFromVPC,omitempty"`
+	Untracked      bool   `json:"untracked,omitempty"`
+	// Tags on the group: the controller finds a cluster's untracked group
+	// by natterjack.io/cluster and natterjack.io/untracked=true.
+	Tags map[string]string `json:"tags,omitempty"`
 }
 
 // Slot is an ENI. Its fields default to a slot that passes every safety check.
@@ -107,7 +122,18 @@ type Slot struct {
 	// TargetIP is a secondary private IP the slot starts with, its Gateway
 	// Load Balancer target address (tag it natterjack.io/target-ip).
 	TargetIP string `json:"targetIP,omitempty"`
+	// EgressIP is a secondary private IP the slot starts with, its egress
+	// address, and EgressEIP the Elastic IP that belongs on it, whose
+	// allocation ID is "eipalloc-" and the slot's ID (tag them
+	// natterjack.io/egress-ip and natterjack.io/egress-eip). The Elastic IP
+	// starts unassociated, as the Terraform module leaves it: the
+	// controller associates it.
+	EgressIP  string `json:"egressIP,omitempty"`
+	EgressEIP string `json:"egressEIP,omitempty"`
 }
+
+// EgressAllocationID is the allocation ID of a slot's egress Elastic IP.
+func EgressAllocationID(slotID string) string { return "eipalloc-" + slotID }
 
 // Instance is a node's machine. Node is the kind node container's hostname.
 type Instance struct {
@@ -127,9 +153,19 @@ type Links interface {
 	// RepointNAT64 sends subnet's NAT64 route to slot s, as ReplaceRoute
 	// does in EC2.
 	RepointNAT64(subnet string, s *Slot) error
+	// RepointDefault sends a private subnet's 0.0.0.0/0 route to slot s.
+	RepointDefault(subnet string, s *Slot) error
 	// MoveAddress delivers a secondary private IP to slot s, as EC2 does
 	// once AssignPrivateIpAddresses moves it there.
 	MoveAddress(ip string, s *Slot) error
+	// SetEgress says whether egress address ip reaches the internet from
+	// its Elastic IP: only while the Elastic IP is associated with it on
+	// the interface that holds it.
+	SetEgress(ip string, live bool) error
+	// SetGroups applies slot s's security groups, as they are now, to the
+	// addresses it holds (ips): an untracked group admits everything to
+	// them; without one, only replies to flows they started.
+	SetGroups(s *Slot, ips []string) error
 }
 
 // attachment is a slot's current attachment.
@@ -155,14 +191,20 @@ type EC2 struct {
 	// DetachDelay is how long a detach stays in the detaching state.
 	DetachDelay time.Duration
 
+	// untrackedMoves are State.UntrackedMoves, trackedArrivals
+	// State.TrackedArrivals.
+	untrackedMoves, trackedArrivals []string
+
 	mu       sync.Mutex
 	attached map[string]*attachment // slot ID -> attachment
 	// nat64 is the slot each subnet's NAT64 route targets now; a subnet
-	// missing here targets the slot the configuration names.
-	nat64  map[string]string
-	faults map[string]*fault // action -> fault
-	calls  map[string]int    // action -> count
-	seq    int
+	// missing here targets the slot the configuration names. defaults is
+	// the same for a private subnet's 0.0.0.0/0 route.
+	nat64    map[string]string
+	defaults map[string]string
+	faults   map[string]*fault // action -> fault
+	calls    map[string]int    // action -> count
+	seq      int
 	// secondary maps each secondary private IP to the slot holding it.
 	secondary map[string]string
 	// registered are the load balancer's registered IP targets; health is
@@ -171,6 +213,14 @@ type EC2 struct {
 	health     map[string]string
 	// lbDrops counts replies the load balancer dropped.
 	lbDrops int
+	// associated maps each egress Elastic IP's allocation ID to where it is
+	// associated: the interface and private IP. Missing: not associated.
+	associated map[string]association
+}
+
+type association struct {
+	Slot      string `json:"slot"`
+	PrivateIP string `json:"privateIP"`
 }
 
 // NewEC2 returns the fake for cfg.
@@ -180,8 +230,9 @@ func NewEC2(cfg Config, links Links) (*EC2, error) {
 	}
 	return &EC2{
 		cfg: cfg, links: links, DetachDelay: time.Second,
-		attached: map[string]*attachment{}, faults: map[string]*fault{}, calls: map[string]int{}, nat64: map[string]string{},
+		attached: map[string]*attachment{}, faults: map[string]*fault{}, calls: map[string]int{}, nat64: map[string]string{}, defaults: map[string]string{},
 		secondary: initialSecondary(cfg), registered: map[string]bool{}, health: map[string]string{},
+		associated: map[string]association{},
 	}, nil
 }
 
@@ -191,6 +242,9 @@ func initialSecondary(cfg Config) map[string]string {
 	for _, s := range cfg.Slots {
 		if s.TargetIP != "" {
 			out[s.TargetIP] = s.ID
+		}
+		if s.EgressIP != "" {
+			out[s.EgressIP] = s.ID
 		}
 	}
 	return out
@@ -213,6 +267,9 @@ func (c *Config) validate() error {
 		if s.TargetIP != "" {
 			taken[s.TargetIP] = s.ID
 		}
+	}
+	if err := c.validateEgress(); err != nil {
+		return err
 	}
 	for _, s := range c.Subnets {
 		subnets[s.ID] = true
@@ -360,8 +417,14 @@ func (f *EC2) handle(action string, form map[string][]string) (any, error) {
 		return f.detach(q)
 	case "ReplaceRoute":
 		return f.replaceRoute(q)
+	case "ModifyNetworkInterfaceAttribute":
+		return f.modifyInterface(q)
 	case "AssignPrivateIpAddresses":
 		return f.assignPrivateIPs(q)
+	case "DescribeAddresses":
+		return f.describeAddresses(q)
+	case "AssociateAddress":
+		return f.associateAddress(q)
 	case "DescribeTargetGroups", "DescribeTargetGroupAttributes", "DescribeTargetHealth", "DescribeLoadBalancers", "RegisterTargets", "DeregisterTargets":
 		return f.loadBalancing(action, q)
 	}
@@ -466,9 +529,38 @@ func (f *EC2) nat64Target(subnet string) string {
 	return ""
 }
 
-// replaceRoute repoints a subnet table's NAT64 route, the only route this
-// fake lets the controller change.
+// defaultTarget is the slot a private subnet's 0.0.0.0/0 route targets
+// now, or "" for a subnet without one.
+func (f *EC2) defaultTarget(subnet string) string {
+	if id, ok := f.defaults[subnet]; ok {
+		return id
+	}
+	if sn := f.subnet(subnet); sn != nil {
+		return sn.DefaultRoute
+	}
+	return ""
+}
+
+// replaceRoute repoints a subnet table's NAT64 route, or a private
+// subnet's 0.0.0.0/0 route: the only routes this fake lets the controller
+// change.
 func (f *EC2) replaceRoute(q query) (any, error) {
+	if subnet, ok := strings.CutPrefix(q.get("RouteTableId"), "rtb-"); ok && f.defaultTarget(subnet) != "" && q.get("DestinationCidrBlock") == "0.0.0.0/0" {
+		s := f.slot(q.get("NetworkInterfaceId"))
+		if s == nil {
+			return nil, notFound("InvalidNetworkInterfaceID.NotFound", q.get("NetworkInterfaceId"))
+		}
+		if err := f.links.RepointDefault(subnet, s); err != nil {
+			return nil, &apiError{http.StatusInternalServerError, "InternalError", fmt.Sprintf("repoint %s's default route at %s: %v", subnet, s.ID, err)}
+		}
+		f.defaults[subnet] = s.ID
+		return struct {
+			XMLName   xml.Name `xml:"ReplaceRouteResponse"`
+			Xmlns     string   `xml:"xmlns,attr"`
+			RequestID string   `xml:"requestId"`
+			Return    bool     `xml:"return"`
+		}{Xmlns: xmlns, RequestID: f.requestID(), Return: true}, nil
+	}
 	table, dest := q.get("RouteTableId"), q.get("DestinationIpv6CidrBlock")
 	subnet, ok := strings.CutPrefix(table, "rtb-")
 	if !ok || f.nat64Target(subnet) == "" {
@@ -677,22 +769,47 @@ func (f *EC2) describeGroups(q query) (any, error) {
 		Ranges6  []range6XML `xml:"ipv6Ranges>item"`
 	}
 	type sgXML struct {
-		ID    string    `xml:"groupId"`
-		VPC   string    `xml:"vpcId"`
-		Perms []permXML `xml:"ipPermissions>item"`
+		ID     string    `xml:"groupId"`
+		VPC    string    `xml:"vpcId"`
+		Perms  []permXML `xml:"ipPermissions>item"`
+		Egress []permXML `xml:"ipPermissionsEgress>item"`
+		Tags   []tagXML  `xml:"tagSet>item"`
 	}
 	var out []sgXML
-	for _, id := range q.list("GroupId") {
+	ids := q.list("GroupId")
+	// By tag filter: every group whose tags match each filter.
+	if flt := q.filters(); len(flt) > 0 {
+		for _, g := range f.cfg.SecurityGroups {
+			ok := true
+			for name, values := range flt {
+				k, isTag := strings.CutPrefix(name, "tag:")
+				if !isTag || !slices.Contains(values, g.Tags[k]) {
+					ok = false
+				}
+			}
+			if ok {
+				ids = append(ids, g.ID)
+			}
+		}
+	}
+	for _, id := range ids {
 		i := slices.IndexFunc(f.cfg.SecurityGroups, func(g SecurityGroup) bool { return g.ID == id })
 		if i < 0 {
 			return nil, notFound("InvalidGroup.NotFound", id)
 		}
 		g := sgXML{ID: id, VPC: f.cfg.VPC}
+		for _, k := range slices.Sorted(maps.Keys(f.cfg.SecurityGroups[i].Tags)) {
+			g.Tags = append(g.Tags, tagXML{k, f.cfg.SecurityGroups[i].Tags[k]})
+		}
 		if f.cfg.SecurityGroups[i].Inbound {
 			g.Perms = append(g.Perms, permXML{Protocol: "tcp", Ranges: []rangeXML{{"0.0.0.0/0"}}})
 		}
 		if f.cfg.SecurityGroups[i].InboundIPv6 {
 			g.Perms = append(g.Perms, permXML{Protocol: "tcp", Ranges6: []range6XML{{"::/0"}}})
+		}
+		if f.cfg.SecurityGroups[i].Untracked {
+			g.Perms = append(g.Perms, permXML{Protocol: "-1", Ranges: []rangeXML{{"0.0.0.0/0"}}})
+			g.Egress = append(g.Egress, permXML{Protocol: "-1", Ranges: []rangeXML{{"0.0.0.0/0"}}})
 		}
 		if f.cfg.SecurityGroups[i].InboundFromVPC {
 			p := permXML{Protocol: "-1"}
@@ -764,6 +881,24 @@ func (f *EC2) describeRouteTables(q query) (any, error) {
 		}
 	}
 	tables := []rtXML{main}
+	// A private subnet sends 0.0.0.0/0 to a slot, from a table of its own
+	// the controller may repoint.
+	for _, sn := range f.cfg.Subnets {
+		target := f.defaultTarget(sn.ID)
+		if target == "" {
+			continue
+		}
+		state := "blackhole"
+		if f.attached[target] != nil {
+			state = "active"
+		}
+		tables = append(tables, rtXML{
+			ID: "rtb-" + sn.ID, VPC: f.cfg.VPC,
+			Assocs: []assocXML{{ID: "rtbassoc-" + sn.ID, Subnet: sn.ID}},
+			Routes: []routeXML{{Dest: "0.0.0.0/0", ENI: target, State: state}},
+			Tags:   []tagXML{{Key: "natterjack.io/routes", Value: f.cfg.Cluster}},
+		})
+	}
 	// A subnet whose route table sends NAT64 to a slot has a table of its
 	// own: a table holds one route per destination, and each zone's
 	// subnets send NAT64 to that zone's slot.
@@ -966,6 +1101,7 @@ func (f *EC2) attach(q query) (any, error) {
 			}
 		}
 	}
+	f.noteUntracked(s, "attached")
 	if err := f.links.Attach(s, in); err != nil {
 		return nil, &apiError{http.StatusInternalServerError, "InternalError", err.Error()}
 	}
@@ -993,6 +1129,7 @@ func (f *EC2) detach(q query) (any, error) {
 	}
 	a := f.attached[slotID]
 	if a.Status != "detaching" {
+		f.noteUntracked(f.slot(slotID), "detached")
 		a.Status = "detaching"
 		time.AfterFunc(f.DetachDelay, func() { f.finishDetach(slotID, a) })
 	}
@@ -1031,6 +1168,40 @@ type State struct {
 	Secondary map[string]string `json:"secondary,omitempty"`
 	// LoadBalancerDrops counts replies the load balancer dropped.
 	LoadBalancerDrops int `json:"loadBalancerDrops,omitempty"`
+	// Associations are where each egress Elastic IP is associated, by
+	// allocation ID.
+	Associations map[string]association `json:"associations,omitempty"`
+	// Defaults and NAT64 are the slot each private subnet's 0.0.0.0/0
+	// route, and each subnet's NAT64 route, targets now, by subnet.
+	Defaults map[string]string `json:"defaults,omitempty"`
+	NAT64    map[string]string `json:"nat64,omitempty"`
+	// Groups are each slot's security groups now, by slot.
+	Groups map[string][]string `json:"groups,omitempty"`
+	// UntrackedMoves lists each attach or detach of a slot that carried an
+	// untracked group then, as "<slot> attached|detached": a slot must
+	// never leave or reach a node with it.
+	UntrackedMoves []string `json:"untrackedMoves,omitempty"`
+	// TrackedArrivals lists each secondary address moved from one slot to
+	// another that did not carry the untracked group then, where the
+	// cluster has one, as "<ip> <from>-><to>": the replies of the TCP
+	// connections that address carried would be dropped there.
+	TrackedArrivals []string `json:"trackedArrivals,omitempty"`
+}
+
+func (f *EC2) state() State {
+	st := State{Attached: f.attached, Calls: f.calls, Targets: f.targetStates(), Secondary: f.secondary, LoadBalancerDrops: f.lbDrops, Associations: f.associated, Defaults: map[string]string{}, NAT64: map[string]string{}, Groups: map[string][]string{}, UntrackedMoves: f.untrackedMoves, TrackedArrivals: f.trackedArrivals}
+	for _, s := range f.cfg.Slots {
+		st.Groups[s.ID] = slices.Clone(s.Groups)
+	}
+	for _, sn := range f.cfg.Subnets {
+		if t := f.defaultTarget(sn.ID); t != "" {
+			st.Defaults[sn.ID] = t
+		}
+		if t := f.nat64Target(sn.ID); t != "" {
+			st.NAT64[sn.ID] = t
+		}
+	}
+	return st
 }
 
 // admin serves GET /_fake/state and POST /_fake/fault?action=&code=&count=.
@@ -1040,7 +1211,7 @@ func (f *EC2) admin(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == "/_fake/state" && r.Method == http.MethodGet:
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(State{Attached: f.attached, Calls: f.calls, Targets: f.targetStates(), Secondary: f.secondary, LoadBalancerDrops: f.lbDrops})
+		_ = json.NewEncoder(w).Encode(f.state())
 	case r.URL.Path == "/_fake/fault" && r.Method == http.MethodPost:
 		n, err := strconv.Atoi(r.URL.Query().Get("count"))
 		if err != nil || r.URL.Query().Get("action") == "" || r.URL.Query().Get("code") == "" {
@@ -1052,4 +1223,63 @@ func (f *EC2) admin(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+// modifyInterface sets an interface's security groups, as
+// ModifyNetworkInterfaceAttribute with SecurityGroupId.N does, and applies
+// them to the addresses it holds.
+func (f *EC2) modifyInterface(q query) (any, error) {
+	s := f.slot(q.get("NetworkInterfaceId"))
+	if s == nil {
+		return nil, notFound("InvalidNetworkInterfaceID.NotFound", q.get("NetworkInterfaceId"))
+	}
+	groups := q.list("SecurityGroupId")
+	if len(groups) == 0 {
+		return nil, invalid("only security groups can be modified here")
+	}
+	for _, g := range groups {
+		if !slices.ContainsFunc(f.cfg.SecurityGroups, func(sg SecurityGroup) bool { return sg.ID == g }) {
+			return nil, notFound("InvalidGroup.NotFound", g)
+		}
+	}
+	s.Groups = slices.Clone(groups)
+	ips := []string{s.PrivateIP}
+	for ip, holder := range f.secondary {
+		if holder == s.ID {
+			ips = append(ips, ip)
+		}
+	}
+	slices.Sort(ips)
+	if err := f.links.SetGroups(s, ips); err != nil {
+		return nil, &apiError{http.StatusInternalServerError, "InternalError", err.Error()}
+	}
+	return struct {
+		XMLName   xml.Name `xml:"ModifyNetworkInterfaceAttributeResponse"`
+		Xmlns     string   `xml:"xmlns,attr"`
+		RequestID string   `xml:"requestId"`
+		Return    bool     `xml:"return"`
+	}{Xmlns: xmlns, RequestID: f.requestID(), Return: true}, nil
+}
+
+// noteUntracked records an attach or detach of slot s while it carries an
+// untracked group (State.UntrackedMoves).
+func (f *EC2) noteUntracked(s *Slot, what string) {
+	if s != nil && f.cfg.untracked(s) {
+		f.untrackedMoves = append(f.untrackedMoves, s.ID+" "+what)
+	}
+}
+
+// hasUntracked reports whether the cluster has an untracked group.
+func (c *Config) hasUntracked() bool {
+	return slices.ContainsFunc(c.SecurityGroups, func(g SecurityGroup) bool { return g.Untracked })
+}
+
+// untracked reports whether one of slot s's groups is untracked.
+func (c *Config) untracked(s *Slot) bool {
+	for _, g := range c.SecurityGroups {
+		if g.Untracked && slices.Contains(s.Groups, g.ID) {
+			return true
+		}
+	}
+	return false
 }

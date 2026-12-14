@@ -51,6 +51,14 @@ var (
 		Name: "natterjack_agent_steering_mode",
 		Help: "1 for how this node steers pod traffic: nftables, or ebpf for the fast path on its uplinks.",
 	}, []string{"mode"})
+	stateSyncRunning = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "natterjack_agent_statesync_running",
+		Help: "1 while this gateway syncs connection state with its peers (its pool has stateSync Enabled), 0 when it should and cannot.",
+	})
+	stateSyncWaitsExpired = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "natterjack_agent_statesync_waits_expired_total",
+		Help: "Times this gateway stopped waiting for the peer holding its own egress address to resync to it (the state sync wait passed) and said it is ready for the address anyway: the flows that peer carried for the address end when it comes home.",
+	})
 	divertedPackets atomic.Uint64
 	divertedTotal   = prometheus.NewCounterFunc(prometheus.CounterOpts{
 		Name: "natterjack_agent_ebpf_diverted_packets_total",
@@ -65,6 +73,7 @@ var (
 
 func init() {
 	metrics.Registry.MustRegister(gatewaysDown, gatewayServing, problemCount, applyFailures, selfTestFailuresTotal, steeringMode, divertedTotal,
+		stateSyncRunning, stateSyncWaitsExpired,
 		nat64Collector{}, gwlbCollector{})
 }
 

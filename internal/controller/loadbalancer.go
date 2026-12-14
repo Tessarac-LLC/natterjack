@@ -43,6 +43,8 @@ type TargetMove struct {
 	IP       string
 	From, To string
 	Reason   string
+	// GaveUp: as RouteMove's.
+	GaveUp bool
 }
 
 // TargetChange registers or deregisters IP targets in a target group.
@@ -71,7 +73,11 @@ type TargetChange struct {
 // A target group belongs to one pool. Of several pools naming it, the oldest
 // keeps it; the others get nothing registered or moved, and their gateways
 // take GENEVE from nobody, until their spec names another.
-func planLoadBalancers(in Input, p *Plan, byInstance map[string]*Node) {
+//
+// With stateSync, a slot's target address goes wherever its egress address
+// goes (planEgress), so the flows the load balancer sends to it meet the
+// state cached for them, and comes home with it.
+func planLoadBalancers(in Input, p *Plan, byInstance map[string]*Node, e egressPlan) {
 	l := newLiveness(in, p, byInstance)
 	draining := map[string]bool{}
 	for _, w := range p.Agents {
@@ -174,6 +180,13 @@ func planLoadBalancers(in Input, p *Plan, byInstance map[string]*Node) {
 		}
 		var register, deregister, untargeted []string
 		final := map[string]string{} // target address -> slot that will hold it
+		// incoming is each target address waiting for the taker of its
+		// slot's egress address, by that taker: its gateway takes the
+		// address from its assignment before the address moves, so the
+		// load balancer's traffic is taken from the moment EC2 delivers it
+		// there, not only once the assignment written after the move is
+		// applied.
+		incoming := map[string]string{}
 		for _, s := range slots {
 			ip := s.TargetIP
 			if ip == "" {
@@ -189,7 +202,44 @@ func planLoadBalancers(in Input, p *Plan, byInstance map[string]*Node) {
 			to := from
 			reason := ""
 			h := byID[from]
+			pending, gaveUp := false, false
+			_, follows := e.to[s.ID]
+			follows = follows && pool.Spec.StateSyncEnabled()
 			switch {
+			case follows:
+				// Once the gateway its egress address went to holds it, with
+				// the flows committed; until then it stays where it is.
+				follow, ok := e.follows(s.ID)
+				switch {
+				case follow == from:
+				case ok:
+					to, reason = follow, "with the slot's egress address"
+				case e.gaveUp[s.ID] != "":
+					// The taker stopped serving or did not hold the address
+					// in time: as without state sync. The clock is kept
+					// until it has moved, so a failed move, or one with
+					// nowhere to go yet, is retried every pass.
+					if p.FollowWaiting == nil {
+						p.FollowWaiting = map[string]bool{}
+					}
+					p.FollowWaiting[s.ID] = true
+					if !live(h) {
+						why, _ := l.serving(h)
+						if alt := pick(s.Zone); alt != "" && alt != from {
+							to, reason, gaveUp = alt, joinReason("the gateway holding it is not serving: "+why, "no longer waiting for the taker of its egress address: "+e.gaveUp[s.ID]), true
+						}
+					}
+				default:
+					// Registered meanwhile: it moves within a second.
+					pending = true
+					if taker := e.to[s.ID]; taker != "" && taker != from {
+						incoming[ip] = taker
+					}
+					if p.FollowWaiting == nil {
+						p.FollowWaiting = map[string]bool{}
+					}
+					p.FollowWaiting[s.ID] = true
+				}
 			case live(s) && from != s.ID:
 				to, reason = s.ID, "back on its own slot, whose gateway serves again"
 			case live(h):
@@ -204,10 +254,10 @@ func planLoadBalancers(in Input, p *Plan, byInstance map[string]*Node) {
 			if to != from {
 				held[from]--
 				held[to]++
-				p.TargetMoves = append(p.TargetMoves, TargetMove{Pool: pool.Name, IP: ip, From: from, To: to, Reason: reason})
+				p.TargetMoves = append(p.TargetMoves, TargetMove{Pool: pool.Name, IP: ip, From: from, To: to, Reason: reason, GaveUp: gaveUp})
 			}
 			final[ip] = to
-			want := live(byID[to])
+			want := live(byID[to]) || follows && (e.home[to] || pending)
 			if !known {
 				continue
 			}
@@ -218,6 +268,12 @@ func planLoadBalancers(in Input, p *Plan, byInstance map[string]*Node) {
 			// gateway does not is left to finish.
 			health, listed := state.Registered[ip]
 			inService := listed && cloud.TargetInService(health)
+			// A target that came home with its egress address stays
+			// registered while its gateway, holding the flows, passes its
+			// self-tests; a new one is not registered before it serves.
+			if follows && e.settling[to] && inService {
+				want = true
+			}
 			switch {
 			case want && !inService:
 				register = append(register, ip)
@@ -255,7 +311,7 @@ func planLoadBalancers(in Input, p *Plan, byInstance map[string]*Node) {
 			}
 			var ips []string
 			for ip, slot := range final {
-				if slot == s.ID {
+				if slot == s.ID || incoming[ip] == s.ID {
 					ips = append(ips, ip)
 				}
 			}

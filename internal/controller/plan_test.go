@@ -55,6 +55,7 @@ func node(name, zone string, age int) Node {
 func serving(n Node, s cloud.Slot) Node {
 	n.Agent.GatewayReady = true
 	n.Agent.Gateway = &v1.Gateway{Pool: "default", SlotID: s.ID}
+	n.Agent.SlotHeld = s.ID
 	return n
 }
 

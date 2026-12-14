@@ -49,6 +49,26 @@ var (
 		Name: "natterjack_target_moves_total",
 		Help: "Gateway Load Balancer target addresses moved to another slot, by pool: off a gateway that stopped serving, or back to their own.",
 	}, []string{"pool"})
+	egressMoves = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "natterjack_egress_moves_total",
+		Help: "Egress addresses moved to another slot, by pool: off a gateway that stopped serving (whose flows the taker carries on, with state sync), or back to their own.",
+	}, []string{"pool"})
+	takeoverWaitsExpired = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "natterjack_takeover_waits_expired_total",
+		Help: "Routes and target addresses of a dead slot that stopped waiting for the taker of its egress address (it stopped serving, or did not hold it within the takeover timeout) and moved without its flows, by pool.",
+	}, []string{"pool"})
+	caRotationPending = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "natterjack_statesync_ca_rotation_pending_seconds",
+		Help: "How long the next state sync CA has waited to sign: 0 when none is pending, no pool syncs, or the CA Secret could not be read this pass (its read error is on the controller's log and in the reconcile error). It signs 10 minutes after a pass gives every gateway its bundle, and in any case 7 days before the signing CA expires; an hour or more means passes keep failing to reach every gateway.",
+	})
+	untrackedChanges = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "natterjack_untracked_group_changes_total",
+		Help: "Untracked security groups added to state sync slots whose gateway holds them (on), taken off slots it does not (off), and changes that failed (failed), by pool.",
+	}, []string{"pool", "result"})
+	egressAssociations = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "natterjack_egress_associations_total",
+		Help: "Elastic IPs associated with their slot's egress address where it is, by pool.",
+	}, []string{"pool"})
 	controllerEvictions = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "natterjack_controller_evictions_total",
 		Help: "Attempts to evict a controller replica off a gateway node, by result: evicted; budget (the PodDisruptionBudget refused it, expected while a replica is not ready); denied (an admission policy or RBAC refused it: a configuration fault); error (another failure, such as a timeout).",
@@ -64,7 +84,7 @@ var (
 )
 
 func init() {
-	metrics.Registry.MustRegister(slotsGauge, gatewaysReady, strayGauge, slotMoves, routeMoves, targetMoves, cloudErrors, controllerEvictions, controllersOnGateways)
+	metrics.Registry.MustRegister(slotsGauge, gatewaysReady, strayGauge, slotMoves, routeMoves, targetMoves, egressMoves, egressAssociations, takeoverWaitsExpired, caRotationPending, untrackedChanges, cloudErrors, controllerEvictions, controllersOnGateways)
 }
 
 // record publishes the plan's slot table as gauges.

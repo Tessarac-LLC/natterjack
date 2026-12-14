@@ -16,7 +16,7 @@ provenance for every image, the chart and each CLI archive. You need
 The release notes list each image by digest. Set the tag you install:
 
 ```sh
-TAG=v1.1.0
+TAG=v1.2.0
 ```
 
 ## Images

@@ -738,3 +738,106 @@ func TestTunnelPortsOfAnAgentNotReadyYetKeepRemembered(t *testing.T) {
 		t.Fatalf("a1, whose agent is not ready yet, has ports %v; want the remembered 6081,6181", got)
 	}
 }
+
+// Egress addresses must be other addresses of the slot's subnet, and never
+// a load balancer target as well.
+func TestGatewayRoleEgressAddresses(t *testing.T) {
+	base := v1.Gateway{Pool: "p", SlotID: "eni-1", MAC: "02:00:00:00:00:01", PrivateIP: "10.0.9.20", SubnetCIDR: "10.0.9.0/24", PublicIP: "203.0.113.9"}
+	role := func(g v1.Gateway) (*GatewayRole, error) {
+		raw, err := json.Marshal(g)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{v1.LabelGateway: "true"}, Annotations: map[string]string{v1.AnnotationGateway: string(raw)}}}
+		return gatewayRole(p)
+	}
+	g := base
+	g.EgressIP, g.EgressIPs = "10.0.9.30", []string{"10.0.9.31", "10.0.9.30", "10.0.9.31"}
+	r, err := role(g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Egress != netip.MustParseAddr("10.0.9.30") || len(r.Held) != 2 || r.Held[0] != r.Egress || r.EgressAway() || r.SNATTo() != r.Egress {
+		t.Fatalf("role %+v", r)
+	}
+	g.EgressIPs = []string{"10.0.9.31"}
+	if r, err = role(g); err != nil || !r.EgressAway() || r.SNATTo() != netip.MustParseAddr("10.0.9.20") {
+		t.Fatalf("away: %+v %v", r, err)
+	}
+	if r, err = role(base); err != nil || r.Egress.IsValid() || r.EgressAway() || r.SNATTo() != netip.MustParseAddr("10.0.9.20") {
+		t.Fatalf("without an egress address: %+v %v", r, err)
+	}
+	for _, bad := range []string{"10.0.8.30", "10.0.9.20", "10.0.9.0", "10.0.9.1", "2001:db8::1", "x"} {
+		g := base
+		g.EgressIP = bad
+		if _, err := role(g); err == nil {
+			t.Errorf("egress address %q accepted", bad)
+		}
+		g = base
+		g.EgressIPs = []string{bad}
+		if _, err := role(g); err == nil {
+			t.Errorf("held address %q accepted", bad)
+		}
+	}
+	g = base
+	g.EgressIPs = []string{"10.0.9.40"}
+	g.LoadBalancer = &v1.GatewayLoadBalancer{TargetIPs: []string{"10.0.9.40"}, Sources: []string{"10.0.9.5"}}
+	if _, err := role(g); err == nil {
+		t.Error("an address both a target and an egress address accepted")
+	}
+}
+
+// State sync peers must be IPv4 addresses, named once, and hold only
+// addresses of the slot's subnet.
+func TestGatewayRoleStateSyncPeers(t *testing.T) {
+	base := v1.Gateway{Pool: "p", SlotID: "eni-1", MAC: "02:00:00:00:00:01", PrivateIP: "10.0.9.20", SubnetCIDR: "10.0.9.0/24", PublicIP: "203.0.113.9"}
+	role := func(peers ...v1.StateSyncPeer) (*GatewayRole, error) {
+		g := base
+		g.StateSync = &v1.GatewayStateSync{Peers: peers}
+		raw, err := json.Marshal(g)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{v1.LabelGateway: "true"}, Annotations: map[string]string{v1.AnnotationGateway: string(raw)}}}
+		return gatewayRole(p)
+	}
+	r, err := role(v1.StateSyncPeer{Node: "gw-2", Address: "10.0.1.2", EgressIPs: []string{"10.0.9.31", "10.0.9.30", "10.0.9.31"}}, v1.StateSyncPeer{Node: "gw-3", Address: "10.0.1.3", EgressIPs: []string{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := r.StateSync.Peers["gw-2"]
+	if p.Addr != netip.MustParseAddr("10.0.1.2") || !slices.Equal(p.Egress, []netip.Addr{netip.MustParseAddr("10.0.9.30"), netip.MustParseAddr("10.0.9.31")}) || len(r.StateSync.Peers) != 2 {
+		t.Fatalf("peers %+v", r.StateSync.Peers)
+	}
+	if r, err := role(); err != nil || r.StateSync == nil || len(r.StateSync.Peers) != 0 {
+		t.Fatalf("no peers: %+v %v", r, err)
+	}
+	for name, bad := range map[string][]v1.StateSyncPeer{
+		"an IPv6 address":           {{Node: "gw-2", Address: "2001:db8::2"}},
+		"no address":                {{Node: "gw-2"}},
+		"no name":                   {{Address: "10.0.1.2"}},
+		"twice":                     {{Node: "gw-2", Address: "10.0.1.2"}, {Node: "gw-2", Address: "10.0.1.3"}},
+		"an egress outside":         {{Node: "gw-2", Address: "10.0.1.2", EgressIPs: []string{"10.0.8.30"}}},
+		"an egress that is no addr": {{Node: "gw-2", Address: "10.0.1.2", EgressIPs: []string{"x"}}},
+	} {
+		if _, err := role(bad...); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+// Every slot of every pool is guarded in the host namespace, once each,
+// whatever its state; a MAC that does not parse is left out.
+func TestSlotMACsFromEveryPool(t *testing.T) {
+	pools := []v1.EgressPool{
+		{Status: v1.EgressPoolStatus{Slots: []v1.SlotStatus{{ID: "eni-2", MAC: "02:00:00:00:00:02"}, {ID: "eni-1", MAC: "02:00:00:00:00:01", State: v1.SlotSpare}}}},
+		{Status: v1.EgressPoolStatus{Slots: []v1.SlotStatus{{ID: "eni-1", MAC: "02:00:00:00:00:01"}, {ID: "eni-x", MAC: "not a mac"}, {ID: "eni-old"}}}},
+	}
+	var got []string
+	for _, m := range slotMACs(pools) {
+		got = append(got, m.String())
+	}
+	if want := []string{"02:00:00:00:00:01", "02:00:00:00:00:02"}; !slices.Equal(got, want) {
+		t.Fatalf("slot MACs %v, want %v", got, want)
+	}
+}

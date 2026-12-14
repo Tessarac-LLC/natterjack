@@ -40,7 +40,7 @@ provider "aws" {
 }
 
 module "natterjack" {
-  source = "github.com/Tessarac-LLC/natterjack//deploy/terraform/aws?ref=v1.1.0"
+  source = "github.com/Tessarac-LLC/natterjack//deploy/terraform/aws?ref=v1.2.0"
 
   cluster_name            = "prod-east"
   slot_subnets            = zipmap(module.vpc.azs, module.vpc.public_subnets)
@@ -257,8 +257,11 @@ No modules.
 
 | Name | Type |
 | ---- | ---- |
+| [aws_ec2_tag.adopted_eip_cluster](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/ec2_tag) | resource |
 | [aws_ec2_tag.routes](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/ec2_tag) | resource |
 | [aws_ec2_tag.routes_nat64](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/ec2_tag) | resource |
+| [aws_ec2_tag.slot_egress_eip](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/ec2_tag) | resource |
+| [aws_ec2_tag.slot_egress_ip](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/ec2_tag) | resource |
 | [aws_ec2_tag.slot_target_ip](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/ec2_tag) | resource |
 | [aws_eip.slot](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/eip) | resource |
 | [aws_eip_association.slot](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/eip_association) | resource |
@@ -266,6 +269,7 @@ No modules.
 | [aws_iam_role.controller](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/iam_role) | resource |
 | [aws_iam_role_policy.controller](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/iam_role_policy) | resource |
 | [aws_iam_role_policy.controller_gwlb](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/iam_role_policy) | resource |
+| [aws_iam_role_policy.controller_statesync](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/iam_role_policy) | resource |
 | [aws_lb.gwlb](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/lb) | resource |
 | [aws_lb_listener.gwlb](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/lb_listener) | resource |
 | [aws_lb_target_group.gwlb](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/lb_target_group) | resource |
@@ -274,24 +278,33 @@ No modules.
 | [aws_route.bootstrap](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/route) | resource |
 | [aws_route.nat64](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/route) | resource |
 | [aws_security_group.slot](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/security_group) | resource |
+| [aws_security_group.slot_untracked](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/security_group) | resource |
 | [aws_vpc_endpoint.gwlb](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_endpoint) | resource |
 | [aws_vpc_endpoint_service.gwlb](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_endpoint_service) | resource |
 | [aws_vpc_endpoint_service_allowed_principal.gwlb](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_endpoint_service_allowed_principal) | resource |
 | [aws_vpc_security_group_egress_rule.slot_ipv4](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_egress_rule) | resource |
 | [aws_vpc_security_group_egress_rule.slot_routed6](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_egress_rule) | resource |
+| [aws_vpc_security_group_egress_rule.untracked_ipv4](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_egress_rule) | resource |
+| [aws_vpc_security_group_egress_rule.untracked_ipv6](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_egress_rule) | resource |
 | [aws_vpc_security_group_ingress_rule.next_tunnel](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_ingress_rule) | resource |
 | [aws_vpc_security_group_ingress_rule.next_wireguard](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_ingress_rule) | resource |
 | [aws_vpc_security_group_ingress_rule.slot_geneve](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_ingress_rule) | resource |
 | [aws_vpc_security_group_ingress_rule.slot_health](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_ingress_rule) | resource |
 | [aws_vpc_security_group_ingress_rule.slot_routed](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_ingress_rule) | resource |
 | [aws_vpc_security_group_ingress_rule.slot_routed6](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_ingress_rule) | resource |
+| [aws_vpc_security_group_ingress_rule.state_sync](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_ingress_rule) | resource |
 | [aws_vpc_security_group_ingress_rule.tunnel](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_ingress_rule) | resource |
+| [aws_vpc_security_group_ingress_rule.untracked_ipv4](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_ingress_rule) | resource |
+| [aws_vpc_security_group_ingress_rule.untracked_ipv6](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_ingress_rule) | resource |
 | [aws_vpc_security_group_ingress_rule.wireguard](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/vpc_security_group_ingress_rule) | resource |
 | [terraform_data.first_slot](https://registry.terraform.io/providers/hashicorp/terraform/latest/docs/resources/data) | resource |
+| [terraform_data.slot_egress_ip](https://registry.terraform.io/providers/hashicorp/terraform/latest/docs/resources/data) | resource |
+| [terraform_data.slot_id](https://registry.terraform.io/providers/hashicorp/terraform/latest/docs/resources/data) | resource |
 | [terraform_data.slot_target_ip](https://registry.terraform.io/providers/hashicorp/terraform/latest/docs/resources/data) | resource |
 | [aws_caller_identity.gwlb](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/caller_identity) | data source |
 | [aws_ec2_public_ipv4_pool.slot](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/ec2_public_ipv4_pool) | data source |
 | [aws_eip.adopted](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/eip) | data source |
+| [aws_network_interface.existing_slot](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/network_interface) | data source |
 | [aws_network_interfaces.existing_gwlb_slots](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/network_interfaces) | data source |
 | [aws_network_interfaces.existing_slots](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/network_interfaces) | data source |
 | [aws_partition.gwlb](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/data-sources/partition) | data source |
@@ -325,6 +338,10 @@ No modules.
 | slot\_eip\_allocation\_ids | Existing Elastic IP allocations to give slots instead of new ones, keyed by slot as zone/index ("us-east-1a/0" is the zone's first slot). Use it to keep addresses others allow-list, such as a NAT gateway's after deleting the gateway. Terraform never releases an adopted address. | `map(string)` | `{}` | no |
 | slot\_ipv6 | Give every slot ENI an IPv6 address from its subnet, which must then have an IPv6 CIDR block. Null gives them one exactly when nat64\_route\_table\_ids is set: AWS asks that an appliance receiving routed IPv6 traffic support IPv6. | `bool` | `null` | no |
 | slots\_per\_subnet | Slots (ENI with an Elastic IP) per subnet. Two give a zone a warm replacement: the controller fails over by moving an attached slot or using a spare. | `number` | `2` | no |
+| state\_sync | Give each slot an egress address: a second secondary private IP, carrying the slot's Elastic IP, that the controller moves with a dead gateway's flows to a live slot of the zone (EgressPool spec.stateSync Enabled). Also grants the controller the moves and Elastic IP associations, and opens state\_sync\_port between node\_security\_group\_ids. Turning it on or off on existing slots needs them replaced: the plan's check says how. | `bool` | `false` | no |
+| state\_sync\_port | TCP port of the agents' state sync between gateway nodes, the chart's agent.stateSyncPort, opened between node\_security\_group\_ids when state\_sync is on. | `number` | `6087` | no |
+| state\_sync\_security\_group\_ids | With state\_sync, the security groups of the nodes gateways run on (those matching the pool's gatewayNodeSelector); state\_sync\_port is opened only between them. Null opens it between all of node\_security\_group\_ids. Pods that share a gateway node's security group (the VPC CNI's default) can still reach the port: mutual TLS and the handshake limits are what protect it. | `list(string)` | `null` | no |
+| state\_sync\_zones | With state\_sync, the zones (keys of slot\_subnets) whose slots get an egress address; null for every zone. Turning state\_sync on for existing slots replaces them: list one zone at a time (an empty list first turns on the controller's policy and the sync port and changes no slot), replace that zone's slots, then add the next. Turning it off goes the same way, removing a zone and replacing its slots. Slots of the other zones keep their Elastic IP on their primary address, held by Terraform, and their pool's EgressAddressMissing condition names them meanwhile. | `list(string)` | `null` | no |
 | tags | Tags added to every resource the module creates. Cannot override the natterjack.io and no\_manage tags. | `map(string)` | `{}` | no |
 | tunnel\_port | UDP port of the agent tunnel. Must match the chart's agent.tunnelPort. | `number` | `6081` | no |
 | wireguard\_port | UDP port of the agent WireGuard tunnel, used by pools with tunnel WireGuard. Must match the chart's agent.wireguardPort and differ from tunnel\_port. | `number` | `51871` | no |
@@ -340,6 +357,6 @@ No modules.
 | public\_ips | The addresses the cluster's selected traffic leaves from. Give these to anyone who allow-lists your egress. |
 | route\_mode | The route mode the module built for: the pools' spec.routeMode is "GatewayLoadBalancer" or "Direct" to match. |
 | slot\_security\_group\_id | Security group on every slot. In Direct mode it admits only the bootstrap and NAT64 sources, if any; in gatewayLoadBalancer mode, only GENEVE and the health check from the load balancer's subnets; a rule from outside the VPC makes the controller quarantine the slots. |
-| slots | Every slot: ENI ID, zone, public IP, IPv6 address (null unless slot\_ipv6), and Gateway Load Balancer target address (null in Direct mode). |
+| slots | Every slot: ENI ID, zone, public IP, IPv6 address (null unless slot\_ipv6), Gateway Load Balancer target address (null in Direct mode), and egress address (null without state\_sync). |
 | target\_group\_arn | The GENEVE target group the controller registers gateways in, for the pools' spec.gatewayLoadBalancer.targetGroupARN; null in Direct mode. |
 <!-- END_TF_DOCS -->

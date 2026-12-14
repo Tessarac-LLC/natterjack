@@ -17,11 +17,14 @@ limitations under the License.
 package v1alpha1
 
 import (
+	"encoding/base64"
+	"hash/fnv"
 	"net/netip"
 	"strconv"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 // The controller tells an agent it is a gateway through its own pod: the
@@ -34,6 +37,36 @@ const (
 	// AnnotationDrainStarted is set, as an RFC 3339 time, when the gateway
 	// must stop taking new flows because its slot is about to move.
 	AnnotationDrainStarted = Group + "/drain-started"
+	// AnnotationStateSyncCert holds the certificate the controller signed
+	// for a gateway of a pool with stateSync, base64 DER: for the key the
+	// agent published in ConditionStateSyncCSR, naming the pod's node and
+	// nothing else.
+	AnnotationStateSyncCert = Group + "/statesync-cert"
+	// AnnotationStateSyncCA holds the CA certificates, PEM, that peers'
+	// certificates must chain to: the current CA and, while a rotation
+	// settles, the one before it.
+	AnnotationStateSyncCA = Group + "/statesync-ca"
+	// ConditionEgressHeld is the pod condition in which a gateway publishes
+	// the egress addresses its data path holds, comma-separated, in its
+	// message, and in its reason the assignment it applied
+	// (EgressHeldReason). An address taken over from a dead gateway is held
+	// only after the agent tried to commit that gateway's flows of it: when
+	// state sync runs, they are in its conntrack first. The controller
+	// moves routes and target addresses to it only then, so their flows'
+	// first packets find their state.
+	ConditionEgressHeld corev1.PodConditionType = Group + "/egress-held"
+	// ConditionSlotHeld is True, with the slot's ID as its message, while
+	// the agent's gateway holds the slot interface in its gateway
+	// namespace with its data path applied; False otherwise. Only then may
+	// a state sync slot carry its untracked security group (TagUntracked),
+	// which admits all traffic: the gateway namespace's default-drop
+	// chains are what keep that traffic out.
+	ConditionSlotHeld corev1.PodConditionType = Group + "/slot-held"
+	// ConditionStateSyncCSR is the pod condition in which a gateway of a
+	// pool with stateSync publishes a certificate request for its key,
+	// base64 DER, in its message. Only the agent on a node can write it,
+	// and the controller signs it for that node alone.
+	ConditionStateSyncCSR corev1.PodConditionType = Group + "/statesync-csr"
 )
 
 // Gateway is the slot an agent serves as a gateway.
@@ -70,6 +103,118 @@ type Gateway struct {
 	// the gateway also takes routed flows the load balancer encapsulates. A
 	// field of its own, ignored by agents that predate the mode.
 	LoadBalancer *GatewayLoadBalancer `json:"loadBalancer,omitempty"`
+	// EgressIP is the slot's own egress address, which carries its Elastic
+	// IP (natterjack.io/egress-ip): the gateway translates new flows to it
+	// rather than to PrivateIP. Empty for a slot without one.
+	EgressIP string `json:"egressIP,omitempty"`
+	// EgressIPs are the egress addresses on the slot interface now: the
+	// slot's own while it is home, and any the controller moved here from a
+	// slot of the pool whose gateway died, whose flows this gateway carries
+	// on. A gateway whose own EgressIP is not among them is waiting for it
+	// to come home, and serves nothing meanwhile.
+	EgressIPs []string `json:"egressIPs,omitempty"`
+	// StateSync is set when the pool syncs connection state (spec.stateSync
+	// Enabled): the gateways this one exchanges flows with.
+	StateSync *GatewayStateSync `json:"stateSync,omitempty"`
+}
+
+// GatewayStateSync is who a gateway syncs connection state with.
+type GatewayStateSync struct {
+	// Peers are the other gateways of the pool in the slot's zone: each
+	// sends its flows to every other, and takes over their egress
+	// addresses when they die.
+	Peers []StateSyncPeer `json:"peers"`
+}
+
+// StateSyncPeer is one gateway a gateway syncs with.
+type StateSyncPeer struct {
+	// Node is the peer's node: the only name its certificate may carry.
+	Node string `json:"node"`
+	// Address is the IPv4 address the peer's agent listens on for sync.
+	Address string `json:"address"`
+	// EgressIPs are the egress addresses the peer holds now: the only ones
+	// whose flows it may send.
+	EgressIPs []string `json:"egressIPs"`
+}
+
+// AgentContainer is the agent pod's container that runs the agent.
+const AgentContainer = "agent"
+
+// SlotHeld is the slot the pod's agent says its gateway namespace holds
+// (ConditionSlotHeld), or "". A claim made before the agent's container
+// last started is not believed: the node may have rebooted since, and its
+// host namespace, not the gateway's, may hold the interface. The agent
+// says False before anything else when it starts, so its claim is fresh
+// once it is True again; one it could not withdraw (the API server out of
+// reach at boot) is older than the container, and ignored. Both times are
+// the node's own clock.
+func SlotHeld(p *corev1.Pod) string {
+	var started *metav1.Time
+	for i := range p.Status.ContainerStatuses {
+		cs := &p.Status.ContainerStatuses[i]
+		if cs.Name == AgentContainer && cs.State.Running != nil {
+			started = &cs.State.Running.StartedAt
+		}
+	}
+	if started == nil {
+		return ""
+	}
+	for _, c := range p.Status.Conditions {
+		if c.Type == ConditionSlotHeld && c.Status == corev1.ConditionTrue && !c.LastTransitionTime.Before(started) {
+			return c.Message
+		}
+	}
+	return ""
+}
+
+// EgressHeld are the egress addresses the pod's agent publishes its data
+// path holds, and the AssignmentHash of the assignment it applied; nil and
+// "" when it has published none.
+func EgressHeld(p *corev1.Pod) ([]string, string) {
+	for _, c := range p.Status.Conditions {
+		if c.Type != ConditionEgressHeld || c.Status != corev1.ConditionTrue {
+			continue
+		}
+		out := []string{}
+		for _, f := range strings.Split(c.Message, ",") {
+			if f = strings.TrimSpace(f); f != "" {
+				out = append(out, f)
+			}
+		}
+		return out, strings.TrimPrefix(c.Reason, egressHeldReason)
+	}
+	return nil, ""
+}
+
+// egressHeldReason starts the reason of ConditionEgressHeld; the
+// AssignmentHash of the assignment applied follows it.
+const egressHeldReason = "Applied"
+
+// EgressHeldReason is the reason an agent publishes with the egress
+// addresses it holds under the assignment raw (AnnotationGateway).
+func EgressHeldReason(raw string) string { return egressHeldReason + AssignmentHash(raw) }
+
+// AssignmentHash names an assignment (AnnotationGateway's value), so that
+// what an agent says of one is never taken for another.
+func AssignmentHash(raw string) string {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(raw))
+	return strconv.FormatUint(h.Sum64(), 16)
+}
+
+// StateSyncCSR is the certificate request the pod's agent publishes, or
+// nil when it has published none.
+func StateSyncCSR(p *corev1.Pod) []byte {
+	for _, c := range p.Status.Conditions {
+		if c.Type == ConditionStateSyncCSR && c.Status == corev1.ConditionTrue {
+			b, err := base64.StdEncoding.DecodeString(c.Message)
+			if err != nil {
+				return nil
+			}
+			return b
+		}
+	}
+	return nil
 }
 
 // GatewayLoadBalancer is what a gateway needs to serve a Gateway Load
@@ -89,6 +234,23 @@ type GatewayLoadBalancer struct {
 	// HealthCheckPort is the TCP port the gateway answers the load
 	// balancer's health check on, at each target address.
 	HealthCheckPort int32 `json:"healthCheckPort"`
+}
+
+// ReasonEgressAway is the gateway-ready reason of a gateway whose slot's
+// egress address is on another slot, which carries its flows: its data path
+// is applied, and the controller brings the address home to it.
+const ReasonEgressAway = "EgressAway"
+
+// ReasonStateSyncPending is the gateway-ready reason of a gateway whose
+// slot's egress address is away, while it waits for the flows of that
+// address from the gateway holding it: it reports EgressAway once it has
+// them, so they survive the address coming home.
+const ReasonStateSyncPending = "StateSyncPending"
+
+// EgressAwayMessage is the message of a ReasonEgressAway condition; it
+// names the slot, as GatewayReadyMessage does.
+func EgressAwayMessage(slotID string) string {
+	return "waiting for the egress address of slot " + slotID
 }
 
 // GatewayReadyMessage is the message of a true ConditionGatewayReady. It

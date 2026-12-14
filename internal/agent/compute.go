@@ -17,9 +17,11 @@ limitations under the License.
 package agent
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/netip"
 	"slices"
 	"strings"
@@ -93,7 +95,7 @@ type Snapshot struct {
 // the rest of the data path is still built.
 func Compute(s *Snapshot, marks *Marks) (Desired, []string) {
 	var problems []string
-	d := Desired{Excluded: s.Excluded, Rings: map[string][Buckets]uint32{}}
+	d := Desired{Excluded: s.Excluded, Rings: map[string][Buckets]uint32{}, SlotMACs: slotMACs(s.Pools)}
 
 	ipOf := NodeAddrs(s.Nodes, s.Agents, s.RememberedIPv4)
 	if ip, ok := NodeIP(s.Node); ok {
@@ -385,14 +387,113 @@ func gatewayRole(p *corev1.Pod) (*GatewayRole, error) {
 	if err != nil {
 		return nil, err
 	}
+	egress, held, err := egressAddrs(g, priv, subnet)
+	if err != nil {
+		return nil, err
+	}
+	if lb != nil {
+		for _, t := range lb.Targets {
+			if t == egress || slices.Contains(held, t) {
+				return nil, fmt.Errorf("gateway assignment for %s has %s as both a load balancer target and an egress address", g.SlotID, t)
+			}
+		}
+	}
+	sync, err := stateSync(g, subnet)
+	if err != nil {
+		return nil, err
+	}
 	// Every supported cloud puts the subnet router at the first host
 	// address.
 	router := subnet.Masked().Addr().Next()
 	return &GatewayRole{
 		Pool: g.Pool, SlotID: g.SlotID, MAC: strings.ToLower(g.MAC), Address: netip.PrefixFrom(priv, subnet.Bits()),
 		Router: router, Router6: router6, Public: pub, Routed: routed, Draining: p.Annotations[v1.AnnotationDrainStarted] != "",
-		WireGuard: g.Tunnel == v1.TunnelWireGuard, LoadBalancer: lb,
+		WireGuard: g.Tunnel == v1.TunnelWireGuard, LoadBalancer: lb, Egress: egress, Held: held, StateSync: sync,
 	}, nil
+}
+
+// stateSync reads the assignment's state sync peers. A peer's egress
+// addresses are of the same subnet, as every gateway of a zone's pool
+// shares the slot subnet: one outside it is refused with the role, since a
+// peer could otherwise be trusted with an address it can never hold.
+func stateSync(g v1.Gateway, subnet netip.Prefix) (*StateSync, error) {
+	in := g.StateSync
+	if in == nil {
+		return nil, nil
+	}
+	out := &StateSync{Peers: map[string]SyncPeer{}}
+	for _, p := range in.Peers {
+		addr, err := netip.ParseAddr(p.Address)
+		if err != nil || !addr.Is4() || p.Node == "" {
+			return nil, fmt.Errorf("gateway assignment for %s has an invalid state sync peer %q at %q", g.SlotID, p.Node, p.Address)
+		}
+		if _, dup := out.Peers[p.Node]; dup {
+			return nil, fmt.Errorf("gateway assignment for %s names state sync peer %q twice", g.SlotID, p.Node)
+		}
+		peer := SyncPeer{Addr: addr}
+		for _, s := range p.EgressIPs {
+			a, err := netip.ParseAddr(s)
+			if err != nil || !a.Is4() || !subnet.Contains(a) {
+				return nil, fmt.Errorf("gateway assignment for %s gives state sync peer %q an invalid egress address %q", g.SlotID, p.Node, s)
+			}
+			if !slices.Contains(peer.Egress, a) {
+				peer.Egress = append(peer.Egress, a)
+			}
+		}
+		slices.SortFunc(peer.Egress, netip.Addr.Compare)
+		out.Peers[p.Node] = peer
+	}
+	return out, nil
+}
+
+// slotMACs are the hardware addresses of every slot the pools list, sorted
+// and once each; one that does not parse is left out.
+func slotMACs(pools []v1.EgressPool) []net.HardwareAddr {
+	var out []net.HardwareAddr
+	for i := range pools {
+		for _, st := range pools[i].Status.Slots {
+			mac, err := net.ParseMAC(st.MAC)
+			if err != nil || len(mac) != 6 || slices.ContainsFunc(out, func(m net.HardwareAddr) bool { return bytes.Equal(m, mac) }) {
+				continue
+			}
+			out = append(out, mac)
+		}
+	}
+	slices.SortFunc(out, func(a, b net.HardwareAddr) int { return bytes.Compare(a, b) })
+	return out
+}
+
+// egressAddrs reads the assignment's egress addresses: each must be another
+// IPv4 address of the slot's subnet, as a secondary address of its
+// interface is.
+func egressAddrs(g v1.Gateway, priv netip.Addr, subnet netip.Prefix) (netip.Addr, []netip.Addr, error) {
+	parse := func(s string) (netip.Addr, error) {
+		a, err := netip.ParseAddr(s)
+		if err != nil || !a.Is4() || !subnet.Contains(a) || a == priv || a == subnet.Masked().Addr() || a == subnet.Masked().Addr().Next() {
+			return netip.Addr{}, fmt.Errorf("gateway assignment for %s has an invalid egress address %q: it must be another IPv4 address in the slot's subnet %s", g.SlotID, s, subnet)
+		}
+		return a, nil
+	}
+	var own netip.Addr
+	if g.EgressIP != "" {
+		a, err := parse(g.EgressIP)
+		if err != nil {
+			return netip.Addr{}, nil, err
+		}
+		own = a
+	}
+	var held []netip.Addr
+	for _, s := range g.EgressIPs {
+		a, err := parse(s)
+		if err != nil {
+			return netip.Addr{}, nil, err
+		}
+		if !slices.Contains(held, a) {
+			held = append(held, a)
+		}
+	}
+	slices.SortFunc(held, netip.Addr.Compare)
+	return own, held, nil
 }
 
 // minSourceBits is the widest load balancer source prefix taken: the widest

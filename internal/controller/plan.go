@@ -78,6 +78,18 @@ type Agent struct {
 	// the pod: a restarted agent serves its saved assignment before the
 	// controller writes it again.
 	Serves string
+	// Held are the egress addresses the agent's data path holds
+	// (ConditionEgressHeld), and HeldFor the assignment it said that of
+	// (AssignmentHash); GatewayRaw is the assignment written on its pod.
+	Held                []string
+	HeldFor, GatewayRaw string
+	// SlotHeld is the slot whose interface the agent says its gateway
+	// namespace holds (ConditionSlotHeld), or "".
+	SlotHeld string
+	// EgressAway is the slot whose gateway this agent runs with its data
+	// path up while the slot's egress address is on another slot
+	// (ReasonEgressAway), or "".
+	EgressAway string
 	// Pending reports whether the agent has yet to say whether it serves:
 	// no gateway condition yet, or waiting for its self-tests to settle.
 	Pending bool
@@ -97,6 +109,8 @@ type Pool struct {
 	// Created is when the pool was created: of two pools naming one target
 	// group, the older keeps it.
 	Created time.Time
+	// MovedRoutes is the pool's AnnotationMovedRoutes.
+	MovedRoutes map[string]string
 }
 
 // Input is everything the planner looks at.
@@ -121,7 +135,40 @@ type Input struct {
 	// a pool, with why: unlike one that failed to read, their gateways'
 	// old sources are not kept.
 	TargetGroupsGone map[string]string
+	// RecentEgress are the egress addresses this controller moved lately,
+	// by address: a read of the cloud that puts one elsewhere within
+	// RecentEgressFor of its move is stale (EC2 reads are eventually
+	// consistent) and is not acted on.
+	RecentEgress map[string]RecentEgress
+	// FollowSince is, by dead slot, when its routes or target address
+	// started waiting for the taker of its egress address to hold it, and
+	// TakeoverTimeout how long they wait (DefaultTakeoverTimeout when
+	// zero) before going to another serving slot without its flows.
+	FollowSince     map[string]time.Time
+	TakeoverTimeout time.Duration
+	// UntrackedFailed is, by slot, when adding its untracked security
+	// group last failed (cleared once it is on): its egress address comes
+	// home without waiting for the group.
+	UntrackedFailed map[string]time.Time
 }
+
+// RecentEgress is an egress address move this controller made.
+type RecentEgress struct {
+	To string
+	At time.Time
+}
+
+// RecentEgressFor is how long the controller trusts its own move of an
+// egress address over a read of the cloud that contradicts it. EC2's
+// DescribeNetworkInterfaces is eventually consistent: a read right after
+// AssignPrivateIpAddresses can still show the address where it was.
+const RecentEgressFor = time.Minute
+
+// DefaultTakeoverTimeout is how long a dead slot's routes and target
+// address wait for the taker of its egress address to say it holds it,
+// with the flows committed, before going to another serving slot without
+// them. A taker commits from memory and reports within seconds.
+const DefaultTakeoverTimeout = 30 * time.Second
 
 // Detach removes a slot from its node.
 type Detach struct {
@@ -177,6 +224,54 @@ type Plan struct {
 	// UntaggedRoutes are, per pool, the routes to its slots in route tables
 	// not tagged for this cluster, sorted: they never move.
 	UntaggedRoutes map[string][]UntaggedRoute
+	// EgressMoves move egress addresses between slots; they run with the
+	// route and target moves, before the agents are told.
+	EgressMoves []EgressMove
+	// EgressAssociations associate Elastic IPs with their egress addresses
+	// where those end up; they run after the agents are told.
+	EgressAssociations []EgressAssociation
+	// EgressMissing names, by pool with stateSync, the slots whose egress
+	// address cannot be used, each as "<slot>: <why>".
+	EgressMissing map[string][]string
+	// UntrackedChanges add a state sync slot's untracked security group
+	// while its gateway holds it, and take it off otherwise. Removals run
+	// first, before anything else in a pass, additions last.
+	UntrackedChanges []UntrackedChange
+	// MovedRoutes is, by pool, what AnnotationMovedRoutes should hold once
+	// every route move of this pass succeeded: nil or empty clears it.
+	// routeAdds are the routes it starts remembering this pass (moving
+	// with a dead slot's address), routeReturns those it forgets as they
+	// go home: the reconciler records the adds before the moves and
+	// forgets the returns only after them (movedRoutesBefore, After).
+	MovedRoutes             map[string]map[string]string
+	routeAdds, routeReturns map[string]map[string]string
+	// FollowWaiting holds the dead slots whose routes or target address
+	// wait this pass for the taker of their egress address, or gave up
+	// waiting and have yet to move: their clock (Input.FollowSince) is
+	// kept, so a move that fails after giving up is retried every pass.
+	FollowWaiting map[string]bool
+	// gateways describes each agent pod in Agents, and restarting each
+	// slot kept on a node while its agent restarts, for syncPeers.
+	gateways   map[string]gatewayNode
+	restarting map[string]restartingGateway
+	// holders describes the node of every slot attached to one, for
+	// syncPeers to keep a dead holder of addresses a peer.
+	holders map[string]restartingGateway
+	// egressAt is the slot each egress address ends up on, after this
+	// pass's moves.
+	egressAt map[string]string
+}
+
+// gatewayNode is where a gateway runs, for its peers.
+type gatewayNode struct {
+	node, subnet string
+	addr         netip.Addr
+}
+
+// restartingGateway is a gateway whose agent is restarting.
+type restartingGateway struct {
+	gatewayNode
+	pool string
 }
 
 // UntaggedRoute is a route to a slot in a route table the controller may not
@@ -191,6 +286,9 @@ type UntaggedRoute struct {
 type AgentWant struct {
 	Gateway      v1.Gateway
 	DrainStarted time.Time // zero unless draining
+	// SyncCert and SyncCA are the state sync certificate and CA bundle
+	// (AnnotationStateSyncCert, AnnotationStateSyncCA); empty for none.
+	SyncCert, SyncCA string
 }
 
 // Compute plans one reconcile.
@@ -238,8 +336,46 @@ func Compute(in Input) Plan {
 		}
 		p.Detaches = append(p.Detaches, d)
 	}
-	planRoutes(in, &p, byInstance)
-	planLoadBalancers(in, &p, byInstance)
+	e := planEgress(in, &p, byInstance)
+	planUntracked(in, &p, byInstance)
+	planRoutes(in, &p, byInstance, e)
+	planMovedRoutes(in, &p, e)
+	planLoadBalancers(in, &p, byInstance, e)
+	subnetOf := map[string]string{}
+	for _, s := range in.Slots {
+		subnetOf[s.ID] = s.SubnetID
+	}
+	p.gateways = map[string]gatewayNode{}
+	for i := range in.Nodes {
+		n := &in.Nodes[i]
+		if n.Agent == nil {
+			continue
+		}
+		if w, ok := p.Agents[n.Agent.Pod]; ok {
+			p.gateways[n.Agent.Pod] = gatewayNode{node: n.Name, subnet: subnetOf[w.Gateway.SlotID], addr: n.Addr}
+		}
+	}
+	for slot, q := range p.restarting {
+		q.subnet = subnetOf[slot]
+		p.restarting[slot] = q
+	}
+	p.holders = map[string]restartingGateway{}
+	for _, s := range in.Slots {
+		if n := byInstance[s.Instance]; s.Instance != "" && n != nil {
+			p.holders[s.ID] = restartingGateway{gatewayNode: gatewayNode{node: n.Name, subnet: s.SubnetID, addr: n.Addr}, pool: poolOf(p, s.ID)}
+		}
+	}
+	syncs := map[string]bool{}
+	for _, pool := range in.Pools {
+		syncs[pool.Name] = pool.Spec.StateSyncEnabled()
+	}
+	for pod, w := range p.Agents {
+		if syncs[w.Gateway.Pool] {
+			w.Gateway.StateSync = &v1.GatewayStateSync{}
+			p.Agents[pod] = w
+		}
+	}
+	p.syncPeers()
 	return p
 }
 
@@ -312,7 +448,7 @@ func (pp *planner) run(slots []cloud.Slot, owners map[string][]string) []v1.Slot
 
 	status := map[string]v1.SlotStatus{}
 	set := func(s cloud.Slot, state v1.SlotState, node, reason string) {
-		status[s.ID] = v1.SlotStatus{ID: s.ID, Zone: s.Zone, PublicIP: s.PublicIP, State: state, Node: node, Reason: reason}
+		status[s.ID] = v1.SlotStatus{ID: s.ID, Zone: s.Zone, PublicIP: s.PublicIP, MAC: s.MAC, State: state, Node: node, Reason: reason}
 	}
 
 	// serving holds slots that stay on a healthy node, per zone, in priority
@@ -364,6 +500,10 @@ func (pp *planner) run(slots []cloud.Slot, owners map[string][]string) []v1.Slot
 			state = v1.SlotActive
 		}
 		set(s, state, node.Name, fmt.Sprintf("the agent on node %s is restarting; the slot moves if it is not back in %s", node.Name, left.Round(time.Second)))
+		if pp.plan.restarting == nil {
+			pp.plan.restarting = map[string]restartingGateway{}
+		}
+		pp.plan.restarting[s.ID] = restartingGateway{gatewayNode: gatewayNode{node: node.Name, addr: node.Addr}, pool: pp.pool.Name}
 	}
 	for _, zone := range slices.Sorted(maps.Keys(serving)) {
 		for _, s := range serving[zone] {
@@ -389,6 +529,15 @@ func (pp *planner) run(slots []cloud.Slot, owners map[string][]string) []v1.Slot
 	}
 
 	for _, s := range free {
+		if s.Untracked {
+			// Attached carrying the untracked group, it would come up with
+			// nothing in AWS keeping the internet out until its gateway
+			// holds it: it waits for the group to come off (this pass, or a
+			// later one if that fails), and the next free slot of its zone
+			// takes the node meanwhile.
+			set(s, v1.SlotPending, "", "waiting for its untracked security group ("+strings.Join(s.UntrackedOn, ", ")+") to come off before it is attached")
+			continue
+		}
 		if pp.atCap(capacity[s.Zone]) {
 			set(s, v1.SlotSpare, "", fmt.Sprintf("zone %s already has maxGatewaysPerZone gateways", s.Zone))
 			continue
@@ -517,7 +666,7 @@ func (pp *planner) gateway(s cloud.Slot) v1.Gateway {
 	if tunnel == "" {
 		tunnel = v1.TunnelGeneve
 	}
-	return v1.Gateway{Pool: pp.pool.Name, SlotID: s.ID, MAC: s.MAC, PrivateIP: s.PrivateIP, SubnetCIDR: s.SubnetCIDR, PublicIP: s.PublicIP, Tunnel: tunnel, RoutedSources: s.RoutedSources, RoutedSources6: s.RoutedSources6, Router6: s.Router6}
+	return v1.Gateway{Pool: pp.pool.Name, SlotID: s.ID, MAC: s.MAC, PrivateIP: s.PrivateIP, SubnetCIDR: s.SubnetCIDR, PublicIP: s.PublicIP, Tunnel: tunnel, RoutedSources: s.RoutedSources, RoutedSources6: s.RoutedSources6, Router6: s.Router6, EgressIP: s.EgressIP}
 }
 
 // choose picks the node for a free slot: an eligible node in the slot's zone

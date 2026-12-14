@@ -66,6 +66,8 @@ func run() error {
 		renewDeadline  = flag.Duration("leader-renew-deadline", 4*time.Second, "how long the leader keeps trying to renew before it gives the lease up")
 		retryPeriod    = flag.Duration("leader-retry-period", time.Second, "how often replicas try to take or renew the lease")
 		resync         = flag.Duration("resync", 30*time.Second, "how often to re-read the cloud when nothing in the cluster changes")
+		caSecret       = flag.String("state-sync-ca-secret", "natterjack-statesync-ca", "Secret, in --namespace, holding the CA that signs the certificates gateways of pools with stateSync present to each other; created when first needed and rotated before it expires. Empty signs none")
+		takeover       = flag.Duration("takeover-timeout", controller.DefaultTakeoverTimeout, "with stateSync, how long a dead slot's routes and target address wait for the gateway that took its egress address to say it holds it before moving without its flows")
 		showVersion    = flag.Bool("version", false, "print the release and exit")
 	)
 	opts := zap.Options{}
@@ -145,8 +147,11 @@ func run() error {
 		ServiceAccount:     *serviceAccount,
 		IdentityHint:       hint,
 		Resync:             *resync,
+		TakeoverTimeout:    *takeover,
 		Health:             health,
 		Now:                time.Now,
+		CASecret:           *caSecret,
+		CAReader:           mgr.GetAPIReader(),
 	}
 	if err := r.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("slot controller: %w", err)

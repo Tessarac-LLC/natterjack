@@ -70,18 +70,71 @@ type Slot struct {
 	// natterjack.io/target-ip tag. Empty when the slot has none.
 	TargetIP string
 	// SecondaryIPs are the secondary private IPv4 addresses on the slot
-	// interface now: its own target address, and any moved here from a slot
-	// whose gateway died.
+	// interface now: its own target and egress addresses, and any moved here
+	// from a slot whose gateway died.
 	SecondaryIPs []string
+	// EgressIP is the slot's egress address: a secondary private IP created
+	// with it and named in its natterjack.io/egress-ip tag, which carries
+	// its Elastic IP and may float to another slot of the subnet. Empty for
+	// a slot without one, whose Elastic IP is on its primary address.
+	EgressIP string
+	// EgressAllocationID is the allocation ID of the slot's Elastic IP,
+	// named in its natterjack.io/egress-eip tag. The controller associates
+	// it with EgressIP wherever that address is.
+	EgressAllocationID string
+	// EgressAssociation is where that Elastic IP is associated now; zero
+	// when it is not associated, or the slot has no egress address.
+	EgressAssociation Association
+	// EgressUnknown, when set, says why the slot's Elastic IP could not be
+	// read this pass (DescribeAddresses failed): EgressAssociation and
+	// PublicIP are not known, and the controller leaves the association
+	// as it is unless the address itself moves.
+	EgressUnknown string
+	// EgressDenied is set with EgressUnknown when the read was refused for
+	// lack of permission: the controller's role is missing its state sync
+	// policy, a configuration fault reported on its readiness, not a
+	// transient one.
+	EgressDenied bool
 	// UntaggedRoutes are the routes that target this slot in route tables
 	// not tagged for this cluster. They never move: their traffic waits for
 	// the slot itself to move. Zone is not set.
 	UntaggedRoutes []Route
 	// Tags on the slot, used to match it to a pool.
 	Tags map[string]string
+	// UntrackedGroup is the untracked security group the controller adds
+	// to this slot: of this cluster's untracked groups in the slot's VPC
+	// (tagged natterjack.io/cluster and natterjack.io/untracked=true, of
+	// exactly the untracked shape: all traffic in from everywhere, and
+	// out; see the EC2 user guide, "Untracked connections"), the one
+	// tagged natterjack.io/subnet with the slot's subnet, or else the
+	// lowest ID; "" when there is none. EC2 then does not track the
+	// connections of an interface it is on, which a state sync takeover
+	// needs: a tracked interface drops the replies of a TCP connection it
+	// did not see start. The controller adds it to a state sync slot only
+	// while the slot's gateway holds the interface, and takes every one of
+	// the cluster's untracked groups off otherwise (cloud.Untracker).
+	UntrackedGroup string
+	// UntrackedOn are the cluster's untracked groups on the slot now (any
+	// of them, not only UntrackedGroup), Untracked whether there is one,
+	// and Groups all of the slot's security groups.
+	UntrackedOn []string
+	Untracked   bool
+	Groups      []string
+	// ForeignGroups are the slot's security groups not tagged
+	// natterjack.io/cluster with this cluster's name. The controller may
+	// write a slot's groups only when every one is tagged (its IAM policy),
+	// so with one of them it cannot add or remove the untracked group.
+	ForeignGroups []string
 	// Problems are failed safety checks, in plain language. A slot with any
 	// problem is quarantined and never attached.
 	Problems []string
+}
+
+// Association is an Elastic IP's association: the interface and private IP
+// it is associated with.
+type Association struct {
+	Slot      string
+	PrivateIP string
 }
 
 // Route is one route-table entry whose target is a slot.
@@ -155,6 +208,30 @@ type LoadBalancer interface {
 	// MoveTargetIP moves a secondary private IP to slotID's interface,
 	// from whichever interface of the subnet holds it.
 	MoveTargetIP(ctx context.Context, ip, slotID string) error
+}
+
+// Untracker is implemented by providers whose slots can carry an
+// untracked security group (Slot.UntrackedGroup).
+type Untracker interface {
+	// SetUntracked adds add to slotID's security groups and takes remove
+	// off, in one change, leaving the others as they are.
+	SetUntracked(ctx context.Context, slotID string, add, remove []string) error
+}
+
+// EgressMover is implemented by providers whose slots can have egress
+// addresses (spec.stateSync).
+type EgressMover interface {
+	// MoveEgressIP moves a secondary private IP to slotID's interface, from
+	// whichever interface of the subnet holds it. The Elastic IP
+	// associated with it does not follow: AssociateEgressIP moves it.
+	MoveEgressIP(ctx context.Context, ip, slotID string) error
+	// AssignEgressIP assigns a secondary private IP that no slot holds to
+	// slotID's interface. Unlike MoveEgressIP it never takes the address
+	// from another interface: it fails when anything in the subnet uses it.
+	AssignEgressIP(ctx context.Context, ip, slotID string) error
+	// AssociateEgressIP associates the Elastic IP allocationID with ip on
+	// slotID's interface, taking it from wherever it is associated.
+	AssociateEgressIP(ctx context.Context, allocationID, ip, slotID string) error
 }
 
 // LoadBalancerState is a target group as the cloud reports it.

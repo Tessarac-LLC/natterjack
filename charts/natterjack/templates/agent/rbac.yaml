@@ -42,7 +42,8 @@ subjects:
     namespace: {{ .Release.Namespace | quote }}
 ---
 # In the release namespace: report its data path and gateway conditions on
-# its own pod (the admission policy enforces "own"), and watch its DaemonSet
+# its own pod (the admission policy enforces "own"), record events on it, and
+# watch its DaemonSet
 # to tell an uninstall from a restart. The watch matters: an uninstall
 # deletes this Role with the DaemonSet, so the agent cannot ask at shutdown.
 apiVersion: rbac.authorization.k8s.io/v1
@@ -56,6 +57,10 @@ rules:
   - apiGroups: [""]
     resources: [pods/status]
     verbs: [patch]
+  # Events on its own pod, such as a state sync takeover's result.
+  - apiGroups: [events.k8s.io]
+    resources: [events]
+    verbs: [create, patch]
   - apiGroups: [apps]
     resources: [daemonsets]
     verbs: [get, list, watch]

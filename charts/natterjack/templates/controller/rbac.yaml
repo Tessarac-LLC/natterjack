@@ -79,6 +79,15 @@ rules:
   - apiGroups: [events.k8s.io]
     resources: [events]
     verbs: [create, patch]
+  # The state sync CA, created the first time a pool asks for state sync
+  # (create cannot be narrowed to a name) and rotated before it expires.
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [{{ include "natterjack.fullname" . }}-statesync-ca]
+    verbs: [get, update]
   # Leader election records its transitions through the core events API.
   - apiGroups: [""]
     resources: [events]

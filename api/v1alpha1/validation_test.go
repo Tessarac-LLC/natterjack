@@ -118,6 +118,11 @@ func TestEgressPoolValidation(t *testing.T) {
 		{name: "load balancer settings in direct mode", obj: pool(v1.EgressPoolSpec{GatewayLoadBalancer: &v1.GatewayLoadBalancerSpec{TargetGroupARN: tgARN}}), wantErr: "gatewayLoadBalancer is required with routeMode GatewayLoadBalancer, and allowed only with it"},
 		{name: "unknown route mode", obj: pool(v1.EgressPoolSpec{RouteMode: "Anycast"}), wantErr: "spec.routeMode"},
 		{name: "not a target group", obj: pool(v1.EgressPoolSpec{RouteMode: v1.RouteModeGatewayLoadBalancer, GatewayLoadBalancer: &v1.GatewayLoadBalancerSpec{TargetGroupARN: "arn:aws:elasticloadbalancing:us-east-1:111122223333:loadbalancer/gwy/nj/0123456789abcdef"}}), wantErr: "spec.gatewayLoadBalancer.targetGroupARN"},
+		{name: "state sync on", obj: pool(v1.EgressPoolSpec{StateSync: v1.StateSyncEnabled})},
+		{name: "state sync on behind a load balancer", obj: pool(v1.EgressPoolSpec{StateSync: v1.StateSyncEnabled, RouteMode: v1.RouteModeGatewayLoadBalancer, GatewayLoadBalancer: &v1.GatewayLoadBalancerSpec{TargetGroupARN: tgARN}})},
+		{name: "state sync off", obj: pool(v1.EgressPoolSpec{StateSync: v1.StateSyncDisabled})},
+		{name: "unknown state sync", obj: pool(v1.EgressPoolSpec{StateSync: "On"}), wantErr: "spec.stateSync"},
+		{name: "lower-case state sync", obj: pool(v1.EgressPoolSpec{StateSync: "enabled"}), wantErr: "spec.stateSync"},
 		{name: "health check port out of range", obj: pool(v1.EgressPoolSpec{RouteMode: v1.RouteModeGatewayLoadBalancer, GatewayLoadBalancer: &v1.GatewayLoadBalancerSpec{TargetGroupARN: tgARN, HealthCheckPort: 70000}}), wantErr: "spec.gatewayLoadBalancer.healthCheckPort"},
 	})
 }
@@ -132,7 +137,7 @@ func TestEgressPoolDefaults(t *testing.T) {
 	}
 	if p.Spec.Tunnel != v1.TunnelGeneve || p.Spec.DrainSeconds != 60 ||
 		p.Spec.Probe.IntervalMilliseconds != 100 || p.Spec.Probe.FailureThreshold != 3 ||
-		p.Spec.SafetyChecks != v1.SafetyChecksEnforce || p.Spec.RouteMode != v1.RouteModeDirect {
+		p.Spec.SafetyChecks != v1.SafetyChecksEnforce || p.Spec.RouteMode != v1.RouteModeDirect || p.Spec.StateSync != v1.StateSyncDisabled || p.Spec.StateSyncEnabled() {
 		t.Fatalf("defaults not applied: %+v", p.Spec)
 	}
 	lb := pool(v1.EgressPoolSpec{RouteMode: v1.RouteModeGatewayLoadBalancer, GatewayLoadBalancer: &v1.GatewayLoadBalancerSpec{TargetGroupARN: tgARN}})

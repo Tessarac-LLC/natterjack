@@ -19,6 +19,18 @@ locals {
     "node.k8s.amazonaws.com/no_manage" = "true"
   }
 
+  # The zones whose slots have an egress address (state_sync), and those
+  # slots: one zone at a time while existing slots are replaced.
+  sync_zones = var.state_sync ? (var.state_sync_zones == null ? keys(var.slot_subnets) : var.state_sync_zones) : []
+  sync_slots = { for k, v in local.slots : k => v if contains(local.sync_zones, v.zone) }
+
+  # The gateway nodes' groups reach each other on the state sync port.
+  sync_security_group_ids = var.state_sync_security_group_ids == null ? var.node_security_group_ids : var.state_sync_security_group_ids
+  sync_security_group_pairs = {
+    for p in setproduct(range(length(local.sync_security_group_ids)), range(length(local.sync_security_group_ids))) :
+    "${p[0]}/${p[1]}" => { from = local.sync_security_group_ids[p[0]], to = local.sync_security_group_ids[p[1]] }
+  }
+
   # Every node group can reach every other. Keyed by position: the IDs of
   # groups created in the same apply are unknown at plan time.
   node_security_group_pairs = {
@@ -64,7 +76,9 @@ resource "aws_security_group" "slot" {
   name_prefix = "natterjack-${var.cluster_name}-slot-"
   description = "Natterjack egress slots: only replies from the internet return."
   vpc_id      = one(local.vpc_ids)
-  tags        = merge(var.tags, { Name = "natterjack-${var.cluster_name}-slot" })
+  # With state_sync, natterjack.io/cluster: the controller may set a slot's
+  # security groups only to this cluster's, and a slot keeps this one.
+  tags = merge(var.tags, { Name = "natterjack-${var.cluster_name}-slot" }, var.state_sync ? { "natterjack.io/cluster" = var.cluster_name } : {})
 
   lifecycle {
     create_before_destroy = true
@@ -96,13 +110,21 @@ resource "aws_network_interface" "slot" {
   security_groups    = [aws_security_group.slot.id]
   source_dest_check  = false
   ipv6_address_count = local.slot_ipv6 ? 1 : null
-  description        = "Natterjack egress slot for ${var.cluster_name}"
-  tags               = merge(var.tags, { Name = "natterjack-${var.cluster_name}-${each.key}" }, local.slot_tags)
+  # With state_sync, one secondary address: the slot's egress address.
+  private_ips_count = contains(local.sync_zones, each.value.zone) ? 1 : null
+  description       = "Natterjack egress slot for ${var.cluster_name}"
+  tags              = merge(var.tags, { Name = "natterjack-${var.cluster_name}-${each.key}" }, local.slot_tags)
 
-  # The controller attaches and detaches slots. An attachment block here would
-  # fight it.
+  # The controller attaches and detaches slots, and with state_sync moves
+  # egress addresses between them: an attachment block here would fight it,
+  # and so would Terraform "repairing" a slot whose address another holds.
+  # Turning state_sync on adds no address to an existing slot: replace it
+  # (statesync.tf says how).
   lifecycle {
-    ignore_changes = [attachment]
+    # With state_sync the controller adds the untracked group to a slot
+    # while its gateway holds it, and takes it off otherwise (statesync.tf):
+    # Terraform sets the slot's groups at creation and leaves them after.
+    ignore_changes = [attachment, private_ips, private_ip_list, private_ip_list_enabled, private_ips_count, security_groups]
 
     # Keying by zone keeps it to one subnet per zone, as long as the key is
     # the subnet's own zone.
@@ -120,7 +142,9 @@ resource "aws_eip" "slot" {
   # The customer's own addresses (BYOIP), when given; Amazon's otherwise.
   public_ipv4_pool = var.eip_public_ipv4_pool
   ipam_pool_id     = var.eip_ipam_pool_id
-  tags             = merge(var.tags, { Name = "natterjack-${var.cluster_name}-${each.key}" })
+  # With state_sync, natterjack.io/cluster: the controller may associate
+  # only this cluster's Elastic IPs. Without, the tags are as before.
+  tags = merge(var.tags, { Name = "natterjack-${var.cluster_name}-${each.key}" }, var.state_sync ? { "natterjack.io/cluster" = var.cluster_name } : {})
 }
 
 # The BYOIP pool is looked up first: an ID that names no pool in this
@@ -142,8 +166,19 @@ locals {
   )
 }
 
+# With state_sync the controller associates each Elastic IP with its slot's
+# egress address, wherever that address is (statesync.tf), so Terraform
+# holds no association that would fight it: only for slots of zones not
+# turned over to state sync yet (state_sync_zones), which keep theirs.
 resource "aws_eip_association" "slot" {
-  for_each = local.slots
+  for_each = { for k, v in local.slots : k => v if !contains(keys(local.sync_slots), k) }
+
+  # A zone leaving state_sync_zones without its slots replaced: its egress
+  # tags go first, so the controller no longer associates the Elastic IP
+  # with the egress address once Terraform has put it on the primary.
+  # Terraform orders this create after those destroys only through this
+  # dependency; without it they run in parallel.
+  depends_on = [aws_ec2_tag.slot_egress_ip, aws_ec2_tag.slot_egress_eip]
 
   allocation_id        = local.slot_eips[each.key].allocation_id
   network_interface_id = local.slot_enis[each.key].id
@@ -424,5 +459,24 @@ check "route_mode_matches_existing_slots" {
     error_message = (local.gwlb
       ? "route_mode is \"gatewayLoadBalancer\" (the module's default), but this cluster has Direct slots (${join(", ", sort(setsubtract(data.aws_network_interfaces.existing_slots.ids, data.aws_network_interfaces.existing_gwlb_slots.ids)))}). This change replaces them with Gateway Load Balancer slots and repoints the bootstrap and NAT64 routes at the load balancer's endpoints; EgressPools that still say routeMode: Direct stop carrying routed egress. To keep Direct mode, set route_mode = \"direct\". To switch, apply and then set every pool's spec from the egress_pool_route output at once."
     : "route_mode is \"direct\", but this cluster has Gateway Load Balancer slots (${join(", ", sort(data.aws_network_interfaces.existing_gwlb_slots.ids))}). This change replaces them with Direct slots and removes the load balancer; EgressPools that still say routeMode: GatewayLoadBalancer stop carrying routed egress. To switch, apply and then set every pool's spec from the egress_pool_route output at once.")
+  }
+}
+
+# The slots' security groups. Terraform sets them when it makes a slot and
+# leaves them after (ignore_changes above): with state_sync the controller
+# adds and removes the untracked group, and ignore_changes cannot depend on
+# a variable. So that a change made outside both still shows, every plan
+# and apply warns when a slot of this cluster carries a group that is
+# neither the slot group nor, with state_sync, the untracked group.
+data "aws_network_interface" "existing_slot" {
+  for_each = toset(data.aws_network_interfaces.existing_slots.ids)
+  id       = each.value
+}
+
+check "slot_security_groups" {
+  assert {
+    condition = alltrue([for id, e in data.aws_network_interface.existing_slot :
+    length(setsubtract(e.security_groups, concat([aws_security_group.slot.id], aws_security_group.slot_untracked[*].id))) == 0])
+    error_message = "These slots carry security groups this module did not give them: ${join("; ", [for id, e in data.aws_network_interface.existing_slot : "${id}: ${join(", ", sort(setsubtract(e.security_groups, concat([aws_security_group.slot.id], aws_security_group.slot_untracked[*].id))))}" if length(setsubtract(e.security_groups, concat([aws_security_group.slot.id], aws_security_group.slot_untracked[*].id))) > 0])}. Terraform does not change a slot's groups after making it (the controller adds and removes the untracked group). A group admitting traffic from outside the VPC quarantines the slot; with state_sync, one the controller does not know blocks it from setting the slot's groups. Remove them: aws ec2 modify-network-interface-attribute --network-interface-id <slot> --groups <the slot group, and the untracked group if the controller put it there>."
   }
 }

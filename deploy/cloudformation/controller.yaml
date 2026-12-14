@@ -59,6 +59,20 @@ Parameters:
       that target group, and move target addresses onto this cluster's slots.
       Empty for direct mode.
     AllowedPattern: "^$|^arn:[a-z-]+:elasticloadbalancing:[a-z0-9-]+:[0-9]{12}:targetgroup/[A-Za-z0-9-]{1,32}/[0-9a-f]+$"
+  StateSync:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      "true" when the slots stack has StateSync "true", for EgressPools with
+      spec.stateSync Enabled: the role may then move the slots' egress
+      addresses between this cluster's slots and associate their Elastic IPs
+      (tagged natterjack.io/cluster) with them, and, with
+      NodeSecurityGroupId, nodes may reach each other on the state sync port.
+  StateSyncPort:
+    Type: Number
+    Default: 6087
+    Description: TCP port of the agents' state sync between gateways; the chart's agent.stateSyncPort.
 
 Conditions:
   HasNodeGroup: !Not [!Equals [!Ref NodeSecurityGroupId, ""]]
@@ -70,6 +84,10 @@ Conditions:
     - !Not [!Equals [!Ref NextWireGuardPort, "0"]]
   HasBoundary: !Not [!Equals [!Ref PermissionsBoundary, ""]]
   HasGatewayLoadBalancer: !Not [!Equals [!Ref TargetGroupArn, ""]]
+  HasStateSync: !Equals [!Ref StateSync, "true"]
+  HasStateSyncRule: !And
+    - !Condition HasNodeGroup
+    - !Condition HasStateSync
 
 Rules:
   NextWireGuardPortDiffers:
@@ -248,6 +266,83 @@ Resources:
                 ]
               }
           - !Ref AWS::NoValue
+        # Slots with egress addresses (StateSync) only. It matches the
+        # Terraform module's controller-policy-statesync.json.tftpl
+        # statement for statement; policy_test.go checks it against
+        # policy_statesync.json.
+        - !If
+          - HasStateSync
+          - PolicyName: natterjack-controller-statesync
+            PolicyDocument: !Sub |
+              {
+                "Version": "2012-10-17",
+                "Statement": [
+                  {
+                    "Sid": "ReadElasticIPs",
+                    "Effect": "Allow",
+                    "Action": [
+                      "ec2:DescribeAddresses"
+                    ],
+                    "Resource": "*"
+                  },
+                  {
+                    "Sid": "MoveEgressAddressesOnlyOntoThisClustersEgressENIs",
+                    "Effect": "Allow",
+                    "Action": [
+                      "ec2:AssignPrivateIpAddresses",
+                      "ec2:AssociateAddress"
+                    ],
+                    "Resource": "arn:${AWS::Partition}:ec2:*:*:network-interface/*",
+                    "Condition": {
+                      "StringEquals": {
+                        "aws:ResourceTag/natterjack.io/egress": "true",
+                        "aws:ResourceTag/natterjack.io/cluster": "${ClusterName}"
+                      }
+                    }
+                  },
+                  {
+                    "Sid": "AssociateOnlyThisClustersElasticIPs",
+                    "Effect": "Allow",
+                    "Action": [
+                      "ec2:AssociateAddress"
+                    ],
+                    "Resource": "arn:${AWS::Partition}:ec2:*:*:elastic-ip/*",
+                    "Condition": {
+                      "StringEquals": {
+                        "aws:ResourceTag/natterjack.io/cluster": "${ClusterName}"
+                      }
+                    }
+                  },
+                  {
+                    "Sid": "SetSecurityGroupsOnlyOnThisClustersEgressENIs",
+                    "Effect": "Allow",
+                    "Action": [
+                      "ec2:ModifyNetworkInterfaceAttribute"
+                    ],
+                    "Resource": "arn:${AWS::Partition}:ec2:*:*:network-interface/*",
+                    "Condition": {
+                      "StringEquals": {
+                        "aws:ResourceTag/natterjack.io/egress": "true",
+                        "aws:ResourceTag/natterjack.io/cluster": "${ClusterName}"
+                      }
+                    }
+                  },
+                  {
+                    "Sid": "SetOnlyThisClustersSecurityGroups",
+                    "Effect": "Allow",
+                    "Action": [
+                      "ec2:ModifyNetworkInterfaceAttribute"
+                    ],
+                    "Resource": "arn:${AWS::Partition}:ec2:*:*:security-group/*",
+                    "Condition": {
+                      "StringEquals": {
+                        "aws:ResourceTag/natterjack.io/cluster": "${ClusterName}"
+                      }
+                    }
+                  }
+                ]
+              }
+          - !Ref AWS::NoValue
 
   PodIdentity:
     Type: AWS::EKS::PodIdentityAssociation
@@ -300,6 +395,17 @@ Resources:
       IpProtocol: udp
       FromPort: !Ref NextWireGuardPort
       ToPort: !Ref NextWireGuardPort
+
+  StateSyncRule:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: HasStateSyncRule
+    Properties:
+      GroupId: !Ref NodeSecurityGroupId
+      SourceSecurityGroupId: !Ref NodeSecurityGroupId
+      Description: Natterjack state sync between gateway nodes (mutual TLS).
+      IpProtocol: tcp
+      FromPort: !Ref StateSyncPort
+      ToPort: !Ref StateSyncPort
 
 Outputs:
   ControllerRoleArn:

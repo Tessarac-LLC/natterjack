@@ -39,6 +39,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -125,12 +126,22 @@ type Agent struct {
 	// this pod, or until InheritUntil, so a restart does not move the slot.
 	Inherited    string
 	InheritUntil time.Time
+	// StateSync syncs connection state with the other gateways of the pool
+	// when the pool asks for it (spec.stateSync); nil turns it off on this
+	// node.
+	StateSync *Syncer
+	// Recorder records events on the agent's pod, such as a takeover's
+	// result; nil records none.
+	Recorder events.EventRecorder
 
 	wake     chan event.GenericEvent
 	ready    atomic.Bool
 	mu       sync.Mutex
 	test     selfTest
 	problems string
+	// heldWithdrawn is whether this start's ConditionSlotHeld False was
+	// published (Reconcile).
+	heldWithdrawn bool
 	// down and crossZone are what reportPaths last logged.
 	down      map[netip.Addr]bool
 	crossZone []string
@@ -148,6 +159,8 @@ type Agent struct {
 	rememberedKeys map[string]remembered[string]
 	// rememberedPorts does the same for the tunnel ports agents publish.
 	rememberedPorts map[string]remembered[[]uint16]
+	// logged is what logOnce last logged, by key.
+	logged map[string]string
 }
 
 // selfTest is the self-test of the slot being served.
@@ -211,6 +224,17 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 	if err != nil {
 		return reconcile.Result{}, err
 	}
+	// Before anything else, once per start: this agent holds no slot yet.
+	// A True left from before (a node that rebooted, whose host namespace
+	// may hold the interface now) must not keep the slot's untracked
+	// security group on; the controller also ignores a claim older than
+	// this container (v1.SlotHeld).
+	if !a.heldWithdrawn && s.Self != nil {
+		if !a.setCondition(ctx, s.Self, v1.ConditionSlotHeld, false, corev1.ConditionFalse, "AgentStarted", "") {
+			return reconcile.Result{}, fmt.Errorf("withdraw the %s condition at start", v1.ConditionSlotHeld)
+		}
+		a.heldWithdrawn = true
+	}
 	// Publish the key first: gateways of an encrypted pool accept this
 	// node's traffic only once they know it.
 	a.setCondition(ctx, s.Self, v1.ConditionWireGuardKey, true, corev1.ConditionTrue, "Published", a.Dataplane.WireGuardKey())
@@ -244,6 +268,13 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 	gatewaysDown.Set(float64(len(s.Down)))
 	a.reportPaths(s.Down, d.CrossZone)
 
+	// A takeover commits the dead peer's flows before the data path takes
+	// its egress address, so the first packet of each finds its
+	// translation.
+	a.syncCredentials(s.Self, &d)
+	if a.StateSync != nil {
+		a.recordTakeovers(ctx, s.Self, a.StateSync.Takeover(&d))
+	}
 	st, err := a.Dataplane.Apply(&d)
 	if err != nil {
 		applyFailures.Inc()
@@ -280,8 +311,36 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 	}
 	a.Prober.Update(a.targets(s, &d, pools))
 	a.serve(d.Gateway, st)
+	a.syncState(ctx, s.Self, &d, st)
+	// The egress addresses the data path holds now, each taken over only
+	// after its flows were committed (above, before the apply): the
+	// controller moves routes and target addresses to this gateway only
+	// once it says so.
+	if g := d.Gateway; g != nil && (g.Egress.IsValid() || len(g.Held) > 0) && st.Serving {
+		held := make([]string, len(g.Held))
+		for i, h := range g.Held {
+			held[i] = h.String()
+		}
+		raw := ""
+		if s.Self != nil {
+			raw = s.Self.Annotations[v1.AnnotationGateway]
+		}
+		a.setCondition(ctx, s.Self, v1.ConditionEgressHeld, true, corev1.ConditionTrue, v1.EgressHeldReason(raw), strings.Join(held, ","))
+	}
 
+	// Whether the gateway namespace holds the slot interface: the
+	// controller gives a state sync slot its untracked security group only
+	// while it does.
+	if d.Gateway != nil && st.Serving {
+		a.setCondition(ctx, s.Self, v1.ConditionSlotHeld, true, corev1.ConditionTrue, "InGatewayNamespace", d.Gateway.SlotID)
+	} else {
+		a.setCondition(ctx, s.Self, v1.ConditionSlotHeld, false, corev1.ConditionFalse, "NotHeld", "")
+	}
 	status, reason, msg := a.gatewayCondition(d.Gateway, st)
+	if reason == v1.ReasonStateSyncPending && (requeue == 0 || requeue > time.Second) {
+		// Nothing else wakes the agent when the peer's resync ends.
+		requeue = time.Second
+	}
 	// A Gateway Load Balancer sends new flows to this gateway while it says
 	// it is ready, and to others otherwise: serving, its self-test passing,
 	// not draining.
@@ -365,10 +424,14 @@ func (a *Agent) saveRole(self *corev1.Pod, d *agent.Desired) {
 	a.savedRole, a.roleSaved = role, true
 }
 
-// Close stops probing and self-testing. The kernel state stays, the probe
-// responder with it: traffic keeps flowing while the agent restarts.
+// Close stops probing, self-testing and state sync. The kernel state stays,
+// the probe responder with it: traffic keeps flowing while the agent
+// restarts.
 func (a *Agent) Close() {
 	a.Prober.Stop()
+	if a.StateSync != nil {
+		a.StateSync.Stop()
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.stopSelfTest()
@@ -587,7 +650,9 @@ func (a *Agent) serve(role *agent.GatewayRole, st dataplane.Status) {
 		a.stopSelfTest()
 		return
 	}
-	if st.Serving {
+	// A slot whose egress address is on another slot has no public address
+	// of its own to test.
+	if st.Serving && !role.EgressAway() {
 		a.startSelfTest(role)
 	} else {
 		a.stopSelfTest()
@@ -607,6 +672,14 @@ func (a *Agent) gatewayCondition(role *agent.GatewayRole, st dataplane.Status) (
 	if !st.Serving {
 		return corev1.ConditionFalse, "NotServing", st.Reason
 	}
+	if role.EgressAway() {
+		// The data path is up. Once this gateway holds the stand-in's flows
+		// of the address, the controller brings the address home.
+		if a.StateSync != nil && role.StateSync != nil && !a.StateSync.ReadyFor(role.Egress) {
+			return corev1.ConditionFalse, v1.ReasonStateSyncPending, "waiting for the flows of egress address " + role.Egress.String() + " from the gateway holding it"
+		}
+		return corev1.ConditionFalse, v1.ReasonEgressAway, v1.EgressAwayMessage(role.SlotID)
+	}
 	a.mu.Lock()
 	passed, failures, err := a.test.passed, a.test.failures, a.test.err
 	a.mu.Unlock()
@@ -624,9 +697,9 @@ func (a *Agent) gatewayCondition(role *agent.GatewayRole, st dataplane.Status) (
 // setCondition patches one of the agent's pod conditions when it changes.
 // Unless create is set, a condition the pod does not carry is left out, so
 // agents that never served a slot have no gateway condition.
-func (a *Agent) setCondition(ctx context.Context, self *corev1.Pod, typ corev1.PodConditionType, create bool, status corev1.ConditionStatus, reason, msg string) {
+func (a *Agent) setCondition(ctx context.Context, self *corev1.Pod, typ corev1.PodConditionType, create bool, status corev1.ConditionStatus, reason, msg string) bool {
 	if self == nil {
-		return
+		return false
 	}
 	var cur *corev1.PodCondition
 	for i := range self.Status.Conditions {
@@ -635,10 +708,10 @@ func (a *Agent) setCondition(ctx context.Context, self *corev1.Pod, typ corev1.P
 		}
 	}
 	if cur == nil && !create {
-		return
+		return true
 	}
 	if cur != nil && cur.Status == status && cur.Reason == reason && cur.Message == msg {
-		return
+		return true
 	}
 	want := corev1.PodCondition{Type: typ, Status: status, Reason: reason, Message: msg, LastTransitionTime: metav1.Now()}
 	if cur != nil && cur.Status == status {
@@ -654,19 +727,20 @@ func (a *Agent) setCondition(ctx context.Context, self *corev1.Pod, typ corev1.P
 	raw, err := json.Marshal(map[string]any{"status": map[string]any{"conditions": []map[string]any{cond}}})
 	if err != nil {
 		a.Log.Error(err, "encode condition", "condition", typ)
-		return
+		return false
 	}
 	if err := a.Client.Status().Patch(ctx, self, client.RawPatch(types.StrategicMergePatchType, raw)); err != nil {
 		a.Log.Error(err, "report condition", "condition", typ, "status", status, "reason", reason)
-		return
+		return false
 	}
 	a.Log.Info("condition", "condition", typ, "status", status, "reason", reason, "message", msg)
+	return true
 }
 
 // startSelfTest tests the slot now and every interval, until the slot or
 // its public IP changes. Called with a.mu held.
 func (a *Agent) startSelfTest(role *agent.GatewayRole) {
-	key := role.SlotID + "/" + role.Public.String() + "/" + role.NAT64.String()
+	key := role.SlotID + "/" + role.Public.String() + "/" + role.NAT64.String() + "/" + role.SNATTo().String()
 	if a.test.key == key {
 		return
 	}

@@ -66,3 +66,20 @@ func LoadBalancerPolicy(cluster, arn string) (string, error) {
 	}
 	return strings.NewReplacer("CLUSTER_NAME", cluster, "TARGET_GROUP_ARN", arn).Replace(loadBalancerPolicyTemplate), nil
 }
+
+// stateSyncPolicyTemplate is what egress addresses (spec.stateSync) add to
+// the controller's policy. CLUSTER_NAME is replaced.
+//
+//go:embed policy_statesync.json
+var stateSyncPolicyTemplate string
+
+// StateSyncPolicy returns what the controller additionally needs for slots
+// with egress addresses: read Elastic IPs, move egress addresses only onto
+// this cluster's egress ENIs, and associate only this cluster's Elastic IPs
+// (tagged natterjack.io/cluster), only with those ENIs.
+func StateSyncPolicy(cluster string) (string, error) {
+	if !clusterName.MatchString(cluster) {
+		return "", fmt.Errorf("cluster name %q is not a valid EKS cluster name", cluster)
+	}
+	return strings.ReplaceAll(stateSyncPolicyTemplate, "CLUSTER_NAME", cluster), nil
+}

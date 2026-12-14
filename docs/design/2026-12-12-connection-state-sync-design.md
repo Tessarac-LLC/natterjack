@@ -88,21 +88,583 @@ every other detail exact (UDP and ICMP, timeouts, TCP window tracking).
    its pool and zone, its possible standbys. Each receiver keeps them in a
    cache in the agent, not in the kernel, keyed by the sender's egress
    address. Batched every 100 ms; a full resync on connect and every
-   minute, so a lost batch heals.
+   minute, so a lost batch heals. Every resync dumps conntrack afresh: the
+   sender drops the batches queued before a resync, so the resync must name
+   every flow they named, which only a dump begun after the drop does (a
+   dump shared between resyncs for a second lost the flows made in between).
 3. **Takeover.** When the controller gives a gateway a dead slot's egress
    (and target) address, the gateway commits that slot's cached entries to
    its kernel conntrack (netlink create, with their NAT bindings) before it
    takes the address on its interface, so the first packet of each flow
-   finds its mapping. Entries it cannot commit are counted, not fatal.
+   finds its mapping. Entries it cannot commit are counted, not fatal. A
+   create the kernel refuses as existing is looked up: the same binding
+   counts as existing; another binding that is not assured (a packet of the
+   flow translated before the takeover, which leaves the flow dead) is
+   deleted and replaced with the synced one; an assured one (a flow carried
+   both ways here) is left alone and counted as a conflict, as is a flow
+   whose translated tuple another entry holds. ICMP and ICMPv6 flows are
+   synced only for the query types conntrack tracks (echo, timestamp,
+   information, address mask; ICMPv6 echo and node information), each
+   committed with its reply type.
 4. **Transport and trust.** Gateway to gateway over TCP with mutual TLS 1.3.
    The controller runs a small CA in a Kubernetes Secret and signs each
-   agent a short-lived certificate for its node, renewed before expiry; a
-   gateway accepts sync only from a certificate for a node that currently
-   serves a slot of its pool. Nothing listens on a port the internet or the
-   VPC's clients can reach: the slots' security groups do not admit it.
+   agent a short-lived certificate for its node (one DNS name and nothing
+   else), renewed before expiry; a gateway accepts sync only from a
+   certificate for a node that currently serves a slot of its pool. The
+   port listens on the node's own address, which the slots' security groups
+   never see, so the internet and the VPC's clients behind the slots cannot
+   reach it; but the node security groups that admit it between gateway
+   nodes also admit every pod sharing them (under the VPC CNI, every pod on
+   those nodes without security groups for pods). Mutual TLS, the
+   handshake limits and the per-node connection bound are what protect it,
+   not the network. See "Trust and limits" below for what a peer is
+   trusted with.
 5. **Off until asked.** `EgressPool.spec.stateSync: Enabled | Disabled`,
    default Disabled in v1.2.0, so an upgrade changes nothing until a pool
    opts in; the default flips once EKS numbers support it.
+
+### Trust and limits
+
+A synced entry committed to conntrack is an established flow, which the
+gateway's forward chain accepts in both directions; so a peer able to put
+any record in a taker's cache could open an inbound path through it. A
+peer is therefore trusted only to say which flows exist on its own egress
+address, never to open any other path:
+
+- **Ownership.** The receiver's `Allow(node)` returns the egress addresses
+  a node may sync for: those of the slots it serves. A record for any other
+  address is dropped and counted (`cache_rejected_total{reason="not-owned"}`).
+  Only the owner updates, destroys or sweeps an address's flows. A peer
+  granted an address another peer still holds flows for (a slot moving
+  between two peers, whose grants the receiver learns of in either order)
+  has its flows for it kept aside, and they become the address's flows when
+  the old owner loses it. A gateway that gains an address also resyncs every
+  peer at once and again two seconds later, so a peer that learned of the
+  grant late gets the flows it dropped. When a node loses
+  an address, or its place in the pool, its flows for it are dropped within
+  a second (the receiver re-asks `Allow` for every node it holds flows of,
+  connected or not). So a takeover still finds them, the caller's `Allow`
+  must keep returning a dead node's address until this gateway's `Commit` of
+  it has returned, or until another node serves the slot.
+- **Policy.** Every record is checked on receipt and again at commit against
+  what the gateway's own forward chain would have let out
+  (`gatewayRuleset`): its source a cluster node, a routed source, or the
+  NAT64 translator's `Xlat4`; its destination unicast, outside the excluded
+  ranges and not the gateway's own; its translation the egress address
+  being taken over. Its mark is masked with the policy's mark mask, which
+  must keep routedMark (0x1) or taken-over routed flows lose their way back
+  out of the slot; its timeout is bounded by the gateway's own conntrack
+  timeouts (by default the kernel's: TCP established 5 days, other TCP
+  states their defaults, UDP stream 120 s, ICMP 30 s, read from Linux 7.0).
+- **Bounds.** Flows are bounded per egress address, and NAT64 legs per peer
+  per address it serves, never globally, so no peer crowds another out; a
+  flow is kept no longer than its bounded timeout plus a grace. A sweep (a
+  resync's end) looks at the sending peer's flows only, and a connection
+  sweeps at most once a second: a sooner resync end's sweep waits for the
+  second to pass, it is not skipped. Handshakes have a 3-second deadline;
+  the peers' own addresses (`PeerAddr`) have slots of their own, 4 each,
+  and every other client shares a budget of 16, 4 per address or IPv6 /64,
+  so unauthenticated clients cannot lock the peers out. After the handshake
+  each node gets two connections, its newest closing its oldest. An accept error such as
+  running out of file descriptors is retried with a backoff.
+
+What remains trusted: the owner of an egress address can make a taker
+commit a flow from a real cluster source to any public destination on that
+address. That is a flow the owner could have made through itself, and the
+taker only carries it on.
+
+What a compromised peer (its node's key and certificate, or its agent) can
+plant, and what it cannot:
+
+- **Can**: conntrack entries on a taker, for its own egress addresses only,
+  each one a flow the taker's forward chain would have let out (a cluster
+  node, routed source or the NAT64 translator, to a public destination
+  outside the excluded ranges, translated to that address), with a timeout
+  no longer than the taker's own. Such an entry admits the named public
+  destination's replies to that source and port, through the taker, until
+  it times out: a pinhole for traffic the peer could have opened itself as
+  that address's gateway. It can also fill its own addresses' share of the
+  cache (65,536 per address) and so make its own flows fail to survive, and
+  hold two connections and its share of handshakes.
+- **Cannot**: plant flows for another gateway's address, for a source
+  outside the cluster, to a private or excluded destination, or with a
+  mark outside the mask; crowd another peer's addresses out of the cache;
+  keep a connection once its certificate or the CA expires (the receiver
+  closes it within a second), or keep flows cached for an address after
+  the controller stops granting it the address (dropped within a second).
+
+### NAT64 flows
+
+A NAT64 flow is two conntrack entries on its gateway: the NAT66 leg (client
+to the NAT64 prefix, translated to `Xlat6` and a random port) and the NAT44
+leg (`Xlat4` and that port, translated to the egress address). The stateless
+translator maps one to the other port for port. Both are synced: the NAT66
+legs (translated to `Xlat6`, the same on every gateway) are held per peer,
+and a takeover pairs each NAT44 leg of the egress address with its owner's
+NAT66 leg of the same port, protocol and embedded destination, and commits
+the NAT66 legs first. The client's next packet then gets its old `Xlat6`
+port, so the translated packet finds the committed NAT44 leg. A NAT44 leg
+is created only if its NAT66 leg was created, already there with the same
+binding, or replaced: a NAT66 leg whose port the taker's own NAT64 flows
+already use is a conflict, and its NAT44 leg, whose original tuple would
+then be the taker's own flow's, is not touched and is counted as a conflict
+too; that flow does not survive. A NAT44 leg with no NAT66 leg is refused. The privileged suite proves the NAT66 half through real
+NAT (the translator is not in that lab); the whole path through the
+translator is for the kind and EKS suites (see Delivery).
+
+### As built (2026-12-13)
+
+Decisions the wiring made where the plan above left a choice, and what
+they rest on:
+
+- **Which address is the egress address.** Each slot names it in
+  `natterjack.io/egress-ip`, and its Elastic IP's allocation in
+  `natterjack.io/egress-eip`; the controller reads the Elastic IP with
+  `DescribeAddresses` (by `allocation-id` filter, so one that is gone is
+  left out rather than failing every slot's read). Terraform and
+  CloudFormation hold no association: the controller associates the
+  Elastic IP with the address wherever it is, so a later `terraform apply`
+  never moves it back mid-takeover. Behind a load balancer, of a slot's two
+  secondary addresses the lower (as text) is the target and the higher the
+  egress address, in both tools.
+- **A gateway translates to its slot's egress address whenever the slot
+  has one**, with or without `stateSync`: a slot whose Elastic IP is on
+  its egress address has no public address on its primary, so translating
+  to the primary would leave it without internet. `stateSync` decides only
+  whether addresses move and flows are synced.
+- **Only a gateway that died gives its addresses up**: its slot attached to
+  an instance with no node, to a node that is not ready, or to one agents
+  agree is down. A gateway still coming up (attaching, self-testing, its
+  agent restarting) keeps its own address, or it could never pass its
+  self-test; a slot on no node keeps its own and gives up only addresses
+  it took over.
+- **One taker per dead holder.** Every address on a dead gateway's slot
+  goes to one live slot of the same subnet (a private address cannot leave
+  it), the one holding the fewest. In Direct mode the dead slot's routes
+  homed in its zone go to that slot too, not to the least-loaded one, so a
+  route table's flows meet their cache; the controller remembers them on
+  the pool (`natterjack.io/moved-routes`) and moves them home with the
+  address. Behind a load balancer, a slot's target address goes wherever
+  its egress address goes.
+- **Coming home without a deadlock.** A slot re-attached to a new node has
+  no public address of its own while its egress address is on the
+  stand-in, so its gateway cannot pass a self-test. Its agent reports
+  `StateSyncPending` until the stand-in has resynced to it (so its cache
+  holds the stand-in's flows of the address; a peer's resync end is
+  recorded by the receiver, `Server.LastResync`), then `EgressAway`, and
+  the controller brings the address home on that, not on the gateway
+  serving; the new gateway commits the stand-in's flows of it, then
+  serves. While it self-tests it keeps the routes and target address that
+  came home with the address ("settling"): moving them off a gateway that
+  only waits for its self-tests would strand the flows it just took. The
+  kind run found both: without the wait the address came home to an empty
+  cache, and without settling the routes left the next pass. A move that fails leaves the address, and its Elastic IP,
+  with its holder.
+- **Order.** The egress address moves first, and its Elastic IP is
+  associated once the taker's assignment names it: the prototype's order
+  (RESULTS.md sections 5 and 6), with the agent's commit-then-take between
+  the two. The routes (Direct) and the target address (load balancer)
+  follow only once the taker's agent publishes that its data path holds
+  the address (`natterjack.io/egress-held`), a pass later: a packet of a
+  synced flow that reached the taker before its commit would be translated
+  anew, from the taker's own address, and a TCP server would reset it (the
+  kind run showed one such UDP packet). The condition names the assignment
+  it was said of (a hash of it), so what an agent said under an older one
+  never counts. The target address stays registered meanwhile; coming home
+  works the same way. Availability comes first: a gateway whose sync cannot
+  run (no certificate yet, its port taken) still takes the address and says
+  it holds it, and one coming home with no sync running does not wait for
+  a resync; their flows end, as without state sync, and
+  `natterjack_agent_statesync_running` says so.
+- **A taker** is a live slot of the subnet that passes its safety checks
+  (as a route target must) and whose agent runs: one restarting could not
+  say it holds the address, and the routes would wait on it.
+- **Peers are a pool's gateways in one slot subnet**, not one zone: only
+  they can take each other's addresses, and an agent refuses a peer address
+  outside its subnet. A gateway whose agent restarts stays a peer, holding
+  its addresses, so its peers keep its flows.
+- **The caller contract for `Allow`.** The agent commits a taken-over
+  address between computing its data path and applying it, and updates
+  its peers' grants only after applying: the dead peer's grant, which the
+  same assignment removes, still holds while its flows are committed.
+- **Certificates.** The agent publishes a request for its in-memory key in
+  its pod's `natterjack.io/statesync-csr` condition (only the agent on a
+  node can write its pod's status, as for its WireGuard key); the
+  controller signs a 24-hour certificate naming the pod's node, from
+  `spec.nodeName`, whatever the request names, and writes it and the CA
+  bundle as pod annotations. The CA is a P-256 key in a Secret, rotated 30
+  days before its year ends, in two steps (see "Second review" below).
+
+Second review (2026-12-13), and what changed:
+
+- **An egress address on no slot** (its stand-in's interface deleted, the
+  address released) is assigned back to its own slot, with or without
+  `stateSync`, by `AssignPrivateIpAddresses` without reassignment: never
+  taken from whatever uses it now. If AWS refuses (the address is in use),
+  the slot's gateway serves from its primary address with the Elastic IP
+  associated there, and `EgressAddressMissing` says so, rather than wait
+  for the address for ever; the assignment is retried each pass. The
+  condition is set on any pool with such a slot, not only with
+  `stateSync`.
+- **Moved routes are crash-safe.** The routes about to move with a dead
+  slot's address are written to `natterjack.io/moved-routes` before
+  `ReplaceRoute`, and a route going home is forgotten only after its
+  `ReplaceRoute` succeeded. A failed write does not hold the moves up: a
+  route left on a dead gateway is an outage, one not brought home later
+  only a detour.
+- **Bounded waits.** A dead slot's routes and target address wait for the
+  taker to hold its address at most `--takeover-timeout` (chart
+  `controller.takeoverTimeout`, 30 s; a taker commits from memory in
+  seconds), and not at all once the taker stops being one (not live, not
+  usable, its agent not ready); then they move as without state sync,
+  counted in `natterjack_takeover_waits_expired_total` with a Warning
+  event. A gateway coming home waits for the stand-in's resync at most
+  `--state-sync-wait` (chart `agent.stateSyncWait`, 3 minutes: three
+  resync intervals), then reports `EgressAway` anyway, logged and counted
+  in `natterjack_agent_statesync_waits_expired_total`; the stand-in's flows
+  of the address end.
+- **The controller trusts its own recent moves.** For a minute after it
+  moves an egress address it believes the move over an EC2 read that
+  still shows the address where it was (EC2 reads are eventually
+  consistent): such a read right after an address came home would hand it
+  straight back. The memory is the leader's; a new leader starts without
+  it.
+- **`EgressAway` counts only from the agent of the node the slot is
+  attached to, assigned that slot.**
+- **A failed `DescribeAddresses`** no longer fails discovery: slots with
+  egress tags are marked unknown (`cloud.Slot.EgressUnknown`), keep the
+  public address their pool last reported, are not quarantined and are not
+  re-associated unless their address moves; others are untouched.
+- **CA rotation in two steps.** A new CA is first shipped in every
+  gateway's bundle beside the signing one (Secret keys `next.crt`,
+  `next.key`, `next.promote-after`), and signs only 10 minutes later, when
+  every agent has applied the bundle (agents apply it on the watch event
+  its write causes, in seconds; the margin covers restarts and failed
+  passes; the old CA stays good for 30 days). A CA that is unusable or
+  already expired is replaced at once: there is nothing trusted to keep.
+- **An egress address or Elastic IP tagged on more than one slot** is
+  refused: neither slot's address is moved or associated, the condition
+  names them, and a slot not holding the address serves from its primary.
+- **A dead holder stays a peer** while it holds addresses after the pass
+  (its node not ready, so no assignment, and the move of its address
+  failed or found no taker): before, its peers dropped its flows within a
+  second and a later takeover found none.
+- **Readiness counts only a resync evaluated against current grants.** The
+  receiver re-reads `Allow` at every resync's start and dates the resync
+  by that read (`Server.LastResync`); the agent dates a grant after it is
+  in place. A resync that began before a grant, whose records for the new
+  address were dropped as not owned, no longer makes `ReadyFor` true.
+- **Handshake budget**: a handshake is counted under the key decided at its
+  start, so a peer list that changes meanwhile cannot leak or overdraw it.
+- **Expired certificates** end open connections, checked every
+  `AllowRecheck` (1 s) against the earliest expiry of the verified chain.
+- **The sync port** can be limited to the gateway nodes' security groups
+  (Terraform `state_sync_security_group_ids`); see "Transport and trust"
+  for what still reaches it.
+- **Turning `state_sync` on one zone at a time.** Terraform
+  `state_sync_zones` lists the zones whose slots get egress addresses
+  (null: all). Before, turning `state_sync` on removed every slot's
+  Elastic IP association in one apply, and the plan refused every slot
+  not replaced in that apply, so the documented zone-by-zone replacement
+  could not be done; a `terraform test` against the old module confirmed
+  the first. CloudFormation was already per zone (one slots stack each).
+- Accepted by design: when a taker commits a synced flow and its own
+  conntrack already holds an unassured entry with the same original tuple
+  but another binding (`commit_linux.go`, `resolve`), the synced flow
+  replaces it. That entry is almost always the same connection's packet
+  that reached the taker before the commit and was translated anew; the
+  server knows only the synced binding, so keeping the new one would end
+  the connection. A genuinely new connection reusing the tuple within the
+  synced flow's lifetime is the rare case it costs, and telling them apart
+  would need conntrack timestamps (`nf_conntrack_timestamp`, off by
+  default).
+- The `natterjack_agent_statesync_running` gauge drops to 0 when a gateway
+  stops syncing because its pool turned state sync off or it stopped
+  serving (it stayed 1).
+
+Third review (2026-12-13), and what changed:
+
+- **Turning a zone off.** `aws_eip_association.slot` depends on the egress
+  tags, so a zone leaving `state_sync_zones` loses its tags before
+  Terraform associates the Elastic IP with the primary address (measured:
+  without the dependency Terraform ran the two in parallel). A controller
+  pass in the moment between can still read the slot with no tags and its
+  Elastic IP on the egress address, and quarantine it for a pass: the docs
+  say to replace the zone's slots when turning it off, as when turning it
+  on.
+- **A dead holder is listed down**: reverted in the fourth review (see
+  below).
+- **Giving up is kept**: a dead slot whose routes or target address gave
+  up waiting keeps its clock until they have moved, so a failed move is
+  retried every pass, not after another timeout.
+- **A taker's agent restarting within the restart grace**, or its
+  container not ready for a moment, is still a taker; the takeover timeout
+  bounds the wait.
+- **A refused Elastic IP read** (`UnauthorizedOperation`, `AccessDenied`)
+  makes the controller not ready, with its identity, while the slots
+  degrade as for any failed read.
+- **A slot refused for shared tags** whose address another slot holds gets
+  its own Elastic IP on its primary address, unless that Elastic IP is the
+  shared one.
+- **CA promotion** counts from the first pass that gave every gateway the
+  bundle with the next CA (`next.shipped-at`), not from when the next CA
+  was made; a signing CA that becomes unusable gives way to a pending next
+  one, which gateways may already trust, rather than to a fresh one.
+- **`AssignEgressIP`** treats any error as a refusal. Measured on AWS
+  (us-east-1): an address another interface holds is refused with
+  `InvalidParameterValue`, "[ip] assigned, but move is not allowed.", and
+  stays where it is.
+
+Fourth review (2026-12-13), and what changed:
+
+- **A dead holder is waited for again.** `StateSyncPeer.Down` is gone. A
+  holder whose node is not ready, or that agents see down, may still be
+  up and resync, so a gateway coming home waits for it, at most
+  `stateSyncWait`: a few minutes' delay coming home, against taking an
+  address back from a stand-in whose flows are not cached yet. A holder
+  whose node is gone is no peer at all, so there is no one to wait for.
+- **CA rotation cannot stall into expiry.** A `next.shipped-at` that is
+  not a time is written again, with a Warning. A refused certificate
+  request does not count against shipping: the bundle was written to that
+  pod first. A next CA never recorded as shipped signs anyway 7 days
+  before the signing CA expires (Warning `StateSyncCAPromotedEarly`), and
+  one waiting an hour or more is warned about and measured
+  (`natterjack_statesync_ca_rotation_pending_seconds`). A certificate as
+  long-lived as its CA allows is not signed again near the CA's end, which
+  re-signed every gateway every pass for the CA's last 8 hours.
+- **An agent cannot write its pod's labels or annotations.** The API
+  server takes them from a `pods/status` update too, and they carry the
+  agent's assignment and certificate. The `<release>-agent-own-pod`
+  admission policy, which already kept an agent to its own pod (checked
+  on an API server with the rendered policy), now also refuses any change
+  to them; the agent writes only conditions.
+- **A refused Elastic IP read** makes the leader not ready on any pool
+  whose slots carry egress tags, with or without `stateSync`; failover is
+  unaffected.
+
+Fifth review (2026-12-13), and what changed:
+
+- **`next.shipped-at` in the future** (more than 5 minutes of clock skew
+  ahead) is not believed: it is recorded again, with a Warning. The forced
+  promotion in the signing CA's last week no longer depends on it at all.
+- **The forced promotion waits for the bundle**: a next CA signs in the
+  last week only once it is 10 minutes old, as in the usual path, unless
+  the signing CA is unusable or expired.
+- **The agent admission policy** also keeps a pod's finalizers and owner
+  references as they were. Kubernetes 1.37 takes finalizers from a
+  `pods/status` update (an agent could have kept its pod from being
+  deleted) and drops owner references; both are checked.
+- **`stateSyncWait` cannot be 0**: the chart's schema refuses it, and the
+  agent takes 0 as the 3-minute default. Waiting for ever on a stand-in
+  that stopped resyncing while it stayed attached would have kept the slot
+  from coming home for good.
+- **`natterjack_statesync_ca_rotation_pending_seconds`** is 0 on any pass
+  that does not read the CA, as its help says.
+
+Untracked state sync slots (2026-12-13), found on EKS: TCP flows did not
+survive a takeover while UDP did, in both route modes, though the
+stand-in's conntrack entry was right (established, assured, the right
+translation). EC2's security group connection tracking is per interface,
+and the slot's group admits nothing from the internet, so a reply comes in
+only for a connection its interface saw start: never, for a taken-over TCP
+connection (UDP starts tracking on any datagram out). What changed:
+
+- **An untracked group for state sync slots.** Terraform and
+  CloudFormation create a group admitting all traffic from and to
+  `0.0.0.0/0` (and `::/0` with NAT64) and nothing else, the shape EC2
+  does not track ("Untracked connections" in the EC2 user guide); the
+  controller adds it to a slot only while its gateway holds it (see the
+  security review below). Installs without state sync are unchanged.
+- **The safety check accepts exactly that shape, only with stateSync.**
+  The provider reports a group of exactly that shape (`cloud.Slot.Untracked`)
+  instead of the "inbound from outside the VPC" problem; the controller
+  quarantines such a slot when a pool without stateSync claims it, and
+  names a state sync slot without one in `EgressAddressMissing` (its TCP
+  connections end with its gateway).
+- **Security.** Section 7.1 of the main design already rests on it: the
+  slot lives in the gateway namespace, whose input and forward chains drop
+  what is not a reply, with no destination translation, so EC2's filter
+  was never what kept the internet out. The window it did cover is closed
+  too: a slot attached to a node sits in the node's own namespace until its
+  gateway moves it, and a host tool may bring it up with its addresses; the
+  agent now drops in the host namespace everything addressed to any slot's
+  MAC (`SlotStatus.MAC`, every slot of every pool, so the guard is there
+  before any slot is attached), in an inet table of its own,
+  `natterjack-slots`, at raw priority.
+- **A side benefit**: untracked flows do not use the instance's
+  connection tracking allowance.
+- **The kind suite models it.** The fake VPC now translates an egress
+  address and its Elastic IP one to one without state, as an internet
+  gateway does, tracks connections per slot (TCP from its SYN only, UDP
+  from any datagram out), forgets what was tracked for an address when it
+  moves, and admits everything to an untracked slot. With `SLOT_SG=tracked`
+  the state sync run fails on its TCP flow, as on EKS; with the untracked
+  group (the default) it passes. It also counts, in every gateway
+  namespace, the taken-over flows' packets conntrack finds invalid, and
+  requires none.
+
+Security review of the untracked group (2026-12-13), and what changed:
+
+- **The group is on a slot only while its gateway holds it.** After a
+  reboot or stop and start, a slot stays attached, the agent's nftables
+  guard is gone with the kernel's state, and an attached untracked group
+  would have let the internet reach whatever the host configured on the
+  interface until the agent ran. So the deployment creates the group
+  (tagged `natterjack.io/cluster`, `natterjack.io/untracked=true`) and
+  attaches it nowhere, and the controller adds it to a state sync slot
+  only while the slot's agent reports `natterjack.io/slot-held` for it,
+  with its node ready, not seen down, and its agent running; it takes it
+  off before detaching the slot and as soon as any of that stops. A
+  reboot is seen by the peers' probes within about two seconds (two
+  nodes, as for route failover), and the agent's container is not ready
+  until it runs again, so the group is off before a host can boot; on a
+  cluster too small for two reporting nodes, the node's NotReady (about 40
+  seconds) is what removes it. A failed removal is retried every pass and
+  never delays failover; it runs after the route and address moves of the
+  pass and before its detaches. The controller's role gets
+  `ec2:ModifyNetworkInterfaceAttribute`, on this cluster's egress ENIs and
+  this cluster's security groups only (the slot group is tagged with the
+  cluster when `state_sync` is on); Terraform ignores changes to the slot
+  ENIs' security groups after creation.
+- **Pools without state sync**: the group is taken off and the slot
+  named in `EgressAddressMissing`, not quarantined, so turning stateSync
+  off does not take a pool's slots out of service.
+- **The MAC guard stays, as defence in depth**, applied first in each
+  pass in its own nftables transaction, and covering the node's own
+  assigned slot as well as every pool's. It matches unicast frames only;
+  broadcast and multicast frames on the slot subnet come only from the
+  subnet's hosts.
+- **Off-path injection after a takeover**: a host that guesses a
+  connection's four-tuple can reach the stand-in's connection tracking
+  entry, as it could the dead gateway's: disruption at most.
+- **Verified in tests**: unsolicited TCP (22, 10250, 6087, 6088, 7000),
+  UDP, ICMP echo and fragmented ICMP to every held slot's Elastic IP from
+  the internet, and to its private, egress and target addresses from the
+  VPC, all go unanswered (kind; not from an IPv6-only instance in the
+  NAT64 run); the fake records any attach or detach of a slot carrying the
+  group, and the runs require none. The EKS reboot step (`hack/eks-e2e.sh`)
+  checks through EC2 that the VPC CNI added no secondary address to a slot
+  across a reboot; it does not look at the interface inside the host, so
+  what amazon-ec2-net-utils does with an attached slot on AL2023 is not
+  measured there.
+
+Seventh review (2026-12-13), and what changed:
+
+- **Several untracked groups in a VPC.** Each CloudFormation slots stack
+  makes its own group, so one VPC can have several; only the lowest ID
+  counted as the cluster's, and a slot carrying another was quarantined
+  as admitting the internet, and never had it taken off. Now every group
+  of the exact shape tagged for the cluster is the cluster's: a slot
+  carrying any is not quarantined for it, "off" takes every one off, and
+  "on" adds one only when the slot carries none. The groups stay one per
+  zone stack (each zone's stack stands and is deleted alone; the
+  controller stack has no VPC), tagged `natterjack.io/subnet`, and a slot
+  is given its own subnet's, so deleting one zone's stack never finds its
+  group on another zone's slot (`TestSeveralUntrackedGroups`).
+- **No slot is attached carrying the group.** Removal runs before the
+  pass's detaches; a dead node's slot is still detached when the removal
+  fails (failover first), but the planner leaves a free slot that carries
+  it `Pending` and gives the node to the next free slot of its zone, so a
+  slot whose group cannot come off never starves a clean one (eighth
+  review; `TestReconcilerAttachesNoSlotCarryingTheUntrackedGroup`). A
+  held slot carrying another zone's group has it swapped for its own in
+  one change.
+- **A failing change does not fail the pass** (ninth review). An error
+  returned from a pass puts it on controller-runtime's backoff, which
+  replaced the plan's own requeues (an agent's grace, a drain's deadline,
+  a route waiting for its stand-in), so every timed failover ran late
+  while one slot's group was stuck. The failure is a Warning, the metric
+  and a log line, and the pass comes back within the plan's requeue or 10
+  seconds (`TestStuckUntrackedGroupKeepsThePlansRequeue`). A slot with a
+  group the policy does not allow gets no change tried at all, which
+  would fail every pass, and is named; so is a slot of a pool without
+  state sync that carries the untracked group with one.
+- **A claim from before a reboot.** The agent withdraws
+  `natterjack.io/slot-held` when it starts, before it applies anything
+  (`TestStartWithdrawsTheSlotHeldClaim`), and the controller ignores a
+  claim whose transition is older than the agent container's start, both
+  on the node's clock. The windows left, with no controller leader, with
+  the leader on the rebooting node, or with too few probe reporters, are
+  on the state sync page.
+- **IAM.** `ec2:Attribute` would limit the permission to the security
+  groups, but its value for `ModifyNetworkInterfaceAttribute` is not
+  documented (the Service Authorization Reference lists the key; the EC2
+  guide shows it only for `ModifyImageAttribute`'s `Attribute` parameter),
+  and a wrong value denies every change: left out until a denied dry run,
+  decoded with `sts decode-authorization-message`, shows the value EC2
+  sends. The network interface is the action's only required resource;
+  whether an attached instance or the subnet are authorized too is left to
+  the EKS runs. A slot group not tagged for the cluster makes the change
+  fail the policy: named in `EgressAddressMissing`, and warned of by the
+  module's `slot_security_groups` check.
+- **Terraform's `ignore_changes`** cannot depend on `state_sync`; gating
+  it would split the slot resources in two, and the move between them
+  would replace slots (with their Elastic IP associations) whenever a
+  zone joins `state_sync_zones`. It stays for every install, and a check
+  warns in every plan of any group on a slot the module did not give it.
+- **Upgrades** from the build that attached the group itself: the module
+  keeps the group's description (no replacement) and tags it in place;
+  the controller does not accept an untagged group by name.
+
+The NAT64 EKS run (2026-12-13, 21aa943): TCP survived, but its longest
+gap was 14.3 s against UDP's 3.3 s, and not at the takeover. Both flows
+stalled at the same moment, 39 s after the failure, when the egress
+address came home; UDP was back in 3.3 s, TCP 14.3 s later. The
+controller moved the address home in the pass that also gave the home
+slot its untracked group, and address moves come first in a pass, the
+group last: for a few seconds the address was on an interface EC2 still
+tracked, which dropped the replies of the TCP connection it never saw
+start, and TCP's next retransmission after the group came on was 10 s
+later. (The group had also come off the home slot for 11 s just before,
+as the agents' probes saw the new gateway down while its data path came
+up; it went back on as they saw it up.) The address now comes home only
+once the slot carries the group, the pass after (within a second); a
+slot that cannot get it (none in the VPC, or a group the policy does
+not allow) does not wait (`TestEgressComesHomeOnlyToAnUntrackedSlot`).
+The fake cloud records every address moved to a slot that does not
+carry the group while the cluster has one, and the kind suite fails on
+any (`trackedArrivals`). The EKS suite now reports when each flow's
+longest gap began.
+
+Known gaps:
+
+- An instance terminated so fast that EC2 detaches its slot before the
+  agents' probes or Kubernetes call its node down leaves the slot on no
+  node with its own address: no takeover, and its flows end, as without
+  state sync.
+
+Assumptions only AWS can settle, for the EKS suite (`hack/eks-statesync.sh`,
+against `test/eks` applied with `state_sync = true`):
+
+1. `ec2:AssociateAddress` is authorized against the Elastic IP's tags
+   (`aws:ResourceTag/natterjack.io/cluster` on `elastic-ip/*`) as well as
+   the ENI's; the policy grants both.
+2. After `AssignPrivateIpAddresses` moves an egress address, the Elastic IP
+   stays associated with the old interface (as the prototype measured) and
+   `DescribeAddresses` reports that; the controller re-associates whenever
+   the reported association differs from where the address is, whatever it
+   reports.
+3. A Gateway Load Balancer flow whose target address moved, arriving at the
+   taker with a committed conntrack entry, is re-encapsulated back to the
+   load balancer like any other: the kind suite's fake load balancer shows
+   it, and on EKS (b03ca3b, the terminate case) a TCP flow of 5999 messages
+   was answered to the end from one source with no reset. Its path was back
+   later than in `Direct` mode: UDP's longest gap 13.9 s (`Direct`: 1.1 to
+   1.3 s), TCP's 27.7 s, its retransmission backoff after the path came
+   back. The target address was on the stand-in after 4 s (the timeline)
+   to 8 s (the case's own poll), so 6 to 10 s of the gap came after it.
+   Two parts of that are known. Ours: the taker's assignment named the
+   target address only in the pass that moved it, after the move, so GENEVE
+   for it reached a data path without the address until the agent applied
+   that assignment (about a second in kind). The taker now holds it in its
+   assignment from the pass that makes it the taker
+   (`TestTargetFollowsEgress`). AWS's: the module's target failover is
+   `no_rebalance`, under which, per AWS, the load balancer "continues to
+   send existing flows to failed or drained targets", so health checks do
+   not gate the flow; how long the load balancer takes to deliver to an
+   address that moved between interfaces is not documented. The EKS
+   timeline now samples the target's health (describe-target-health) next
+   to where the address is, to tell the two apart in the next run.
 
 ### Open questions, answered by tests before the build depends on them
 

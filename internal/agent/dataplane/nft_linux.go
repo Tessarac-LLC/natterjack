@@ -368,9 +368,7 @@ const (
 	prioFilter = 0
 	prioSrcNAT = 100
 
-	// routedMark marks, in the gateway namespace only, flows a VPC route
-	// table sent to the slot.
-	routedMark = 0x1
+	routedMark = RoutedMark
 )
 
 // hostRuleset is the host namespace table: steering, the tunnel's source
@@ -604,8 +602,20 @@ func gatewayRuleset(c *nftables.Conn, d *agent.Desired, cfg Config) error {
 	mss := r.base("mss", nftables.ChainTypeFilter, nftables.ChainHookForward, prioMangle, nil)
 	r.rule(mss, ifIs(false, EgressLink, true), tcpSyn(), clampTo(cfg.MSS))
 
+	// New flows are translated to the slot's egress address while the slot
+	// holds it, and to its own address otherwise: those the gateway itself
+	// opens from its primary address too (its self-test), since the Elastic
+	// IP is on the egress address. Packets already from an egress address,
+	// or from the address flows are translated to, keep it. The flows of an
+	// egress address taken over from a dead gateway were written to
+	// conntrack with their translation (state sync), so they never meet
+	// this rule; nor do replies.
+	own, err := r.addrSet("own", append([]netip.Addr{d.Gateway.SNATTo()}, d.Gateway.Held...))
+	if err != nil {
+		return err
+	}
 	post := r.base("postrouting", nftables.ChainTypeNAT, nftables.ChainHookPostrouting, prioSrcNAT, nil)
-	r.rule(post, ifIs(false, EgressLink, true), addrIs(true, d.Gateway.Address.Addr(), false), snat(d.Gateway.Address.Addr()))
+	r.rule(post, ifIs(false, EgressLink, true), addrIn(true, own, false), snat(d.Gateway.SNATTo()))
 	return nil
 }
 

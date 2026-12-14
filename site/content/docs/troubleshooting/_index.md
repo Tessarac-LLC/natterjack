@@ -117,7 +117,10 @@ failing check:
 
 | Reason | Fix |
 | --- | --- |
-| `security group sg-… allows inbound traffic from outside the VPC; a slot's security groups may admit only the VPC's own IPv4 blocks` | Remove every inbound rule whose source is not an IPv4 CIDR inside one of the VPC's associated blocks: wider CIDRs, IPv6 ranges, prefix lists and security groups. A security group the controller cannot read counts as open. |
+| `security group sg-… allows inbound traffic from outside the VPC; a slot's security groups may admit only the VPC's own IPv4 and IPv6 blocks, or, for a state sync slot, all traffic from everywhere and nothing else (untracked)` | Remove every inbound rule whose source is not an IPv4 CIDR inside one of the VPC's associated blocks: wider CIDRs, IPv6 ranges, prefix lists and security groups. A security group the controller cannot read counts as open. A state sync slot's untracked group must admit all protocols from `0.0.0.0/0` (and `::/0` or not), let all traffic out to `0.0.0.0/0`, and have no other rule. |
+| `EgressAddressMissing`: `it carries the untracked security group …, which only a slot of a pool with stateSync Enabled may` | The controller is taking it off; it clears once off. If it stays, see the `UntrackedGroupFailed` event (the controller's role needs `ec2:ModifyNetworkInterfaceAttribute`). |
+| `EgressAddressMissing`: `no untracked security group … exists in its VPC` | A state sync slot whose VPC has no group tagged `natterjack.io/cluster` and `natterjack.io/untracked=true` of the untracked shape: its TCP connections end with its gateway. Apply the module with `state_sync` (or the slots stack with `StateSync`), which creates it. |
+| Event `UntrackedGroupFailed` | The controller could not add or remove a slot's untracked group; it retries every pass. Removal failing does not delay failover. |
 | `the ENI has no security group` | Attach the module's empty security group. |
 | `no Elastic IP is associated with the ENI` | Associate one. The module does this. |
 | `source/destination check is enabled; it must be disabled for a gateway` | Disable it: a gateway forwards traffic that is not its own. |

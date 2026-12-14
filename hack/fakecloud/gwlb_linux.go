@@ -22,7 +22,6 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
-	"hash/fnv"
 	"log"
 	"net"
 	"net/http"
@@ -34,6 +33,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
 
@@ -68,16 +68,6 @@ type gwlbFlow struct {
 	sport    uint16
 	cookie   uint32
 	endpoint uint64
-}
-
-func (k flowKey) hash() uint32 {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte{k.proto})
-	_, _ = h.Write(k.src.AsSlice())
-	_, _ = h.Write(k.dst.AsSlice())
-	_ = binary.Write(h, binary.BigEndian, k.sport)
-	_ = binary.Write(h, binary.BigEndian, k.dport)
-	return h.Sum32()
 }
 
 // GWLB is the fake load balancer's data plane.
@@ -269,7 +259,54 @@ func (w *World) MoveAddress(ip string, s *Slot) error {
 	if out, err := exec.Command("ip", "neigh", "replace", ip, "lladdr", s.MAC, "dev", bridgeName(i), "nud", "permanent").CombinedOutput(); err != nil { //nolint:gosec,noctx // the fake's own command
 		return fmt.Errorf("deliver %s to %s: %w: %s", ip, s.ID, err, out)
 	}
+	if !w.egressAddress(ip) {
+		return nil
+	}
+	// Its security groups are now those of s; what was tracked for the
+	// address on the interface it left is gone (EC2 tracks per interface).
+	op := "delete"
+	if w.cfg.untracked(s) {
+		op = "add"
+	}
+	if out, err := exec.Command("nft", op, "element", "ip", "fakecloud", "untracked", "{", ip, "}").CombinedOutput(); err != nil && (op == "add" || !strings.Contains(string(out), "No such file")) { //nolint:gosec,noctx // the fake's own command
+		return fmt.Errorf("security groups of %s on %s: %w: %s", ip, s.ID, err, out)
+	}
+	a := net.ParseIP(ip)
+	f := &netlink.ConntrackFilter{}
+	if err := f.AddIP(netlink.ConntrackOrigSrcIP, a); err != nil {
+		return fmt.Errorf("conntrack filter for %s: %w", ip, err)
+	}
+	if _, err := netlink.ConntrackDeleteFilters(netlink.ConntrackTable, unix.AF_INET, f); err != nil {
+		return fmt.Errorf("forget the connections tracked for %s: %w", ip, err)
+	}
 	return nil
+}
+
+// SetGroups implements Links: the addresses slot s holds take everything
+// while one of its groups is untracked, and only replies to their own
+// flows otherwise. Adding the group keeps what was tracked; taking it off
+// does too (EC2 keeps tracking connections it tracked).
+func (w *World) SetGroups(s *Slot, ips []string) error {
+	op := "delete"
+	if w.cfg.untracked(s) {
+		op = "add"
+	}
+	for _, ip := range ips {
+		if out, err := exec.Command("nft", op, "element", "ip", "fakecloud", "untracked", "{", ip, "}").CombinedOutput(); err != nil && (op == "add" || !strings.Contains(string(out), "No such file")) { //nolint:gosec,noctx // the fake's own command
+			return fmt.Errorf("security groups of %s on %s: %w: %s", ip, s.ID, err, out)
+		}
+	}
+	return nil
+}
+
+// egressAddress reports whether ip is a slot's egress address.
+func (w *World) egressAddress(ip string) bool {
+	for _, s := range w.cfg.Slots {
+		if s.EgressIP == ip {
+			return true
+		}
+	}
+	return false
 }
 
 func openTun(name string) (*os.File, error) {

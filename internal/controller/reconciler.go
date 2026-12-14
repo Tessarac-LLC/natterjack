@@ -95,6 +95,16 @@ type Reconciler struct {
 	Resync time.Duration
 	Health *Health
 	Now    func() time.Time
+	// CASecret names the Secret, in Namespace, holding the state sync CA,
+	// which signs the certificates of the gateways of pools with
+	// stateSync. Empty signs nothing. CAReader reads it, uncached; nil
+	// reads through Client.
+	CASecret string
+	CAReader client.Reader
+	// TakeoverTimeout is how long a dead slot's routes and target address
+	// wait for the taker of its egress address to hold it
+	// (DefaultTakeoverTimeout when zero).
+	TakeoverTimeout time.Duration
 
 	mu    sync.Mutex
 	avoid map[string]avoided
@@ -110,9 +120,18 @@ type Reconciler struct {
 	// report is made once, not every pass.
 	stuck  string
 	strays string
+	// caStalled is the serial of the next CA last warned about as stalled.
+	caStalled string
 	// agents remembers, per node, the slot its agent last served and since
 	// when it has had no running agent.
 	agents map[string]agentSeen
+	// recentEgress are the egress addresses this replica moved within
+	// RecentEgressFor, and followSince when each dead slot's routes or
+	// target address started waiting for a taker (Input).
+	recentEgress map[string]RecentEgress
+	followSince  map[string]time.Time
+	// untrackedFailed is Input.UntrackedFailed.
+	untrackedFailed map[string]time.Time
 }
 
 type agentSeen struct {
@@ -213,6 +232,16 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 		return reconcile.Result{}, r.cloudDown(ctx, pools.Items, r.cloudError("list slots of other clusters", err))
 	}
 	r.Health.Set(nil)
+	// Missing permission to read the Elastic IPs is a configuration fault:
+	// the slots that need them degrade (cloud.Slot.EgressUnknown), and the
+	// controller says so on its readiness, with the identity in use, as for
+	// any refused discovery.
+	for _, s := range slots {
+		if s.EgressDenied {
+			r.Health.Set(r.cloudError("read the slots' Elastic IPs", errors.New(s.EgressUnknown)))
+			break
+		}
+	}
 
 	nodes, agents := r.observe(ctx, nodeList.Items, pods.Items, now)
 	onNode := map[string]bool{}
@@ -222,7 +251,47 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 	for i := range nodes {
 		nodes[i].Controller = onNode[nodes[i].Name]
 	}
-	in := Input{Slots: slots, Nodes: nodes, Now: now, Avoid: r.avoided(now), AgentGrace: AgentRestartGrace}
+	// A slot whose Elastic IP could not be read keeps the public address
+	// its pool last reported, so its gateway's assignment and self-test
+	// do not change for a failed read.
+	lastPublic := map[string]string{}
+	for i := range pools.Items {
+		for _, st := range pools.Items[i].Status.Slots {
+			if st.PublicIP != "" {
+				lastPublic[st.ID] = st.PublicIP
+			}
+		}
+	}
+	for i := range slots {
+		if slots[i].EgressUnknown != "" && slots[i].PublicIP == "" {
+			slots[i].PublicIP = lastPublic[slots[i].ID]
+		}
+	}
+	avoid := r.avoided(now)
+	r.mu.Lock()
+	recent := map[string]RecentEgress{}
+	for ip, m := range r.recentEgress {
+		if now.Sub(m.At) < RecentEgressFor {
+			recent[ip] = m
+		}
+	}
+	r.recentEgress = recent
+	carrying := map[string]bool{}
+	for _, s := range slots {
+		carrying[s.ID] = s.Untracked
+	}
+	for id := range r.untrackedFailed {
+		if on, ok := carrying[id]; !ok || on {
+			// It carries the group now, or it is gone.
+			delete(r.untrackedFailed, id)
+		}
+	}
+	in := Input{
+		Slots: slots, Nodes: nodes, Now: now, Avoid: avoid, AgentGrace: AgentRestartGrace,
+		RecentEgress: maps.Clone(recent), FollowSince: maps.Clone(r.followSince), TakeoverTimeout: r.TakeoverTimeout,
+		UntrackedFailed: maps.Clone(r.untrackedFailed),
+	}
+	r.mu.Unlock()
 	var errs []error
 	// A pool on its way out, or out of the GatewayLoadBalancer mode, has its
 	// targets deregistered first: the load balancer must not keep sending
@@ -239,7 +308,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 	}
 	pools.Items = live
 	for i := range pools.Items {
-		in.Pools = append(in.Pools, Pool{Name: pools.Items[i].Name, Spec: pools.Items[i].Spec, Created: pools.Items[i].CreationTimestamp.Time})
+		pl := &pools.Items[i]
+		in.Pools = append(in.Pools, Pool{
+			Name: pl.Name, Spec: pl.Spec, Created: pl.CreationTimestamp.Time,
+			MovedRoutes: parseMovedRoutes(pl.Annotations[AnnotationMovedRoutes]),
+		})
 	}
 	poolsByName := map[string]*v1.EgressPool{}
 	for i := range pools.Items {
@@ -249,18 +322,42 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 	in.LoadBalancers, in.TargetGroupsGone, errs = lbs, gone, append(errs, lbErrs...)
 	plan := Compute(in)
 
+	r.mu.Lock()
+	since := map[string]time.Time{}
+	for slot := range plan.FollowWaiting {
+		since[slot] = r.followSince[slot]
+		if since[slot].IsZero() {
+			since[slot] = now
+		}
+	}
+	r.followSince = since
+	r.mu.Unlock()
+
 	changed := false
+	// The routes about to move with a dead slot's egress address are
+	// recorded before they move, and those going home forgotten only once
+	// they are home: a pass that dies or fails in between loses none.
+	// Recording failing does not hold the moves up: a route left on a dead
+	// gateway is an outage, one not brought home later only a detour.
+	errs = append(errs, r.rememberMovedRoutes(ctx, plan.movedRoutesBefore(), poolsByName)...)
+	failedRoutes := map[string]bool{}
 	// Route moves first: they repair route-table traffic in about a second,
 	// where moving the slot itself takes tens of seconds.
 	for _, m := range plan.Routes {
 		if err := r.Provider.ReplaceRoute(ctx, m.Table, m.Destination, m.To); err != nil {
+			failedRoutes[routeKey(m.Table, m.Destination)] = true
 			errs = append(errs, r.cloudError("repoint route "+m.Destination+" in "+m.Table, err))
 			r.event(poolsByName, plan, m.From, corev1.EventTypeWarning, "RouteMoveFailed", "ReplaceRoute", "moving route %s in %s from slot %s to %s: %v", m.Destination, m.Table, m.From, m.To, err)
 			continue
 		}
 		changed = true
 		routeMoves.WithLabelValues(poolOf(plan, m.From)).Inc()
-		r.event(poolsByName, plan, m.From, corev1.EventTypeNormal, "RouteMoved", "ReplaceRoute", "moved route %s in %s from slot %s to %s: %s", m.Destination, m.Table, m.From, m.To, m.Reason)
+		kind := corev1.EventTypeNormal
+		if m.GaveUp {
+			kind = corev1.EventTypeWarning
+			takeoverWaitsExpired.WithLabelValues(poolOf(plan, m.From)).Inc()
+		}
+		r.event(poolsByName, plan, m.From, kind, "RouteMoved", "ReplaceRoute", "moved route %s in %s from slot %s to %s: %s", m.Destination, m.Table, m.From, m.To, m.Reason)
 	}
 	// Target address moves with them, for the same reason; then target
 	// registration.
@@ -273,7 +370,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 			}
 			changed = true
 			targetMoves.WithLabelValues(m.Pool).Inc()
-			r.event(poolsByName, plan, m.From, corev1.EventTypeNormal, "TargetMoved", "MoveTarget", "moved target address %s from slot %s to %s: %s", m.IP, m.From, m.To, m.Reason)
+			kind := corev1.EventTypeNormal
+			if m.GaveUp {
+				kind = corev1.EventTypeWarning
+				takeoverWaitsExpired.WithLabelValues(m.Pool).Inc()
+			}
+			r.event(poolsByName, plan, m.From, kind, "TargetMoved", "MoveTarget", "moved target address %s from slot %s to %s: %s", m.IP, m.From, m.To, m.Reason)
 		}
 		for _, c := range plan.TargetChanges {
 			var err error
@@ -297,6 +399,50 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 				r.Recorder.Eventf(p, nil, corev1.EventTypeNormal, reason, action, "%s %s: %s", action, joinIPs(c.IPs), c.Reason)
 			}
 		}
+	}
+	// Egress addresses move with the routes and targets, before their new
+	// gateways are told; their Elastic IPs follow once they are.
+	unmoved, egressErrs := r.moveEgress(ctx, plan, poolsByName)
+	plan.keepUnmoved(unmoved)
+	r.mu.Lock()
+	for _, m := range plan.EgressMoves {
+		if !unmoved[m.IP] {
+			if r.recentEgress == nil {
+				r.recentEgress = map[string]RecentEgress{}
+			}
+			r.recentEgress[m.IP] = RecentEgress{To: m.To, At: now}
+		}
+	}
+	r.mu.Unlock()
+	if len(plan.EgressMoves) > len(unmoved) {
+		changed = true
+	}
+	errs = append(errs, egressErrs...)
+	ca, err := r.signAgents(ctx, plan, agents, now)
+	if err != nil {
+		errs = append(errs, err)
+	}
+	// Whether every gateway of a pool with stateSync was given its
+	// assignment, with the CA bundle, this pass: the CA was read and every
+	// write succeeded. A refused certificate request is not counted: the
+	// bundle is written to that pod all the same, and one bad request must
+	// not hold a rotation up.
+	allSynced := ca != nil
+	// A slot that is not held loses its untracked security group: after
+	// the route and address moves, the fastest repairs, which it must not
+	// delay, and before any slot is detached, so a slot never leaves its
+	// gateway namespace with it. A failure is retried next pass; it does
+	// not hold up a detach (a dead node's slot must move), and the planner
+	// attaches no slot that carries it (planner.run). Nor does it fail the
+	// pass: a failed pass is retried on controller-runtime's backoff,
+	// which would replace the plan's own requeues (an agent's grace, a
+	// drain's deadline) and make every timed failover late while one
+	// slot's group is stuck. Its Warning and metric report it, and the
+	// pass comes back within untrackedRetry.
+	untrackedErrs := r.setUntracked(ctx, plan, false, poolsByName)
+	if len(plan.UntrackedChanges) > 0 {
+		// A slot whose group came off may be attached next pass.
+		changed = true
 	}
 	for _, d := range plan.Detaches {
 		if a := agentOn(nodes, d.Node); a != "" {
@@ -340,8 +486,30 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 		}
 		if err := r.setAgent(ctx, agents[name], want); err != nil {
 			errs = append(errs, err)
+			if want != nil && want.Gateway.StateSync != nil {
+				allSynced = false
+			}
 		}
 	}
+	for name, w := range plan.Agents {
+		if p := agents[name]; w.Gateway.StateSync != nil && (p == nil || p.DeletionTimestamp != nil) {
+			allSynced = false
+		}
+	}
+	if allSynced {
+		if err := r.caShipped(ctx, ca, now); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	// Last, a held slot gets its untracked security group.
+	untrackedErrs = append(untrackedErrs, r.setUntracked(ctx, plan, true, poolsByName)...)
+	associated, failedAssoc := r.associateEgress(ctx, plan, poolsByName, unmoved)
+	if associated {
+		changed = true
+	}
+	errs = append(errs, failedAssoc...)
+	errs = append(errs, r.rememberMovedRoutes(ctx, plan.movedRoutesAfter(failedRoutes), poolsByName)...)
 
 	zones := nodeZones(nodes)
 	for _, pool := range poolsByName {
@@ -361,8 +529,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 		r.evictMisplaced(ctx, controllers, nodes, now)
 	}
 
+	for _, err := range untrackedErrs {
+		log.Error(err, "untracked security group change failed; retried")
+	}
 	if len(errs) > 0 {
-		return reconcile.Result{}, errors.Join(errs...)
+		return reconcile.Result{}, errors.Join(append(errs, untrackedErrs...)...)
 	}
 	after := r.Resync
 	if plan.RequeueAfter > 0 && plan.RequeueAfter < after {
@@ -371,6 +542,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 	if changed {
 		// Observe the attachments the cloud just made.
 		after = min(after, 5*time.Second)
+	}
+	if len(untrackedErrs) > 0 {
+		after = min(after, untrackedRetry)
 	}
 	log.V(1).Info("reconciled", "slots", len(slots), "attaches", len(plan.Attaches), "detaches", len(plan.Detaches), "requeueAfter", after)
 	return reconcile.Result{RequeueAfter: after}, nil
@@ -583,6 +757,9 @@ func agentOf(p *corev1.Pod) *Agent {
 			a.Ready = c.Status == corev1.ConditionTrue
 		case v1.ConditionGatewayReady:
 			a.Pending = c.Reason == v1.ReasonSelfTestPending
+			if c.Reason == v1.ReasonEgressAway {
+				a.EgressAway, _ = strings.CutPrefix(c.Message, v1.EgressAwayMessage(""))
+			}
 			if slot, ok := strings.CutPrefix(c.Message, v1.GatewayReadyMessage("")); ok && c.Status == corev1.ConditionTrue {
 				a.Serves = slot
 			}
@@ -596,6 +773,9 @@ func agentOf(p *corev1.Pod) *Agent {
 		}
 	}
 	a.Down, a.Probed, a.Reported = v1.GatewaysDown(p)
+	a.Held, a.HeldFor = v1.EgressHeld(p)
+	a.SlotHeld = v1.SlotHeld(p)
+	a.GatewayRaw = p.Annotations[v1.AnnotationGateway]
 	if raw := p.Annotations[v1.AnnotationDrainStarted]; raw != "" {
 		if t, err := time.Parse(time.RFC3339, raw); err == nil {
 			a.DrainStarted = t
@@ -670,6 +850,10 @@ func nodeZones(nodes []Node) []string {
 	return slices.Sorted(maps.Keys(z))
 }
 
+// untrackedRetry is how soon a pass whose untracked security group change
+// failed comes back to retry it, unless the plan wants it sooner.
+const untrackedRetry = 10 * time.Second
+
 // setAgent writes the desired assignment on an agent pod, or clears it when
 // want is nil. It patches only when something differs.
 func (r *Reconciler) setAgent(ctx context.Context, pod *corev1.Pod, want *AgentWant) error {
@@ -689,9 +873,15 @@ func (r *Reconciler) setAgent(ctx context.Context, pod *corev1.Pod, want *AgentW
 		if !want.DrainStarted.IsZero() {
 			annWant[v1.AnnotationDrainStarted] = want.DrainStarted.UTC().Format(time.RFC3339)
 		}
+		if want.SyncCert != "" {
+			annWant[v1.AnnotationStateSyncCert] = want.SyncCert
+		}
+		if want.SyncCA != "" {
+			annWant[v1.AnnotationStateSyncCA] = want.SyncCA
+		}
 	}
 	labelsPatch := diff(pod.Labels, labelsWant, v1.LabelGateway, v1.LabelPool)
-	annPatch := diff(pod.Annotations, annWant, v1.AnnotationGateway, v1.AnnotationDrainStarted)
+	annPatch := diff(pod.Annotations, annWant, v1.AnnotationGateway, v1.AnnotationDrainStarted, v1.AnnotationStateSyncCert, v1.AnnotationStateSyncCA)
 	if len(labelsPatch) == 0 && len(annPatch) == 0 {
 		return nil
 	}
@@ -732,9 +922,10 @@ func diff(have, want map[string]string, keys ...string) map[string]any {
 func (r *Reconciler) updateStatus(ctx context.Context, pool *v1.EgressPool, slots []v1.SlotStatus, untagged []UntaggedRoute, zones []string, plan Plan) error {
 	st := Status(pool.Generation, slots, zones, untagged, pool.Status.Conditions)
 	loadBalancerConditions(&st, pool, plan)
+	egressConditions(&st, pool, plan)
 	r.transitions(pool, slots)
 	r.untaggedTransition(pool, st)
-	r.conditionWarnings(pool, st, v1.ConditionUntargetedSlots, v1.ConditionTargetGroupShared, v1.ConditionTargetGroupMissing)
+	r.conditionWarnings(pool, st, v1.ConditionUntargetedSlots, v1.ConditionTargetGroupShared, v1.ConditionTargetGroupMissing, v1.ConditionEgressAddressMissing)
 	if equality.Semantic.DeepEqual(ignoreTimes(pool.Status), ignoreTimes(st)) {
 		return nil
 	}

@@ -1,0 +1,68 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadElasticIPs",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:DescribeAddresses"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "MoveEgressAddressesOnlyOntoThisClustersEgressENIs",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:AssignPrivateIpAddresses",
+        "ec2:AssociateAddress"
+      ],
+      "Resource": "arn:*:ec2:*:*:network-interface/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/natterjack.io/egress": "true",
+          "aws:ResourceTag/natterjack.io/cluster": "${cluster_name}"
+        }
+      }
+    },
+    {
+      "Sid": "AssociateOnlyThisClustersElasticIPs",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:AssociateAddress"
+      ],
+      "Resource": "arn:*:ec2:*:*:elastic-ip/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/natterjack.io/cluster": "${cluster_name}"
+        }
+      }
+    },
+    {
+      "Sid": "SetSecurityGroupsOnlyOnThisClustersEgressENIs",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:ModifyNetworkInterfaceAttribute"
+      ],
+      "Resource": "arn:*:ec2:*:*:network-interface/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/natterjack.io/egress": "true",
+          "aws:ResourceTag/natterjack.io/cluster": "${cluster_name}"
+        }
+      }
+    },
+    {
+      "Sid": "SetOnlyThisClustersSecurityGroups",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:ModifyNetworkInterfaceAttribute"
+      ],
+      "Resource": "arn:*:ec2:*:*:security-group/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/natterjack.io/cluster": "${cluster_name}"
+        }
+      }
+    }
+  ]
+}

@@ -55,9 +55,19 @@ type EC2 interface {
 	DescribeVpcs(context.Context, *ec2.DescribeVpcsInput, ...func(*ec2.Options)) (*ec2.DescribeVpcsOutput, error)
 	AttachNetworkInterface(context.Context, *ec2.AttachNetworkInterfaceInput, ...func(*ec2.Options)) (*ec2.AttachNetworkInterfaceOutput, error)
 	DetachNetworkInterface(context.Context, *ec2.DetachNetworkInterfaceInput, ...func(*ec2.Options)) (*ec2.DetachNetworkInterfaceOutput, error)
-	// AssignPrivateIpAddresses moves a Gateway Load Balancer target address
-	// between slots (LoadBalancerPolicy grants it).
+	// AssignPrivateIpAddresses moves a Gateway Load Balancer target address,
+	// or an egress address, between slots (LoadBalancerPolicy and
+	// StateSyncPolicy grant it).
 	AssignPrivateIpAddresses(context.Context, *ec2.AssignPrivateIpAddressesInput, ...func(*ec2.Options)) (*ec2.AssignPrivateIpAddressesOutput, error)
+	// DescribeAddresses and AssociateAddress read and move the Elastic IPs
+	// of slots with an egress address (StateSyncPolicy grants them).
+	DescribeAddresses(context.Context, *ec2.DescribeAddressesInput, ...func(*ec2.Options)) (*ec2.DescribeAddressesOutput, error)
+	AssociateAddress(context.Context, *ec2.AssociateAddressInput, ...func(*ec2.Options)) (*ec2.AssociateAddressOutput, error)
+	// ModifyNetworkInterfaceAttribute adds a state sync slot's untracked
+	// security group while its gateway holds it, and takes it off
+	// otherwise (StateSyncPolicy grants it, on this cluster's egress ENIs
+	// and security groups only).
+	ModifyNetworkInterfaceAttribute(context.Context, *ec2.ModifyNetworkInterfaceAttributeInput, ...func(*ec2.Options)) (*ec2.ModifyNetworkInterfaceAttributeOutput, error)
 }
 
 // Provider is the AWS cloud.Provider.
@@ -115,6 +125,14 @@ func (p *Provider) Slots(ctx context.Context, d cloud.Discovery) ([]cloud.Slot, 
 	if err != nil {
 		return nil, err
 	}
+	untracked, err := p.untrackedGroups(ctx, d.ClusterName)
+	if err != nil {
+		return nil, err
+	}
+	ins.untracked = map[string]bool{}
+	for _, g := range untracked {
+		ins.untracked[g.id] = true
+	}
 	igw, routeTargets, managed, untagged, err := p.routes(ctx, enis, d.ClusterName)
 	if err != nil {
 		return nil, err
@@ -127,6 +145,10 @@ func (p *Provider) Slots(ctx context.Context, d cloud.Discovery) ([]cloud.Slot, 
 	if err != nil {
 		return nil, err
 	}
+	// The Elastic IPs matter only to slots with egress tags: failing to
+	// read them must not stop discovery of every slot, nor quarantine the
+	// slots that have them. Those are marked unknown instead (egressUnknown).
+	eips, eipErr := p.egressEIPs(ctx, enis)
 
 	slots := make([]cloud.Slot, 0, len(enis))
 	for i := range enis {
@@ -162,7 +184,20 @@ func (p *Provider) Slots(ctx context.Context, d cloud.Discovery) ([]cloud.Slot, 
 			s.Instance = aws.ToString(e.Attachment.InstanceId)
 			s.InstanceInCluster = inCluster[s.Instance]
 		}
-		s.Problems = problems(e, ins.wide, igw, cidrs)
+		egress := egressProblems(&s, eips, eipErr)
+		s.Problems = append(problems(e, ins, igw, cidrs, s.EgressIP != ""), egress...)
+		s.UntrackedGroup = pickUntracked(untracked, aws.ToString(e.VpcId), aws.ToString(e.SubnetId))
+		for _, g := range e.Groups {
+			id := aws.ToString(g.GroupId)
+			s.Groups = append(s.Groups, id)
+			if ins.untracked[id] {
+				s.UntrackedOn = append(s.UntrackedOn, id)
+			}
+			if ins.cluster[id] != d.ClusterName {
+				s.ForeignGroups = append(s.ForeignGroups, id)
+			}
+		}
+		s.Untracked = len(s.UntrackedOn) > 0
 		slots = append(slots, s)
 	}
 	sort.Slice(slots, func(i, j int) bool { return slots[i].ID < slots[j].ID })
@@ -175,7 +210,7 @@ func (p *Provider) Slots(ctx context.Context, d cloud.Discovery) ([]cloud.Slot, 
 const Router6 = "fe80:ec2::1"
 
 // problems returns every failed safety check for an ENI (design section 7.4).
-func problems(e *types.NetworkInterface, inbound, igw map[string]bool, cidrs map[string]string) []string {
+func problems(e *types.NetworkInterface, ins groupRules, igw map[string]bool, cidrs map[string]string, egress bool) []string {
 	var out []string
 	if e.InterfaceType != "" && e.InterfaceType != types.NetworkInterfaceTypeInterface {
 		out = append(out, fmt.Sprintf("interface type is %q; only a plain ENI can be a slot", e.InterfaceType))
@@ -183,7 +218,9 @@ func problems(e *types.NetworkInterface, inbound, igw map[string]bool, cidrs map
 	if aws.ToBool(e.RequesterManaged) {
 		out = append(out, "the ENI is managed by an AWS service")
 	}
-	if e.Association == nil || aws.ToString(e.Association.PublicIp) == "" {
+	// A slot with an egress address has its Elastic IP there, wherever the
+	// address is: egressProblems checks it.
+	if !egress && (e.Association == nil || aws.ToString(e.Association.PublicIp) == "") {
 		out = append(out, "no Elastic IP is associated with the ENI")
 	}
 	if e.SourceDestCheck == nil || *e.SourceDestCheck {
@@ -196,8 +233,12 @@ func problems(e *types.NetworkInterface, inbound, igw map[string]bool, cidrs map
 		out = append(out, "the ENI has no security group")
 	}
 	for _, g := range e.Groups {
-		if inbound[aws.ToString(g.GroupId)] {
-			out = append(out, fmt.Sprintf("security group %s allows inbound traffic from outside the VPC; a slot's security groups may admit only the VPC's own IPv4 and IPv6 blocks", aws.ToString(g.GroupId)))
+		id := aws.ToString(g.GroupId)
+		// A group of exactly the untracked shape is the one exception: a
+		// state sync slot needs it (cloud.Slot.Untracked), and the
+		// controller refuses it on any other slot.
+		if ins.wide[id] && !ins.untracked[id] {
+			out = append(out, fmt.Sprintf("security group %s allows inbound traffic from outside the VPC; a slot's security groups may admit only the VPC's own IPv4 and IPv6 blocks, or, for a state sync slot, all traffic from everywhere and nothing else (untracked)", id))
 		}
 	}
 	if cidrs[aws.ToString(e.SubnetId)] == "" {
@@ -207,6 +248,93 @@ func problems(e *types.NetworkInterface, inbound, igw map[string]bool, cidrs map
 		out = append(out, fmt.Sprintf("subnet %s has no 0.0.0.0/0 route to an internet gateway", aws.ToString(e.SubnetId)))
 	}
 	return out
+}
+
+// egressEIP is a slot's Elastic IP as DescribeAddresses reports it.
+type egressEIP struct {
+	publicIP string
+	assoc    cloud.Association
+}
+
+// egressEIPs reads the Elastic IPs the slots' natterjack.io/egress-eip tags
+// name, by allocation ID. One that does not exist is missing from the map.
+func (p *Provider) egressEIPs(ctx context.Context, enis []types.NetworkInterface) (map[string]egressEIP, error) {
+	var ids []string
+	for i := range enis {
+		for _, t := range enis[i].TagSet {
+			if aws.ToString(t.Key) == v1.TagEgressEIP && aws.ToString(t.Value) != "" {
+				ids = append(ids, aws.ToString(t.Value))
+			}
+		}
+	}
+	out := map[string]egressEIP{}
+	if ids = unique(ids); len(ids) == 0 {
+		return out, nil
+	}
+	// By filter, not AllocationIds: an ID that does not exist is then left
+	// out rather than failing the read of every slot.
+	res, err := p.ec2.DescribeAddresses(ctx, &ec2.DescribeAddressesInput{
+		Filters: []types.Filter{{Name: aws.String("allocation-id"), Values: ids}},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("describe addresses (slots with natterjack.io/egress-eip need the controller's state sync policy: Terraform state_sync, CloudFormation StateSync): %w", err)
+	}
+	for _, a := range res.Addresses {
+		out[aws.ToString(a.AllocationId)] = egressEIP{
+			publicIP: aws.ToString(a.PublicIp),
+			assoc:    cloud.Association{Slot: aws.ToString(a.NetworkInterfaceId), PrivateIP: aws.ToString(a.PrivateIpAddress)},
+		}
+	}
+	return out, nil
+}
+
+// egressProblems fills in s's egress address and Elastic IP from its tags
+// and returns what keeps them from being used. A slot whose egress tags
+// are wrong is quarantined: its gateway could translate to no public
+// address of its own. When the Elastic IPs could not be read (eipErr), a
+// slot with good tags is not quarantined: its Elastic IP is unknown this
+// pass (cloud.Slot.EgressUnknown).
+func egressProblems(s *cloud.Slot, eips map[string]egressEIP, eipErr error) []string {
+	ip, hasIP := s.Tags[v1.TagEgressIP]
+	alloc, hasAlloc := s.Tags[v1.TagEgressEIP]
+	if !hasIP && !hasAlloc {
+		return nil
+	}
+	if !hasIP || !hasAlloc {
+		return []string{fmt.Sprintf("a slot with an egress address needs both the %s and %s tags", v1.TagEgressIP, v1.TagEgressEIP)}
+	}
+	a, err := netip.ParseAddr(ip)
+	subnet, serr := netip.ParsePrefix(s.SubnetCIDR)
+	if err != nil || serr != nil || !a.Is4() || !subnet.Contains(a) || a.String() == s.PrivateIP || a == subnet.Masked().Addr() {
+		return []string{fmt.Sprintf("tag %s=%q is not a secondary IPv4 address in the slot's subnet %s", v1.TagEgressIP, ip, s.SubnetCIDR)}
+	}
+	s.EgressIP = a.String()
+	s.EgressAllocationID = alloc
+	if eipErr != nil {
+		s.EgressUnknown = eipErr.Error()
+		s.EgressDenied = denied(eipErr)
+		return nil
+	}
+	eip, ok := eips[alloc]
+	if !ok || eip.publicIP == "" {
+		return []string{fmt.Sprintf("Elastic IP %s, named in tag %s, does not exist", alloc, v1.TagEgressEIP)}
+	}
+	s.PublicIP = eip.publicIP
+	s.EgressAssociation = eip.assoc
+	return nil
+}
+
+// denied reports whether err is EC2 refusing a call for lack of permission.
+func denied(err error) bool {
+	var api smithy.APIError
+	if !errors.As(err, &api) {
+		return false
+	}
+	switch api.ErrorCode() {
+	case "UnauthorizedOperation", "AccessDenied", "AccessDeniedException":
+		return true
+	}
+	return false
 }
 
 func hasTag(tags []types.Tag, key, value string) bool {
@@ -222,8 +350,14 @@ type groupRules struct {
 	wide map[string]bool
 	// ruled holds the groups with any inbound rule.
 	ruled map[string]bool
+	// untracked holds this cluster's untracked groups (untrackedGroups),
+	// the only groups admitting traffic from outside the VPC that a slot
+	// may carry.
+	untracked map[string]bool
 	// blocks are the IPv4 blocks of the ruled groups' VPCs.
 	blocks map[string][]netip.Prefix
+	// cluster is each group's natterjack.io/cluster tag.
+	cluster map[string]string
 }
 
 // routedSources are the sources of one family a route table may send
@@ -257,7 +391,7 @@ func (p *Provider) inboundRules(ctx context.Context, enis []types.NetworkInterfa
 	}
 	ids = unique(ids)
 	out := map[string]bool{}
-	in := groupRules{wide: out, ruled: map[string]bool{}}
+	in := groupRules{wide: out, ruled: map[string]bool{}, cluster: map[string]string{}}
 	if len(ids) == 0 {
 		return in, nil
 	}
@@ -270,6 +404,11 @@ func (p *Provider) inboundRules(ctx context.Context, enis []types.NetworkInterfa
 		}
 		for _, g := range page.SecurityGroups {
 			out[aws.ToString(g.GroupId)] = false
+			for _, t := range g.Tags {
+				if aws.ToString(t.Key) == v1.TagCluster {
+					in.cluster[aws.ToString(g.GroupId)] = aws.ToString(t.Value)
+				}
+			}
 			if len(g.IpPermissions) > 0 {
 				withRules = append(withRules, g)
 				in.ruled[aws.ToString(g.GroupId)] = true
@@ -351,6 +490,140 @@ func prefixStrings(ps []netip.Prefix) []string {
 		out = append(out, p.String())
 	}
 	return slices.Compact(out)
+}
+
+// untrackedGroup is one of the cluster's untracked groups: its ID, VPC and
+// natterjack.io/subnet tag.
+type untrackedGroup struct{ id, vpc, subnet string }
+
+// untrackedGroups finds this cluster's untracked security groups: tagged
+// natterjack.io/cluster and natterjack.io/untracked=true, and of exactly
+// the untracked shape, sorted by ID. Every one is the cluster's, however
+// many a VPC has (one per CloudFormation slots stack). A tagged group of
+// another shape is not one.
+func (p *Provider) untrackedGroups(ctx context.Context, cluster string) ([]untrackedGroup, error) {
+	var out []untrackedGroup
+	pager := ec2.NewDescribeSecurityGroupsPaginator(p.ec2, &ec2.DescribeSecurityGroupsInput{Filters: []types.Filter{
+		{Name: aws.String("tag:" + v1.TagCluster), Values: []string{cluster}},
+		{Name: aws.String("tag:" + v1.TagUntracked), Values: []string{"true"}},
+	}})
+	for pager.HasMorePages() {
+		page, err := pager.NextPage(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("describe the untracked security groups: %w", err)
+		}
+		for _, g := range page.SecurityGroups {
+			if !untrackedShape(g) {
+				continue
+			}
+			u := untrackedGroup{id: aws.ToString(g.GroupId), vpc: aws.ToString(g.VpcId)}
+			for _, t := range g.Tags {
+				if aws.ToString(t.Key) == v1.TagSubnet {
+					u.subnet = aws.ToString(t.Value)
+				}
+			}
+			out = append(out, u)
+		}
+	}
+	slices.SortFunc(out, func(a, b untrackedGroup) int { return strings.Compare(a.id, b.id) })
+	return out, nil
+}
+
+// pickUntracked is the untracked group a slot of subnet in vpc gets: the
+// one tagged for its subnet, or else the lowest ID in its VPC.
+func pickUntracked(gs []untrackedGroup, vpc, subnet string) string {
+	pick := ""
+	for _, g := range gs {
+		if g.vpc != vpc {
+			continue
+		}
+		if g.subnet != "" && g.subnet == subnet {
+			return g.id
+		}
+		if pick == "" {
+			pick = g.id
+		}
+	}
+	return pick
+}
+
+// SetUntracked implements cloud.Untracker: it adds groups to the slot's
+// security groups, or takes every one of them off, leaving the others as
+// they are. It reads the groups and writes them whole (EC2 has no call
+// that adds or removes one), so a change another writer makes in between
+// is undone; only the controller's leader writes a slot's groups.
+func (p *Provider) SetUntracked(ctx context.Context, slotID string, add, remove []string) error {
+	res, err := p.ec2.DescribeNetworkInterfaces(ctx, &ec2.DescribeNetworkInterfacesInput{NetworkInterfaceIds: []string{slotID}})
+	if err != nil {
+		return fmt.Errorf("describe %s: %w", slotID, err)
+	}
+	if len(res.NetworkInterfaces) != 1 {
+		return fmt.Errorf("describe %s: %d interfaces", slotID, len(res.NetworkInterfaces))
+	}
+	var groups []string
+	changed := false
+	for _, g := range res.NetworkInterfaces[0].Groups {
+		id := aws.ToString(g.GroupId)
+		if slices.Contains(remove, id) {
+			changed = true
+			continue
+		}
+		groups = append(groups, id)
+	}
+	for _, g := range add {
+		if !slices.Contains(groups, g) {
+			groups, changed = append(groups, g), true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	if len(groups) == 0 {
+		return fmt.Errorf("taking %s off %s would leave it no security group", strings.Join(remove, ", "), slotID)
+	}
+	if _, err := p.ec2.ModifyNetworkInterfaceAttribute(ctx, &ec2.ModifyNetworkInterfaceAttributeInput{NetworkInterfaceId: aws.String(slotID), Groups: groups}); err != nil {
+		return fmt.Errorf("set the security groups of %s: %w", slotID, err)
+	}
+	return nil
+}
+
+// untrackedShape reports whether a security group admits all traffic, of
+// every protocol, from everywhere, and nothing narrower or else, and lets
+// all traffic out everywhere: the shape that makes EC2 not track the
+// connections of the interfaces it is on ("Untracked connections" in the
+// EC2 user guide's security group connection tracking page). A state sync
+// slot needs its flows untracked: a stand-in's interface never saw a
+// taken-over TCP connection start, and a tracked one drops its replies.
+// Its ingress is all protocols from 0.0.0.0/0, and from ::/0 or not; its
+// egress includes all protocols to 0.0.0.0/0.
+func untrackedShape(g types.SecurityGroup) bool {
+	all := func(p types.IpPermission) bool {
+		return aws.ToString(p.IpProtocol) == "-1" && len(p.PrefixListIds) == 0 && len(p.UserIdGroupPairs) == 0
+	}
+	v4 := false
+	for _, p := range g.IpPermissions {
+		if !all(p) {
+			return false
+		}
+		for _, r := range p.IpRanges {
+			if aws.ToString(r.CidrIp) != "0.0.0.0/0" {
+				return false
+			}
+			v4 = true
+		}
+		for _, r := range p.Ipv6Ranges {
+			if aws.ToString(r.CidrIpv6) != "::/0" {
+				return false
+			}
+		}
+	}
+	out := false
+	for _, p := range g.IpPermissionsEgress {
+		if all(p) && slices.ContainsFunc(p.IpRanges, func(r types.IpRange) bool { return aws.ToString(r.CidrIp) == "0.0.0.0/0" }) {
+			out = true
+		}
+	}
+	return v4 && out
 }
 
 // withinVPC reports whether every inbound source is an IPv4 or IPv6 CIDR

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	v1 "github.com/Tessarac-LLC/natterjack/api/v1alpha1"
 	"github.com/Tessarac-LLC/natterjack/internal/cloud"
@@ -31,6 +32,9 @@ type RouteMove struct {
 	Destination string
 	From, To    string
 	Reason      string
+	// GaveUp marks a route that stopped waiting for the taker of its
+	// slot's egress address (DefaultTakeoverTimeout): its flows end.
+	GaveUp bool
 }
 
 // minReporters is how many other nodes' agents must see a gateway down
@@ -131,7 +135,11 @@ func (l liveness) serving(s cloud.Slot) (string, bool) {
 	return "", true
 }
 
-func planRoutes(in Input, p *Plan, byInstance map[string]*Node) {
+// planRoutes moves routes off slots whose gateway is not serving (see the
+// comment above liveness). With stateSync, a dead slot's routes homed in
+// its zone go where its egress addresses go (planEgress), so its flows meet
+// their cached state.
+func planRoutes(in Input, p *Plan, byInstance map[string]*Node, e egressPlan) {
 	type live struct {
 		slot cloud.Slot
 		pool string
@@ -165,6 +173,10 @@ func planRoutes(in Input, p *Plan, byInstance map[string]*Node) {
 	}
 	for _, s := range in.Slots {
 		why, ok := serving(s)
+		// With state sync, a slot whose egress address just came home keeps
+		// its routes while its gateway passes its self-tests: it carries
+		// that address's flows.
+		ok = ok || e.settling[s.ID] || e.home[s.ID]
 		for _, r := range s.Routes {
 			// A route's home is the zone of the subnets its table serves;
 			// without one, the zone of the slot it was first pointed at.
@@ -174,6 +186,7 @@ func planRoutes(in Input, p *Plan, byInstance map[string]*Node) {
 			}
 			var to *cloud.Slot
 			reason := why
+			giveUp := false
 			switch {
 			case ok && s.Zone == home:
 				continue
@@ -186,14 +199,52 @@ func planRoutes(in Input, p *Plan, byInstance map[string]*Node) {
 				}
 				reason = "back to a serving slot in its zone, " + home
 			default:
-				if to = pick(poolOf[s.ID], s.ID, home, true); to == nil {
+				if t, moved := e.to[s.ID]; moved && t != s.ID && home == s.Zone {
+					// Its egress address went to t: the route follows once
+					// t's gateway holds it, with the dead gateway's flows
+					// committed, and waits where it is until then.
+					_, ok := e.follows(s.ID)
+					gaveUp := e.gaveUp[s.ID]
+					switch {
+					case !ok && gaveUp == "":
+						if p.FollowWaiting == nil {
+							p.FollowWaiting = map[string]bool{}
+						}
+						p.FollowWaiting[s.ID] = true
+						if p.RequeueAfter == 0 || p.RequeueAfter > time.Second {
+							p.RequeueAfter = time.Second
+						}
+						continue
+					case !ok:
+						// Waited long enough, or the taker is gone: the
+						// route goes where it would without state sync.
+						// The clock is kept until it has moved, so a
+						// failed move is retried every pass.
+						if p.FollowWaiting == nil {
+							p.FollowWaiting = map[string]bool{}
+						}
+						p.FollowWaiting[s.ID] = true
+						reason = joinReason(why, "no longer waiting for the taker of its egress address: "+gaveUp)
+						giveUp = true
+					default:
+						for i := range candidates {
+							if candidates[i].slot.ID == t {
+								to = &candidates[i].slot
+							}
+						}
+					}
+				}
+				if to == nil {
+					to = pick(poolOf[s.ID], s.ID, home, true)
+				}
+				if to == nil {
 					to = pick(poolOf[s.ID], s.ID, home, false)
 				}
 				if to == nil {
 					continue
 				}
 			}
-			p.Routes = append(p.Routes, RouteMove{Table: r.Table, Destination: r.Destination, From: s.ID, To: to.ID, Reason: reason})
+			p.Routes = append(p.Routes, RouteMove{Table: r.Table, Destination: r.Destination, From: s.ID, To: to.ID, Reason: reason, GaveUp: giveUp})
 			load[s.ID]--
 			load[to.ID]++
 		}

@@ -113,6 +113,8 @@ traffic leaves from.
 | `NextWireGuardPort` | `51881` | The chart's `agent.nextWireguardPort`: a second port gateways of encrypted pools also take WireGuard on, for the staged move off 51871. `0` opens none. |
 | `PermissionsBoundary` | | ARN of a permissions boundary for the role. |
 | `TargetGroupArn` | | Route mode `gatewayLoadBalancer`: the load balancer stack's `TargetGroupArn`. Adds the second policy: ELBv2 `Describe*` reads, `RegisterTargets` and `DeregisterTargets` on that target group only, and `AssignPrivateIpAddresses` on this cluster's slots only. Empty for `direct`. |
+| `StateSync` | `false` | `true` when the slots stacks have `StateSync=true`, for pools with `stateSync: Enabled`: adds the third policy (`DescribeAddresses`, and `AssignPrivateIpAddresses` and `AssociateAddress` on this cluster's slots and Elastic IPs only) and, with `NodeSecurityGroupId`, the state sync port between nodes. |
+| `StateSyncPort` | `6087` | The chart's `agent.stateSyncPort`. |
 
 `gateway-load-balancer.yaml`:
 
@@ -143,6 +145,7 @@ traffic leaves from.
 | `Nat64SourceCidr` | | Required with a NAT64 route table in `direct` mode: the IPv6 source the slots admit, the VPC's IPv6 block. |
 | `PublicIpv4Pool` | | An EC2 BYOIP pool (`ipv4pool-ec2-…`) to allocate the slots' Elastic IPs from. AWS does not charge its hourly public IPv4 fee for BYOIP addresses. It applies when the stack creates the addresses; changing it on an existing stack does not move them, so create a new slot stack instead. |
 | `IpamPoolId` | | An Amazon VPC IPAM pool with public IPv4 space, instead of `PublicIpv4Pool`. Changing it replaces the Elastic IPs. |
+| `StateSync` | `false` | `true` gives each slot an egress address carrying its Elastic IP, tagged `natterjack.io/egress-ip` and `natterjack.io/egress-eip`, and leaves the Elastic IP's association to the controller (see [State sync](https://natterjack.io/docs/state-sync/)). Changing it replaces the slots. |
 
 ## The bootstrap route
 

@@ -90,6 +90,101 @@ run "ipv4_by_default" {
     condition     = output.ip_family == "ipv4" && output.nat64_prefix == null && output.vpc_ipv6_cidr == null
     error_message = "The IPv4 variant reports no NAT64 prefix."
   }
+
+  assert {
+    condition     = output.state_sync == false && alltrue([for s in output.slots : s.egress_ip == null]) && !strcontains(output.egress_pool_route, "stateSync")
+    error_message = "State sync is off unless asked for: no egress addresses, and the pool's route settings leave stateSync out."
+  }
+
+  assert {
+    condition = (
+      length([for r in aws_vpc_security_group_ingress_rule.outside : r if r.from_port == 7000 && r.to_port == 7000 && r.ip_protocol == "tcp"]) == length(output.slots)
+      && length([for r in aws_vpc_security_group_ingress_rule.outside : r if r.from_port == 7000 && r.to_port == 7000 && r.ip_protocol == "udp"]) == length(output.slots)
+    )
+    error_message = "outside admits its stream port, TCP and UDP 7000, from every slot's Elastic IP."
+  }
+}
+
+# hack/eks-statesync.sh's cluster, Direct mode: every slot has an egress
+# address (its one secondary address), and the pool's route settings turn
+# stateSync on.
+run "state_sync_direct" {
+  command = apply
+  # A fresh state: the slots are created with their egress address.
+  state_key = "state-sync-direct"
+
+  variables {
+    state_sync = true
+  }
+
+  override_resource {
+    target = module.natterjack.aws_network_interface.slot
+    values = { private_ip = "10.40.0.10", private_ips = ["10.40.0.10", "10.40.0.99"] }
+  }
+
+  assert {
+    condition     = output.state_sync && length(output.slots) == 4 && alltrue([for s in output.slots : s.egress_ip == "10.40.0.99"])
+    error_message = "With state_sync every slot reports its egress address."
+  }
+
+  assert {
+    condition     = output.egress_pool_route == "routeMode: Direct\nstateSync: Enabled\n"
+    error_message = "The pool's route settings turn stateSync on in Direct mode."
+  }
+}
+
+# The same behind a Gateway Load Balancer: of a slot's two secondary
+# addresses the lower is its target address and the higher its egress
+# address.
+run "state_sync_gateway_load_balancer" {
+  command   = apply
+  state_key = "state-sync-gwlb"
+
+  variables {
+    state_sync = true
+    route_mode = "gatewayLoadBalancer"
+  }
+
+  # The load balancer admits GENEVE and health checks from the slot subnets.
+  override_data {
+    target = module.natterjack.data.aws_subnet.slot["us-east-2a"]
+    values = { vpc_id = "vpc-0000000000000000a", availability_zone = "us-east-2a", cidr_block = "10.40.0.0/24" }
+  }
+
+  override_data {
+    target = module.natterjack.data.aws_subnet.slot["us-east-2b"]
+    values = { vpc_id = "vpc-0000000000000000a", availability_zone = "us-east-2b", cidr_block = "10.40.1.0/24" }
+  }
+
+  override_resource {
+    target = module.natterjack.aws_lb.gwlb
+    values = { arn = "arn:aws:elasticloadbalancing:us-east-2:111122223333:loadbalancer/gwy/unit/0123456789abcdef" }
+  }
+
+  override_resource {
+    target = module.natterjack.aws_lb_target_group.gwlb
+    values = { arn = "arn:aws:elasticloadbalancing:us-east-2:111122223333:targetgroup/unit/0123456789abcdef" }
+  }
+
+  override_resource {
+    target = module.natterjack.aws_vpc_endpoint_service.gwlb
+    values = { service_name = "com.amazonaws.vpce.us-east-2.vpce-svc-0123456789abcdef0" }
+  }
+
+  override_resource {
+    target = module.natterjack.aws_network_interface.slot_gwlb
+    values = { private_ip = "10.40.0.10", private_ips = ["10.40.0.10", "10.40.0.20", "10.40.0.99"] }
+  }
+
+  assert {
+    condition     = alltrue([for s in output.slots : s.target_ip == "10.40.0.20" && s.egress_ip == "10.40.0.99"])
+    error_message = "Behind the load balancer each slot reports its target address and, above it, its egress address."
+  }
+
+  assert {
+    condition     = startswith(output.egress_pool_route, "routeMode: GatewayLoadBalancer\n") && strcontains(output.egress_pool_route, "stateSync: Enabled")
+    error_message = "The pool's route settings turn stateSync on behind the load balancer."
+  }
 }
 
 run "ipv6_variant" {

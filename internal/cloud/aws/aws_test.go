@@ -19,6 +19,7 @@ package aws
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -57,6 +58,49 @@ type fakeEC2 struct {
 	attachErr error
 	replaced  []ec2.ReplaceRouteInput
 	assigned  []ec2.AssignPrivateIpAddressesInput
+	// addresses are the Elastic IPs, by allocation ID; associated records
+	// the AssociateAddress calls.
+	addresses    map[string]*types.Address
+	associated   []ec2.AssociateAddressInput
+	addressCalls int
+	// addressErr, when set, is what DescribeAddresses returns.
+	addressErr error
+	// modified records the ModifyNetworkInterfaceAttribute calls.
+	modified []ec2.ModifyNetworkInterfaceAttributeInput
+	// failModify fails every ModifyNetworkInterfaceAttribute.
+	failModify error
+}
+
+func (f *fakeEC2) DescribeAddresses(_ context.Context, in *ec2.DescribeAddressesInput, _ ...func(*ec2.Options)) (*ec2.DescribeAddressesOutput, error) {
+	f.addressCalls++
+	if f.addressErr != nil {
+		return nil, f.addressErr
+	}
+	out := &ec2.DescribeAddressesOutput{}
+	for _, flt := range in.Filters {
+		if aws.ToString(flt.Name) != "allocation-id" {
+			return nil, &smithy.GenericAPIError{Code: "InvalidParameterValue", Message: "unknown filter " + aws.ToString(flt.Name)}
+		}
+		for _, id := range flt.Values {
+			if a, ok := f.addresses[id]; ok {
+				out.Addresses = append(out.Addresses, *a)
+			}
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeEC2) AssociateAddress(_ context.Context, in *ec2.AssociateAddressInput, _ ...func(*ec2.Options)) (*ec2.AssociateAddressOutput, error) {
+	a, ok := f.addresses[aws.ToString(in.AllocationId)]
+	if !ok {
+		return nil, notFound("InvalidAllocationID.NotFound")
+	}
+	if a.NetworkInterfaceId != nil && !aws.ToBool(in.AllowReassociation) {
+		return nil, &smithy.GenericAPIError{Code: "Resource.AlreadyAssociated", Message: "already associated"}
+	}
+	a.NetworkInterfaceId, a.PrivateIpAddress = in.NetworkInterfaceId, in.PrivateIpAddress
+	f.associated = append(f.associated, *in)
+	return &ec2.AssociateAddressOutput{}, nil
 }
 
 func (f *fakeEC2) AssignPrivateIpAddresses(_ context.Context, in *ec2.AssignPrivateIpAddressesInput, _ ...func(*ec2.Options)) (*ec2.AssignPrivateIpAddressesOutput, error) { //nolint:revive // the EC2 SDK names it
@@ -71,7 +115,7 @@ func (f *fakeEC2) AssignPrivateIpAddresses(_ context.Context, in *ec2.AssignPriv
 			}
 			held := slices.ContainsFunc(e.PrivateIpAddresses, func(a types.NetworkInterfacePrivateIpAddress) bool { return aws.ToString(a.PrivateIpAddress) == ip })
 			if held && !aws.ToBool(in.AllowReassignment) {
-				return nil, &smithy.GenericAPIError{Code: "PrivateIpAddressInUse", Message: ip + " is in use"}
+				return nil, &smithy.GenericAPIError{Code: "InvalidParameterValue", Message: "[" + ip + "] assigned, but move is not allowed."}
 			}
 			e.PrivateIpAddresses = slices.DeleteFunc(e.PrivateIpAddresses, func(a types.NetworkInterfacePrivateIpAddress) bool { return aws.ToString(a.PrivateIpAddress) == ip })
 		}
@@ -151,7 +195,42 @@ func (f *fakeEC2) DescribeSecurityGroups(_ context.Context, in *ec2.DescribeSecu
 			out.SecurityGroups = append(out.SecurityGroups, g)
 		}
 	}
+	// With neither IDs nor filters EC2 returns every group.
+	if len(in.Filters) > 0 || len(in.GroupIds) == 0 {
+		for _, id := range slices.Sorted(maps.Keys(f.sgs)) {
+			g := f.sgs[id]
+			ok := true
+			for _, flt := range in.Filters {
+				k, isTag := strings.CutPrefix(aws.ToString(flt.Name), "tag:")
+				if !isTag || !slices.ContainsFunc(g.Tags, func(t types.Tag) bool {
+					return aws.ToString(t.Key) == k && slices.Contains(flt.Values, aws.ToString(t.Value))
+				}) {
+					ok = false
+				}
+			}
+			if ok {
+				out.SecurityGroups = append(out.SecurityGroups, g)
+			}
+		}
+	}
 	return out, nil
+}
+
+// ModifyNetworkInterfaceAttribute sets an ENI's security groups.
+func (f *fakeEC2) ModifyNetworkInterfaceAttribute(_ context.Context, in *ec2.ModifyNetworkInterfaceAttributeInput, _ ...func(*ec2.Options)) (*ec2.ModifyNetworkInterfaceAttributeOutput, error) {
+	e, ok := f.enis[aws.ToString(in.NetworkInterfaceId)]
+	if !ok {
+		return nil, notFound("InvalidNetworkInterfaceID.NotFound")
+	}
+	if f.failModify != nil {
+		return nil, f.failModify
+	}
+	f.modified = append(f.modified, *in)
+	e.Groups = nil
+	for _, g := range in.Groups {
+		e.Groups = append(e.Groups, types.GroupIdentifier{GroupId: aws.String(g)})
+	}
+	return &ec2.ModifyNetworkInterfaceAttributeOutput{}, nil
 }
 
 func (f *fakeEC2) DescribeRouteTables(context.Context, *ec2.DescribeRouteTablesInput, ...func(*ec2.Options)) (*ec2.DescribeRouteTablesOutput, error) {

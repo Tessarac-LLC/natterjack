@@ -19,7 +19,9 @@ limitations under the License.
 package agent
 
 import (
+	"net"
 	"net/netip"
+	"slices"
 )
 
 // Buckets is the number of hash buckets per pool. New flows hash into a
@@ -29,6 +31,11 @@ const Buckets = 64
 
 // Desired is the complete data path one node should have.
 type Desired struct {
+	// SlotMACs are the hardware addresses of every slot of every pool
+	// (SlotStatus.MAC): the host namespace drops what arrives for them, so
+	// a slot attached to this node takes nothing before its gateway moves
+	// it into the gateway namespace.
+	SlotMACs []net.HardwareAddr
 	// NodeIP is this node's IPv4 address. Steered flows are translated to it
 	// (NAT64 flows to the IPv6 address embedding it) before they enter the
 	// tunnel, so replies find their way back.
@@ -102,6 +109,15 @@ type GatewayRole struct {
 	Router netip.Addr
 	// Public is the address traffic leaves from, checked by the self-test.
 	Public netip.Addr
+	// Egress is the slot's own egress address, which carries Public: new
+	// flows are translated to it while the slot interface holds it.
+	// Invalid for a slot without one, whose flows are translated to
+	// Address.
+	Egress netip.Addr
+	// Held are the egress addresses on the slot interface, sorted: Egress
+	// while it is home, and any moved here from a slot whose gateway died,
+	// whose flows this gateway carries on.
+	Held []netip.Addr
 	// Routed are the only sources a route table may send through the slot,
 	// IPv4 and (for NAT64) IPv6. Traffic arriving on the slot from anywhere
 	// else is dropped, so a packet with a forged source is never translated
@@ -124,6 +140,39 @@ type GatewayRole struct {
 	// LoadBalancer is set when the pool's route tables send to a Gateway
 	// Load Balancer, which encapsulates the routed flows to this gateway.
 	LoadBalancer *LoadBalancer
+	// StateSync is set when the pool syncs connection state: the gateways
+	// this one exchanges flows with.
+	StateSync *StateSync
+}
+
+// StateSync is who a gateway syncs connection state with.
+type StateSync struct {
+	// Peers are the other gateways of the pool in the slot's zone, by node
+	// name.
+	Peers map[string]SyncPeer
+}
+
+// SyncPeer is one gateway a gateway syncs with.
+type SyncPeer struct {
+	// Addr is the IPv4 address its agent listens on.
+	Addr netip.Addr
+	// Egress are the egress addresses it holds, sorted: the only ones whose
+	// flows it may send.
+	Egress []netip.Addr
+}
+
+// EgressAway reports whether the slot has an egress address that is on
+// another slot now: the gateway then has no public address of its own.
+func (g *GatewayRole) EgressAway() bool {
+	return g.Egress.IsValid() && !slices.Contains(g.Held, g.Egress)
+}
+
+// SNATTo is the address new flows leaving the slot are translated to.
+func (g *GatewayRole) SNATTo() netip.Addr {
+	if g.Egress.IsValid() && !g.EgressAway() {
+		return g.Egress
+	}
+	return g.Address.Addr()
 }
 
 // DefaultHealthCheckPort is where a gateway answers the load balancer's

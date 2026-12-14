@@ -129,6 +129,12 @@ func (d *Dataplane) ownsTable(t int) bool {
 func (d *Dataplane) Apply(want *agent.Desired) (Status, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	// The slot guard first, in a transaction of its own, so nothing that
+	// fails later in the pass leaves a slot unguarded in this namespace:
+	// every slot of every pool, and the one this gateway was given.
+	if err := applySlotGuard(want); err != nil {
+		return Status{}, err
+	}
 	if !want.NodeIP.IsValid() {
 		return Status{}, errors.New("node has no IPv4 address")
 	}
@@ -997,7 +1003,8 @@ func (d *Dataplane) configureSlot(nh *netlink.Handle, slot netlink.Link, want *a
 	if err := nh.AddrReplace(slot, addr); err != nil {
 		return fmt.Errorf("address %s on %s: %w", addr, EgressLink, err)
 	}
-	// A load balancer's targets, one host each: no route of their own.
+	// A load balancer's targets and the egress addresses held, one host
+	// each: no route of their own.
 	keep := []net.IP{addr.IP}
 	if lb := g.LoadBalancer; lb != nil {
 		for _, t := range lb.Targets {
@@ -1007,6 +1014,13 @@ func (d *Dataplane) configureSlot(nh *netlink.Handle, slot netlink.Link, want *a
 			}
 			keep = append(keep, ta.IP)
 		}
+	}
+	for _, e := range g.Held {
+		ea := &netlink.Addr{IPNet: hostPrefix(e)}
+		if err := nh.AddrReplace(slot, ea); err != nil {
+			return fmt.Errorf("egress address %s on %s: %w", e, EgressLink, err)
+		}
+		keep = append(keep, ea.IP)
 	}
 	have, err := nh.AddrList(slot, netlink.FAMILY_V4)
 	if err != nil {
@@ -1182,6 +1196,10 @@ func (d *Dataplane) Teardown() error {
 		c.DelTable(&nftables.Table{Family: nftables.TableFamilyIPv4, Name: TableName})
 		if err := c.Flush(); err != nil && !errors.Is(err, unix.ENOENT) {
 			errs = append(errs, fmt.Errorf("remove nftables table: %w", err))
+		}
+		deleteSlotGuard(c)
+		if err := c.Flush(); err != nil && !errors.Is(err, unix.ENOENT) && !isNoTable(err) {
+			errs = append(errs, fmt.Errorf("remove the slot guard table: %w", err))
 		}
 		if ipv6Available() {
 			deleteTable6(c)
