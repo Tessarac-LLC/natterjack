@@ -555,7 +555,11 @@ func TestBackpressure(t *testing.T) {
 	peers := []Peer{{Node: "node-ok", Addr: rx.addr}, {Node: "node-slow", Addr: stalled}, {Node: "node-dead", Addr: deadAddr}}
 	r := startReplicator(t, mustCred(t, ca, "node-a"), src, peers, func(c *ReplicatorConfig) {
 		c.QueueLen = 4
-		c.WriteTimeout = 200 * time.Millisecond
+		// Long enough that the healthy peer, decoding this flood under
+		// the race detector and coverage on a busy CI runner, never
+		// misses it (at 200 ms it did, in CI only); a fifth of the
+		// default, so the stalled peer is still cut off quickly.
+		c.WriteTimeout = time.Second
 		c.ResyncInterval = time.Hour
 	})
 	eventually(t, "the healthy peer", func() bool { return r.Connected(peers[0]) })
@@ -926,7 +930,7 @@ func TestHandshakeBudgetReservesPeers(t *testing.T) {
 		cfg.HandshakeTimeout = 5 * time.Second
 	})
 	cfg := clientTLS(mustCred(t, ca, "node-a"), "node-b")
-	port := 41000
+	port := 21000
 	attempt := func(n int) int {
 		ok := 0
 		for range n {
@@ -974,8 +978,9 @@ func TestHandshakeBudgetReservesPeers(t *testing.T) {
 	}
 }
 
-// fakeIPListener makes every connection but those from local ports 41000
-// to 41999 (the peer's) look as if it came from one of four other
+// fakeIPListener makes every connection but those from local ports 21000
+// to 21999 (the peer's, below every system's ephemeral range, which the
+// attackers' connections come from) look as if it came from one of four other
 // addresses.
 type fakeIPListener struct {
 	net.Listener
@@ -995,7 +1000,7 @@ func (l *fakeIPListener) Accept() (net.Conn, error) {
 		return c, err
 	}
 	p := c.RemoteAddr().(*net.TCPAddr).Port
-	if p >= 41000 && p < 42000 {
+	if p >= 21000 && p < 22000 {
 		return c, nil
 	}
 	i := l.n.Add(1) % 4
