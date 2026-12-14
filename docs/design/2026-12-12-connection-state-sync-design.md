@@ -891,10 +891,20 @@ Only what the controller asserts, and a gateway's word about itself:
   Between the two the mark has no holder and waits; then it follows the
   address home. The home gateway is often a new node, whose own new flows
   get a mark of their own; old flows keep `g`'s.
-- **A holder's agent restarting.** Its pod is held (`Hold`) without an
-  assignment; a holder kept from the last pass whose current pod names no
-  egress addresses at all (a hold stand-in) stays the holder while it is
-  not seen down. One whose assignment no longer names the address is not.
+- **A holder's agent restarting.** Its pod is held (`Hold`): by a stand-in
+  built from the pool's status, which names no egress address, or by the
+  copy of the pod taken while it served. A holder kept from the last pass
+  whose current pod names no egress addresses at all stays the holder
+  while it is not seen down. A copy keeps its assignment but not its
+  `egress-held` claim, which is from before the pod went and can no
+  longer be taken back: so a holder held by a copy is not one, and the
+  mark waits (bounded) until the new agent says it holds the address
+  again, a few seconds. The kind runs showed why: a lost gateway's node
+  that came back (kind restarts a killed node once) was held by such a
+  copy, still claiming the address that had moved on, under the very
+  assignment it was copied with; its flows were sent back to it, and a
+  UDP flow left once from the node's own address. One whose assignment
+  no longer names the address is not a holder either.
 - **This node's agent restarting.** The remembered gateways, armed or not,
   are saved in the state directory (`steered.json`) on every change and
   read at start before the first apply, with the marks (`marks.json`): a

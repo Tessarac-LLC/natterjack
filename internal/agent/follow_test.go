@@ -924,3 +924,37 @@ func TestFollowStaleClaimIsNotFollowed(t *testing.T) {
 		t.Fatalf("failed %v expired %v: the wait ends", d.Failed, d.Expired)
 	}
 }
+
+// A lost gateway's node comes back (a kind node restarts, a stopped
+// instance starts) while a stand-in holds its address: its agent starts
+// again with no assignment, and the hold puts back the copy of its pod
+// taken while it served, with the assignment and the claim of the address
+// it held then. That claim is not its word now: the flows stay with the
+// stand-in, and the lost gateway takes no new flow on its old mark.
+func TestFollowIgnoresAHeldCopysClaim(t *testing.T) {
+	m := mustMarks(t)
+	s := syncWorld(t)
+	s.Agents = slices.Clone(s.Gateways)
+	h := &Hold{For: 90 * time.Second}
+	h.Apply(s, t0)
+	d := pass(t, s, m)
+	m1, m2 := markOf(t, d, a1), markOf(t, d, a2)
+	s.Down = map[netip.Addr]bool{a1: true}
+	pass(t, s, m)
+	setGateway(s, syncGateway(t, "web", "a2", e2, []string{e1, e2}, "a1"))
+	if d = pass(t, s, m); d.Redirects[m1] != m2 {
+		t.Fatalf("redirects %v", d.Redirects)
+	}
+	// a1 back: up to its probes, its agent restarting with no assignment.
+	s.Down = nil
+	dropGateway(s, "a1")
+	s.Agents = []corev1.Pod{s.Gateways[0], *freshAgent()}
+	h.Apply(s, t0.Add(2*time.Minute))
+	if !slices.ContainsFunc(s.Gateways, func(p corev1.Pod) bool { return p.Spec.NodeName == "a1" }) {
+		t.Fatal("the hold put no copy of a1 back")
+	}
+	d = pass(t, s, m)
+	if d.Redirects[m1] != m2 || !slices.Contains(d.Armed, m1) || slices.Contains(ringGateways(d), a1) {
+		t.Fatalf("redirects %v armed %v ring %v: a held copy's claim was taken", d.Redirects, d.Armed, ringGateways(d))
+	}
+}
