@@ -55,8 +55,11 @@ Natterjack's own measurements.
     target address moves after the same detection, and most new flows work
     1 to 2 s after the move, a few up to about 6 s after it.
 
-  The calculator picks the Gateway Load Balancer only when routed traffic
-  outgrows one node.
+  In direct mode the gateway the route names carries all of the zone's
+  routed traffic plus its share of the pods' traffic, which is spread
+  over the zone's gateways. The calculator picks the Gateway Load Balancer
+  only when that sum outgrows one node, counting the pods' share over the
+  nodes left with the spare down.
 - **5 Gbps per connection.** AWS limits an instance's single flow to
   5 Gbps outside one cluster placement group. AWS states it for instances,
   not for the NAT gateway; since the sending instance is held to it
