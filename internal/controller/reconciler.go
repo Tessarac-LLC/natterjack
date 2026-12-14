@@ -478,6 +478,28 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 			tell(name)
 		}
 	}
+	// So do the Elastic IPs of the addresses on the slots of the agents
+	// just told: they follow their address once its gateway is told.
+	late := map[string]bool{}
+	for name := range touched {
+		if w, ok := plan.Agents[name]; ok {
+			late[w.Gateway.SlotID] = true
+		}
+	}
+	early, rest := plan, plan
+	early.EgressAssociations, rest.EgressAssociations = nil, nil
+	for _, a := range plan.EgressAssociations {
+		if late[a.Slot] {
+			rest.EgressAssociations = append(rest.EgressAssociations, a)
+		} else {
+			early.EgressAssociations = append(early.EgressAssociations, a)
+		}
+	}
+	associated, failedAssoc := r.associateEgress(ctx, early, poolsByName, unmoved)
+	if associated {
+		changed = true
+	}
+	errs = append(errs, failedAssoc...)
 	for _, d := range plan.Detaches {
 		if a := agentOn(nodes, d.Node); a != "" {
 			if err := r.setAgent(ctx, agents[a], nil); err != nil {
@@ -528,7 +550,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 
 	// Last, a held slot gets its untracked security group.
 	untrackedErrs = append(untrackedErrs, r.setUntracked(ctx, plan, true, poolsByName)...)
-	associated, failedAssoc := r.associateEgress(ctx, plan, poolsByName, unmoved)
+	associated, failedAssoc = r.associateEgress(ctx, rest, poolsByName, unmoved)
 	if associated {
 		changed = true
 	}

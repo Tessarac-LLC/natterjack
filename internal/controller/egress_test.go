@@ -897,13 +897,14 @@ func TestTakerIsToldBeforeTheDeadSlotIsDetached(t *testing.T) {
 	}
 	h.reconcile()
 	taker := "agent-" + nodeOf["eni-2"]
-	var toldAtDetach []string
+	var toldAtDetach, opsAtDetach []string
 	detached := false
 	h.cloud.onDetach = func(slot string) {
 		if slot != "eni-1" {
 			return
 		}
 		detached = true
+		opsAtDetach = slices.Clone(h.cloud.ops)
 		var g v1.Gateway
 		_ = json.Unmarshal([]byte(h.pod(taker).Annotations[v1.AnnotationGateway]), &g)
 		toldAtDetach = g.EgressIPs
@@ -924,5 +925,9 @@ func TestTakerIsToldBeforeTheDeadSlotIsDetached(t *testing.T) {
 	}
 	if !slices.Equal(toldAtDetach, []string{"10.0.0.51", "10.0.0.61"}) {
 		t.Fatalf("at eni-1's detach the taker was told %v; want both addresses already", toldAtDetach)
+	}
+	// Its Elastic IP follows the address there before the detach too.
+	if !slices.Contains(opsAtDetach, "associate eipalloc-eni-1 10.0.0.51 eni-2") {
+		t.Fatalf("ops at eni-1's detach %v; want its Elastic IP already on eni-2", opsAtDetach)
 	}
 }
