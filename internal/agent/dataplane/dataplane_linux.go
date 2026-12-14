@@ -132,7 +132,7 @@ func (d *Dataplane) Apply(want *agent.Desired) (Status, error) {
 	// The slot guard first, in a transaction of its own, so nothing that
 	// fails later in the pass leaves a slot unguarded in this namespace:
 	// every slot of every pool, and the one this gateway was given.
-	if err := applySlotGuard(want); err != nil {
+	if err := applySlotGuard(d.log, want); err != nil {
 		return Status{}, err
 	}
 	if !want.NodeIP.IsValid() {
@@ -195,10 +195,6 @@ func (d *Dataplane) Apply(want *agent.Desired) (Status, error) {
 	if err := d.applyRoutes6(want, tun, serving); err != nil {
 		return st, err
 	}
-	c, err := nftables.New()
-	if err != nil {
-		return st, fmt.Errorf("nftables: %w", err)
-	}
 	gatewayTunnel := ""
 	if serving {
 		gatewayTunnel = TunnelLink
@@ -212,22 +208,23 @@ func (d *Dataplane) Apply(want *agent.Desired) (Status, error) {
 	if want.Gateway != nil && want.Gateway.WireGuard {
 		wgNext = d.cfg.NextWireGuardPort
 	}
-	if err := hostRuleset(c, want, d.cfg.MarkMask, d.cfg, gatewayTunnel, wgNext); err != nil {
-		return st, err
-	}
-	switch {
-	case nat64(want):
-		gatewayTunnel6 := gatewayTunnel
-		if !gatewayNAT64(want, serving).IsValid() {
-			gatewayTunnel6 = ""
+	c, err := applyTables(d.log, func() (*nftables.Conn, error) { return nftables.New() }, func(c *nftables.Conn, whole bool) error {
+		if err := hostRuleset(c, want, d.cfg.MarkMask, d.cfg, gatewayTunnel, wgNext, whole); err != nil {
+			return err
 		}
-		if err := hostRuleset6(c, want, d.cfg, gatewayTunnel6); err != nil {
-			return st, err
+		switch {
+		case nat64(want):
+			gatewayTunnel6 := gatewayTunnel
+			if !gatewayNAT64(want, serving).IsValid() {
+				gatewayTunnel6 = ""
+			}
+			return hostRuleset6(c, want, d.cfg, gatewayTunnel6, whole)
+		case ipv6Available():
+			deleteTable6(c)
 		}
-	case ipv6Available():
-		deleteTable6(c)
-	}
-	if err := c.Flush(); err != nil {
+		return nil
+	})
+	if err != nil {
 		return st, fmt.Errorf("apply host nftables: %w", err)
 	}
 	switch {
@@ -275,6 +272,35 @@ func (d *Dataplane) Apply(want *agent.Desired) (Status, error) {
 		return st, err
 	}
 	return st, d.checkMarks(c)
+}
+
+// applyTables builds tables with build on a connection from open and
+// applies them in one transaction, in place (refreshTable). Should the
+// kernel refuse that, for a table an earlier release left whose sets or
+// chains differ in kind, it builds them again and replaces them whole. It
+// returns the connection, for the checks that read it.
+func applyTables(log logr.Logger, open func() (*nftables.Conn, error), build func(c *nftables.Conn, whole bool) error) (*nftables.Conn, error) {
+	var first error
+	for _, whole := range []bool{false, true} {
+		c, err := open()
+		if err != nil {
+			return nil, fmt.Errorf("nftables: %w", err)
+		}
+		if err := build(c, whole); err != nil {
+			return nil, err
+		}
+		err = c.Flush()
+		if err == nil {
+			return c, nil
+		}
+		if whole {
+			return nil, errors.Join(first, err)
+		}
+		first = err
+		tableFallbacks.Add(1)
+		log.Error(err, "the kernel refused to update the agent's tables in place; replacing them whole")
+	}
+	return nil, first
 }
 
 // NodeIPv4 finds the node's IPv4 address on the host: internal itself when
@@ -864,21 +890,17 @@ func (d *Dataplane) applySlot(nh *netlink.Handle, want *agent.Desired) (Status, 
 	if err := d.configureSlot(nh, slot, want); err != nil {
 		return Status{}, err
 	}
-	c, err := nftables.New(nftables.WithNetNSFd(d.gw.Fd()))
-	if err != nil {
-		return Status{}, fmt.Errorf("nftables in gateway namespace: %w", err)
-	}
-	if err := gatewayRuleset(c, want, d.cfg); err != nil {
-		return Status{}, err
-	}
-	if want.Gateway.NAT64.IsValid() {
-		if err := gatewayRuleset6(c, want, d.cfg); err != nil {
-			return Status{}, err
+	inGateway := func() (*nftables.Conn, error) { return nftables.New(nftables.WithNetNSFd(d.gw.Fd())) }
+	if _, err := applyTables(d.log, inGateway, func(c *nftables.Conn, whole bool) error {
+		if err := gatewayRuleset(c, want, d.cfg, whole); err != nil {
+			return err
 		}
-	} else {
+		if want.Gateway.NAT64.IsValid() {
+			return gatewayRuleset6(c, want, d.cfg, whole)
+		}
 		deleteTable6(c)
-	}
-	if err := c.Flush(); err != nil {
+		return nil
+	}); err != nil {
 		return Status{}, fmt.Errorf("apply gateway nftables: %w", err)
 	}
 	// A gateway of a load balancer's pool serves only once the load

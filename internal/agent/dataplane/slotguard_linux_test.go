@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/testr"
 	"github.com/google/nftables"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
@@ -130,7 +131,7 @@ func TestSlotGuardDropsTrafficForSlots(t *testing.T) {
 	}
 	apply := func(want *agent.Desired) {
 		t.Helper()
-		must(t, applySlotGuard(want))
+		must(t, applySlotGuard(testr.New(t), want))
 	}
 	t.Cleanup(func() {
 		if c, err := nftables.New(); err == nil {

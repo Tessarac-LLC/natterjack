@@ -34,13 +34,10 @@ import (
 // The IPv6 twin of each table, for NAT64 flows. The ip and ip6 tables share
 // a name: nftables keeps them apart by family.
 
-// replaceTable6 starts a transaction that swaps the whole ip6 table.
-func replaceTable6(c *nftables.Conn, mask uint32) *ruleset {
-	t := &nftables.Table{Family: nftables.TableFamilyIPv6, Name: TableName}
-	c.AddTable(t)
-	c.DelTable(t)
-	c.AddTable(t)
-	return &ruleset{c: c, t: t, mask: mask, chain: map[string]*nftables.Chain{}}
+// replaceTable6 starts a transaction that replaces the ip6 table in place
+// (refreshTable).
+func replaceTable6(c *nftables.Conn, mask uint32, whole bool) *ruleset {
+	return refreshTable(c, nftables.TableFamilyIPv6, TableName, mask, whole)
 }
 
 // deleteTable6 removes the ip6 table, if it is there.
@@ -59,7 +56,7 @@ func (r *ruleset) addrSet6(name string, addrs []netip.Addr) (*nftables.Set, erro
 			el = append(el, nftables.SetElement{Key: b[:]})
 		}
 	}
-	if err := r.c.AddSet(s, el); err != nil {
+	if err := r.addSet(s, el); err != nil {
 		return nil, fmt.Errorf("set %s: %w", name, err)
 	}
 	return s, nil
@@ -67,7 +64,7 @@ func (r *ruleset) addrSet6(name string, addrs []netip.Addr) (*nftables.Set, erro
 
 func (r *ruleset) prefixSet6(name string, prefixes []netip.Prefix) (*nftables.Set, error) {
 	s := &nftables.Set{Table: r.t, Name: name, KeyType: nftables.TypeIP6Addr, Interval: true}
-	if err := r.c.AddSet(s, intervals6(prefixes)); err != nil {
+	if err := r.addSet(s, intervals6(prefixes)); err != nil {
 		return nil, fmt.Errorf("set %s: %w", name, err)
 	}
 	return s, nil
@@ -225,9 +222,9 @@ func nat64PrefixList(m map[string]netip.Prefix) []netip.Prefix {
 // hostRuleset6 is the host's ip6 table: steering of NAT64 flows, their
 // translation to the node's NAT64 address and MSS clamp at the tunnel, and
 // the checks on what comes out of the tunnel.
-func hostRuleset6(c *nftables.Conn, d *agent.Desired, cfg Config, gatewayTunnel string) error {
+func hostRuleset6(c *nftables.Conn, d *agent.Desired, cfg Config, gatewayTunnel string, whole bool) error {
 	mask := cfg.MarkMask
-	r := replaceTable6(c, mask)
+	r := replaceTable6(c, mask, whole)
 	var nodes6 []netip.Addr
 	for _, n := range d.Nodes {
 		nodes6 = append(nodes6, cfg.NodeAddr6(n))
@@ -245,8 +242,8 @@ func hostRuleset6(c *nftables.Conn, d *agent.Desired, cfg Config, gatewayTunnel 
 	marks := map[uint32]string{}
 	for m := range d.Gateways {
 		pick, set := fmt.Sprintf("pick_%08x", m), fmt.Sprintf("set_%08x", m)
-		r.rule(r.regular(pick), setMarkBits(true, mask, m))
-		r.rule(r.regular(set), setMarkBits(false, mask, m))
+		r.rule(r.regularChain(pick), setMarkBits(true, mask, m))
+		r.rule(r.regularChain(set), setMarkBits(false, mask, m))
 		marks[m] = set
 	}
 	markMap, err := r.verdictMap("marks", marks)
@@ -269,7 +266,7 @@ func hostRuleset6(c *nftables.Conn, d *agent.Desired, cfg Config, gatewayTunnel 
 	for i, p := range poolNames {
 		name := fmt.Sprintf("pool_%d", i)
 		pools[p] = name
-		ch := r.regular(name)
+		ch := r.regularChain(name)
 		ring, ok := d.Rings[p]
 		if !ok {
 			continue
@@ -286,7 +283,7 @@ func hostRuleset6(c *nftables.Conn, d *agent.Desired, cfg Config, gatewayTunnel 
 		r.rule(ch, markLookup(markMap, mask))
 	}
 
-	steer := r.regular("steer")
+	steer := r.regularChain("steer")
 	output := r.base("output", nftables.ChainTypeRoute, nftables.ChainHookOutput, prioMangle, nil)
 	for _, ch := range []*nftables.Chain{steer, output} {
 		r.rule(ch, ctReply(), verdict(expr.VerdictReturn))
@@ -354,6 +351,7 @@ func hostRuleset6(c *nftables.Conn, d *agent.Desired, cfg Config, gatewayTunnel 
 		r.rule(mss, ifIs(false, link, true), tcpSyn(), clampToRoute())
 	}
 	r.rule(mss, ifWireGuard(false), tcpSyn(), clampToRoute())
+	r.finish()
 	return nil
 }
 
@@ -361,9 +359,9 @@ func hostRuleset6(c *nftables.Conn, d *agent.Desired, cfg Config, gatewayTunnel 
 // from cluster nodes through the veth, or from the VPC through the slot, go
 // in, and only into the translator, after NAT66; nothing enters from the
 // internet. Without NAT64 the namespace has no ip6 table and no IPv6.
-func gatewayRuleset6(c *nftables.Conn, d *agent.Desired, cfg Config) error {
+func gatewayRuleset6(c *nftables.Conn, d *agent.Desired, cfg Config, whole bool) error {
 	g := d.Gateway
-	r := replaceTable6(c, 0)
+	r := replaceTable6(c, 0, whole)
 	var nodes6 []netip.Addr
 	for _, n := range d.Nodes {
 		nodes6 = append(nodes6, cfg.NodeAddr6(n))
@@ -407,6 +405,7 @@ func gatewayRuleset6(c *nftables.Conn, d *agent.Desired, cfg Config) error {
 
 	post := r.base("postrouting", nftables.ChainTypeNAT, nftables.ChainHookPostrouting, prioSrcNAT, nil)
 	r.rule(post, ifIs(false, XlatLink, true), addr6Is(true, cfg.Xlat6, false), snat6(cfg.Xlat6))
+	r.finish()
 	return nil
 }
 
