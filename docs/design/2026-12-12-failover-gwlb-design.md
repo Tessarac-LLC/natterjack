@@ -155,7 +155,7 @@ Kubernetes marks a dead node NotReady after about 40 s.
 shared: the pool, the slots and their public addresses (Elastic IPs or a
 BYOIP pool), the agent, steering and NAT64.
 
-| | `gatewayLoadBalancer` (default) | `direct` |
+| | `gatewayLoadBalancer` | `direct` (default from v1.2.2) |
 | --- | --- | --- |
 | Routed traffic goes to | the zone's GWLB endpoint | one gateway's slot interface |
 | Routed capacity | every gateway in the zone | one gateway |
@@ -191,8 +191,9 @@ node-to-gateway tunnel moves to a new port in three releases:
 
 ### 5.4 Terraform
 
-`deploy/terraform/aws` gains `route_mode`, which defaults to
-`gatewayLoadBalancer`. That mode adds:
+`deploy/terraform/aws` gains `route_mode`, which defaulted to
+`gatewayLoadBalancer` in v1.1.0 to v1.2.1 and defaults to `direct` from
+v1.2.2 (see "Default changed" below). That mode adds:
 
 - the GWLB;
 - a GENEVE target group with IP targets;
@@ -285,8 +286,15 @@ slot became live again (a probe-based "down" leaves no timestamp, and the
 gateway-ready condition does not change for it), and the agents already
 wait 10 s before they report a gateway recovered.
 
-**Upgrade.** `route_mode` defaults to `gatewayLoadBalancer` (owner's
-decision). An install that never set it switches mode on module upgrade
+**Default changed (owner, 2026-12-14).** Measured on EKS with state sync,
+direct mode's longest pause at failover was 1.7–3.6 s against 4.1–6.9 s
+behind the load balancer, whose tail is AWS spreading a moved target
+address to its nodes; pods' steered traffic uses every gateway in either
+mode, so the load balancer only adds capacity for routed traffic beyond one
+gateway. `route_mode` defaults to `direct` from v1.2.2.
+
+**Upgrade.** `route_mode` defaulted to `gatewayLoadBalancer` (owner's
+decision) in v1.1.0 to v1.2.1. An install that never set it switches mode on module upgrade
 while its pools still say Direct, and routed egress stops until the pools
 change. The module cannot read the pools; its check
 `route_mode_matches_existing_slots` reads the cluster's slot ENIs and warns

@@ -427,10 +427,11 @@ resource "aws_eks_pod_identity_association" "controller" {
 
 # --- Route mode against the slots that exist ---------------------------------
 #
-# route_mode defaults to "gatewayLoadBalancer". An install made before that
-# mode existed never set route_mode and has Direct slots: upgrading the
-# module replaces them with load balancer slots while its EgressPools still
-# say routeMode: Direct, and routed egress stops until every pool is changed
+# route_mode defaults to "direct" (from v1.2.2; v1.1.0 to v1.2.1 defaulted to
+# "gatewayLoadBalancer"). An install that never set route_mode and was built
+# by one of those releases has load balancer slots: upgrading the module
+# replaces them with Direct slots while its EgressPools still say routeMode:
+# GatewayLoadBalancer, and routed egress stops until every pool is changed
 # to the egress_pool_route output. Terraform cannot read the pools, but it can
 # read the slots: a load balancer slot carries natterjack.io/route-mode, set
 # with the ENI itself, and natterjack.io/target-ip, set just after (a slot
@@ -457,8 +458,8 @@ check "route_mode_matches_existing_slots" {
       ? length(setsubtract(data.aws_network_interfaces.existing_slots.ids, data.aws_network_interfaces.existing_gwlb_slots.ids)) == 0
     : length(data.aws_network_interfaces.existing_gwlb_slots.ids) == 0)
     error_message = (local.gwlb
-      ? "route_mode is \"gatewayLoadBalancer\" (the module's default), but this cluster has Direct slots (${join(", ", sort(setsubtract(data.aws_network_interfaces.existing_slots.ids, data.aws_network_interfaces.existing_gwlb_slots.ids)))}). This change replaces them with Gateway Load Balancer slots and repoints the bootstrap and NAT64 routes at the load balancer's endpoints; EgressPools that still say routeMode: Direct stop carrying routed egress. To keep Direct mode, set route_mode = \"direct\". To switch, apply and then set every pool's spec from the egress_pool_route output at once."
-    : "route_mode is \"direct\", but this cluster has Gateway Load Balancer slots (${join(", ", sort(data.aws_network_interfaces.existing_gwlb_slots.ids))}). This change replaces them with Direct slots and removes the load balancer; EgressPools that still say routeMode: GatewayLoadBalancer stop carrying routed egress. To switch, apply and then set every pool's spec from the egress_pool_route output at once.")
+      ? "route_mode is \"gatewayLoadBalancer\", but this cluster has Direct slots (${join(", ", sort(setsubtract(data.aws_network_interfaces.existing_slots.ids, data.aws_network_interfaces.existing_gwlb_slots.ids)))}). This change replaces them with Gateway Load Balancer slots and repoints the bootstrap and NAT64 routes at the load balancer's endpoints; EgressPools that still say routeMode: Direct stop carrying routed egress. To keep Direct mode, set route_mode = \"direct\". To switch, apply and then set every pool's spec from the egress_pool_route output at once."
+    : "route_mode is \"direct\" (the module's default since v1.2.2), but this cluster has Gateway Load Balancer slots (${join(", ", sort(data.aws_network_interfaces.existing_gwlb_slots.ids))}). This change replaces them with Direct slots and removes the load balancer; EgressPools that still say routeMode: GatewayLoadBalancer stop carrying routed egress. To keep the load balancer, set route_mode = \"gatewayLoadBalancer\". To switch, apply and then set every pool's spec from the egress_pool_route output at once.")
   }
 }
 

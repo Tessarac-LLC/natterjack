@@ -15,25 +15,28 @@ templates are linted in CI with `make cfn-check`.
 ## Route modes
 
 `slots.yaml`'s `RouteMode` decides where the zone's bootstrap and NAT64
-routes point. The default, `gatewayLoadBalancer`, points them at the zone's
-Gateway Load Balancer endpoint, which spreads flows over every serving
-gateway of the zone. `direct` points them at slot 0, as before route modes
-existed, with no load balancer. The Terraform module's README explains the
+routes point. The default, `direct`, points them at slot 0, which the
+controller repoints in about a second when its gateway stops serving, with
+no load balancer. `gatewayLoadBalancer` points them at the zone's Gateway
+Load Balancer endpoint, which spreads routed flows over every serving
+gateway of the zone, for routed (non-pod) traffic that needs more than one
+gateway's bandwidth; its failover takes up to about 6 s and it is billed
+per hour and per GB. The Terraform module's README explains the
 difference and [`gwlb.tf`](../terraform/aws/gwlb.tf) says why each load
 balancer setting has its value; `gateway-load-balancer.yaml` uses the same
 values.
 
-> **Upgrading slots stacks from before route modes stops their routed
-> egress unless you act.** `RouteMode` defaults to `gatewayLoadBalancer`.
-> Updating a slots stack created before route modes to this template
-> without setting `RouteMode=direct` replaces its Direct slots with load
-> balancer slots and points the zone's routes at an endpoint, while the
-> pools still say `routeMode: Direct`: everything that follows the route
-> tables loses egress until every pool is changed to
-> `routeMode: GatewayLoadBalancer`. Pass `RouteMode=direct` to keep the
-> stack as it is, or deploy the load balancer stack first and change the
-> pools as soon as the slots stacks are updated. A change set lists the slot
-> ENIs as replaced: check for that before executing it.
+> **Updating slots stacks created with v1.1.0 to v1.2.1 stops their routed
+> egress unless you act.** `RouteMode` defaulted to `gatewayLoadBalancer`
+> in those releases and defaults to `direct` from v1.2.2. Updating such a
+> stack to this template without setting `RouteMode=gatewayLoadBalancer`
+> replaces its load balancer slots with Direct slots and points the zone's
+> routes at slot 0, while the pools still say
+> `routeMode: GatewayLoadBalancer`: everything that follows the route
+> tables loses egress until every pool is changed to `routeMode: Direct`.
+> Pass `RouteMode=gatewayLoadBalancer` to keep the stack as it is, or change
+> the pools as soon as the slots stacks are updated. A change set lists the
+> slot ENIs as replaced: check for that before executing it.
 
 The load balancer is one per cluster and spans the zones, while slots
 stacks are one per zone, so it has its own template. Each slots stack
@@ -59,7 +62,26 @@ slots. That stack then needs the
 
 ## Deploy
 
-In route mode `gatewayLoadBalancer` (the default), the load balancer first:
+In route mode `direct` (the default), two templates:
+
+```sh
+aws cloudformation deploy --stack-name natterjack-prod-east-controller \
+  --template-file controller.yaml --capabilities CAPABILITY_IAM \
+  --parameter-overrides ClusterName=prod-east NodeSecurityGroupId=sg-0123456789abcdef0
+
+for zone in a b c; do
+  aws cloudformation deploy --stack-name "natterjack-prod-east-slots-$zone" \
+    --template-file slots.yaml --capabilities CAPABILITY_AUTO_EXPAND \
+    --parameter-overrides ClusterName=prod-east VpcId=vpc-0123456789abcdef0 \
+      SubnetId="<public subnet in zone $zone>"
+done
+```
+
+The pools keep `routeMode: Direct`, the API's default.
+
+In route mode `gatewayLoadBalancer` (opt-in), deploy the load balancer first,
+then give the controller its target group and the slots stacks its endpoint
+service:
 
 ```sh
 aws cloudformation deploy --stack-name natterjack-prod-east-gwlb \
@@ -79,7 +101,7 @@ for zone in a b c; do
   aws cloudformation deploy --stack-name "natterjack-prod-east-slots-$zone" \
     --template-file slots.yaml --capabilities CAPABILITY_AUTO_EXPAND CAPABILITY_IAM \
     --parameter-overrides ClusterName=prod-east VpcId=vpc-0123456789abcdef0 \
-      SubnetId="<public subnet in zone $zone>" \
+      SubnetId="<public subnet in zone $zone>" RouteMode=gatewayLoadBalancer \
       EndpointServiceName="$(out EndpointServiceName)" \
       GatewayLoadBalancerSubnetCidrs="<CIDR of subnet a>,<CIDR of subnet b>,<CIDR of subnet c>"
 done
@@ -88,9 +110,6 @@ done
 The pools then set `routeMode: GatewayLoadBalancer` and
 `gatewayLoadBalancer.targetGroupARN` to the `TargetGroupArn` output (see
 [Installing](https://natterjack.io/docs/install/#3-create-a-pool)).
-
-In route mode `direct`, skip the first stack and `TargetGroupArn`, and give
-the slots stacks `RouteMode=direct` instead of the last two parameters.
 
 Then install the chart with `clusterName=prod-east`, as in
 [Installing](https://natterjack.io/docs/install/#2-install-the-chart). Each
@@ -133,7 +152,7 @@ traffic leaves from.
 | `ClusterName` | | The EKS cluster's name. |
 | `VpcId` | | The cluster's VPC. |
 | `SubnetId` | | A public subnet in this zone. |
-| `RouteMode` | `gatewayLoadBalancer` | Where the routes point: the zone's endpoint, or slot 0 (`direct`). The pools' `routeMode` must match. |
+| `RouteMode` | `direct` | Where the routes point: slot 0 (`direct`), or the zone's Gateway Load Balancer endpoint (`gatewayLoadBalancer`). The pools' `routeMode` must match. |
 | `EndpointServiceName` | | Route mode `gatewayLoadBalancer`: the load balancer stack's `EndpointServiceName`. |
 | `GatewayLoadBalancerSubnetCidrs` | | Route mode `gatewayLoadBalancer`: the IPv4 CIDRs of the load balancer's subnets. The slots admit GENEVE (UDP 6081) and the health check from these only; the agent takes GENEVE only from the load balancer's own interface addresses in them, which the controller reads from EC2. |
 | `HealthCheckPort` | `6088` | Route mode `gatewayLoadBalancer`: the load balancer stack's `HealthCheckPort`. |

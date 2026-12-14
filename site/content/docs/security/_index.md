@@ -82,7 +82,7 @@ The [Terraform module](../install/) gives the controller one IAM policy:
   The controller uses it to point a route that targets one of its slots at
   another of the pool's slots, when the first one's gateway stops serving.
 
-In the module's default route mode, `gatewayLoadBalancer`, the role gets a
+In route mode `gatewayLoadBalancer` (the default is `direct`), the role gets a
 second policy:
 
 - `DescribeLoadBalancers`, `DescribeTargetGroups`, `DescribeTargetHealth` and

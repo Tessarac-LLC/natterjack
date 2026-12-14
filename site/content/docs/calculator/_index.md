@@ -44,12 +44,19 @@ Natterjack's own measurements.
 - **Route mode.** Steered traffic from Kubernetes pods never uses a route
   table. Routed traffic from everything else in the subnet can enter in two
   ways:
-  - **direct mode:** through one gateway node per zone;
-  - **Gateway Load Balancer mode (planned):** spread over all of the zone's
-    gateway nodes.
+  - **direct mode** (the default): through one gateway node per zone, with
+    about 1 s failover and no extra charges;
+  - **Gateway Load Balancer mode:** spread over all of the zone's gateway
+    nodes, with up to about 6 s failover and the load balancer's charges.
 
-  The calculator picks the Gateway Load Balancer when routed traffic
+  The calculator picks the Gateway Load Balancer only when routed traffic
   outgrows one node.
+- **5 Gbps per connection.** AWS holds a single connection to 5 Gbps
+  between instances outside one cluster placement group, through a NAT
+  gateway as through Natterjack. Totals above that come from many
+  connections.
 - **Up to 100 Gbps per zone.** That matches a NAT gateway's maximum and a
-  Gateway Load Balancer endpoint's per-zone limit. Above that, both products
-  need the traffic split across more zones or gateways.
+  Gateway Load Balancer endpoint's per-zone limit. Natterjack reaches it
+  with gateway nodes sized for it (one c7gn.16xlarge measured 99.3 Gbps);
+  a NAT gateway reaches it with no instances to size. Above that, both
+  products need the traffic split across more zones or gateways.

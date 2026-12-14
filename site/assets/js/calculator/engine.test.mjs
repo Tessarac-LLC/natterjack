@@ -84,12 +84,13 @@ test("the strictest selected framework sets placement", () => {
   assert.equal(r.placementRequired, "dedicated-recommended");
 });
 
-test("federal frameworks prefer direct mode while the GWLB is unlisted in AWS's scope tables", () => {
+test("routed traffic one gateway node carries stays in direct mode", () => {
   const r = run({ frameworks: ["fedramp_moderate"], placement: "dedicated", routedShare: 0.5 });
   assert.equal(r.routeMode, "direct");
   const commercial = run({ placement: "dedicated", routedShare: 0.5 });
-  assert.equal(commercial.routeMode, "gatewayLoadBalancer");
-  assert.ok(commercial.risks.some((x) => x.text.includes("not released")));
+  assert.equal(commercial.routeMode, "direct");
+  assert.ok(!commercial.risks.some((x) => x.text.includes("not released")));
+  assert.ok(commercial.risks.some((x) => x.text.includes("about 1 s")));
 });
 
 test("routed traffic beyond one node in direct mode is a blocker", () => {

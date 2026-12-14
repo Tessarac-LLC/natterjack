@@ -19,9 +19,9 @@ variable "slot_subnets" {
 }
 
 variable "route_mode" {
-  description = "How the route tables reach the gateways. \"gatewayLoadBalancer\" points each zone's routes at a Gateway Load Balancer endpoint, which spreads flows over every serving gateway of the zone; the module then creates the load balancer, its GENEVE target group, an endpoint per zone, and gives each slot a target address. Set the pools' spec.routeMode to GatewayLoadBalancer and spec.gatewayLoadBalancer from the egress_pool_route output. \"direct\" points each zone's routes at one slot ENI, which the controller repoints on failover, with no load balancer cost. Changing it on an existing install replaces every slot ENI (the Elastic IPs stay) and recreates the bootstrap and NAT64 routes."
+  description = "How the route tables reach the gateways. \"direct\" (the default) points each zone's routes at one slot ENI, which the controller repoints on failover in about a second, with no load balancer cost; routed traffic of a zone is carried by that one gateway. \"gatewayLoadBalancer\" points each zone's routes at a Gateway Load Balancer endpoint, which spreads routed flows over every serving gateway of the zone, for routed (non-pod) traffic that needs more than one gateway's bandwidth; failover then takes up to about 6 s and the load balancer is billed per hour and per GB. The module then creates the load balancer, its GENEVE target group, an endpoint per zone, and gives each slot a target address; set the pools' spec.routeMode to GatewayLoadBalancer and spec.gatewayLoadBalancer from the egress_pool_route output. Pods' steered traffic never uses these routes. Changing it on an existing install replaces every slot ENI (the Elastic IPs stay) and recreates the bootstrap and NAT64 routes."
   type        = string
-  default     = "gatewayLoadBalancer"
+  default     = "direct"
 
   validation {
     condition     = contains(["gatewayLoadBalancer", "direct"], var.route_mode)

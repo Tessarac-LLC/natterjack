@@ -1,4 +1,4 @@
-# route_mode "gatewayLoadBalancer", the default. Two zones, so every
+# route_mode "gatewayLoadBalancer" (opt-in; "direct" is the default). Two zones, so every
 # per-zone resource is checked against the right zone.
 
 mock_provider "aws" {
@@ -53,6 +53,7 @@ variables {
     "us-east-1a" = "subnet-0000000000000000a"
     "us-east-1b" = "subnet-0000000000000000b"
   }
+  route_mode = "gatewayLoadBalancer"
 }
 
 override_data {
@@ -60,12 +61,12 @@ override_data {
   values = { vpc_id = "vpc-0000000000000000a", availability_zone = "us-east-1b", cidr_block = "10.40.16.0/20" }
 }
 
-run "gateway_load_balancer_is_the_default" {
+run "gateway_load_balancer_mode_is_chosen" {
   command = plan
 
   assert {
     condition     = var.route_mode == "gatewayLoadBalancer" && output.route_mode == "GatewayLoadBalancer"
-    error_message = "The default route mode is gatewayLoadBalancer."
+    error_message = "route_mode gatewayLoadBalancer builds a GatewayLoadBalancer pool."
   }
 
   assert {
@@ -427,11 +428,9 @@ run "a_fresh_install_is_not_warned" {
   }
 }
 
-# An install from before the load balancer mode, which never set
-# route_mode, still has Direct slots (no target-ip tag). Upgrading turns it
-# into a load balancer install while its pools still say Direct: the plan
-# warns.
-run "upgrading_a_direct_install_by_default_is_warned" {
+# A Direct install (no target-ip tag on its slots) switched to the load
+# balancer: its pools still say Direct, so the plan warns.
+run "switching_a_direct_install_to_the_load_balancer_is_warned" {
   command = plan
 
   override_data {

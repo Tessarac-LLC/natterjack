@@ -69,7 +69,7 @@ const VERDICT_CLASS = {
   "need-input": "info",
 };
 const SEVERITY_LABEL = { blocker: "Blocker", condition: "Condition", note: "Note" };
-const MODE = { direct: "Direct (route table to one gateway node)", gatewayLoadBalancer: "Gateway Load Balancer (planned)" };
+const MODE = { direct: "Direct (route table to one gateway node)", gatewayLoadBalancer: "Gateway Load Balancer (routed traffic over every gateway node)" };
 const PLACEMENT = { shared: "Your existing nodes", dedicated: "Dedicated gateway nodes (own node group, tainted)" };
 
 function table(head, rows) {

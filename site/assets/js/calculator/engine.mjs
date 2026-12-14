@@ -190,8 +190,7 @@ export function calculate(input, data) {
   if (!routeMode) {
     if (routedShare === 0) routeMode = "direct";
     else if (routedPeakPerZone > nodes.perNodeGbps) routeMode = "gatewayLoadBalancer";
-    else if (gwlbFlagged) routeMode = "direct";
-    else routeMode = production ? "gatewayLoadBalancer" : "direct";
+    else routeMode = "direct";
   }
   if (routeMode === "direct" && routedPeakPerZone > nodes.perNodeGbps) {
     risks.push({
@@ -200,10 +199,10 @@ export function calculate(input, data) {
     });
   }
   if (routeMode === "gatewayLoadBalancer") {
-    risks.push({ severity: "condition", text: guidance.planned.gatewayLoadBalancer });
+    risks.push({ severity: "condition", text: guidance.routes.gatewayLoadBalancer });
     if (gwlbFlagged) risks.push({ severity: "condition", text: guidance.gwlb_scope_note });
   }
-  if (routedShare > 0) risks.push({ severity: "note", text: guidance.planned.routedFailover });
+  if (routedShare > 0) risks.push({ severity: "note", text: guidance.routes.routedFailover });
 
   // Limits shared with the NAT gateway.
   if (routeMode === "gatewayLoadBalancer" && routedPeakPerZone > 100) {
