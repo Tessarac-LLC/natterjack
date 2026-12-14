@@ -36,7 +36,7 @@
     },
     {
       "severity": "condition",
-      "text": "Without state sync, connections open through a gateway node when it dies are lost. With it (an EgressPool's stateSync: Enabled), routed connections (anything following the route table) continue through the gateway that takes its address, with the same public address and port: measured on EKS on 2026-12-14, with the node terminated or force-stopped, the longest pause was 1.7–3.7 s in direct mode (IPv4 and NAT64) and 4.1–6.9 s in Gateway Load Balancer mode (IPv4). Pods' steered connections still end with their gateway. New connections fail over in either case: 0 failures measured on EKS for steered traffic."
+      "text": "Without state sync, connections open through a gateway node when it dies are lost. With it (an EgressPool's stateSync: Enabled), routed connections (anything following the route table) continue through the gateway that takes its address, with the same public address and port: measured on EKS on 2026-12-14, with the node terminated or force-stopped, the longest pause was 1.7–3.7 s in direct mode (IPv4 and NAT64) and 4.1–6.9 s in Gateway Load Balancer mode (IPv4). Pods' steered connections follow the address too (proven in the kind suite; not yet measured on EKS). New connections fail over in either case: 0 failures measured on EKS for steered traffic."
     },
     {
       "severity": "note",
