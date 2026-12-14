@@ -22,7 +22,6 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
-	"hash/fnv"
 	"log"
 	"net"
 	"net/http"
@@ -69,16 +68,6 @@ type gwlbFlow struct {
 	sport    uint16
 	cookie   uint32
 	endpoint uint64
-}
-
-func (k flowKey) hash() uint32 {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte{k.proto})
-	_, _ = h.Write(k.src.AsSlice())
-	_, _ = h.Write(k.dst.AsSlice())
-	_ = binary.Write(h, binary.BigEndian, k.sport)
-	_ = binary.Write(h, binary.BigEndian, k.dport)
-	return h.Sum32()
 }
 
 // GWLB is the fake load balancer's data plane.
