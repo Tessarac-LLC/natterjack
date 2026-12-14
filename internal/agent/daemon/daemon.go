@@ -291,7 +291,6 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 	a.idle = nil
 	a.mu.Unlock()
 	d, problems := agent.Compute(s, a.Marks)
-	a.follow(&d)
 	if d.FollowNext > 0 && (requeue == 0 || d.FollowNext < requeue) {
 		requeue = d.FollowNext
 	}
@@ -317,6 +316,12 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 	}
 	// Once applied: until then, new flows still follow the last rings.
 	a.reportRings(&d)
+	// What Compute decided of lost gateways is kept, and saved, only once
+	// applied: an expiry's flush (Failed) runs late in the apply, and a
+	// failed apply or a crash before it would otherwise lose it, the next
+	// pass starting from memory that no longer names the gateway. From
+	// the memory before, the next pass decides the same again.
+	a.follow(&d)
 	if next := a.checkGhosts(&d, now); next > 0 && (requeue == 0 || next < requeue) {
 		requeue = next
 	}

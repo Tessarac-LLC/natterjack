@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -721,5 +722,67 @@ func TestFollowSameSlotAtAReusedAddressTakesNoNewFlowsUntilItHolds(t *testing.T)
 	d = pass(t, s, m)
 	if !slices.Contains(ringGateways(d), a1) || len(d.Armed) != 0 || slices.Contains(d.Failed, m1) {
 		t.Fatalf("ring %v armed %v failed %v once it holds e1", ringGateways(d), d.Armed, d.Failed)
+	}
+}
+
+// A holder this node has no mark for (the mask is full) is no holder, and
+// the wait still ends: follow finds that holder again every pass, which
+// must not restart the wait.
+func TestFollowHolderWithoutAMarkWaitsOut(t *testing.T) {
+	m, err := NewMarks(0x000f0000) // 15 marks
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := syncWorld(t)
+	s.FollowWait = 10 * time.Second
+	// Fill the mask: a1, a2 and 13 more gateways of another pool.
+	nodes := slices.Clone(s.Nodes)
+	for i := range 13 {
+		name := "f" + strconv.Itoa(i)
+		nodes = append(nodes, node(name, "zone-b", "10.0.3."+strconv.Itoa(10+i)))
+		p := gatewayPod(name, true)
+		p.Labels[v1.LabelPool] = "filler"
+		s.Gateways = append(s.Gateways, p)
+	}
+	s.Nodes = nodes
+	s.Node = &s.Nodes[4]
+	d := pass(t, s, m)
+	m1 := markOf(t, d, a1)
+	s.Down = map[netip.Addr]bool{a1: true}
+	pass(t, s, m)
+	// a3, with no free mark, holds e1.
+	s.Gateways = append(s.Gateways, syncGateway(t, "web", "a3", "10.0.100.34", []string{e1, "10.0.100.34"}, "a1"))
+	full := func() Desired {
+		d, _ := Compute(s, m) // a3 has no mark: reported
+		s.Follows = d.Follows
+		return d
+	}
+	for i := 1; i <= 9; i++ {
+		s.Now = t0.Add(time.Duration(i) * time.Second)
+		if d = full(); len(d.Redirects) != 0 || !slices.Contains(d.Armed, m1) {
+			t.Fatalf("t+%ds: redirects %v armed %v", i, d.Redirects, d.Armed)
+		}
+	}
+	s.Now = t0.Add(11 * time.Second)
+	d = full()
+	if slices.Contains(d.Armed, m1) || !slices.Contains(d.Failed, m1) || !slices.Equal(d.Expired, []netip.Addr{a1}) {
+		t.Fatalf("armed %v failed %v expired %v: the wait is over", d.Armed, d.Failed, d.Expired)
+	}
+}
+
+// What a build before the slot was remembered saved (no slot) does not
+// end a wait: the slot is not known to differ.
+func TestFollowWithoutARecordedSlot(t *testing.T) {
+	m := mustMarks(t)
+	s := syncWorld(t)
+	pass(t, s, m)
+	s.Down = map[netip.Addr]bool{a1: true}
+	pass(t, s, m)
+	f := s.Follows[a1]
+	f.Slot = ""
+	s.Follows[a1] = f
+	d := pass(t, s, m)
+	if len(d.Expired) != 0 || len(d.Armed) != 1 {
+		t.Fatalf("expired %v armed %v", d.Expired, d.Armed)
 	}
 }

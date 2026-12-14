@@ -134,7 +134,9 @@ func follow(in followIn) followOut {
 	for a, gi := range in.gateways {
 		f, known := out.follows[a]
 		e, own := serving(a, gi, in)
-		other := known && gi.ok && (gi.pool != f.Pool || gi.g.SlotID != f.Slot || gi.egressInfo() && gi.g.EgressIP != f.Egress.String())
+		// A slot not recorded (none is from a build before Slot) is not
+		// known to differ.
+		other := known && gi.ok && (gi.pool != f.Pool || f.Slot != "" && gi.g.SlotID != f.Slot || gi.egressInfo() && gi.g.EgressIP != f.Egress.String())
 		switch {
 		case f.Armed && other:
 			// Another gateway at the node address (reused for a new node,

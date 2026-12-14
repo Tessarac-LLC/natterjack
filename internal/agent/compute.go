@@ -290,10 +290,6 @@ func Compute(s *Snapshot, marks *Marks) (Desired, []string) {
 		if !f.Armed || !ok {
 			continue
 		}
-		d.Armed = append(d.Armed, m)
-		if slices.Contains(fo.ghosts, ip) {
-			d.Ghosts = append(d.Ghosts, m)
-		}
 		h, ok := markOf[f.Holder]
 		switch {
 		case ok && f.Holder.IsValid() && f.Holder != ip:
@@ -303,17 +299,31 @@ func Compute(s *Snapshot, marks *Marks) (Desired, []string) {
 			d.Redirects[m] = h
 		case f.Holder.IsValid():
 			// A holder this node has no mark for (the mask is full) is no
-			// holder: the wait goes on, and ends.
-			f.Holder = netip.Addr{}
-			if f.Since.IsZero() {
-				f.Since = now
+			// holder: the wait goes on from when it began (follow found
+			// the holder again, and restarted it), and ends.
+			f.Holder, f.Since = netip.Addr{}, now
+			if prev := s.Follows[ip]; prev.Armed && !prev.Holder.IsValid() && !prev.Since.IsZero() {
+				f.Since = prev.Since
+			}
+			left := f.Since.Add(wait).Sub(now)
+			if left <= 0 {
+				delete(d.Follows, ip)
+				d.Expired = append(d.Expired, ip)
+				d.Failed = append(d.Failed, m)
+				continue
 			}
 			d.Follows[ip] = f
-			if left := f.Since.Add(wait).Sub(now); d.FollowNext == 0 || left < d.FollowNext {
-				d.FollowNext = max(left, time.Millisecond)
+			if d.FollowNext == 0 || left < d.FollowNext {
+				d.FollowNext = left
 			}
 		}
+		d.Armed = append(d.Armed, m)
+		if slices.Contains(fo.ghosts, ip) {
+			d.Ghosts = append(d.Ghosts, m)
+		}
 	}
+	slices.Sort(d.Failed)
+	slices.SortFunc(d.Expired, netip.Addr.Compare)
 	slices.Sort(d.Armed)
 	slices.Sort(d.Ghosts)
 	myZone := zoneOf[s.Node.Name]
