@@ -87,7 +87,7 @@ type Provider struct {
 
 // New returns a provider for the cluster.
 func New(client EC2, clusterName string) *Provider {
-	return &Provider{ec2: client, clusterName: clusterName, pollInterval: time.Second, detachWait: 3 * time.Second}
+	return &Provider{ec2: client, clusterName: clusterName, pollInterval: 500 * time.Millisecond, detachWait: time.Second}
 }
 
 var _ cloud.Provider = (*Provider)(nil)

@@ -963,8 +963,8 @@ func TestSlowDetachDoesNotHoldThePassUp(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a detach still in progress failed the pass: %v", err)
 	}
-	if res.RequeueAfter == 0 || res.RequeueAfter > 2*time.Second {
-		t.Fatalf("requeue %s; want the pass back within 2 s to attach the slot once free", res.RequeueAfter)
+	if res.RequeueAfter == 0 || res.RequeueAfter > time.Second {
+		t.Fatalf("requeue %s; want the pass back within a second to attach the slot once free", res.RequeueAfter)
 	}
 	if slices.ContainsFunc(h.cloud.ops, func(o string) bool { return strings.HasPrefix(o, "attach ") }) {
 		t.Fatalf("ops %v: attached while still detaching", h.cloud.ops)

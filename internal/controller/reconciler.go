@@ -605,7 +605,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 	}
 	if len(detaching) > 0 {
 		// Attach the slots still detaching once they are free.
-		after = min(after, 2*time.Second)
+		after = min(after, time.Second)
 	}
 	if len(untrackedErrs) > 0 {
 		after = min(after, untrackedRetry)
