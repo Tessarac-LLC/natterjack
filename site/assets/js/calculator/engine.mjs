@@ -13,9 +13,10 @@ export const HOURS_PER_MONTH = 730;
 export const GB_PER_TB = 1000;
 
 // The internet gateway's limit on one instance (AWS EC2 bandwidth docs):
-// fewer than 32 vCPUs, 5 Gbps; more than 32, half the instance's bandwidth.
+// less than 32 vCPUs, 5 Gbps; more than 32, half the instance's bandwidth.
 // The page does not say what happens at exactly 32, so that case takes the
-// smaller of the two.
+// smaller of the two. Its exceptions (C8in, C8ine, M8in, M8ine, M8idn, R8in,
+// R8idn, X9g, X9gd: their baseline) are not in aws.json.
 export function internetGbps(inst) {
   const half = inst.baseline_gbps / 2;
   if (inst.vcpus < 32) return Math.min(inst.baseline_gbps, 5);

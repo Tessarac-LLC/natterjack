@@ -27,7 +27,8 @@ Parameters:
     AllowedValues: [gatewayLoadBalancer, direct]
     Description: >-
       Where the bootstrap and NAT64 routes point: slot 0 (direct, the
-      default: about 1 s failover, no load balancer cost) or the zone's
+      default: new flows work about 3 s after a gateway stops, about 1 s
+      after the route change; no load balancer cost) or the zone's
       Gateway Load Balancer endpoint (gatewayLoadBalancer, which needs the
       gateway-load-balancer.yaml stack; for routed traffic that needs more
       than one gateway's bandwidth). The pools' spec.routeMode must match.

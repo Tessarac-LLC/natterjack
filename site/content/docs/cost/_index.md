@@ -62,9 +62,9 @@ the slot stack is created.
 
 Route mode `gatewayLoadBalancer`, which you choose only when routed (non-pod)
 traffic needs more than one gateway, puts a Gateway Load Balancer between the
-route tables and the gateways (see [Installing](../install/#the-route-mode));
-the default, `direct`, has none of these charges. AWS charges for it and for its
-endpoints. Prices for US East (N. Virginia), read from the AWS price list
+route tables and the gateways (see [Installing](../install/#the-route-mode)).
+AWS charges for the load balancer and for its endpoints; the default route
+mode, `direct`, has none of these charges. Prices for US East (N. Virginia), read from the AWS price list
 behind [Elastic Load Balancing pricing](https://aws.amazon.com/elasticloadbalancing/pricing/)
 and [AWS PrivateLink pricing](https://aws.amazon.com/privatelink/pricing/)
 on 12 December 2026:

@@ -21,7 +21,7 @@ mode:
 | Placement | The controller leader stays off gateway nodes, and evicts itself off them safely (#58, #62) |
 | Ports | The tunnel and WireGuard take their next ports (6181, 51881), first and second stage, sending there off by default (#55, #60, #67) |
 | Addresses | Slot Elastic IPs from a BYOIP or IPAM pool (#64) |
-| Route modes | `GatewayLoadBalancer`, the Terraform module's default: the zone's routed flows spread over every gateway; a dead gateway's target address floats to a live one |
+| Route modes | `GatewayLoadBalancer`, the Terraform module's default in v1.1.0 to v1.2.1 (`direct` from v1.2.2): the zone's routed flows spread over every gateway; a dead gateway's target address floats to a live one |
 | Site | Redesign; the sizing and compliance calculator (#49, #54) |
 
 Steps, each finished before the next:

@@ -46,9 +46,11 @@ gateways. Routed traffic meets neither the capacity bar nor the failover bar.
 2. **New flows never fail** when a gateway dies, steered or routed.
 3. **Established flows survive** a gateway's death. They may pause for
    seconds, but they don't reset.
-4. **Two route modes, one configuration.** `gatewayLoadBalancer` is the
-   default, for production. `direct` (today's design) is for labs and proofs
-   of concept. The mode is the only setting that differs.
+4. **Two route modes, one configuration.** As designed, `gatewayLoadBalancer`
+   was the default, for production, and `direct` (the design before it) for
+   labs and proofs of concept. It was the default in v1.1.0 to v1.2.1;
+   from v1.2.2 `direct` is (see "Default changed" in 5.4). The mode is the
+   only setting that differs.
 5. **Terraform in the repo** for the AWS side of each mode, least
    privilege, every setting documented. The customer applies it; we never do.
 6. **No surprise on upgrade.** The internal tunnel port moves off 6081 in a
@@ -286,17 +288,32 @@ slot became live again (a probe-based "down" leaves no timestamp, and the
 gateway-ready condition does not change for it), and the agents already
 wait 10 s before they report a gateway recovered.
 
-**Default changed (owner, 2026-12-14).** Measured on EKS with state sync,
-direct mode's longest pause at failover was 1.7–3.6 s against 4.1–6.9 s
-behind the load balancer, whose tail is AWS spreading a moved target
-address to its nodes; pods' steered traffic uses every gateway in either
-mode, so the load balancer only adds capacity for routed traffic beyond one
-gateway. `route_mode` defaults to `direct` from v1.2.2.
+**Default changed (owner, 2026-12-14).** Measured on EKS on 2026-12-14
+with state sync, a routed TCP connection and UDP flow held open through a
+gateway that was terminated or force-stopped paused at most 1.7–3.7 s in
+direct mode (TCP 1.8–3.7 s, UDP 1.7–3.2 s, IPv4 and NAT64) against
+4.1–6.9 s behind the load balancer (TCP 4.2–6.9 s, UDP 4.1–5.7 s, IPv4),
+whose tail is AWS spreading a moved target address to its nodes; the
+state-sync page has each case. Pods' steered traffic uses every gateway in
+either mode, so the load balancer only adds capacity for routed traffic
+beyond one gateway. `route_mode` defaults to `direct` from v1.2.2.
 
-**Upgrade.** `route_mode` defaulted to `gatewayLoadBalancer` (owner's
-decision) in v1.1.0 to v1.2.1. An install that never set it switches mode on module upgrade
-while its pools still say Direct, and routed egress stops until the pools
-change. The module cannot read the pools; its check
+**Upgrade.** An install that never set `route_mode` switches mode on a
+module upgrade that changes the default, while its pools still say the old
+mode, and routed egress stops until the pools change. That happened twice:
+
+- v1.1.0 made `gatewayLoadBalancer` the default (owner's decision). An
+  install from before route modes has Direct slots and pools that say
+  `routeMode: Direct`; upgrading to v1.1.0 to v1.2.1 without setting
+  `route_mode` gives it load balancer slots.
+- v1.2.2 made `direct` the default. An install built with v1.1.0 to v1.2.1
+  that never set `route_mode` has load balancer slots and pools that say
+  `routeMode: GatewayLoadBalancer`; upgrading to v1.2.2 without setting
+  `route_mode = "gatewayLoadBalancer"` gives it Direct slots and removes
+  the load balancer. An install from before route modes that upgrades
+  straight to v1.2.2 keeps Direct and changes nothing.
+
+The module cannot read the pools; its check
 `route_mode_matches_existing_slots` reads the cluster's slot ENIs and warns
 in every plan when they are of the other mode. A load balancer slot carries
 `natterjack.io/route-mode=gatewayLoadBalancer`, set in the call that creates
@@ -327,7 +344,7 @@ existing permissions boundary. As run, it had:
 | 5 | Floating target IP | Move the target's secondary IP to a standby; time until flows arrive there. 10 repeats | Whether mechanism 1 works |
 | 6 | EIP reassociation | Move the public address to the standby; time until replies arrive | The public side of mechanism 1 |
 | 7 | `ReplaceRoute` cutover | Direct mode, route to a standby interface; time until flows arrive | Failover in direct mode |
-| 8 | Throughput and added latency | iperf3 and ping through GWLB vs direct | The cost of the default mode |
+| 8 | Throughput and added latency | iperf3 and ping through GWLB vs direct | The cost of the load balancer mode |
 
 The probes send a timestamped packet every 10 ms, so a gap reads to about
 10 ms. Every number is reported with its repeat count, minimum, median and
@@ -338,16 +355,18 @@ public IPv4 addresses, plus small data charges). Expect 6 to 10 hours across
 sittings, about $10 in all, $25 at most. Teardown is verified against the
 AWS API after every sitting.
 
-**Pass bar for the default mode.** After a gateway dies without warning, new
-flows recover within 2 s and established flows within 5 s. If GWLB can't
-meet that by any mechanism, the default goes back to the owner with the
-numbers before anything is built.
+**Pass bar for the load balancer mode** (then the planned default). After a
+gateway dies without warning, new flows recover within 2 s and established
+flows within 5 s. If GWLB can't meet that by any mechanism, the default goes
+back to the owner with the numbers before anything is built.
 
 **Outcome.** All eight were measured; see
-[RESULTS.md](../../test/gwlb-proto/RESULTS.md). The default mode misses the
-2 s bar for new flows: the floating address leaves a tail to about 6 s. It
-went back to the owner with the numbers on 2026-12-12. Both modes get built;
-the default is one setting.
+[RESULTS.md](../../test/gwlb-proto/RESULTS.md). The load balancer mode
+misses the 2 s bar for new flows: the floating address leaves a tail to
+about 6 s. It went back to the owner with the numbers on 2026-12-12. Both
+modes get built; the default is one setting. The owner kept the load
+balancer as the default for v1.1.0 to v1.2.1 and made `direct` the default
+from v1.2.2 (see "Default changed" in 5.4).
 
 ## 7. Comparison with the AWS NAT gateway
 
@@ -377,8 +396,9 @@ $521.22 a month).
   "one million packets per second … up to 10 million", and 55,000
   connections per destination per IP, up to 8 IPs.
 - **Natterjack:** the sum of its gateway nodes, fixed, sized for peak. Each
-  node is capped by EC2's internet limit (AWS docs): 5 Gbps under 32 vCPUs,
-  50% of instance bandwidth above.
+  node is capped by EC2's internet limit (AWS docs): 5 Gbps with less than
+  32 vCPUs, 50% of instance bandwidth with more than 32 (no rule for
+  exactly 32; AWS lists exceptions held to their baseline).
 - **Sustained, not burst** (EC2 API baselines): c7i.large 0.781 Gbps,
   c7i.4xlarge 5 Gbps to the internet, c7i.16xlarge 12.5 Gbps.
 - **Routed traffic, `gatewayLoadBalancer`:** up to 300 targets per zone, and

@@ -25,8 +25,8 @@
     "cmmc2"
   ],
   "routes": {
-    "gatewayLoadBalancer": "The Gateway Load Balancer mode spreads routed traffic over every gateway node of the zone, and costs the load balancer's and endpoints' hourly and per-GB charges. When a gateway node dies, its target address moves to a live one: measured on AWS, most of its new flows recovered in 1.1–2 s, with a tail to about 6 s while AWS spread the move to the load balancer's nodes. Use it only when routed traffic needs more than one gateway node.",
-    "routedFailover": "Routed traffic (EC2, Lambda, RDS and anything else following the route table) fails over when the controller repoints the route at another gateway: every new flow moved about 1 s after the call in direct mode (measured on AWS), and within 1.1–2 s with a tail to about 6 s in Gateway Load Balancer mode."
+    "gatewayLoadBalancer": "The Gateway Load Balancer mode spreads routed traffic over every gateway node of the zone, and costs the load balancer's and endpoints' hourly and per-GB charges. When a gateway node dies, the agents call it down (about 2 s at the default probe settings) and the controller moves its target address to a live one: measured on AWS (EC2 instances running AWS's gwlbtun, not Natterjack), most new flows recovered 1.1–2 s after the move began, and a few failed for up to about 6 s after it while AWS spread the move to the load balancer's nodes. Use it only when routed traffic needs more than one gateway node.",
+    "routedFailover": "Routed traffic (EC2, Lambda, RDS and anything else following the route table) fails over once the agents call its gateway down (about 2 s at the default probe settings). In direct mode the controller then repoints the route at another gateway: new flows work about 3 s after the gateway stops, every one about 1 s after the route change began (measured on AWS). In Gateway Load Balancer mode it moves the gateway's target address instead: most new flows work 1.1–2 s after the move began, a few up to about 6 s after it."
   },
   "gwlb_scope_note": "AWS's FedRAMP and DoD \"Services in Scope\" tables (updated 11 November 2026) have no row for Elastic Load Balancing, which includes the Gateway Load Balancer; the NAT gateway is part of the VPC row, which is in scope. AWS says an unlisted service \"does not mean that you cannot use the service\". Confirm the Gateway Load Balancer's status with AWS and your authorizing official before using that mode; direct mode avoids it.",
   "always": [
@@ -36,7 +36,7 @@
     },
     {
       "severity": "condition",
-      "text": "Without state sync, connections open through a gateway node when it dies are lost. With it (an EgressPool's stateSync: Enabled), they continue through the gateway that takes its address: measured on EKS, the longest pause was 1.7–3.6 s in direct mode and 4.1–6.9 s in Gateway Load Balancer mode. New connections fail over in either case: 0 failures measured on EKS for steered traffic."
+      "text": "Without state sync, connections open through a gateway node when it dies are lost. With it (an EgressPool's stateSync: Enabled), routed connections (anything following the route table) continue through the gateway that takes its address, with the same public address and port: measured on EKS on 2026-12-14, with the node terminated or force-stopped, the longest pause was 1.7–3.7 s in direct mode (IPv4 and NAT64) and 4.1–6.9 s in Gateway Load Balancer mode (IPv4). Pods' steered connections still end with their gateway. New connections fail over in either case: 0 failures measured on EKS for steered traffic."
     },
     {
       "severity": "note",

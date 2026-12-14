@@ -69,7 +69,7 @@ decides where those routes point.
 | --- | --- | --- |
 | A zone's routes point at | one slot's ENI | the zone's Gateway Load Balancer endpoint |
 | Routed traffic is carried by | one gateway | every serving gateway in the zone |
-| When that gateway dies | the controller repoints the route at another slot; in [measurements](https://github.com/Tessarac-LLC/natterjack/blob/main/test/gwlb-proto/RESULTS.md) every new flow worked about 1 s after the call began | the controller moves its target address to a live gateway; most new flows worked 1 to 2 s after the move began, and a few failed for up to 6 s while AWS spread the move to the load balancer's nodes |
+| When that gateway dies | agents on other nodes call it down (at the default probe settings, about 2 s: a probe a second, two misses), then the controller repoints the route at another slot: about 3 s in all ([how](../concepts/)). In [measurements](https://github.com/Tessarac-LLC/natterjack/blob/main/test/gwlb-proto/RESULTS.md) every new flow worked about 1 s after the route change began | after the same detection, the controller moves its target address to a live gateway; in the same measurements most new flows worked 1 to 2 s after the move began, and a few failed for up to about 6 s after it while AWS spread the move to the load balancer's nodes |
 | Extra AWS charges | none | the load balancer and its endpoints, per hour and per GB (see [Cost](../cost/#the-gateway-load-balancer)) |
 
 Without [state sync](../state-sync/), connections that were open through the
@@ -80,9 +80,9 @@ they continue through the gateway that takes the address over.
 
 | Limit | What sets it |
 | --- | --- |
-| One connection | 5 Gbps. AWS limits a single flow between instances outside one cluster placement group to 5 Gbps ([EC2 network bandwidth](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-network-bandwidth.html)), so a connection through a NAT gateway is held to it as well. Measured through Natterjack: 4.93 Gbps. |
-| One gateway | Its instance's bandwidth to the internet: 5 Gbps at most (burst) for instances with fewer than 32 vCPUs, half the instance's bandwidth from 32 vCPUs. Small instances sustain far less than their burst: a c7i.large holds about 0.78 Gbps. One c7gn.16xlarge gateway measured 99.3 Gbps ([bench](https://github.com/Tessarac-LLC/natterjack/blob/main/test/eks/BENCH.md)). |
-| One zone | The sum of its gateways for pods' traffic, in either mode (two c7gn.16xlarge gateways carried about 180 Gbps). For routed traffic, one gateway in `direct` mode; the sum of the gateways behind the load balancer. |
+| One connection | 5 Gbps. AWS limits a single flow of an instance outside one cluster placement group to 5 Gbps ([EC2 network bandwidth](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-network-bandwidth.html)). Through a NAT gateway this is an inference: AWS states the rule for instances, not for the NAT gateway, but the sending instance's flow is held to it whatever its next hop, so a connection from an instance through a NAT gateway is held to 5 Gbps as well. Measured through Natterjack: 4.93 Gbps. |
+| One gateway | Its instance's bandwidth through the internet gateway: AWS allows instances with less than 32 vCPUs 5 Gbps at most, and instances with more than 32 vCPUs half the instance's bandwidth; it lists exceptions held to their baseline bandwidth instead, and states no rule for exactly 32 ([EC2 network bandwidth](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-network-bandwidth.html)). Below that cap, the instance's own bandwidth applies: sizes up to `4xlarge` reach their "up to" figure only in bursts of minutes on network credits, and otherwise hold their baseline, so a c7i.large sustains about 0.78 Gbps. One c7gn.16xlarge gateway measured 99.3 Gbps ([bench](https://github.com/Tessarac-LLC/natterjack/blob/main/test/eks/BENCH.md)). |
+| One zone | The sum of its gateways for pods' traffic, in either mode (two c7gn.16xlarge gateways carried about 180 Gbps). For routed traffic, one gateway in `direct` mode, which also carries its share of pods' traffic (pods' connections are spread over all of the zone's gateways); the sum of the gateways behind the load balancer. |
 
 A NAT gateway's "5 Gbps, scaling to 100 Gbps" is its total across
 connections, with no instances to size. Natterjack's total is what the
@@ -94,8 +94,10 @@ Choosing the route mode:
 - **`direct`** for most installs: pods' traffic, whatever its total, plus
   routed traffic that one gateway can carry.
 - **`gatewayLoadBalancer`** only when routed (non-pod) traffic needs more
-  than one gateway's bandwidth, and that is worth up to 6 s failover and
-  the load balancer's charges. A larger gateway instance is the other way
+  than one gateway's bandwidth, and that is worth its longer failover
+  tail (a few new flows fail for up to about 6 s after the address move,
+  against about 1 s after the route change in `direct` mode) and the load
+  balancer's charges. A larger gateway instance is the other way
   to raise one gateway's share.
 - **An AWS NAT gateway** when egress is small and you would rather run no
   gateway nodes.
@@ -135,8 +137,11 @@ controller attaches the new slots.
 > switch on purpose: apply, then set every pool's spec from the
 > `egress_pool_route` output at once. Every plan warns (check
 > `route_mode_matches_existing_slots`) when the cluster's slots are of the
-> other mode. With CloudFormation, pass `RouteMode=gatewayLoadBalancer` to
-> existing slots stacks to keep them.
+> other mode. With CloudFormation, `aws cloudformation deploy` keeps an
+> existing slots stack's `RouteMode`, but an update that sends the
+> template's default (`update-stack` or a change set without the
+> parameter, or a tool that passes only what it sets) switches it: pass
+> `RouteMode=gatewayLoadBalancer` explicitly to keep those stacks.
 
 **With CloudFormation**, deploy
 [`deploy/cloudformation`](https://github.com/Tessarac-LLC/natterjack/tree/main/deploy/cloudformation)'s

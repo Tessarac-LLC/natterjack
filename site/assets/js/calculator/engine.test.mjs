@@ -90,7 +90,7 @@ test("routed traffic one gateway node carries stays in direct mode", () => {
   const commercial = run({ placement: "dedicated", routedShare: 0.5 });
   assert.equal(commercial.routeMode, "direct");
   assert.ok(!commercial.risks.some((x) => x.text.includes("not released")));
-  assert.ok(commercial.risks.some((x) => x.text.includes("about 1 s")));
+  assert.ok(commercial.risks.some((x) => x.text.includes("about 3 s after the gateway stops")));
 });
 
 test("routed traffic beyond one node in direct mode is a blocker", () => {

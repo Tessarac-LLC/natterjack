@@ -16,40 +16,49 @@ templates are linted in CI with `make cfn-check`.
 
 `slots.yaml`'s `RouteMode` decides where the zone's bootstrap and NAT64
 routes point. The default, `direct`, points them at slot 0, which the
-controller repoints in about a second when its gateway stops serving, with
-no load balancer. `gatewayLoadBalancer` points them at the zone's Gateway
+controller repoints at another slot when its gateway stops serving (new
+flows work about 3 s after the gateway stops at the default probe
+settings, about 1 s after the route change), with no load balancer. `gatewayLoadBalancer` points them at the zone's Gateway
 Load Balancer endpoint, which spreads routed flows over every serving
 gateway of the zone, for routed (non-pod) traffic that needs more than one
-gateway's bandwidth; its failover takes up to about 6 s and it is billed
-per hour and per GB. The Terraform module's README explains the
+gateway's bandwidth. When a gateway stops there, its target address
+moves to a live gateway after the same detection: most new flows work 1 to
+2 s after the move begins, a few up to about 6 s after it. The load
+balancer is billed per hour and per GB. The Terraform module's README explains the
 difference and [`gwlb.tf`](../terraform/aws/gwlb.tf) says why each load
 balancer setting has its value; `gateway-load-balancer.yaml` uses the same
 values.
 
-> **Updating slots stacks created with v1.1.0 to v1.2.1 stops their routed
-> egress unless you act.** `RouteMode` defaulted to `gatewayLoadBalancer`
-> in those releases and defaults to `direct` from v1.2.2. Updating such a
-> stack to this template without setting `RouteMode=gatewayLoadBalancer`
-> replaces its load balancer slots with Direct slots and points the zone's
-> routes at slot 0, while the pools still say
-> `routeMode: GatewayLoadBalancer`: everything that follows the route
+> **Updating slots stacks created with v1.1.0 to v1.2.1 can stop their
+> routed egress.** `RouteMode` defaulted to `gatewayLoadBalancer` in those
+> releases and defaults to `direct` from v1.2.2. `aws cloudformation
+> deploy` keeps an existing stack's value for a parameter it is not given,
+> so it keeps such a stack's `gatewayLoadBalancer`. An update that sends
+> this template's default instead does not: `update-stack` or
+> `create-change-set` without the parameter (or without
+> `UsePreviousValue=true` for it), or an infrastructure-as-code tool that
+> passes only the parameters it sets. That update replaces the load balancer slots with
+> Direct slots and points the zone's routes at slot 0, while the pools still
+> say `routeMode: GatewayLoadBalancer`: everything that follows the route
 > tables loses egress until every pool is changed to `routeMode: Direct`.
-> Pass `RouteMode=gatewayLoadBalancer` to keep the stack as it is, or change
-> the pools as soon as the slots stacks are updated. A change set lists the
-> slot ENIs as replaced: check for that before executing it.
+> Pass `RouteMode=gatewayLoadBalancer` explicitly to keep the stack as it
+> is, or change the pools as soon as the slots stacks are updated. A change
+> set lists the slot ENIs as replaced: check for that before executing it.
 
 The load balancer is one per cluster and spans the zones, while slots
 stacks are one per zone, so it has its own template. Each slots stack
 creates its own zone's endpoint, so the zone's routes and the endpoint live
 and go together.
 
-A slot cannot name its own target address in its tags, so in
-`gatewayLoadBalancer` mode `slots.yaml` adds the `natterjack.io/target-ip`
-tag with a small Lambda-backed custom resource. It tags each ENI once, when
-the ENI is new, because the controller moves target addresses between slots
-afterwards. Its role may only add that one tag, and only to this cluster's
-slots. That stack then needs the
-`CAPABILITY_IAM` capability too.
+A slot cannot name its own secondary addresses in its tags, so in
+`gatewayLoadBalancer` mode, and with `StateSync` set to `"true"`,
+`slots.yaml` adds the `natterjack.io/target-ip` tag (load balancer) and the
+`natterjack.io/egress-ip` and `natterjack.io/egress-eip` tags (state sync)
+with a small Lambda-backed custom resource. It tags each ENI once, when the
+ENI is new, because the controller moves those addresses between slots
+afterwards. Its role may only add those tags, and only to this cluster's
+slots. A slots stack in either case then needs the `CAPABILITY_IAM`
+capability too.
 
 ## Requirements
 
