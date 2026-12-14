@@ -649,6 +649,9 @@ no_untracked_moves() {
 	m="$(fake_state | jq -r '(.untrackedMoves // []) | join(", ")')"
 	[[ -z "$m" ]] || fail "slots moved while they carried the untracked group: $m"
 	echo "no slot was attached or detached while it carried the untracked group"
+	m="$(fake_state | jq -r '(.trackedArrivals // []) | join(", ")')"
+	[[ -z "$m" ]] || fail "addresses moved to a slot without the untracked group, whose interface would drop their TCP connections' replies: $m"
+	echo "every address moved went to a slot carrying the untracked group"
 }
 # probe_closed NS ADDRESS PORTS: unsolicited TCP connections to PORTS, UDP
 # datagrams, an ICMP echo and a fragmented one, from namespace NS of the

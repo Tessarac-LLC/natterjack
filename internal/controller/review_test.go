@@ -411,6 +411,22 @@ func (sc *egressScene) condition(slot string, c corev1.PodCondition) {
 	}
 }
 
+// slotStatus is slot's status in the scene's pool.
+func (sc *egressScene) slotStatus(slot string) v1.SlotStatus {
+	sc.h.t.Helper()
+	p := &v1.EgressPool{}
+	if err := k8s.Get(sc.h.ctx, client.ObjectKey{Name: sc.pool}, p); err != nil {
+		sc.h.t.Fatal(err)
+	}
+	for _, st := range p.Status.Slots {
+		if st.ID == slot {
+			return st
+		}
+	}
+	sc.h.t.Fatalf("no status for %s", slot)
+	return v1.SlotStatus{}
+}
+
 // started records that the agent container of slot's node started at at.
 func (sc *egressScene) started(slot string, at time.Time) {
 	sc.h.t.Helper()
@@ -730,17 +746,23 @@ func TestUntrackedGroupOnlyWhileHeld(t *testing.T) {
 	if m := strings.Join(p.EgressMissing["default"], "; "); !strings.Contains(m, "eni-1: no untracked security group") || strings.Contains(m, "eni-2:") {
 		t.Fatalf("missing %q; want eni-1 named, and only it", m)
 	}
-	// Carrying another of the cluster's untracked groups (another slots
-	// stack's) than the one it would be given: held, it keeps it; not
-	// held, every one it carries comes off.
+	// Carrying another of the cluster's untracked groups (another zone's
+	// stack's, whose deletion would wait on it) than its own: held, the
+	// other is swapped for its own in one change, never leaving it
+	// without one; not held, every one it carries comes off.
+	for _, on := range [][]string{{"sg-other"}, {"sg-other", "sg-untracked"}} {
+		slots, nodes = egressCluster()
+		slots[0].UntrackedOn = on
+		p = runEgress(syncSpec, slots, nodes...)
+		if len(p.UntrackedChanges) != 1 || !p.UntrackedChanges[0].On || !slices.Equal(p.UntrackedChanges[0].Add, []string{"sg-untracked"}) || !slices.Equal(p.UntrackedChanges[0].Remove, []string{"sg-other"}) {
+			t.Fatalf("carrying %v, changes %+v; want sg-other swapped for sg-untracked", on, p.UntrackedChanges)
+		}
+	}
 	slots, nodes = egressCluster()
 	slots[0].UntrackedOn = []string{"sg-other", "sg-untracked"}
-	if got := changes(runEgress(syncSpec, slots, nodes...)); len(got) != 0 {
-		t.Fatalf("changes %v; a held slot carrying another of the cluster's groups is changed", got)
-	}
 	byName(nodes, "gw1").Ready = false
 	p = Compute(Input{Pools: pool(syncSpec), Slots: slots, Nodes: nodes, Now: t0, AgentGrace: time.Minute})
-	if len(p.UntrackedChanges) != 1 || !slices.Equal(p.UntrackedChanges[0].Groups, []string{"sg-other", "sg-untracked"}) || p.UntrackedChanges[0].On {
+	if len(p.UntrackedChanges) != 1 || !slices.Equal(p.UntrackedChanges[0].Remove, []string{"sg-other", "sg-untracked"}) || p.UntrackedChanges[0].On {
 		t.Fatalf("changes %+v; want both of eni-1's untracked groups taken off", p.UntrackedChanges)
 	}
 	// A group not tagged for the cluster on a slot keeps the controller
@@ -748,8 +770,43 @@ func TestUntrackedGroupOnlyWhileHeld(t *testing.T) {
 	slots, nodes = egressCluster()
 	slots[0].ForeignGroups = []string{"sg-added-by-hand"}
 	p = runEgress(syncSpec, slots, nodes...)
-	if m := strings.Join(p.EgressMissing["default"], "; "); !strings.Contains(m, "eni-1: it carries security groups not tagged") || !strings.Contains(m, "sg-added-by-hand") {
+	if m := strings.Join(p.EgressMissing["default"], "; "); !strings.Contains(m, "eni-1: it carries security groups not tagged") || !strings.Contains(m, "sg-added-by-hand") ||
+		!strings.Contains(m, "tag the slot's own group") || !strings.Contains(m, "take any other off the slot") {
 		t.Fatalf("missing %q; want eni-1's untagged group named", m)
+	}
+	// With such a group, every change would fail the policy, every pass:
+	// none is planned (not a swap for a held slot, nor taking it off one
+	// not held), and the condition says what to fix.
+	for name, set := range map[string]func(n []Node){"held": func([]Node) {}, "not held": func(n []Node) { byName(n, "gw1").Ready = false }} {
+		slots, nodes = egressCluster()
+		slots[0].UntrackedOn, slots[0].ForeignGroups = []string{"sg-other"}, []string{"sg-added-by-hand"}
+		set(nodes)
+		p = Compute(Input{Pools: pool(syncSpec), Slots: slots, Nodes: nodes, Now: t0, AgentGrace: time.Minute})
+		if slices.ContainsFunc(p.UntrackedChanges, func(c UntrackedChange) bool { return c.Slot == "eni-1" }) {
+			t.Fatalf("%s: changes %+v; a change that cannot pass the policy was planned", name, p.UntrackedChanges)
+		}
+		if m := strings.Join(p.EgressMissing["default"], "; "); !strings.Contains(m, "eni-1: it carries security groups not tagged") {
+			t.Fatalf("%s: missing %q", name, m)
+		}
+	}
+	// A pool without state sync: the same advice when the slot carries the
+	// untracked group (it must come off); none when it does not, as its
+	// own group may be untagged and it needs no change.
+	spec = syncSpec
+	spec.StateSync = v1.StateSyncDisabled
+	slots, nodes = egressCluster()
+	slots[0].ForeignGroups = []string{"sg-added-by-hand"}
+	slots[1].ForeignGroups, slots[1].Untracked, slots[1].UntrackedOn = []string{"sg-slot"}, false, nil
+	p = runEgress(spec, slots, nodes...)
+	m := strings.Join(p.EgressMissing["default"], "; ")
+	if !strings.Contains(m, "eni-1: it carries security groups not tagged") || !strings.Contains(m, "tag the slot's own group") {
+		t.Fatalf("missing %q; want eni-1's untagged group named, with the advice", m)
+	}
+	if strings.Contains(m, "eni-1: it carries the untracked security group") {
+		t.Fatalf("missing %q; eni-1's group cannot come off, so it is not said to be taken off", m)
+	}
+	if strings.Contains(m, "eni-2: it carries security groups not tagged") {
+		t.Fatalf("missing %q; eni-2 carries no untracked group and needs no change", m)
 	}
 }
 
@@ -844,8 +901,15 @@ func TestReconcilerUntrackedGroupFollowsTheHold(t *testing.T) {
 	}
 	sc.h.cloud.ops = nil
 	sc.h.cloud.failUntracked = errors.New("RequestLimitExceeded")
-	if _, err := sc.h.r.Reconcile(sc.h.ctx, request); err == nil || !strings.Contains(err.Error(), "security groups") {
-		t.Fatalf("a failed removal: %v", err)
+	rec := events.NewFakeRecorder(1000)
+	sc.h.r.Recorder = rec
+	// Not the pass's error: that would put the pass on controller-runtime's
+	// backoff instead of its own requeues. A Warning, and a retry soon.
+	if res, err := sc.h.r.Reconcile(sc.h.ctx, request); err != nil || res.RequeueAfter <= 0 || res.RequeueAfter > untrackedRetry {
+		t.Fatalf("a failed removal: %v, requeue %v; want no error and a retry within %v", err, res.RequeueAfter, untrackedRetry)
+	}
+	if drainEvents(rec, "UntrackedGroupFailed") == 0 {
+		t.Fatal("no UntrackedGroupFailed Warning")
 	}
 	if !slices.Contains(sc.h.cloud.ops, "detach eni-2") {
 		t.Fatalf("ops %v; a failed removal held up the detach", sc.h.cloud.ops)
@@ -858,34 +922,72 @@ func TestReconcilerUntrackedGroupFollowsTheHold(t *testing.T) {
 }
 
 // A slot that still carries the untracked group is attached nowhere: the
-// group comes off first, in the same pass, and while taking it off fails
-// the slot waits, with a Warning, retried.
+// planner leaves it Pending until the group is off, and gives the node to
+// the next free slot of its zone meanwhile, so a slot whose group cannot
+// come off never starves a clean one.
 func TestReconcilerAttachesNoSlotCarryingTheUntrackedGroup(t *testing.T) {
 	sc := newEgressScene(t, "rattach", v1.StateSyncEnabled)
 	s := sc.h.cloud.slots["eni-1"]
 	s.Instance, s.InstanceInCluster = "", false
 	s.UntrackedOn, s.Untracked = []string{"sg-old", "sg-untracked"}, true
+	sc.h.cloud.slots["eni-3"] = &cloud.Slot{
+		ID: "eni-3", Zone: "us-east-2a", SubnetID: "subnet-a", PublicIP: "203.0.113.3", MAC: "02:00:00:00:00:03", PrivateIP: "10.0.0.7", SubnetCIDR: "10.0.0.0/24",
+		EgressIP: "10.0.0.71", EgressAllocationID: "eipalloc-eni-3", SecondaryIPs: []string{"10.0.0.71"}, Tags: map[string]string{}, UntrackedGroup: "sg-untracked",
+	}
 	sc.h.cloud.ops = nil
-	sc.h.cloud.failUntracked = errors.New("RequestLimitExceeded")
-	rec := events.NewFakeRecorder(1000)
-	sc.h.r.Recorder = rec
-	if _, err := sc.h.r.Reconcile(sc.h.ctx, request); err == nil || !strings.Contains(err.Error(), "still carries the untracked security group") {
-		t.Fatalf("attaching a slot whose group could not come off: %v", err)
+	sc.h.cloud.failUntracked = errors.New("UnauthorizedOperation")
+	for range 3 {
+		if _, err := sc.h.r.Reconcile(sc.h.ctx, request); err != nil {
+			t.Fatalf("a failing removal failed the pass: %v", err)
+		}
 	}
 	if slices.Contains(sc.h.cloud.ops, "attach eni-1") {
 		t.Fatalf("ops %v; eni-1 was attached carrying the untracked group", sc.h.cloud.ops)
 	}
-	if drainEvents(rec, "AttachWaitsForUntrackedGroup") == 0 {
-		t.Fatal("no AttachWaitsForUntrackedGroup event")
+	if !slices.Contains(sc.h.cloud.ops, "attach eni-3") {
+		t.Fatalf("ops %v; the clean eni-3 was not attached while eni-1 waits", sc.h.cloud.ops)
 	}
+	st := sc.slotStatus("eni-1")
+	if st.State != v1.SlotPending || !strings.Contains(st.Reason, "untracked security group (sg-old, sg-untracked) to come off") {
+		t.Fatalf("eni-1's status %s: %q", st.State, st.Reason)
+	}
+	// The removal works again: off first, then eni-1 can be attached.
 	sc.h.cloud.failUntracked = nil
 	sc.h.cloud.ops = nil
 	sc.h.reconcile()
-	off, att := slices.Index(sc.h.cloud.ops, "untracked eni-1 off"), slices.Index(sc.h.cloud.ops, "attach eni-1")
-	if off < 0 || att < 0 || off > att {
-		t.Fatalf("ops %v; want every untracked group off eni-1 before it is attached", sc.h.cloud.ops)
+	sc.h.reconcile()
+	if !slices.Contains(sc.h.cloud.ops, "untracked eni-1 off") || len(sc.h.cloud.slots["eni-1"].UntrackedOn) != 0 {
+		t.Fatalf("ops %v; eni-1 still carries %v", sc.h.cloud.ops, sc.h.cloud.slots["eni-1"].UntrackedOn)
 	}
-	if len(sc.h.cloud.slots["eni-1"].UntrackedOn) != 0 {
-		t.Fatalf("eni-1 still carries %v", sc.h.cloud.slots["eni-1"].UntrackedOn)
+	if off, att := slices.Index(sc.h.cloud.ops, "untracked eni-1 off"), slices.Index(sc.h.cloud.ops, "attach eni-1"); att >= 0 && att < off {
+		t.Fatalf("ops %v; eni-1 attached before its group came off", sc.h.cloud.ops)
+	}
+}
+
+// A slot whose untracked group cannot come off does not make the pass
+// fail, which would put it on controller-runtime's backoff in place of the
+// plan's own requeues: a dead gateway's routes, waiting for the taker to
+// hold its address, are still looked at again within a second.
+func TestStuckUntrackedGroupKeepsThePlansRequeue(t *testing.T) {
+	sc := newEgressScene(t, "rstuck", v1.StateSyncEnabled)
+	s := sc.h.cloud.slots["eni-1"]
+	s.UntrackedOn, s.Untracked = []string{"sg-untracked"}, true
+	sc.h.cloud.failUntracked = errors.New("UnauthorizedOperation")
+	sc.kill()
+	sc.h.cloud.ops = nil
+	rec := events.NewFakeRecorder(1000)
+	sc.h.r.Recorder = rec
+	res, err := sc.h.r.Reconcile(sc.h.ctx, request)
+	if err != nil {
+		t.Fatalf("a stuck untracked group failed the pass: %v", err)
+	}
+	if drainEvents(rec, "UntrackedGroupFailed") == 0 {
+		t.Fatal("eni-1's group removal was not tried, or failed without a Warning")
+	}
+	if !slices.Contains(sc.h.cloud.ops, "move 10.0.0.51 eni-2") {
+		t.Fatalf("ops %v; want eni-1's egress address moved to eni-2", sc.h.cloud.ops)
+	}
+	if res.RequeueAfter <= 0 || res.RequeueAfter > time.Second {
+		t.Fatalf("requeue %v; want the plan's, within a second, while the route waits for the taker", res.RequeueAfter)
 	}
 }

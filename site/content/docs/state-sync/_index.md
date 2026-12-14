@@ -138,7 +138,12 @@ its own; about 2 seconds).
 its egress address comes home: its new gateway waits until the stand-in has
 synced it every connection of that address (`StateSyncPending`), then
 reports, with its data path up, that it waits for the address
-(`EgressAway`); it commits those connections and takes the address, and
+(`EgressAway`). The address moves only once the slot carries its
+untracked security group again (the pass after its gateway holds it,
+about a second): on an interface EC2 still tracks, the replies of every
+TCP connection the stand-in carried would be dropped until that
+connection's next retransmission after the group came on. The gateway
+commits those connections and takes the address, and
 keeps it, with the routes or target address that came with it, while it
 passes its self-tests. Its target address comes with it; in `Direct`
 mode the routes the controller moved off the slot (remembered on the
@@ -194,7 +199,12 @@ CloudFormation slots stack makes its own (so each zone's stack stands,
 and is deleted, alone), tagged `natterjack.io/subnet` with its subnet.
 The controller gives a slot the one tagged for its subnet, or else the
 lowest ID, and takes every one of them off a slot that is not held. A
-slot carrying any of them is not quarantined for it.
+held slot carrying another (another zone's, after a slot moved, say) has
+it swapped for its own in one change, so no stack's group stays on
+another stack's slot. A slot carrying any of them is not quarantined for
+it. Two slots stacks in one subnet each tag their group with it; their
+slots are given the lower ID's, so delete the other stack first, or take
+the slots of the one being deleted out of service before deleting it.
 
 **Why.** EC2's security groups track connections per network interface,
 and let in a reply only to a connection that interface saw start. A
@@ -219,10 +229,17 @@ as soon as any of those stops: a node that dies or reboots is seen down
 by its peers' probes within about two seconds, and its agent's container
 is not ready again until the agent runs, so the group is off long before a
 rebooted host could configure the interface. Taking it off is retried
-every pass if it fails (a Warning `UntrackedGroupFailed`). A dead node's
+if it fails (a Warning `UntrackedGroupFailed`, and a pass again within
+10 seconds); a failure does not fail the pass, so every other timed step
+(an agent's grace, a drain's deadline, a route waiting for its stand-in)
+keeps its own timing. A dead node's
 slot is still detached, as failover must not wait, but no slot carrying
-the group is attached anywhere: it waits, with a Warning
-`AttachWaitsForUntrackedGroup`, until the group is off. A stand-in
+the group is attached anywhere: it stays `Pending` ("waiting for its
+untracked security group … to come off") and the next free slot of its
+zone takes the node meanwhile. A slot stuck that way shows as that
+status, the Warnings, and
+`natterjack_untracked_group_changes_total{result="failed"}` rising; the
+chart ships no alerting rules, so alert on that counter yourself. A stand-in
 already carries it, as it is held; a slot coming home gets it once its
 new gateway holds it, before its egress address comes back.
 `natterjack_untracked_group_changes_total` counts the changes.
@@ -264,13 +281,18 @@ in `EgressAddressMissing` (its TCP connections end with its gateway). A
 slot of a pool without state sync never needs it: the controller takes it
 off and names the slot in `EgressAddressMissing` until it is off, which is
 also what happens to every slot when a pool turns `stateSync` off. A
-security group on a state sync slot that is not tagged
-`natterjack.io/cluster` for this cluster (one added by hand) keeps the
-controller from writing the slot's groups at all (its policy allows only
-the cluster's groups in the change): it is named in
-`EgressAddressMissing` until it is off, and every plan of the module warns
-of it. Any other group admitting traffic from outside the VPC quarantines
-the slot, as before.
+security group that is not tagged `natterjack.io/cluster` for this
+cluster, on a state sync slot or on any slot carrying the untracked
+group, keeps the controller from writing the slot's groups at all (its
+policy allows only the cluster's groups in the change): it tries no
+change to that slot, which would fail every pass, and names the slot in
+`EgressAddressMissing` until it is fixed; every plan of the module warns
+of it too. A slot that still carries the untracked group that way is
+attached nowhere. If it is the slot's own
+group (a stack or module built without state sync leaves it untagged),
+tag it `natterjack.io/cluster` with the cluster's name; any other, take
+off the slot. Any other group admitting traffic from outside the VPC
+quarantines the slot, as before.
 
 **The controller's permission.** `ec2:ModifyNetworkInterfaceAttribute`,
 on network interfaces tagged `natterjack.io/egress=true` and

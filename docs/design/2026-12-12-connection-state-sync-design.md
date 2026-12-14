@@ -562,10 +562,23 @@ Seventh review (2026-12-13), and what changed:
   is given its own subnet's, so deleting one zone's stack never finds its
   group on another zone's slot (`TestSeveralUntrackedGroups`).
 - **No slot is attached carrying the group.** Removal runs before the
-  pass's detaches and attaches; a dead node's slot is still detached when
-  the removal fails (failover first), but an attach of a slot that still
-  carries it is skipped, with a Warning, until the removal succeeds
-  (`TestReconcilerAttachesNoSlotCarryingTheUntrackedGroup`).
+  pass's detaches; a dead node's slot is still detached when the removal
+  fails (failover first), but the planner leaves a free slot that carries
+  it `Pending` and gives the node to the next free slot of its zone, so a
+  slot whose group cannot come off never starves a clean one (eighth
+  review; `TestReconcilerAttachesNoSlotCarryingTheUntrackedGroup`). A
+  held slot carrying another zone's group has it swapped for its own in
+  one change.
+- **A failing change does not fail the pass** (ninth review). An error
+  returned from a pass puts it on controller-runtime's backoff, which
+  replaced the plan's own requeues (an agent's grace, a drain's deadline,
+  a route waiting for its stand-in), so every timed failover ran late
+  while one slot's group was stuck. The failure is a Warning, the metric
+  and a log line, and the pass comes back within the plan's requeue or 10
+  seconds (`TestStuckUntrackedGroupKeepsThePlansRequeue`). A slot with a
+  group the policy does not allow gets no change tried at all, which
+  would fail every pass, and is named; so is a slot of a pool without
+  state sync that carries the untracked group with one.
 - **A claim from before a reboot.** The agent withdraws
   `natterjack.io/slot-held` when it starts, before it applies anything
   (`TestStartWithdrawsTheSlotHeldClaim`), and the controller ignores a
@@ -592,6 +605,26 @@ Seventh review (2026-12-13), and what changed:
 - **Upgrades** from the build that attached the group itself: the module
   keeps the group's description (no replacement) and tags it in place;
   the controller does not accept an untagged group by name.
+
+The NAT64 EKS run (2026-12-13, 21aa943): TCP survived, but its longest
+gap was 14.3 s against UDP's 3.3 s, and not at the takeover. Both flows
+stalled at the same moment, 39 s after the failure, when the egress
+address came home; UDP was back in 3.3 s, TCP 14.3 s later. The
+controller moved the address home in the pass that also gave the home
+slot its untracked group, and address moves come first in a pass, the
+group last: for a few seconds the address was on an interface EC2 still
+tracked, which dropped the replies of the TCP connection it never saw
+start, and TCP's next retransmission after the group came on was 10 s
+later. (The group had also come off the home slot for 11 s just before,
+as the agents' probes saw the new gateway down while its data path came
+up; it went back on as they saw it up.) The address now comes home only
+once the slot carries the group, the pass after (within a second); a
+slot that cannot get it (none in the VPC, or a group the policy does
+not allow) does not wait (`TestEgressComesHomeOnlyToAnUntrackedSlot`).
+The fake cloud records every address moved to a slot that does not
+carry the group while the cluster has one, and the kind suite fails on
+any (`trackedArrivals`). The EKS suite now reports when each flow's
+longest gap began.
 
 Known gaps:
 

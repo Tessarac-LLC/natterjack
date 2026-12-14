@@ -28,13 +28,15 @@ import (
 	"github.com/Tessarac-LLC/natterjack/internal/cloud"
 )
 
-// UntrackedChange adds a slot's untracked security group (On), or takes
-// the cluster's untracked groups it carries off: Groups are those.
+// UntrackedChange adds the untracked groups in Add to a slot and takes
+// those in Remove off, in one call: On (Add not empty) gives a held slot
+// its group, or swaps another of the cluster's for its own; otherwise it
+// takes every one of the cluster's untracked groups off.
 type UntrackedChange struct {
-	Pool, Slot string
-	Groups     []string
-	On         bool
-	Reason     string
+	Pool, Slot  string
+	Add, Remove []string
+	On          bool
+	Reason      string
 }
 
 // planUntracked gives a state sync slot its untracked security group
@@ -72,7 +74,7 @@ func planUntracked(in Input, p *Plan, byInstance map[string]*Node) {
 			why = "no pool claims the slot"
 		case !sync[pool]:
 			why = "its pool does not sync state"
-			if s.Untracked {
+			if s.Untracked && len(s.ForeignGroups) == 0 {
 				if p.EgressMissing == nil {
 					p.EgressMissing = map[string][]string{}
 				}
@@ -84,24 +86,40 @@ func planUntracked(in Input, p *Plan, byInstance map[string]*Node) {
 		default:
 			want, why = slotHeld(s, l, byInstance)
 		}
-		if sync[pool] && len(s.ForeignGroups) > 0 {
+		if len(s.ForeignGroups) > 0 && pool != "" && (sync[pool] || s.Untracked) {
 			// The controller's policy lets it write a slot's groups only
-			// when every one is the cluster's: the change below fails
-			// until these come off, so say why.
+			// when every one is the cluster's: any change would fail, every
+			// pass, until these are tagged or off, so none is tried; the
+			// condition says why. (A slot of a pool without state sync
+			// that does not carry the group needs no change, and its own
+			// group may be untagged.)
 			if p.EgressMissing == nil {
 				p.EgressMissing = map[string][]string{}
 			}
-			p.EgressMissing[pool] = append(p.EgressMissing[pool], s.ID+": it carries security groups not tagged "+v1.TagCluster+" for this cluster ("+strings.Join(s.ForeignGroups, ", ")+"), so the controller cannot add or remove its untracked group; take them off the slot")
+			p.EgressMissing[pool] = append(p.EgressMissing[pool], s.ID+": it carries security groups not tagged "+v1.TagCluster+" for this cluster ("+strings.Join(s.ForeignGroups, ", ")+"), so the controller cannot add or remove its untracked group: tag the slot's own group "+v1.TagCluster+" with this cluster's name (a stack or module built without state sync leaves it untagged), and take any other off the slot")
 			slices.Sort(p.EgressMissing[pool])
-		}
-		if want == s.Untracked || want && s.UntrackedGroup == "" {
 			continue
 		}
-		groups := s.UntrackedOn
-		if want {
-			why, groups = "its gateway holds it in its gateway namespace", []string{s.UntrackedGroup}
+		c := UntrackedChange{Pool: pool, Slot: s.ID, Reason: why}
+		switch {
+		case want && s.UntrackedGroup == "":
+			continue
+		case want && !s.Untracked:
+			c.Add, c.On, c.Reason = []string{s.UntrackedGroup}, true, "its gateway holds it in its gateway namespace"
+		case want && !slices.Equal(s.UntrackedOn, []string{s.UntrackedGroup}):
+			// Held, carrying another of the cluster's untracked groups
+			// (another zone's stack's, which that stack's deletion would
+			// then wait on): its own group in, the others out, in one
+			// call, so it is never without one.
+			c.Add, c.On = []string{s.UntrackedGroup}, true
+			c.Remove = slices.DeleteFunc(slices.Clone(s.UntrackedOn), func(g string) bool { return g == s.UntrackedGroup })
+			c.Reason = "its gateway holds it; swapping " + strings.Join(c.Remove, ", ") + " for its own subnet's " + s.UntrackedGroup
+		case !want && s.Untracked:
+			c.Remove = slices.Clone(s.UntrackedOn)
+		default:
+			continue
 		}
-		p.UntrackedChanges = append(p.UntrackedChanges, UntrackedChange{Pool: pool, Slot: s.ID, Groups: slices.Clone(groups), On: want, Reason: why})
+		p.UntrackedChanges = append(p.UntrackedChanges, c)
 	}
 }
 
@@ -124,11 +142,10 @@ func slotHeld(s cloud.Slot, l liveness, byInstance map[string]*Node) (bool, stri
 }
 
 // setUntracked applies the plan's untracked security group changes, on or
-// off. A failure is reported (an event and the returned errors, which
-// retry the pass) and never stops what follows: failover must not wait on
-// it. failed are the slots whose change failed.
-func (r *Reconciler) setUntracked(ctx context.Context, plan Plan, on bool, poolsByName map[string]*v1.EgressPool) (errs []error, failed map[string]bool) {
-	failed = map[string]bool{}
+// off. A failure is reported (a Warning, the metric, and the returned
+// errors, which the pass logs and retries without failing) and never
+// stops what follows: failover must not wait on it.
+func (r *Reconciler) setUntracked(ctx context.Context, plan Plan, on bool, poolsByName map[string]*v1.EgressPool) []error {
 	var changes []UntrackedChange
 	for _, c := range plan.UntrackedChanges {
 		if c.On == on {
@@ -136,31 +153,28 @@ func (r *Reconciler) setUntracked(ctx context.Context, plan Plan, on bool, pools
 		}
 	}
 	if len(changes) == 0 {
-		return nil, failed
+		return nil
 	}
 	u, ok := r.Provider.(cloud.Untracker)
 	if !ok {
-		for _, c := range changes {
-			failed[c.Slot] = true
-		}
-		return []error{errors.New("this cloud provider cannot set a slot's security groups")}, failed
+		return []error{errors.New("this cloud provider cannot set a slot's security groups")}
 	}
+	var errs []error
 	for _, c := range changes {
 		verb := "took the untracked security group off"
 		if c.On {
 			verb = "added the untracked security group to"
 		}
-		if err := u.SetUntracked(ctx, c.Slot, c.Groups, c.On); err != nil {
+		if err := u.SetUntracked(ctx, c.Slot, c.Add, c.Remove); err != nil {
 			errs = append(errs, r.cloudError("set the security groups of "+c.Slot, err))
-			r.event(poolsByName, plan, c.Slot, corev1.EventTypeWarning, "UntrackedGroupFailed", "SetSecurityGroups", "could not set the untracked security group %s on slot %s (on: %v): %v", strings.Join(c.Groups, ", "), c.Slot, c.On, err)
+			r.event(poolsByName, plan, c.Slot, corev1.EventTypeWarning, "UntrackedGroupFailed", "SetSecurityGroups", "could not set the untracked security group %s on slot %s (on: %v): %v", strings.Join(append(slices.Clone(c.Add), c.Remove...), ", "), c.Slot, c.On, err)
 			untrackedChanges.WithLabelValues(c.Pool, "failed").Inc()
-			failed[c.Slot] = true
 			continue
 		}
 		untrackedChanges.WithLabelValues(c.Pool, onOff(c.On)).Inc()
 		r.event(poolsByName, plan, c.Slot, corev1.EventTypeNormal, "UntrackedGroupSet", "SetSecurityGroups", "%s slot %s: %s", verb, c.Slot, c.Reason)
 	}
-	return errs, failed
+	return errs
 }
 
 func onOff(on bool) string {

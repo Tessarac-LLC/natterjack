@@ -213,9 +213,9 @@ type LoadBalancer interface {
 // Untracker is implemented by providers whose slots can carry an
 // untracked security group (Slot.UntrackedGroup).
 type Untracker interface {
-	// SetUntracked adds groups to slotID's security groups (on), or takes
-	// every one of them off, leaving the others as they are.
-	SetUntracked(ctx context.Context, slotID string, groups []string, on bool) error
+	// SetUntracked adds add to slotID's security groups and takes remove
+	// off, in one change, leaving the others as they are.
+	SetUntracked(ctx context.Context, slotID string, add, remove []string) error
 }
 
 // EgressMover is implemented by providers whose slots can have egress

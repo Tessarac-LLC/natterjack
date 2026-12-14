@@ -325,6 +325,46 @@ func TestEgressAndItsRoutesComeHome(t *testing.T) {
 	}
 }
 
+// A slot coming home gets its egress address back only once it carries
+// its untracked group: EC2 tracks connections per interface, and an
+// address arriving on a still-tracked interface has it drop the replies of
+// every TCP connection the stand-in carried until the connection's next
+// retransmission after the group comes on (14 s on EKS). The group goes on
+// in the pass that sees the gateway hold the slot; the address follows
+// within a second.
+func TestEgressComesHomeOnlyToAnUntrackedSlot(t *testing.T) {
+	slots, nodes := egressCluster()
+	slots[0].Instance, slots[0].SecondaryIPs, slots[0].Routes = "i-w5", nil, nil
+	slots[0].Untracked, slots[0].UntrackedOn = false, nil
+	slots[0].EgressAssociation = cloud.Association{Slot: "eni-2", PrivateIP: "10.0.1.201"}
+	slots[1].SecondaryIPs = []string{"10.0.1.201", "10.0.1.202"}
+	byName(nodes, "gw1").Agent = &Agent{Pod: "agent-gw1", Ready: true, Reported: true, Probed: 4}
+	w5 := byName(nodes, "w5")
+	w5.Agent.Gateway = &v1.Gateway{Pool: "default", SlotID: "eni-1"}
+	w5.Agent.EgressAway, w5.Agent.SlotHeld = "eni-1", "eni-1"
+	p := Compute(Input{Pools: pool(syncSpec), Slots: slots, Nodes: nodes, Now: t0})
+	if got := egressMovesOf(p); len(got) != 0 {
+		t.Fatalf("moves %v; the address came home to a slot still tracked", got)
+	}
+	if !slices.ContainsFunc(p.UntrackedChanges, func(c UntrackedChange) bool { return c.Slot == "eni-1" && c.On }) {
+		t.Fatalf("changes %+v; want eni-1's group added, its gateway holding it", p.UntrackedChanges)
+	}
+	if p.RequeueAfter == 0 || p.RequeueAfter > time.Second {
+		t.Fatalf("requeue %s; want a pass within a second", p.RequeueAfter)
+	}
+	slots[0].Untracked, slots[0].UntrackedOn = true, []string{"sg-untracked"}
+	p = Compute(Input{Pools: pool(syncSpec), Slots: slots, Nodes: nodes, Now: t0})
+	if got := egressMovesOf(p); !slices.Equal(got, []string{"10.0.1.201 eni-2->eni-1"}) {
+		t.Fatalf("moves %v; want the address home once eni-1 is untracked", got)
+	}
+	// A slot that cannot get the group (none in its VPC) does not wait.
+	slots[0].Untracked, slots[0].UntrackedOn, slots[0].UntrackedGroup = false, nil, ""
+	p = Compute(Input{Pools: pool(syncSpec), Slots: slots, Nodes: nodes, Now: t0})
+	if got := egressMovesOf(p); !slices.Equal(got, []string{"10.0.1.201 eni-2->eni-1"}) {
+		t.Fatalf("moves %v; a slot that cannot be untracked waited for it", got)
+	}
+}
+
 // A slot whose gateway is attached but has not said it waits for its
 // address (an older agent, or one not up yet) does not get it back: the
 // stand-in keeps carrying the flows. Its status says where the address is.
@@ -462,7 +502,7 @@ func TestReconcilerMovesEgressInOrder(t *testing.T) {
 	mk := func(id, mac, priv, egress string) *cloud.Slot {
 		return &cloud.Slot{
 			ID: id, Zone: "us-east-2a", SubnetID: "subnet-a", PublicIP: "203.0.113." + id[4:], MAC: mac, PrivateIP: priv, SubnetCIDR: "10.0.0.0/24",
-			EgressIP: egress, EgressAllocationID: "eipalloc-" + id, SecondaryIPs: []string{egress}, Tags: map[string]string{}, Untracked: true, UntrackedGroup: "sg-untracked", UntrackedOn: []string{"sg-untracked"},
+			EgressIP: egress, EgressAllocationID: "eipalloc-" + id, SecondaryIPs: []string{egress}, Tags: map[string]string{}, UntrackedGroup: "sg-untracked",
 		}
 	}
 	h.cloud.slots["eni-1"] = mk("eni-1", "02:00:00:00:00:01", "10.0.0.5", "10.0.0.51")

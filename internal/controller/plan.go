@@ -525,6 +525,15 @@ func (pp *planner) run(slots []cloud.Slot, owners map[string][]string) []v1.Slot
 	}
 
 	for _, s := range free {
+		if s.Untracked {
+			// Attached carrying the untracked group, it would come up with
+			// nothing in AWS keeping the internet out until its gateway
+			// holds it: it waits for the group to come off (this pass, or a
+			// later one if that fails), and the next free slot of its zone
+			// takes the node meanwhile.
+			set(s, v1.SlotPending, "", "waiting for its untracked security group ("+strings.Join(s.UntrackedOn, ", ")+") to come off before it is attached")
+			continue
+		}
 		if pp.atCap(capacity[s.Zone]) {
 			set(s, v1.SlotSpare, "", fmt.Sprintf("zone %s already has maxGatewaysPerZone gateways", s.Zone))
 			continue
