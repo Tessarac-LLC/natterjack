@@ -666,6 +666,30 @@ against `test/eks` applied with `state_sync = true`):
    timeline now samples the target's health (describe-target-health) next
    to where the address is, to tell the two apart in the next run.
 
+### Takeover order: commit before move, tried and dropped (2026-12-14)
+
+We tried moving the egress address and the route or target address in one
+pass, only after the taker had committed the dead gateway's flows, to take
+one AWS call off the critical path. On EKS (us-east-2, us-west-2, us-west-1,
+14 December 2026) it made the longest pause longer in most cases, and one
+NAT64 case failed the 5 s UDP bound:
+
+| Mode, case | This order (UDP / TCP) | Commit before move (UDP / TCP) |
+| --- | --- | --- |
+| Direct, terminate | 1.7 / 3.6 s | 4.8 / 7.1 s |
+| Direct, stop | 2.4 / 1.8 s | 4.7 / 3.6 s |
+| NAT64, terminate | 2.8 / 2.6 s | 4.3 / 7.0 s |
+| NAT64, stop | 3.2 / 3.7 s | 5.1 s UDP, failed |
+| Load balancer, terminate | 5.7 / 6.9 s (the TCP pause at coming home) | 5.1 / 3.6 s |
+| Load balancer, stop | 4.1 / 4.2 s | 3.8 / 7.0 s |
+
+Replies come back only once the egress address is on the taker's interface
+and its Elastic IP is associated there, two AWS calls of a second or two
+each. In this order they start as soon as the gateway is declared dead and
+overlap the taker's commit; waiting for the commit first adds them to the
+pause. Moving the route sooner does not help a flow whose replies cannot
+return. This order stays.
+
 ### Open questions, answered by tests before the build depends on them
 
 | # | Question | How |
