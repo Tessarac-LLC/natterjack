@@ -311,6 +311,7 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 	if a.StateSync != nil {
 		a.recordTakeovers(ctx, s.Self, a.StateSync.Takeover(&d))
 	}
+	a.stopSyncBeforeTeardown(&d)
 	st, err := a.Dataplane.Apply(&d)
 	if err != nil {
 		applyFailures.Inc()

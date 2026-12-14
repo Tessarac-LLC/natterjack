@@ -239,6 +239,13 @@ func (s *Syncer) Ensure(ctx context.Context, d *agent.Desired) error {
 	return nil
 }
 
+// Running reports whether the sync runs.
+func (s *Syncer) Running() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.run != nil
+}
+
 // Stop ends the sync.
 func (s *Syncer) Stop() {
 	s.mu.Lock()
@@ -521,6 +528,21 @@ func (a *Agent) syncState(ctx context.Context, self *corev1.Pod, d *agent.Desire
 	// gateway holds as committed, so only later takeovers commit.
 	a.recordTakeovers(ctx, self, a.StateSync.Takeover(d))
 	a.StateSync.Update(d)
+}
+
+// stopSyncBeforeTeardown stops the sync before an apply that leaves this
+// node no state sync role: the apply tears the gateway namespace down, and
+// a sync still running would stream the destroy of every flow there to its
+// peers, which drop them from the cache a takeover commits from. A gateway
+// whose node goes not ready while its agent still runs (an instance
+// shutting down) is unassigned in the very pass that gives its address to
+// a peer; the kind run modeled on EKS saw that peer commit the address's
+// NAT44 legs but not their NAT66 legs, and a steered NAT64 connection
+// reset.
+func (a *Agent) stopSyncBeforeTeardown(d *agent.Desired) {
+	if a.StateSync != nil && (d.Gateway == nil || d.Gateway.StateSync == nil) {
+		a.StateSync.Stop()
+	}
 }
 
 // logOnce runs log when what differs from the last one logged for key.

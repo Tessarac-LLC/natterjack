@@ -330,3 +330,48 @@ func TestSyncPolicy(t *testing.T) {
 		t.Fatalf("private %v", p.Private)
 	}
 }
+
+// A gateway unassigned while its agent runs (its node not ready, an
+// instance shutting down) stops syncing before the apply that tears its
+// gateway namespace down: the destroys of its flows must not reach the
+// peer taking its address over, which commits from what it cached.
+func TestSyncStopsBeforeTheGatewayIsTornDown(t *testing.T) {
+	ca, err := statesync.NewTestCA()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewSyncer("gw-a", 6087, dataplane.DefaultConfig(), testr.New(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Listen = func(context.Context, string) (net.Listener, error) { return ln, nil }
+	s.NewSource = func(netns.NsHandle, statesync.SourceConfig) FlowSource { return &fakeSource{} }
+	s.NewCommitter = func(_ netns.NsHandle, c *statesync.Cache, _ logr.Logger) FlowCommitter {
+		return &fakeCommitter{cache: c}
+	}
+	s.PeerAddr = func(string, agent.SyncPeer) string { return "127.0.0.1:1" }
+	if err := s.SetCredentials(sign(t, ca, s.CSR(), "gw-a"), caPEM(ca)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Stop)
+	d := &agent.Desired{
+		NodeIP: netip.MustParseAddr("127.0.0.1"), Excluded: agent.DefaultExcluded,
+		Gateway: &agent.GatewayRole{SlotID: "eni-a", Address: netip.MustParsePrefix("10.0.9.20/24"), StateSync: &agent.StateSync{Peers: map[string]agent.SyncPeer{}}},
+	}
+	if err := s.Ensure(t.Context(), d); err != nil {
+		t.Fatal(err)
+	}
+	a := &Agent{StateSync: s, Log: logr.Discard()}
+	a.stopSyncBeforeTeardown(d)
+	if !s.Running() {
+		t.Fatal("a gateway that still syncs was stopped")
+	}
+	a.stopSyncBeforeTeardown(&agent.Desired{NodeIP: d.NodeIP})
+	if s.Running() {
+		t.Fatal("still syncing into the apply that tears the gateway down")
+	}
+}
