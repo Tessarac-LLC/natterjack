@@ -50,30 +50,179 @@ type ruleset struct {
 	t     *nftables.Table
 	mask  uint32
 	chain map[string]*nftables.Chain
+	// The chains (base ones in hooked) and sets the table has now, by name,
+	// until the transaction adds them again or finish removes them.
+	hooked  map[string]*nftables.Chain
+	regular map[string]*nftables.Chain
+	sets    map[string]*nftables.Set
 }
 
-// replaceTable starts a transaction that swaps the whole table: adding it
-// first makes the delete valid when it does not exist yet.
-func replaceTable(c *nftables.Conn, mask uint32) *ruleset {
-	t := &nftables.Table{Family: nftables.TableFamilyIPv4, Name: TableName}
-	c.AddTable(t)
-	c.DelTable(t)
-	c.AddTable(t)
-	return &ruleset{c: c, t: t, mask: mask, chain: map[string]*nftables.Chain{}}
+// replaceTable starts a transaction that replaces the agent's ip table, in
+// place unless whole.
+func replaceTable(c *nftables.Conn, mask uint32, whole bool) *ruleset {
+	return refreshTable(c, nftables.TableFamilyIPv4, TableName, mask, whole)
 }
 
+// refreshTable starts a transaction that replaces a table's contents in
+// place, so that no packet looks up a set with nothing in it, whatever
+// moment it arrives:
+//
+//   - every rule goes, and the caller adds the rules anew;
+//   - a chain the caller adds again is the same chain, and a base chain
+//     stays registered on its hook;
+//   - a set the caller adds again is the same set, its elements replaced;
+//   - finish removes the chains and sets the caller did not add again.
+//
+// A packet that entered a chain before the transaction committed may still
+// run the old rules, and the sets those rules name are looked up with the
+// elements of the generation current at the lookup. When the table was
+// deleted and added back, as the agent once did on every apply, those sets
+// were deleted with it and had no element in the new generation: such a
+// packet found its flow in no ring, no mark map and no address set, and a
+// new connection's first packet left unsteered, or was refused, and the
+// connection failed. Every apply on every node risked it, and an agent
+// restart, which makes every agent apply many times, made it likely.
+//
+// A table that does not exist yet, or cannot be read, is replaced whole, as
+// it is when whole is set: for a table the kernel would not update in place
+// (applyTables).
+func refreshTable(c *nftables.Conn, family nftables.TableFamily, name string, mask uint32, whole bool) *ruleset {
+	t := &nftables.Table{Family: family, Name: name}
+	r := &ruleset{
+		c: c, t: t, mask: mask, chain: map[string]*nftables.Chain{},
+		hooked: map[string]*nftables.Chain{}, regular: map[string]*nftables.Chain{}, sets: map[string]*nftables.Set{},
+	}
+	chains, sets, err := tableContents(c, t)
+	c.AddTable(t)
+	if err != nil || whole {
+		// Adding the table first makes the delete valid when it does not
+		// exist yet.
+		c.DelTable(t)
+		c.AddTable(t)
+		return r
+	}
+	// Rules first: until they go, they hold the sets and chains they use.
+	c.FlushTable(t)
+	for _, ch := range chains {
+		if ch.Hooknum != nil {
+			r.hooked[ch.Name] = ch
+		} else {
+			r.regular[ch.Name] = ch
+		}
+	}
+	for _, s := range sets {
+		if !s.Anonymous {
+			r.sets[s.Name] = s
+		}
+	}
+	return r
+}
+
+// tableContents lists the chains and sets of t, or fails when t does not
+// exist.
+func tableContents(c *nftables.Conn, t *nftables.Table) ([]*nftables.Chain, []*nftables.Set, error) {
+	if _, err := c.ListTableOfFamily(t.Name, t.Family); err != nil {
+		return nil, nil, fmt.Errorf("read table %s: %w", t.Name, err)
+	}
+	all, err := c.ListChainsOfTableFamily(t.Family)
+	if err != nil {
+		return nil, nil, fmt.Errorf("list the chains of table %s: %w", t.Name, err)
+	}
+	var chains []*nftables.Chain
+	for _, ch := range all {
+		if ch.Table != nil && ch.Table.Name == t.Name {
+			ch.Table = t
+			chains = append(chains, ch)
+		}
+	}
+	sets, err := c.GetSets(t)
+	if err != nil {
+		return nil, nil, fmt.Errorf("list the sets of table %s: %w", t.Name, err)
+	}
+	return chains, sets, nil
+}
+
+// base adds a base chain, or keeps the one of that name on its hook: a
+// chain on another hook or at another priority, from another release, is
+// replaced.
 func (r *ruleset) base(name string, typ nftables.ChainType, hook *nftables.ChainHook, prio int32, policy *nftables.ChainPolicy) *nftables.Chain {
-	ch := r.c.AddChain(&nftables.Chain{
+	if policy == nil {
+		// Explicit, so a kept chain takes it too.
+		accept := nftables.ChainPolicyAccept
+		policy = &accept
+	}
+	want := &nftables.Chain{
 		Name: name, Table: r.t, Type: typ, Hooknum: hook, Priority: nftables.ChainPriorityRef(nftables.ChainPriority(prio)), Policy: policy,
-	})
+	}
+	if old, ok := r.hooked[name]; ok {
+		delete(r.hooked, name)
+		if !sameHook(old, want) {
+			r.c.DelChain(old)
+		}
+	}
+	ch := r.c.AddChain(want)
 	r.chain[name] = ch
 	return ch
 }
 
-func (r *ruleset) regular(name string) *nftables.Chain {
+// sameHook reports whether two base chains sit on the same hook, at the
+// same priority, with the same type: the kernel keeps a chain registered
+// through an update only then.
+func sameHook(a, b *nftables.Chain) bool {
+	return a.Type == b.Type && a.Hooknum != nil && b.Hooknum != nil && *a.Hooknum == *b.Hooknum &&
+		a.Priority != nil && b.Priority != nil && *a.Priority == *b.Priority
+}
+
+// finish removes the sets and chains the table had and the transaction did
+// not add again: sets first, since a map's elements may jump to a chain.
+func (r *ruleset) finish() {
+	for _, s := range r.sets {
+		r.c.DelSet(s)
+	}
+	for _, m := range []map[string]*nftables.Chain{r.regular, r.hooked} {
+		for _, ch := range m {
+			r.c.DelChain(ch)
+		}
+	}
+	r.sets, r.regular, r.hooked = map[string]*nftables.Set{}, map[string]*nftables.Chain{}, map[string]*nftables.Chain{}
+}
+
+// regularChain adds a regular chain, or keeps the one of that name.
+func (r *ruleset) regularChain(name string) *nftables.Chain {
+	delete(r.regular, name)
 	ch := r.c.AddChain(&nftables.Chain{Name: name, Table: r.t})
 	r.chain[name] = ch
 	return ch
+}
+
+// addSet adds a set with exactly elems, or keeps the set of that name and
+// replaces its elements: at every moment one copy of each element is live,
+// the old one or the new. A set of another kind, from another release, is
+// replaced.
+func (r *ruleset) addSet(s *nftables.Set, elems []nftables.SetElement) error {
+	if old, ok := r.sets[s.Name]; ok {
+		delete(r.sets, s.Name)
+		if sameKind(old, s) {
+			r.c.FlushSet(old)
+		} else {
+			r.c.DelSet(old)
+		}
+	}
+	return r.c.AddSet(s, elems) //nolint:wrapcheck // callers name the set
+}
+
+// sameKind reports whether an existing set can be kept for s. The library
+// reads a verdict map's data type into its key type, so a map's key is not
+// compared: the agent's maps all map marks to verdicts.
+func sameKind(old, s *nftables.Set) bool {
+	if old.IsMap != s.IsMap || old.Interval != s.Interval || old.Concatenation != s.Concatenation {
+		return false
+	}
+	if s.IsMap {
+		return s.DataType.GetNFTMagic() == nftables.TypeVerdict.GetNFTMagic() &&
+			(old.KeyType.GetNFTMagic() == nftables.TypeVerdict.GetNFTMagic() || old.DataType.GetNFTMagic() == nftables.TypeVerdict.GetNFTMagic())
+	}
+	return old.KeyType.GetNFTMagic() == s.KeyType.GetNFTMagic() && old.KeyType.Bytes == s.KeyType.Bytes
 }
 
 func (r *ruleset) rule(ch *nftables.Chain, exprs ...[]expr.Any) {
@@ -91,7 +240,7 @@ func (r *ruleset) addrSet(name string, addrs []netip.Addr) (*nftables.Set, error
 		b := a.As4()
 		el = append(el, nftables.SetElement{Key: b[:]})
 	}
-	if err := r.c.AddSet(s, el); err != nil {
+	if err := r.addSet(s, el); err != nil {
 		return nil, fmt.Errorf("set %s: %w", name, err)
 	}
 	return s, nil
@@ -99,7 +248,7 @@ func (r *ruleset) addrSet(name string, addrs []netip.Addr) (*nftables.Set, error
 
 func (r *ruleset) prefixSet(name string, prefixes []netip.Prefix) (*nftables.Set, error) {
 	s := &nftables.Set{Table: r.t, Name: name, KeyType: nftables.TypeIPAddr, Interval: true}
-	if err := r.c.AddSet(s, intervals(prefixes)); err != nil {
+	if err := r.addSet(s, intervals(prefixes)); err != nil {
 		return nil, fmt.Errorf("set %s: %w", name, err)
 	}
 	return s, nil
@@ -116,7 +265,7 @@ func (r *ruleset) verdictMap(name string, elems map[uint32]string) (*nftables.Se
 	for _, k := range keys {
 		el = append(el, nftables.SetElement{Key: binaryutil.NativeEndian.PutUint32(k), VerdictData: &expr.Verdict{Kind: expr.VerdictJump, Chain: elems[k]}})
 	}
-	if err := r.c.AddSet(s, el); err != nil {
+	if err := r.addSet(s, el); err != nil {
 		return nil, fmt.Errorf("map %s: %w", name, err)
 	}
 	return s, nil
@@ -377,8 +526,8 @@ const (
 //
 // wgNext, when not 0, is the port the gateway also takes WireGuard on,
 // redirected to cfg.WireGuardPort.
-func hostRuleset(c *nftables.Conn, d *agent.Desired, mask uint32, cfg Config, gatewayTunnel string, wgNext uint16) error {
-	r := replaceTable(c, mask)
+func hostRuleset(c *nftables.Conn, d *agent.Desired, mask uint32, cfg Config, gatewayTunnel string, wgNext uint16, whole bool) error {
+	r := replaceTable(c, mask, whole)
 	nodes, err := r.addrSet("nodes", d.Nodes)
 	if err != nil {
 		return err
@@ -393,8 +542,8 @@ func hostRuleset(c *nftables.Conn, d *agent.Desired, mask uint32, cfg Config, ga
 	marks := map[uint32]string{}
 	for m := range d.Gateways {
 		pick, set := fmt.Sprintf("pick_%08x", m), fmt.Sprintf("set_%08x", m)
-		r.rule(r.regular(pick), setMarkBits(true, mask, m))
-		r.rule(r.regular(set), setMarkBits(false, mask, m))
+		r.rule(r.regularChain(pick), setMarkBits(true, mask, m))
+		r.rule(r.regularChain(set), setMarkBits(false, mask, m))
 		marks[m] = set
 	}
 	markMap, err := r.verdictMap("marks", marks)
@@ -414,7 +563,7 @@ func hostRuleset(c *nftables.Conn, d *agent.Desired, mask uint32, cfg Config, ga
 	for i, p := range poolNames {
 		name := fmt.Sprintf("pool_%d", i)
 		pools[p] = name
-		ch := r.regular(name)
+		ch := r.regularChain(name)
 		ring, ok := d.Rings[p]
 		if !ok {
 			continue
@@ -433,7 +582,7 @@ func hostRuleset(c *nftables.Conn, d *agent.Desired, mask uint32, cfg Config, ga
 
 	// Steering of pod traffic happens before routing, of node traffic in the
 	// output hook, where a changed mark re-routes the packet.
-	steer := r.regular("steer")
+	steer := r.regularChain("steer")
 	output := r.base("output", nftables.ChainTypeRoute, nftables.ChainHookOutput, prioMangle, nil)
 	for _, ch := range []*nftables.Chain{steer, output} {
 		r.rule(ch, ctReply(), verdict(expr.VerdictReturn))
@@ -522,13 +671,14 @@ func hostRuleset(c *nftables.Conn, d *agent.Desired, mask uint32, cfg Config, ga
 		r.rule(mss, ifIs(false, link, true), tcpSyn(), clampToRoute())
 	}
 	r.rule(mss, ifWireGuard(false), tcpSyn(), clampToRoute())
+	r.finish()
 	return nil
 }
 
 // gatewayRuleset is the gateway namespace table: only flows started from the
 // cluster or VPC leave, translated to the slot's address; nothing enters.
-func gatewayRuleset(c *nftables.Conn, d *agent.Desired, cfg Config) error {
-	r := replaceTable(c, 0)
+func gatewayRuleset(c *nftables.Conn, d *agent.Desired, cfg Config, whole bool) error {
+	r := replaceTable(c, 0, whole)
 	nodes, err := r.addrSet("nodes", d.Nodes)
 	if err != nil {
 		return err
@@ -616,6 +766,7 @@ func gatewayRuleset(c *nftables.Conn, d *agent.Desired, cfg Config) error {
 	}
 	post := r.base("postrouting", nftables.ChainTypeNAT, nftables.ChainHookPostrouting, prioSrcNAT, nil)
 	r.rule(post, ifIs(false, EgressLink, true), addrIn(true, own, false), snat(d.Gateway.SNATTo()))
+	r.finish()
 	return nil
 }
 

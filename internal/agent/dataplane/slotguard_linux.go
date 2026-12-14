@@ -22,6 +22,7 @@ import (
 	"net"
 	"slices"
 
+	"github.com/go-logr/logr"
 	"github.com/google/nftables"
 	"github.com/google/nftables/binaryutil"
 	"github.com/google/nftables/expr"
@@ -44,12 +45,11 @@ const SlotGuardTable = "natterjack-slots"
 // host namespace may take any. The guard holds every slot of every pool,
 // from before any is attached here; in the gateway namespace it does not
 // apply.
-func slotGuard(c *nftables.Conn, macs []net.HardwareAddr) error {
-	t := &nftables.Table{Family: nftables.TableFamilyINet, Name: SlotGuardTable}
-	c.AddTable(t)
-	c.DelTable(t)
-	c.AddTable(t)
-	set := &nftables.Set{Table: t, Name: "slots", KeyType: nftables.TypeEtherAddr}
+func slotGuard(c *nftables.Conn, macs []net.HardwareAddr, whole bool) error {
+	// In place, as the agent's own tables are (refreshTable): the set is
+	// never without its slots.
+	r := refreshTable(c, nftables.TableFamilyINet, SlotGuardTable, 0, whole)
+	set := &nftables.Set{Table: r.t, Name: "slots", KeyType: nftables.TypeEtherAddr}
 	elems := make([]nftables.SetElement, 0, len(macs))
 	for i, m := range macs {
 		if len(m) != 6 || slices.ContainsFunc(macs[:i], func(o net.HardwareAddr) bool { return bytes.Equal(o, m) }) {
@@ -57,15 +57,11 @@ func slotGuard(c *nftables.Conn, macs []net.HardwareAddr) error {
 		}
 		elems = append(elems, nftables.SetElement{Key: append([]byte(nil), m...)})
 	}
-	if err := c.AddSet(set, elems); err != nil {
+	if err := r.addSet(set, elems); err != nil {
 		return fmt.Errorf("slot guard set: %w", err)
 	}
-	accept := nftables.ChainPolicyAccept
-	ch := c.AddChain(&nftables.Chain{
-		Name: "prerouting", Table: t, Type: nftables.ChainTypeFilter,
-		Hooknum: nftables.ChainHookPrerouting, Priority: nftables.ChainPriorityRaw, Policy: &accept,
-	})
-	c.AddRule(&nftables.Rule{Table: t, Chain: ch, Exprs: []expr.Any{
+	ch := r.base("prerouting", nftables.ChainTypeFilter, nftables.ChainHookPrerouting, int32(*nftables.ChainPriorityRaw), nil)
+	r.c.AddRule(&nftables.Rule{Table: r.t, Chain: ch, Exprs: []expr.Any{
 		&expr.Meta{Key: expr.MetaKeyIIFTYPE, Register: reg1},
 		&expr.Cmp{Op: expr.CmpOpEq, Register: reg1, Data: binaryutil.NativeEndian.PutUint16(unix.ARPHRD_ETHER)},
 		&expr.Payload{DestRegister: reg1, Base: expr.PayloadBaseLLHeader, Offset: 0, Len: 6},
@@ -73,27 +69,23 @@ func slotGuard(c *nftables.Conn, macs []net.HardwareAddr) error {
 		&expr.Counter{},
 		&expr.Verdict{Kind: expr.VerdictDrop},
 	}})
+	r.finish()
 	return nil
 }
 
 // applySlotGuard applies the slot guard for want, alone in its own
 // transaction: every slot of every pool (SlotMACs), and the slot this
 // node's gateway was given, whatever the pools' status says yet.
-func applySlotGuard(want *agent.Desired) error {
+func applySlotGuard(log logr.Logger, want *agent.Desired) error {
 	macs := slices.Clone(want.SlotMACs)
 	if want.Gateway != nil {
 		if m, err := net.ParseMAC(want.Gateway.MAC); err == nil && len(m) == 6 {
 			macs = append(macs, m)
 		}
 	}
-	c, err := nftables.New()
-	if err != nil {
-		return fmt.Errorf("nftables: %w", err)
-	}
-	if err := slotGuard(c, macs); err != nil {
-		return err
-	}
-	if err := c.Flush(); err != nil {
+	if _, err := applyTables(log, func() (*nftables.Conn, error) { return nftables.New() }, func(c *nftables.Conn, whole bool) error {
+		return slotGuard(c, macs, whole)
+	}); err != nil {
 		return fmt.Errorf("apply the slot guard: %w", err)
 	}
 	return nil
