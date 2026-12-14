@@ -297,6 +297,7 @@ func applyTables(log logr.Logger, open func() (*nftables.Conn, error), build fun
 			return nil, errors.Join(first, err)
 		}
 		first = err
+		tableFallbacks.Add(1)
 		log.Error(err, "the kernel refused to update the agent's tables in place; replacing them whole")
 	}
 	return nil, first

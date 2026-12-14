@@ -124,6 +124,7 @@ func tableContents(c *nftables.Conn, t *nftables.Table) ([]*nftables.Chain, []*n
 	if _, err := c.ListTableOfFamily(t.Name, t.Family); err != nil {
 		return nil, nil, fmt.Errorf("read table %s: %w", t.Name, err)
 	}
+	// The library lists the chains of a whole family, not of one table.
 	all, err := c.ListChainsOfTableFamily(t.Family)
 	if err != nil {
 		return nil, nil, fmt.Errorf("list the chains of table %s: %w", t.Name, err)
@@ -211,11 +212,13 @@ func (r *ruleset) addSet(s *nftables.Set, elems []nftables.SetElement) error {
 	return r.c.AddSet(s, elems) //nolint:wrapcheck // callers name the set
 }
 
-// sameKind reports whether an existing set can be kept for s. The library
-// reads a verdict map's data type into its key type, so a map's key is not
-// compared: the agent's maps all map marks to verdicts.
+// sameKind reports whether an existing set can be kept for s: the same
+// flags, key and data. The library reads a verdict map's data type into its
+// key type, so a verdict map's key is not compared: the agent's maps all map
+// marks to verdicts.
 func sameKind(old, s *nftables.Set) bool {
-	if old.IsMap != s.IsMap || old.Interval != s.Interval || old.Concatenation != s.Concatenation {
+	if old.IsMap != s.IsMap || old.Interval != s.Interval || old.Concatenation != s.Concatenation ||
+		old.HasTimeout != s.HasTimeout || old.Dynamic != s.Dynamic || old.Constant != s.Constant {
 		return false
 	}
 	if s.IsMap {

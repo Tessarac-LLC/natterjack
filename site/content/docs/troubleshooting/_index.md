@@ -328,6 +328,14 @@ steered.
 | `node has no IPv4 address`, `no interface has the node address …` | The node needs an IPv4 InternalIP on an interface. |
 | `pin gateway namespace at … (is the state directory a shared host mount?)` | The chart mounts the state directory from the host. Restore its default if it was changed. |
 
+Each apply updates the agent's nftables tables in place, so that no packet
+meets them half replaced. Should the kernel refuse that, the agent logs
+`the kernel refused to update the agent's tables in place; replacing them
+whole`, replaces the tables whole, and counts it in
+`natterjack_agent_nftables_refresh_fallbacks_total`. The data path still
+works, but each such apply may drop a new connection. A count above 0 is
+worth a report, with the node's kernel version and that log line.
+
 ### natterjack.io/tunnel-ports
 
 `True`, reason `Published`: the message lists the tunnel ports the node

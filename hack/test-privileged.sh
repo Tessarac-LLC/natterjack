@@ -49,7 +49,7 @@ run() { # name, ip, env..., -- test args; TEST picks the test binary
 docker network create --subnet "$subnet" "$net" >/dev/null
 
 echo "--- one node"
-run "$net-gateway" "" -- -test.run 'TestSingleNodeGateway|TestApplyKeepsTables|TestTableRefresh|TestSlotGuardDropsTrafficForSlots|TestGatewayTranslatesToItsEgressAddress|TestGatewayFlowsRewrittenElsewhereAreFlushed|TestPreparedGatewayNamespace|TestStaleFlowsAreFlushed|TestMarkUse|TestMarkUseJumps|TestOwnRulesStayInTheMask|TestMarkConflicts|TestRulesAhead'
+run "$net-gateway" "" -- -test.run 'TestSingleNodeGateway|TestApplyKeepsTables|TestTableRefresh|TestApplyTablesFallback|TestSlotGuardDropsTrafficForSlots|TestGatewayTranslatesToItsEgressAddress|TestGatewayFlowsRewrittenElsewhereAreFlushed|TestPreparedGatewayNamespace|TestStaleFlowsAreFlushed|TestMarkUse|TestMarkUseJumps|TestOwnRulesStayInTheMask|TestMarkConflicts|TestRulesAhead'
 docker rm "$net-gateway" >/dev/null
 
 echo "--- NAT64"

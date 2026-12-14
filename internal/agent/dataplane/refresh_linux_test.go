@@ -17,17 +17,24 @@ limitations under the License.
 package dataplane
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"maps"
+	"net"
 	"net/netip"
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr/testr"
 	"github.com/google/nftables"
+	"github.com/google/nftables/binaryutil"
 	"github.com/google/nftables/expr"
 
 	"github.com/Tessarac-LLC/natterjack/internal/agent"
@@ -92,13 +99,16 @@ func testApplyKeepsTables(t *testing.T, nat64 bool) {
 	state, err := os.MkdirTemp("", "natterjack")
 	must(t, err)
 	cfg.StateDir = state
-	seen, _ := world(t)
+	if nat64 {
+		// Before the world, which takes IPv6 only if the host has it.
+		hostIPv6(t)
+	}
+	seen, w := world(t)
 	p := pod(t)
 	node := nodeAddr(t)
 	want := desired(node)
 	families := []string{"ip"}
 	if nat64 {
-		hostIPv6(t)
 		want = desired64(node)
 		families = append(families, "ip6")
 	}
@@ -167,16 +177,37 @@ func testApplyKeepsTables(t *testing.T, nat64 bool) {
 		Name: "app/other", Pool: poolName, Sources: []netip.Addr{netip.MustParseAddr("10.244.0.99")},
 		Excluded: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")},
 	})
+	// The elements a kept set or map holds, by where they are.
+	otherKey, secondKey := other.AsSlice(), binaryutil.NativeEndian.PutUint32(second)
+	elements := func(step string, want bool) {
+		t.Helper()
+		for _, e := range []struct {
+			where, set string
+			ns         func(func() error)
+			key        []byte
+		}{
+			{"host", "nodes", host, otherKey},
+			{"host", "marks", host, secondKey},
+			{"gateway", "nodes", gateway, otherKey},
+		} {
+			if got := setHas(t, e.ns, nftables.TableFamilyIPv4, e.set, e.key); got != want {
+				t.Errorf("%s: the %s table's %s has %x: %v, want %v\n%s", step, e.where, e.set, e.key, got, want, nftDump())
+			}
+		}
+	}
+
 	apply(dp, &grown)
 	same("an apply that adds a gateway and a steer", first, true)
 	if rs := nftDump(); !strings.Contains(rs, "chain pick_00020000") || !strings.Contains(rs, "set excl_1") {
 		t.Fatalf("the grown ruleset was not applied:\n%s", rs)
 	}
+	elements("an apply that adds a gateway", true)
 	apply(dp, want)
 	same("an apply that removes them again", first, false)
 	if rs := nftDump(); strings.Contains(rs, "pick_00020000") || strings.Contains(rs, "excl_1") {
 		t.Fatalf("the removed gateway's chains or the removed steer's set are still there:\n%s", rs)
 	}
+	elements("an apply that removes the gateway", false)
 
 	// A restarted agent: a new process, nothing in memory.
 	again, err := New(cfg, testr.New(t))
@@ -184,6 +215,30 @@ func testApplyKeepsTables(t *testing.T, nat64 bool) {
 	again.SetMarks(want.Gateways)
 	apply(again, want)
 	same("a restarted agent's first apply", first, false)
+
+	// The gateway namespace still refuses what it does not forward or
+	// answer: its input and forward chains drop by default, and a
+	// connection from the internet to the slot goes unanswered.
+	for fam, family := range map[string]nftables.TableFamily{"ip": nftables.TableFamilyIPv4, "ip6": nftables.TableFamilyIPv6} {
+		if fam == "ip6" && !nat64 {
+			continue
+		}
+		for _, name := range []string{"input", "forward"} {
+			if pol := chainPolicy(t, gateway, family, name); pol == nil || *pol != nftables.ChainPolicyDrop {
+				t.Errorf("the gateway's %s %s chain does not drop by default after the applies (policy %s)\n%s", fam, name, policyName(pol), nsDump(t, dp.Gateway().ns))
+			}
+		}
+	}
+	inNS(t, w, func() error {
+		c, err := (&net.Dialer{Timeout: 500 * time.Millisecond}).Dial("tcp4", net.JoinHostPort(slotIP, "80"))
+		if err == nil {
+			_ = c.Close()
+			t.Error("a connection from the internet to the slot was accepted")
+		} else if !errors.Is(err, os.ErrDeadlineExceeded) && !strings.Contains(err.Error(), "timeout") {
+			t.Errorf("a connection from the internet to the slot was answered (%v), want it dropped", err)
+		}
+		return nil
+	})
 
 	// Still steered and translated after all of it.
 	var from string
@@ -264,5 +319,159 @@ func TestTableRefresh(t *testing.T) {
 	}
 	if !strings.Contains(nftDump(), "set nodes") {
 		t.Errorf("the new set is missing:\n%s", nftDump())
+	}
+}
+
+// setHas reports whether the set name of the agent's table of family holds
+// key, in the namespace in runs in.
+func setHas(t *testing.T, in func(func() error), family nftables.TableFamily, name string, key []byte) bool {
+	t.Helper()
+	var has bool
+	in(func() error {
+		c, err := nftables.New()
+		if err != nil {
+			return err
+		}
+		set, err := c.GetSetByName(&nftables.Table{Name: TableName, Family: family}, name)
+		if err != nil {
+			return fmt.Errorf("set %s: %w", name, err)
+		}
+		elems, err := c.GetSetElements(set)
+		if err != nil {
+			return fmt.Errorf("elements of %s: %w", name, err)
+		}
+		has = slices.ContainsFunc(elems, func(e nftables.SetElement) bool { return bytes.Equal(e.Key, key) })
+		return nil
+	})
+	return has
+}
+
+// chainPolicy reads the policy of a base chain of the agent's table of
+// family, in the namespace in runs in.
+func chainPolicy(t *testing.T, in func(func() error), family nftables.TableFamily, name string) *nftables.ChainPolicy {
+	t.Helper()
+	var pol *nftables.ChainPolicy
+	in(func() error {
+		c, err := nftables.New()
+		if err != nil {
+			return err
+		}
+		ch, err := c.ListChain(&nftables.Table{Name: TableName, Family: family}, name)
+		if err != nil {
+			return fmt.Errorf("chain %s: %w", name, err)
+		}
+		pol = ch.Policy
+		return nil
+	})
+	return pol
+}
+
+func policyName(p *nftables.ChainPolicy) string {
+	switch {
+	case p == nil:
+		return "unset"
+	case *p == nftables.ChainPolicyDrop:
+		return "drop"
+	case *p == nftables.ChainPolicyAccept:
+		return "accept"
+	}
+	return fmt.Sprint(*p)
+}
+
+// TestApplyTablesFallback: when the kernel refuses the update in place,
+// applyTables builds the tables again, replaces them whole, and counts it.
+func TestApplyTablesFallback(t *testing.T) {
+	privileged(t)
+	t.Cleanup(func() { _ = exec.CommandContext(context.Background(), "nft", "delete", "table", "ip", TableName).Run() })
+	cfg := DefaultConfig()
+	node := nodeAddr(t)
+	want := desired(node)
+	want.Gateway = nil
+	host := func(fn func() error) { must(t, fn()) }
+	open := func() (*nftables.Conn, error) { return nftables.New() }
+	_, err := applyTables(testr.New(t), open, func(c *nftables.Conn, whole bool) error {
+		return hostRuleset(c, want, cfg.MarkMask, cfg, "", 0, whole)
+	})
+	must(t, err)
+	before := tableObjects(t, "ip", TableName, host)
+	fallbacks := TableFallbacks()
+
+	var wholes []bool
+	_, err = applyTables(testr.New(t), open, func(c *nftables.Conn, whole bool) error {
+		wholes = append(wholes, whole)
+		if err := hostRuleset(c, want, cfg.MarkMask, cfg, "", 0, whole); err != nil {
+			return err
+		}
+		if !whole {
+			// A rule in a chain that does not exist: the kernel refuses the
+			// whole batch, as it would an update it cannot make in place.
+			tbl := &nftables.Table{Name: TableName, Family: nftables.TableFamilyIPv4}
+			c.AddRule(&nftables.Rule{Table: tbl, Chain: &nftables.Chain{Name: "absent", Table: tbl}, Exprs: verdict(expr.VerdictAccept)})
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("the whole replacement after a refused update failed: %v", err)
+	}
+	if !slices.Equal(wholes, []bool{false, true}) {
+		t.Fatalf("built with whole = %v, want in place and then whole", wholes)
+	}
+	if got := TableFallbacks(); got != fallbacks+1 {
+		t.Errorf("TableFallbacks() = %d, want %d", got, fallbacks+1)
+	}
+	after := tableObjects(t, "ip", TableName, host)
+	var table string
+	for o := range before {
+		if strings.HasPrefix(o, "table ") {
+			table = o
+		}
+	}
+	if after[table] == before[table] {
+		t.Errorf("the table kept its handle %s: it was not replaced whole", before[table])
+	}
+	delete(before, table)
+	delete(after, table)
+	if !slices.Equal(slices.Sorted(maps.Keys(before)), slices.Sorted(maps.Keys(after))) {
+		t.Errorf("the table replaced whole has %v, want the same objects as %v", slices.Sorted(maps.Keys(after)), slices.Sorted(maps.Keys(before)))
+	}
+	if rs := nftDump(); strings.Contains(rs, "absent") || !strings.Contains(rs, "chain pick_00010000") {
+		t.Errorf("the ruleset after the fallback is wrong:\n%s", rs)
+	}
+	if !setHas(t, host, nftables.TableFamilyIPv4, "nodes", node.AsSlice()) {
+		t.Errorf("the nodes set lost %s in the fallback:\n%s", node, nftDump())
+	}
+}
+
+// TestSameKind: a set is kept only with the same flags, key and data; any
+// difference replaces it.
+func TestSameKind(t *testing.T) {
+	addrs := func(f func(*nftables.Set)) *nftables.Set {
+		s := &nftables.Set{Name: "nodes", KeyType: nftables.TypeIPAddr}
+		if f != nil {
+			f(s)
+		}
+		return s
+	}
+	vmap := &nftables.Set{Name: "marks", IsMap: true, KeyType: nftables.TypeMark, DataType: nftables.TypeVerdict}
+	// As the library reads a verdict map back: the data type in the key's.
+	readBack := &nftables.Set{Name: "marks", IsMap: true, KeyType: nftables.TypeVerdict}
+	for _, c := range []struct {
+		name     string
+		old, set *nftables.Set
+		want     bool
+	}{
+		{"the same address set", addrs(nil), addrs(nil), true},
+		{"a verdict map as read back", readBack, vmap, true},
+		{"an interval set", addrs(func(s *nftables.Set) { s.Interval = true }), addrs(nil), false},
+		{"a set with timeouts", addrs(func(s *nftables.Set) { s.HasTimeout = true }), addrs(nil), false},
+		{"a dynamic set", addrs(func(s *nftables.Set) { s.Dynamic = true }), addrs(nil), false},
+		{"a constant set", addrs(func(s *nftables.Set) { s.Constant = true }), addrs(nil), false},
+		{"another key", addrs(func(s *nftables.Set) { s.KeyType = nftables.TypeIP6Addr }), addrs(nil), false},
+		{"a map for a set", vmap, addrs(nil), false},
+		{"a map to marks", &nftables.Set{Name: "marks", IsMap: true, KeyType: nftables.TypeIPAddr, DataType: nftables.TypeMark}, vmap, false},
+	} {
+		if got := sameKind(c.old, c.set); got != c.want {
+			t.Errorf("%s: sameKind = %v, want %v", c.name, got, c.want)
+		}
 	}
 }
