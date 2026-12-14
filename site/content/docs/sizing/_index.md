@@ -16,8 +16,10 @@ its CPU does.
   baseline bandwidth. Sizes up to `4xlarge` can burst above it for minutes at
   a time on network credits, then fall back to the baseline.
 - **The internet gateway.** Traffic from one instance through an internet
-  gateway is limited to 5 Gbps on instances with fewer than 32 vCPUs, and to
-  half the instance's bandwidth on larger ones
+  gateway is limited to 5 Gbps on instances with less than 32 vCPUs, and to
+  half the instance's bandwidth on instances with more than 32; AWS lists
+  some instance types held to their baseline bandwidth instead, and states
+  no rule for exactly 32
   ([AWS](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-network-bandwidth.html)).
 - **One flow.** A single TCP or UDP flow through an internet gateway is
   limited to 5 Gbps whatever the instance. Bulk transfers that need more must

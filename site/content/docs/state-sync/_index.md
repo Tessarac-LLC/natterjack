@@ -120,19 +120,42 @@ too, about a second later. A stand-in takes the dead slot's target address
 in its own data path as soon as it is the taker, before the address moves,
 so it takes the load balancer's traffic the moment EC2 delivers it there.
 Behind a Gateway Load Balancer the path is back later than in `Direct`
-mode: on EKS, 13.9 seconds without UDP replies against 1.1 to 1.3 in
-`Direct` mode, with the target address on the stand-in within 4 to 8
-seconds. How soon AWS's load balancer delivers to a target address that
+mode. How soon AWS's load balancer delivers to a target address that
 moved to another interface is AWS's, and not documented; its target
 failover (`no_rebalance`, the module's) keeps sending existing flows to a
 target that failed its health checks, so they do not wait for it to be
-healthy again. A TCP connection's longest gap is longer than the path's:
-it retransmits on an exponential backoff, so it resumes at its next
-retransmission after the path is back (27.7 seconds for that 13.9).
-The order is the one
-measured on AWS: move the private address, take it on the stand-in, then
-re-associate the Elastic IP (which does not follow its private address on
-its own; about 2 seconds).
+healthy again. A TCP connection's longest gap can be longer than the
+path's: it retransmits on an exponential backoff, so it resumes at its
+next retransmission after the path is back. The order is the one measured
+on AWS: move the private address, take it on the stand-in, then re-
+associate the Elastic IP (which does not follow its private address on its
+own; about 2 seconds).
+
+Measured on EKS on 2026-12-14, with `stateSync: Enabled`: a pod that no
+policy selects held one TCP connection and one UDP flow open for 600 s
+through its zone's route, and the gateway they left through died, once
+terminated (`aws ec2 terminate-instances`) and once force-stopped
+(`aws ec2 stop-instances --force`). The longest gap between answers, for
+each mode and case:
+
+| Route mode, IP family | Case | TCP | UDP |
+| --- | --- | --- | --- |
+| `Direct`, IPv4 | terminate | 3.6 s | 1.7 s |
+| `Direct`, IPv4 | stop | 1.8 s | 2.4 s |
+| `Direct`, NAT64 | terminate | 2.6 s | 2.8 s |
+| `Direct`, NAT64 | stop | 3.7 s | 3.2 s |
+| `GatewayLoadBalancer`, IPv4 | terminate | 6.9 s | 5.7 s |
+| `GatewayLoadBalancer`, IPv4 | stop | 4.2 s | 4.1 s |
+
+Every gap began 3 to 7 s after the failure, at the takeover, but one: the
+6.9 s TCP gap behind the load balancer began 37.6 s after the termination,
+while the slot was coming home on its new node; that connection's
+longest gap at the takeover was 5.3 s. In every case every TCP message was answered
+(5,999 of 5,999), the connection was never reset, and each flow kept one
+public source address and port at the receiver from start to end; the
+UDP flows had 5,893 to 5,971 of their 5,999 or 6,000 datagrams answered.
+With `stateSync: Disabled` (the control), the same termination broke the TCP
+connection and gave the UDP flow a new public source in every run.
 
 **Coming home.** When the dead gateway's slot serves again on another node,
 its egress address comes home: its new gateway waits until the stand-in has

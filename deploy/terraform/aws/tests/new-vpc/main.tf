@@ -1,5 +1,11 @@
 # Test fixture: the module next to subnets and route tables that it is created
-# with, whose IDs are unknown until apply.
+# with, whose IDs are unknown until apply. route_mode is passed through, so
+# both modes plan against unknown subnet IDs.
+
+variable "route_mode" {
+  type    = string
+  default = "direct"
+}
 
 resource "aws_vpc" "this" {
   cidr_block                       = "10.0.0.0/16"
@@ -32,4 +38,5 @@ module "natterjack" {
   bootstrap_route_table_ids = { for z, r in aws_route_table.private : z => r.id }
   nat64_route_table_ids     = { for z, r in aws_route_table.private : z => r.id }
   node_security_group_ids   = [aws_security_group.nodes.id]
+  route_mode                = var.route_mode
 }

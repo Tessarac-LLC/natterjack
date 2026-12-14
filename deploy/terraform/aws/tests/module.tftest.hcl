@@ -22,18 +22,26 @@ mock_provider "aws" {
   }
 }
 
-# These runs cover route_mode "direct", which must plan exactly as it did
-# before the mode existed. tests/gwlb.tftest.hcl covers the default,
-# "gatewayLoadBalancer".
+# These runs cover route_mode "direct", the default, which leaves
+# route_mode unset here. tests/gwlb.tftest.hcl covers "gatewayLoadBalancer".
 variables {
   cluster_name = "prod-east"
   slot_subnets = { "us-east-1a" = "subnet-0000000000000000a" }
-  route_mode   = "direct"
 }
 
-# Switching a load balancer install to Direct is warned too: its pools
-# still say GatewayLoadBalancer.
-run "switching_a_load_balancer_install_to_direct_is_warned" {
+run "direct_is_the_default" {
+  command = plan
+
+  assert {
+    condition     = var.route_mode == "direct" && output.route_mode == "Direct"
+    error_message = "The default route mode is direct."
+  }
+}
+
+# A load balancer install (v1.1.0 to v1.2.1 defaulted to it) that upgrades
+# without setting route_mode becomes Direct while its pools still say
+# GatewayLoadBalancer: the plan warns.
+run "upgrading_a_load_balancer_install_by_default_is_warned" {
   command = plan
 
   override_data {
@@ -472,8 +480,8 @@ run "plans_with_subnets_created_in_the_same_apply" {
   }
 
   assert {
-    condition     = length(module.natterjack.slots) == 4
-    error_message = "Two zones with two slots each."
+    condition     = length(module.natterjack.slots) == 4 && module.natterjack.route_mode == "Direct"
+    error_message = "Two zones with two slots each, in direct mode."
   }
 }
 

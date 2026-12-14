@@ -84,12 +84,51 @@ test("the strictest selected framework sets placement", () => {
   assert.equal(r.placementRequired, "dedicated-recommended");
 });
 
-test("federal frameworks prefer direct mode while the GWLB is unlisted in AWS's scope tables", () => {
+test("routed traffic one gateway node carries stays in direct mode", () => {
   const r = run({ frameworks: ["fedramp_moderate"], placement: "dedicated", routedShare: 0.5 });
   assert.equal(r.routeMode, "direct");
   const commercial = run({ placement: "dedicated", routedShare: 0.5 });
-  assert.equal(commercial.routeMode, "gatewayLoadBalancer");
-  assert.ok(commercial.risks.some((x) => x.text.includes("not released")));
+  assert.equal(commercial.routeMode, "direct");
+  assert.ok(!commercial.risks.some((x) => x.text.includes("not released")));
+  assert.ok(commercial.risks.some((x) => x.text.includes("about 3 s after the gateway stops")));
+});
+
+// In direct mode the route's gateway carries all routed traffic plus its
+// share of the steered traffic, spread over the zone's gateways.
+const shared4x = { placement: "shared", sharedNodeType: "c7i.4xlarge", zones: 3, gbPerMonth: 100000 };
+const directBlocked = (r) => r.risks.some((x) => x.severity === "blocker" && x.text.includes("In direct mode"));
+
+test("the route's gateway counts its share of steered traffic, not only routed traffic", () => {
+  // 15 Gbps a zone, 4.5 routed: under one node's 5 Gbps alone, but the
+  // route's gateway also takes 10.5 / 3 of the steered traffic.
+  for (const over of [{ peakGbps: 45, routedShare: 0.3 }, { peakGbps: 150, routedShare: 0.1 }]) {
+    const auto = run({ ...shared4x, ...over });
+    assert.equal(auto.routeMode, "gatewayLoadBalancer", JSON.stringify(over));
+    assert.ok(!directBlocked(auto));
+    const direct = run({ ...shared4x, ...over, routeMode: "direct" });
+    assert.equal(direct.routeMode, "direct");
+    assert.ok(directBlocked(direct), JSON.stringify(over));
+  }
+  // 4.5 Gbps routed fits one node, so more nodes would help; 5 Gbps routed
+  // (150 at 10%) fills one alone, so they would not.
+  const blocker = (over) => run({ ...shared4x, ...over, routeMode: "direct" }).risks.find((x) => x.severity === "blocker").text;
+  assert.match(blocker({ peakGbps: 45, routedShare: 0.3 }), /more gateway nodes/);
+  assert.doesNotMatch(blocker({ peakGbps: 150, routedShare: 0.1 }), /more gateway nodes/);
+});
+
+test("direct mode holds while the route's gateway fits, up to the boundary", () => {
+  // 9 Gbps a zone on 5 Gbps nodes: 3 nodes, 2 with the spare down. The
+  // route's gateway carries r + (9 - r) / 2, so 0.9 Gbps routed is 4.95.
+  const under = run({ ...shared4x, peakGbps: 27, routedShare: 0.1 });
+  assert.equal(under.nodes.perZone, 3);
+  assert.equal(under.routeMode, "direct");
+  assert.ok(!directBlocked(run({ ...shared4x, peakGbps: 27, routedShare: 0.1, routeMode: "direct" })));
+  // 1.8 Gbps routed is 5.4: over.
+  const over = run({ ...shared4x, peakGbps: 27, routedShare: 0.2 });
+  assert.equal(over.routeMode, "gatewayLoadBalancer");
+  assert.ok(directBlocked(run({ ...shared4x, peakGbps: 27, routedShare: 0.2, routeMode: "direct" })));
+  // No routed traffic: steered traffic alone never forces the load balancer.
+  assert.equal(run({ ...shared4x, peakGbps: 150, routedShare: 0 }).routeMode, "direct");
 });
 
 test("routed traffic beyond one node in direct mode is a blocker", () => {

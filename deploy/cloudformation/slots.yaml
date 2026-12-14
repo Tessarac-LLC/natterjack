@@ -23,13 +23,15 @@ Parameters:
       A public subnet in this zone, routing 0.0.0.0/0 to an internet gateway.
   RouteMode:
     Type: String
-    Default: gatewayLoadBalancer
+    Default: direct
     AllowedValues: [gatewayLoadBalancer, direct]
     Description: >-
-      Where the bootstrap and NAT64 routes point: the zone's Gateway Load
-      Balancer endpoint (gatewayLoadBalancer, which needs the
-      gateway-load-balancer.yaml stack) or slot 0 (direct). The pools'
-      spec.routeMode must match.
+      Where the bootstrap and NAT64 routes point: slot 0 (direct, the
+      default: new flows work about 3 s after a gateway stops, about 1 s
+      after the route change; no load balancer cost) or the zone's
+      Gateway Load Balancer endpoint (gatewayLoadBalancer, which needs the
+      gateway-load-balancer.yaml stack; for routed traffic that needs more
+      than one gateway's bandwidth). The pools' spec.routeMode must match.
   EndpointServiceName:
     Type: String
     Default: ""

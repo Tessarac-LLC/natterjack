@@ -1,10 +1,11 @@
 {
-  "note": "Natterjack's measured behaviour. EKS figures are from Natterjack's end-to-end suite; prototype figures are from test/gwlb-proto (EC2 instances running AWS's gwlbtun, not Natterjack).",
+  "note": "Natterjack's measured behaviour. EKS figures are from Natterjack's end-to-end suites; prototype figures are from test/gwlb-proto (EC2 instances running AWS's gwlbtun, not Natterjack). Routed failover waits for the agents to call a gateway down first: about 2 s at the default probe settings (a probe a second, two misses), not part of the prototype figures.",
   "rows": [
     {"failure": "Agent pod restarts on a gateway node", "steered": "0 failed new connections (EKS)", "routed": "Kernel keeps forwarding (by design; not measured for routed traffic)"},
-    {"failure": "Gateway node drained", "steered": "0 failed new connections (EKS)", "routed": "7.4 s today (EKS, interface move)"},
-    {"failure": "Gateway node rebooted", "steered": "0 failed new connections (EKS)", "routed": "14.7 s today (EKS)"},
-    {"failure": "Gateway node terminated", "steered": "0 failed new connections (EKS); its open connections are lost", "routed": "24.3 s today (EKS). Planned: about 1 s by route switch, or 1–2 s (tail to 6 s) behind a Gateway Load Balancer (prototype)"},
+    {"failure": "Gateway node drained", "steered": "0 failed new connections (EKS)", "routed": "Not re-measured since route switching and the Gateway Load Balancer mode shipped; before them, 7.4 s (EKS, interface move)"},
+    {"failure": "Gateway node rebooted", "steered": "0 failed new connections (EKS)", "routed": "Not re-measured since route switching and the Gateway Load Balancer mode shipped; before them, 14.7 s (EKS)"},
+    {"failure": "Gateway node terminated", "steered": "0 failed new connections (EKS); its open connections are lost, with or without state sync", "routed": "New flows: direct mode repoints the route, every new flow working about 1 s after the change began; Gateway Load Balancer mode moves the target address, most new flows working 1–2 s after the move, a few up to about 6 s (prototype). Open connections: lost without state sync; with it, longest pause 1.7–3.6 s in direct mode (IPv4 and NAT64) and 5.7–6.9 s behind the load balancer (IPv4; the 6.9 s when the slot came home), EKS 2026-12-14"},
+    {"failure": "Gateway node loses power (force stop)", "steered": "Not measured", "routed": "Open connections with state sync: longest pause 1.8–3.7 s in direct mode (IPv4 and NAT64) and 4.1–4.2 s behind the load balancer (IPv4), EKS 2026-12-14"},
     {"failure": "Availability zone lost", "steered": "Other zones' gateways take over (not measured)", "routed": "That zone's routed traffic is lost, as with a NAT gateway"}
   ],
   "nat_gateway": "AWS publishes no NAT gateway failover time; it is not measurable from outside AWS."

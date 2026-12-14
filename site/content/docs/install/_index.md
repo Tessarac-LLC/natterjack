@@ -31,8 +31,8 @@ creates, for one cluster:
   [State sync](../state-sync/#untracked-security-group));
 - the controller's IAM role, which may attach and detach only this cluster's
   slots, and only on this cluster's instances;
-- in the default route mode, a Gateway Load Balancer and an endpoint in each
-  zone (see [the route mode](#the-route-mode));
+- in route mode `gatewayLoadBalancer` only, a Gateway Load Balancer and an
+  endpoint in each zone (see [the route mode](#the-route-mode));
 - optionally, the rules that let the agent tunnel (UDP 6081, and 6181 for
   its staged move off 6081) and WireGuard (UDP 51871, and 51881 for its
   staged move off 51871) pass between nodes,
@@ -41,7 +41,7 @@ creates, for one cluster:
 
 ```hcl
 module "natterjack" {
-  source = "github.com/Tessarac-LLC/natterjack//deploy/terraform/aws?ref=v1.2.1"
+  source = "github.com/Tessarac-LLC/natterjack//deploy/terraform/aws?ref=v1.2.2"
 
   cluster_name            = "prod-east"
   slot_subnets            = zipmap(module.vpc.azs, module.vpc.public_subnets)
@@ -58,23 +58,49 @@ README lists every input.
 
 ### The route mode
 
-Policies steer traffic from a node straight to its gateway. Route tables are
-the other way in: the bootstrap and NAT64 routes, for nodes before their agent
-runs and for anything no policy selects. `route_mode` decides where those
-routes point.
+Policies steer pods' traffic from a node straight to one of its zone's
+gateways, each connection to one, so pods use every gateway of the zone in
+either mode. Route tables are the other way in: the bootstrap and NAT64
+routes, for nodes before their agent runs and for anything no policy
+selects (EC2 instances, Lambda functions, other node groups). `route_mode`
+decides where those routes point.
 
-| | `gatewayLoadBalancer` (default) | `direct` |
+| | `direct` (default) | `gatewayLoadBalancer` |
 | --- | --- | --- |
-| A zone's routes point at | the zone's Gateway Load Balancer endpoint | one slot's ENI |
-| Routed traffic is carried by | every serving gateway in the zone | one gateway |
-| When that gateway dies | the controller moves its target address to a live gateway; in [measurements](https://github.com/Tessarac-LLC/natterjack/blob/main/test/gwlb-proto/RESULTS.md) most new flows worked 1 to 2 s after the move began, and a few failed for up to 6 s | the controller repoints the route at another slot; new flows worked about 1 s after the call began |
-| Extra AWS charges | the load balancer and its endpoints (see [Cost](../cost/#the-gateway-load-balancer)) | none |
+| A zone's routes point at | one slot's ENI | the zone's Gateway Load Balancer endpoint |
+| Routed traffic is carried by | one gateway | every serving gateway in the zone |
+| When that gateway dies | agents on other nodes call it down (at the default probe settings, about 2 s: a probe a second, two misses), then the controller repoints the route at another slot: about 3 s in all ([how](../concepts/)). In [measurements](https://github.com/Tessarac-LLC/natterjack/blob/main/test/gwlb-proto/RESULTS.md) every new flow worked about 1 s after the route change began | after the same detection, the controller moves its target address to a live gateway; in the same measurements most new flows worked 1 to 2 s after the move began, and a few failed for up to about 6 s after it while AWS spread the move to the load balancer's nodes |
+| Extra AWS charges | none | the load balancer and its endpoints, per hour and per GB (see [Cost](../cost/#the-gateway-load-balancer)) |
 
-In both modes, connections that were open through the dead gateway carried
-its public address and break.
+Without [state sync](../state-sync/), connections that were open through the
+dead gateway carried its public address and break, in either mode. With it,
+they continue through the gateway that takes the address over.
 
-Use `direct` when routed traffic is light, or the zone has one gateway.
-Use the default when routed traffic needs more than one gateway's bandwidth.
+### How much bandwidth
+
+| Limit | What sets it |
+| --- | --- |
+| One connection | 5 Gbps. AWS limits a single flow of an instance outside one cluster placement group to 5 Gbps ([EC2 network bandwidth](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-network-bandwidth.html)). Through a NAT gateway this is an inference: AWS states the rule for instances, not for the NAT gateway, but the sending instance's flow is held to it whatever its next hop, so a connection from an instance through a NAT gateway is held to 5 Gbps as well. Measured through Natterjack: 4.93 Gbps. |
+| One gateway | Its instance's bandwidth through the internet gateway: AWS allows instances with less than 32 vCPUs 5 Gbps at most, and instances with more than 32 vCPUs half the instance's bandwidth; it lists exceptions held to their baseline bandwidth instead, and states no rule for exactly 32 ([EC2 network bandwidth](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-network-bandwidth.html)). Below that cap, the instance's own bandwidth applies: sizes up to `4xlarge` reach their "up to" figure only in bursts of minutes on network credits, and otherwise hold their baseline, so a c7i.large sustains about 0.78 Gbps. One c7gn.16xlarge gateway measured 99.3 Gbps ([bench](https://github.com/Tessarac-LLC/natterjack/blob/main/test/eks/BENCH.md)). |
+| One zone | The sum of its gateways for pods' traffic, in either mode (two c7gn.16xlarge gateways carried about 180 Gbps). For routed traffic, one gateway in `direct` mode, which also carries its share of pods' traffic (pods' connections are spread over all of the zone's gateways); the sum of the gateways behind the load balancer. |
+
+A NAT gateway's "5 Gbps, scaling to 100 Gbps" is its total across
+connections, with no instances to size. Natterjack's total is what the
+gateway nodes you run can carry; the [calculator](../calculator/) sizes them
+for a peak.
+
+Choosing the route mode:
+
+- **`direct`** for most installs: pods' traffic, whatever its total, plus
+  routed traffic that one gateway can carry.
+- **`gatewayLoadBalancer`** only when routed (non-pod) traffic needs more
+  than one gateway's bandwidth, and that is worth its longer failover
+  tail (a few new flows fail for up to about 6 s after the address move,
+  against about 1 s after the route change in `direct` mode) and the load
+  balancer's charges. A larger gateway instance is the other way
+  to raise one gateway's share.
+- **An AWS NAT gateway** when egress is small and you would rather run no
+  gateway nodes.
 
 In `gatewayLoadBalancer` mode the module also creates:
 
@@ -99,22 +125,27 @@ Changing `route_mode` on an existing install replaces every slot ENI and
 recreates the routes. The Elastic IPs stay, but gateways stop while the
 controller attaches the new slots.
 
-> **Upgrading an install from before route modes stops its routed egress
-> unless you act.** `route_mode` defaults to `gatewayLoadBalancer`, and an
-> install that never set it has Direct slots and pools that say
-> `routeMode: Direct`. Upgrading the module as it is replaces the slots and
-> points the bootstrap and NAT64 routes at the load balancer, while the pools
-> still say Direct: everything that follows the route tables loses egress
-> until every pool changes. Before you upgrade, add `route_mode = "direct"`
-> to keep the install as it is, or switch on purpose: apply, then set every
-> pool's spec from the `egress_pool_route` output at once. Every plan warns
-> (check `route_mode_matches_existing_slots`) when the cluster's slots are of
-> the other mode. With CloudFormation, pass `RouteMode=direct` to existing
-> slots stacks.
+> **Upgrading an install built with v1.1.0 to v1.2.1 stops its routed
+> egress unless you act.** `route_mode` defaulted to `gatewayLoadBalancer`
+> in those releases and defaults to `direct` from v1.2.2. An install that
+> never set it has load balancer slots and pools that say
+> `routeMode: GatewayLoadBalancer`. Upgrading the module as it is replaces
+> the slots and points the bootstrap and NAT64 routes at the slots, while
+> the pools still say GatewayLoadBalancer: everything that follows the route
+> tables loses egress until every pool changes. Before you upgrade, add
+> `route_mode = "gatewayLoadBalancer"` to keep the install as it is, or
+> switch on purpose: apply, then set every pool's spec from the
+> `egress_pool_route` output at once. Every plan warns (check
+> `route_mode_matches_existing_slots`) when the cluster's slots are of the
+> other mode. With CloudFormation, `aws cloudformation deploy` keeps an
+> existing slots stack's `RouteMode`, but an update that sends the
+> template's default (`update-stack` or a change set without the
+> parameter, or a tool that passes only what it sets) switches it: pass
+> `RouteMode=gatewayLoadBalancer` explicitly to keep those stacks.
 
 **With CloudFormation**, deploy
 [`deploy/cloudformation`](https://github.com/Tessarac-LLC/natterjack/tree/main/deploy/cloudformation)'s
-`gateway-load-balancer.yaml` (in the default route mode) and
+`gateway-load-balancer.yaml` (in route mode `gatewayLoadBalancer` only) and
 `controller.yaml` once for the cluster, and `slots.yaml` once per zone. They
 create the same resources, with Pod Identity; their README lists the
 parameters.
@@ -126,7 +157,7 @@ much, is in [Sizing](../sizing/).
 
 ```sh
 helm install natterjack oci://ghcr.io/tessarac-llc/charts/natterjack \
-  --version 1.2.1 --namespace natterjack --create-namespace \
+  --version 1.2.2 --namespace natterjack --create-namespace \
   --set clusterName=prod-east --set controller.aws.region=us-east-1
 ```
 
@@ -165,7 +196,7 @@ With no settings, the pool claims every slot of the cluster that has no
 `natterjack.io/pool` tag, and runs a gateway for each on any Linux node in
 its zone. Its routes are `Direct`.
 
-With the module's default route mode, give the pool the target group too.
+In route mode `gatewayLoadBalancer`, give the pool the target group too.
 The module's `egress_pool_route` output holds these lines:
 
 ```yaml
@@ -316,9 +347,9 @@ internet:
 
    ```sh
    for i in natterjack-controller natterjack-agent natterjack; do
-     crane copy ghcr.io/tessarac-llc/$i:v1.2.1 <account>.dkr.ecr.<region>.amazonaws.com/$i:v1.2.1
+     crane copy ghcr.io/tessarac-llc/$i:v1.2.2 <account>.dkr.ecr.<region>.amazonaws.com/$i:v1.2.2
    done
-   crane copy ghcr.io/tessarac-llc/charts/natterjack:1.2.1 <account>.dkr.ecr.<region>.amazonaws.com/charts/natterjack:1.2.1
+   crane copy ghcr.io/tessarac-llc/charts/natterjack:1.2.2 <account>.dkr.ecr.<region>.amazonaws.com/charts/natterjack:1.2.2
    ```
 
    Install from there, pointing `controller.image.repository`,

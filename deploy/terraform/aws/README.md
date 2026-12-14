@@ -12,7 +12,7 @@ Creates everything Natterjack needs in an AWS account for one cluster:
   or detach only this cluster's slots, and only on this cluster's instances.
   It is trusted by EKS Pod Identity (default) or, with `identity = "irsa"`,
   by the controller's ServiceAccount through the cluster's OIDC provider.
-- **In route mode `gatewayLoadBalancer` (the default)**, a Gateway Load
+- **In route mode `gatewayLoadBalancer` (opt-in)**, a Gateway Load
   Balancer in the slot subnets, its GENEVE target group and listener, an
   endpoint service, one endpoint per zone, a target address on every slot,
   the slot rules for GENEVE and the health check, and a second controller
@@ -30,17 +30,17 @@ Creates everything Natterjack needs in an AWS account for one cluster:
 
 ```hcl
 provider "aws" {
-  # Required in route_mode "direct" when Terraform also manages the route
-  # tables passed below, as module.vpc does: see "Route tables Terraform
-  # already manages". Harmless in the default "gatewayLoadBalancer" mode,
-  # which tags no route table.
+  # Required in route_mode "direct" (the default) when Terraform also
+  # manages the route tables passed below, as module.vpc does: see "Route
+  # tables Terraform already manages". Harmless in "gatewayLoadBalancer"
+  # mode, which tags no route table.
   ignore_tags {
     keys = ["natterjack.io/routes", "natterjack.io/routes-nat64"]
   }
 }
 
 module "natterjack" {
-  source = "github.com/Tessarac-LLC/natterjack//deploy/terraform/aws?ref=v1.2.1"
+  source = "github.com/Tessarac-LLC/natterjack//deploy/terraform/aws?ref=v1.2.2"
 
   cluster_name            = "prod-east"
   slot_subnets            = zipmap(module.vpc.azs, module.vpc.public_subnets)
@@ -75,11 +75,28 @@ their allocation IDs in `slot_eip_allocation_ids`, keyed by slot as
 ## Route modes
 
 `route_mode` decides where the bootstrap and NAT64 routes point. Policies
-steer traffic straight from a node to its gateway in either mode.
+steer pods' traffic straight from a node to its gateway in either mode, over
+every gateway of the zone; only traffic that follows the route tables (nodes
+before their agent runs, EC2 instances, Lambda functions, NAT64 clients)
+depends on the mode.
 
-- **`gatewayLoadBalancer`** (default): at the zone's Gateway Load Balancer
-  endpoint. The load balancer spreads new flows over every serving gateway
-  of the zone. The pools must say so:
+- **`direct`** (default): at the zone's first slot ENI, which the controller
+  repoints at another slot when its gateway stops serving: new flows work
+  about 3 s after the gateway stops at the default probe settings, about
+  1 s after the route change. No load balancer, no endpoint charges. Routed traffic of a zone
+  is carried by that one gateway, so it is bounded by that gateway's
+  instance bandwidth. Pools keep `routeMode: Direct`, the API's default.
+- **`gatewayLoadBalancer`**: at the zone's Gateway Load Balancer endpoint.
+  The load balancer spreads routed flows over every serving gateway of the
+  zone. Choose it when routed (non-pod) traffic needs more than one
+  gateway's bandwidth. When a gateway stops, the controller moves its
+  target address to a live gateway after the same detection; most new
+  flows work 1 to 2 s after the move begins, and a few fail for up to about
+  6 s after it, because AWS spreads a moved target address to its load
+  balancer nodes unevenly (see
+  [the measurements](../../../test/gwlb-proto/RESULTS.md)). The load
+  balancer and its endpoints are billed per hour and per GB. The pools must
+  say so:
 
   ```yaml
   spec:
@@ -90,9 +107,6 @@ steer traffic straight from a node to its gateway in either mode.
   ```
 
   The `egress_pool_route` output holds these lines.
-- **`direct`**: at the zone's first slot ENI, which the controller repoints
-  at another slot when its gateway stops serving. No load balancer, no
-  endpoint charges. Pools keep `routeMode: Direct`, the API's default.
 
 Every load balancer setting is commented in [`gwlb.tf`](gwlb.tf) with what it
 does and why it has its value.
@@ -102,20 +116,20 @@ Changing `route_mode` replaces every slot ENI, because a slot of
 to an existing ENI through Terraform, and recreates the bootstrap and NAT64
 routes. The Elastic IPs stay.
 
-> **Upgrading an install from before route modes stops its routed egress
-> unless you act.** `route_mode` defaults to `gatewayLoadBalancer`. An
-> install that never set it has Direct slots and pools that say
-> `routeMode: Direct` (the API's default). Upgrading the module without
-> setting `route_mode` replaces those slots with load balancer slots and
-> points the bootstrap and NAT64 routes at the load balancer's endpoints,
-> while the pools still say Direct: their gateways take no GENEVE, so
-> everything that follows the route tables (nodes before their agent runs,
-> EC2 instances, Lambda functions, NAT64 clients) loses egress until every
-> pool is changed. Before upgrading, either:
+> **Upgrading an install built with v1.1.0 to v1.2.1 stops its routed
+> egress unless you act.** `route_mode` defaulted to `gatewayLoadBalancer`
+> in those releases and defaults to `direct` from v1.2.2. An install that
+> never set it has load balancer slots and pools that say
+> `routeMode: GatewayLoadBalancer`. Upgrading the module without setting
+> `route_mode` replaces those slots with Direct slots, removes the load
+> balancer and points the bootstrap and NAT64 routes at the slots, while
+> the pools still say GatewayLoadBalancer: everything that follows the
+> route tables loses egress until every pool is changed. Before upgrading,
+> either:
 >
-> - add `route_mode = "direct"` to keep the install as it is; or
+> - add `route_mode = "gatewayLoadBalancer"` to keep the install as it is; or
 > - plan the switch: apply, then at once set every pool's spec from the
->   `egress_pool_route` output.
+>   `egress_pool_route` output (`routeMode: Direct`).
 >
 > Every plan and apply warns, through the check
 > `route_mode_matches_existing_slots`, when the cluster's slots are of the
@@ -333,7 +347,7 @@ No modules.
 | oidc\_provider\_arn | ARN of the cluster's IAM OIDC provider. Required when identity is "irsa". | `string` | `null` | no |
 | permissions\_boundary | ARN of a permissions boundary for the controller's IAM role, for accounts that require one on every role. Null for none. | `string` | `null` | no |
 | repoint\_routes | Let the controller repoint the bootstrap and NAT64 routes at another of the pool's slots, in about a second, when the gateway they target stops serving: the module tags those route tables natterjack.io/routes=<cluster\_name>, the only tables the controller's policy may change. Direct mode only: in gatewayLoadBalancer mode the routes target endpoints that never move. False leaves each route on its slot, which then recovers only when the slot moves to another node (tens of seconds). If Terraform also manages those route tables, give their provider ignore\_tags for natterjack.io/routes and natterjack.io/routes-nat64, or its next apply removes the tags; see the README. | `bool` | `true` | no |
-| route\_mode | How the route tables reach the gateways. "gatewayLoadBalancer" points each zone's routes at a Gateway Load Balancer endpoint, which spreads flows over every serving gateway of the zone; the module then creates the load balancer, its GENEVE target group, an endpoint per zone, and gives each slot a target address. Set the pools' spec.routeMode to GatewayLoadBalancer and spec.gatewayLoadBalancer from the egress\_pool\_route output. "direct" points each zone's routes at one slot ENI, which the controller repoints on failover, with no load balancer cost. Changing it on an existing install replaces every slot ENI (the Elastic IPs stay) and recreates the bootstrap and NAT64 routes. | `string` | `"gatewayLoadBalancer"` | no |
+| route\_mode | How the route tables reach the gateways. "direct" (the default) points each zone's routes at one slot ENI, which the controller repoints at another slot when its gateway stops: new flows work about 3 s after the gateway stops at the default probe settings (about 1 s after the route change), with no load balancer cost; routed traffic of a zone is carried by that one gateway. "gatewayLoadBalancer" points each zone's routes at a Gateway Load Balancer endpoint, which spreads routed flows over every serving gateway of the zone, for routed (non-pod) traffic that needs more than one gateway's bandwidth; when a gateway stops, its target address moves to a live gateway after the same detection, most new flows work 1 to 2 s after the move begins and a few fail for up to about 6 s after it while AWS spreads the move to the load balancer's nodes, and the load balancer is billed per hour and per GB. The module then creates the load balancer, its GENEVE target group, an endpoint per zone, and gives each slot a target address; set the pools' spec.routeMode to GatewayLoadBalancer and spec.gatewayLoadBalancer from the egress\_pool\_route output. Pods' steered traffic never uses these routes. Changing it on an existing install replaces every slot ENI (the Elastic IPs stay) and recreates the bootstrap and NAT64 routes. | `string` | `"direct"` | no |
 | service\_account | The controller's ServiceAccount name. The chart default is `<release>-controller`, so `natterjack-controller` for a release named natterjack. | `string` | `"natterjack-controller"` | no |
 | slot\_eip\_allocation\_ids | Existing Elastic IP allocations to give slots instead of new ones, keyed by slot as zone/index ("us-east-1a/0" is the zone's first slot). Use it to keep addresses others allow-list, such as a NAT gateway's after deleting the gateway. Terraform never releases an adopted address. | `map(string)` | `{}` | no |
 | slot\_ipv6 | Give every slot ENI an IPv6 address from its subnet, which must then have an IPv6 CIDR block. Null gives them one exactly when nat64\_route\_table\_ids is set: AWS asks that an appliance receiving routed IPv6 traffic support IPv6. | `bool` | `null` | no |

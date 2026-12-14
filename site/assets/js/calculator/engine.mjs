@@ -13,9 +13,10 @@ export const HOURS_PER_MONTH = 730;
 export const GB_PER_TB = 1000;
 
 // The internet gateway's limit on one instance (AWS EC2 bandwidth docs):
-// fewer than 32 vCPUs, 5 Gbps; more than 32, half the instance's bandwidth.
+// less than 32 vCPUs, 5 Gbps; more than 32, half the instance's bandwidth.
 // The page does not say what happens at exactly 32, so that case takes the
-// smaller of the two.
+// smaller of the two. Its exceptions (C8in, C8ine, M8in, M8ine, M8idn, R8in,
+// R8idn, X9g, X9gd: their baseline) are not in aws.json.
 export function internetGbps(inst) {
   const half = inst.baseline_gbps / 2;
   if (inst.vcpus < 32) return Math.min(inst.baseline_gbps, 5);
@@ -184,26 +185,29 @@ export function calculate(input, data) {
     notes.push(`Shared nodes: no new instances, but each gateway node gives up to ${per} Gbps of its own network allowance to forwarded traffic at peak.`);
   }
 
-  // Route mode for routed (non-Kubernetes) traffic.
+  // Route mode for routed (non-Kubernetes) traffic. In direct mode the
+  // gateway the zone's route names carries all of the zone's routed traffic
+  // plus its share of the steered traffic, which agents spread evenly by
+  // connection hash over the zone's gateways (concepts: "How a packet
+  // leaves"). The share is counted over the gateways left with the spare
+  // down, the same N+1 the node count is sized for.
   const gwlbFlagged = rules.some((r) => r.gwlb_scope_flag);
+  const carrying = Math.max(1, nodes.countPerZone - spare);
+  const routeGatewayPeak = routedPeakPerZone + (peakPerZone - routedPeakPerZone) / carrying;
+  const directOverflows = routedShare > 0 && routeGatewayPeak > nodes.perNodeGbps;
   let routeMode = input.routeMode === "direct" || input.routeMode === "gatewayLoadBalancer" ? input.routeMode : null;
-  if (!routeMode) {
-    if (routedShare === 0) routeMode = "direct";
-    else if (routedPeakPerZone > nodes.perNodeGbps) routeMode = "gatewayLoadBalancer";
-    else if (gwlbFlagged) routeMode = "direct";
-    else routeMode = production ? "gatewayLoadBalancer" : "direct";
-  }
-  if (routeMode === "direct" && routedPeakPerZone > nodes.perNodeGbps) {
+  if (!routeMode) routeMode = directOverflows ? "gatewayLoadBalancer" : "direct";
+  if (routeMode === "direct" && directOverflows) {
     risks.push({
       severity: "blocker",
-      text: `Routed traffic peaks at ${routedPeakPerZone.toFixed(1)} Gbps per zone, more than one gateway node carries (${nodes.perNodeGbps} Gbps) in direct mode. Use the Gateway Load Balancer mode, larger nodes, or split subnets across route tables.`,
+      text: `In direct mode the gateway the zone's route names carries ${routeGatewayPeak.toFixed(1)} Gbps at peak: all ${routedPeakPerZone.toFixed(1)} Gbps of the zone's routed traffic plus its share of the pods' traffic, more than one gateway node carries (${nodes.perNodeGbps} Gbps). Use the Gateway Load Balancer mode, larger nodes, ${routedPeakPerZone < nodes.perNodeGbps ? "more gateway nodes, " : ""}or split subnets across route tables.`,
     });
   }
   if (routeMode === "gatewayLoadBalancer") {
-    risks.push({ severity: "condition", text: guidance.planned.gatewayLoadBalancer });
+    risks.push({ severity: "condition", text: guidance.routes.gatewayLoadBalancer });
     if (gwlbFlagged) risks.push({ severity: "condition", text: guidance.gwlb_scope_note });
   }
-  if (routedShare > 0) risks.push({ severity: "note", text: guidance.planned.routedFailover });
+  if (routedShare > 0) risks.push({ severity: "note", text: guidance.routes.routedFailover });
 
   // Limits shared with the NAT gateway.
   if (routeMode === "gatewayLoadBalancer" && routedPeakPerZone > 100) {
