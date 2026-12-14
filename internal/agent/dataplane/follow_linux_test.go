@@ -185,14 +185,52 @@ func TestFollowedMarks(t *testing.T) {
 		}
 	}
 
-	// No longer armed and still failed: flushed, as without state sync.
-	want.Armed, want.Ghosts, want.Redirects, want.Failed = nil, nil, nil, nil
-	_, err = dp.Apply(want)
-	must(t, err)
-	want.Failed = []uint32{lost}
+	// The wait ends (the expiry): no longer armed, failed. Flushed in that
+	// very apply, as without state sync, with nothing between: the mark
+	// was failed but armed until now, which must not count as flushed.
+	want.Armed, want.Ghosts, want.Redirects = nil, nil, nil
 	_, err = dp.Apply(want)
 	must(t, err)
 	if used, err = dp.MarksInUse([]uint32{lost}); err != nil || used[lost] {
 		t.Fatalf("lost's flows %v (%v) once it is failed and not armed; want them flushed", used, err)
+	}
+}
+
+// A flush that fails fails the apply and is tried again by the next one,
+// for the same marks: an expired lost gateway's flows are never left on a
+// mark whose table may route elsewhere. Needs no privilege: the kernel is
+// not asked.
+func TestFailedFlushIsRetried(t *testing.T) {
+	cfg := DefaultConfig()
+	dp := &Dataplane{cfg: cfg, log: testr.New(t), failed: map[uint32]bool{}}
+	gone := netip.MustParseAddr("192.0.2.77")
+	dp.lastMark = map[uint32]netip.Addr{firstMark: gone}
+	var asked []map[uint32]bool
+	fail := true
+	deleteFlows = func(_ netlink.ConntrackTableType, _ netlink.InetFamily, filters ...netlink.CustomConntrackFilter) (uint, error) {
+		asked = append(asked, filters[0].(markFilter).marks)
+		if fail {
+			return 0, fmt.Errorf("netlink: interrupted")
+		}
+		return 1, nil
+	}
+	t.Cleanup(func() { deleteFlows = netlink.ConntrackDeleteFilters })
+	// The gateway's mark is released (an expired ghost) and another is
+	// newly failed.
+	want := &agent.Desired{Gateways: map[uint32]netip.Addr{2 * firstMark: netip.MustParseAddr("192.0.2.78")}, Failed: []uint32{2 * firstMark}}
+	if err := dp.flushStale(want); err == nil {
+		t.Fatal("a failed flush reported success")
+	}
+	fail = false
+	if err := dp.flushStale(want); err != nil {
+		t.Fatal(err)
+	}
+	last := asked[len(asked)-1]
+	if !last[firstMark] || !last[2*firstMark] {
+		t.Fatalf("the retry flushed marks %v; want both the released and the failed one", last)
+	}
+	n := len(asked)
+	if err := dp.flushStale(want); err != nil || len(asked) != n {
+		t.Fatalf("flushed again (%v, %d asks) once done", err, len(asked)-n)
 	}
 }

@@ -267,7 +267,9 @@ func (d *Dataplane) Apply(want *agent.Desired) (Status, error) {
 	} else if err := d.removeEBPF(); err != nil {
 		return st, err
 	}
-	d.flushStale(want)
+	if err := d.flushStale(want); err != nil {
+		return st, err
+	}
 	if err := SaveMarks(d.cfg.StateDir, want.Gateways); err != nil {
 		return st, err
 	}
@@ -786,8 +788,11 @@ func (f anyMark) MatchConntrackFlow(flow *netlink.ConntrackFlow) bool { return f
 // flushStale removes conntrack entries pinned to a gateway that is gone or
 // newly down, so the next packet of each flow is steered afresh instead of
 // leaving through the node's own route or into a dead tunnel. An armed
-// mark (agent.Follow) keeps its flows.
-func (d *Dataplane) flushStale(want *agent.Desired) {
+// mark (agent.Follow) keeps its flows. A flush that fails is an error, and
+// nothing is recorded as done: the next apply flushes the same marks again
+// (and the agent keeps what it decided of lost gateways only once an apply
+// succeeds, so an expired one's flush is not lost either).
+func (d *Dataplane) flushStale(want *agent.Desired) error {
 	stale := map[uint32]bool{}
 	for m, ip := range d.lastMark {
 		if want.Gateways[m] != ip {
@@ -807,23 +812,25 @@ func (d *Dataplane) flushStale(want *agent.Desired) {
 			stale[m] = true
 		}
 	}
-	d.lastMark, d.failed = want.Gateways, failed
-	if len(stale) == 0 {
-		return
-	}
-	families := []netlink.InetFamily{unix.AF_INET}
-	if ipv6Available() {
-		families = append(families, unix.AF_INET6)
-	}
-	for _, f := range families {
-		n, err := netlink.ConntrackDeleteFilters(netlink.ConntrackTable, f, markFilter{mask: d.cfg.MarkMask, marks: stale})
-		if err != nil {
-			d.log.Error(err, "flush flows of stale gateways", "family", f)
-			continue
+	if len(stale) > 0 {
+		families := []netlink.InetFamily{unix.AF_INET}
+		if ipv6Available() {
+			families = append(families, unix.AF_INET6)
 		}
-		d.log.Info("flushed flows of stale gateways", "flows", n, "marks", len(stale), "family", f)
+		for _, f := range families {
+			n, err := deleteFlows(netlink.ConntrackTable, f, markFilter{mask: d.cfg.MarkMask, marks: stale})
+			if err != nil {
+				return fmt.Errorf("flush the flows of stale or failed gateways (family %d): %w", f, err)
+			}
+			d.log.Info("flushed flows of stale gateways", "flows", n, "marks", len(stale), "family", f)
+		}
 	}
+	d.lastMark, d.failed = want.Gateways, failed
+	return nil
 }
+
+// deleteFlows deletes conntrack entries; a variable so tests can fail it.
+var deleteFlows = netlink.ConntrackDeleteFilters
 
 // probeRoute is the route of armed mark m's table for its probes (to the
 // gateway address), to m's own gateway whatever its flows' route: GENEVE,
