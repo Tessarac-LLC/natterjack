@@ -134,6 +134,8 @@ type fakeCloud struct {
 	onRoute func()
 	// failUntracked fails every SetUntracked.
 	failUntracked error
+	// onDetach, when set, runs at each detach, before it.
+	onDetach func(slot string)
 }
 
 func (f *fakeCloud) MoveEgressIP(_ context.Context, ip, slot string) error {
@@ -339,6 +341,9 @@ func (f *fakeCloud) Attach(_ context.Context, slot, instance string) error {
 }
 
 func (f *fakeCloud) Detach(_ context.Context, slot string, _ bool) error {
+	if f.onDetach != nil {
+		f.onDetach(slot)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.detaches = append(f.detaches, slot)

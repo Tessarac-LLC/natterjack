@@ -444,6 +444,40 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 		// A slot whose group came off may be attached next pass.
 		changed = true
 	}
+	// Every agent this pass's detaches and attaches do not touch is told
+	// its assignment now, before them: a detach waits until the cloud has
+	// let the interface go (on EKS, some 20 s for a terminating instance's
+	// slot), and a taker told only after it commits the dead gateway's
+	// flows, says it holds its address and has its routes and target
+	// address follow that much later, its connections stalled meanwhile.
+	told := map[string]bool{}
+	touched := map[string]bool{}
+	for _, d := range plan.Detaches {
+		touched[agentOn(nodes, d.Node)] = true
+	}
+	for _, a := range plan.Attaches {
+		touched[agentOn(nodes, a.Node)] = true
+	}
+	tell := func(name string) {
+		told[name] = true
+		var want *AgentWant
+		if w, ok := plan.Agents[name]; ok {
+			want = &w
+		}
+		if err := r.setAgent(ctx, agents[name], want); err != nil {
+			errs = append(errs, err)
+			if want != nil && want.Gateway.StateSync != nil {
+				allSynced = false
+			}
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(agents)) {
+		// A terminating agent keeps what it has: clearing it could make
+		// it tear down the gateway its replacement takes over.
+		if !touched[name] && agents[name].DeletionTimestamp == nil {
+			tell(name)
+		}
+	}
 	for _, d := range plan.Detaches {
 		if a := agentOn(nodes, d.Node); a != "" {
 			if err := r.setAgent(ctx, agents[a], nil); err != nil {
@@ -474,21 +508,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 		changed = true
 		r.event(poolsByName, plan, a.Slot, corev1.EventTypeNormal, "SlotAttached", "Attach", "attached slot %s to node %s", a.Slot, a.Node)
 	}
+	// The rest: the agents of nodes a slot left or joined this pass (an
+	// attach that failed took its agent's assignment out of the plan).
 	for _, name := range slices.Sorted(maps.Keys(agents)) {
-		// A terminating agent keeps what it has: clearing it could make
-		// it tear down the gateway its replacement takes over.
-		if agents[name].DeletionTimestamp != nil {
-			continue
-		}
-		var want *AgentWant
-		if w, ok := plan.Agents[name]; ok {
-			want = &w
-		}
-		if err := r.setAgent(ctx, agents[name], want); err != nil {
-			errs = append(errs, err)
-			if want != nil && want.Gateway.StateSync != nil {
-				allSynced = false
-			}
+		if !told[name] && agents[name].DeletionTimestamp == nil {
+			tell(name)
 		}
 	}
 	for name, w := range plan.Agents {

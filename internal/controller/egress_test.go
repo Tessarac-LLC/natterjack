@@ -856,3 +856,73 @@ func TestEgressComesHomeWaitIsBounded(t *testing.T) {
 		t.Fatalf("moves %v; the address came home to a slot whose group comes off", got)
 	}
 }
+
+// A detach waits until the cloud lets the interface go (some 20 s on EKS
+// for a terminating instance's slot): the taker of the dead slot's
+// address is told before it, so it commits, says it holds the address and
+// has the routes follow without waiting for the detach.
+func TestTakerIsToldBeforeTheDeadSlotIsDetached(t *testing.T) {
+	h := newHarness(t, "taker")
+	h.create(&v1.EgressPool{ObjectMeta: metav1.ObjectMeta{Name: "taker"}, Spec: v1.EgressPoolSpec{StateSync: v1.StateSyncEnabled}})
+	addr := map[string]string{"tk-1": "10.0.0.1", "tk-2": "10.0.0.2", "tk-3": "10.0.0.3"}
+	for name, zone := range map[string]string{"tk-1": "us-east-2a", "tk-2": "us-east-2a", "tk-3": "us-east-2b"} {
+		h.node(name, zone)
+		n := &corev1.Node{}
+		if err := k8s.Get(h.ctx, client.ObjectKey{Name: name}, n); err != nil {
+			t.Fatal(err)
+		}
+		n.Status.Addresses = []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: addr[name]}}
+		if err := k8s.Status().Update(h.ctx, n); err != nil {
+			t.Fatal(err)
+		}
+		h.agent("taker", name)
+	}
+	mk := func(id, mac, priv, egress string) *cloud.Slot {
+		return &cloud.Slot{
+			ID: id, Zone: "us-east-2a", SubnetID: "subnet-a", PublicIP: "203.0.113." + id[4:], MAC: mac, PrivateIP: priv, SubnetCIDR: "10.0.0.0/24",
+			EgressIP: egress, EgressAllocationID: "eipalloc-" + id, SecondaryIPs: []string{egress}, Tags: map[string]string{}, UntrackedGroup: "sg-untracked",
+		}
+	}
+	h.cloud.slots["eni-1"] = mk("eni-1", "02:00:00:00:00:01", "10.0.0.5", "10.0.0.51")
+	h.cloud.slots["eni-2"] = mk("eni-2", "02:00:00:00:00:02", "10.0.0.6", "10.0.0.61")
+	h.reconcile()
+	nodeOf := map[string]string{}
+	for _, slot := range []string{"eni-1", "eni-2"} {
+		nodeOf[slot] = strings.TrimPrefix(h.cloud.instanceOf(slot), "i-")
+		p := h.pod("agent-" + nodeOf[slot])
+		p.Status.Conditions = append(p.Status.Conditions, corev1.PodCondition{Type: v1.ConditionGatewayReady, Status: corev1.ConditionTrue, Message: v1.GatewayReadyMessage(slot)})
+		if err := k8s.Status().Update(h.ctx, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.reconcile()
+	taker := "agent-" + nodeOf["eni-2"]
+	var toldAtDetach []string
+	detached := false
+	h.cloud.onDetach = func(slot string) {
+		if slot != "eni-1" {
+			return
+		}
+		detached = true
+		var g v1.Gateway
+		_ = json.Unmarshal([]byte(h.pod(taker).Annotations[v1.AnnotationGateway]), &g)
+		toldAtDetach = g.EgressIPs
+	}
+	// eni-1's node goes not ready (an instance shutting down): its slot is
+	// detached and its address goes to eni-2 in the same pass.
+	n := &corev1.Node{}
+	if err := k8s.Get(h.ctx, client.ObjectKey{Name: nodeOf["eni-1"]}, n); err != nil {
+		t.Fatal(err)
+	}
+	n.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse, Reason: "KubeletNotReady", Message: "node is shutting down", LastHeartbeatTime: metav1.Now(), LastTransitionTime: metav1.Now()}}
+	if err := k8s.Status().Update(h.ctx, n); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile()
+	if !detached {
+		t.Fatalf("eni-1 was not detached: ops %v", h.cloud.ops)
+	}
+	if !slices.Equal(toldAtDetach, []string{"10.0.0.51", "10.0.0.61"}) {
+		t.Fatalf("at eni-1's detach the taker was told %v; want both addresses already", toldAtDetach)
+	}
+}
