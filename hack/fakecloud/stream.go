@@ -84,10 +84,14 @@ type StreamResult struct {
 	Sent     int      `json:"sent"`
 	Received int      `json:"received"`
 	Sources  []string `json:"sources"`
-	// MaxGapMs is the longest time between two answers, and LastMs when
-	// the last answer came, both from the start.
-	MaxGapMs int64 `json:"maxGapMs"`
-	LastMs   int64 `json:"lastMs"`
+	// MaxGapMs is the longest time between two answers, MaxGapAtMs when
+	// it began (the answer before it), and LastMs when the last answer
+	// came, all from the start; StartedAt is the start (RFC 3339, UTC), so
+	// the gap can be set beside the other clocks of a run.
+	MaxGapMs   int64  `json:"maxGapMs"`
+	MaxGapAtMs int64  `json:"maxGapAtMs"`
+	LastMs     int64  `json:"lastMs"`
+	StartedAt  string `json:"startedAt,omitempty"`
 	// WriteStalls counts messages a TCP connection could not take within
 	// stallTimeout: the peer stopped taking data. The client goes on, so
 	// it still ends on time.
@@ -170,6 +174,7 @@ func streamFlow(proto, target string, duration, every time.Duration, opts stream
 	}
 	defer func() { _ = c.Close() }()
 	start := time.Now()
+	res.StartedAt = start.UTC().Format(time.RFC3339Nano)
 	var mu sync.Mutex
 	last := start
 	// snapshot is a progress record; the caller holds no lock.
@@ -185,7 +190,7 @@ func streamFlow(proto, target string, duration, every time.Duration, opts stream
 		mu.Lock()
 		now := time.Now()
 		if gap := now.Sub(last).Milliseconds(); gap > res.MaxGapMs {
-			res.MaxGapMs = gap
+			res.MaxGapMs, res.MaxGapAtMs = gap, last.Sub(start).Milliseconds()
 		}
 		last = now
 		res.LastMs = now.Sub(start).Milliseconds()
@@ -281,7 +286,7 @@ func streamFlow(proto, target string, duration, every time.Duration, opts stream
 			mu.Lock()
 			defer mu.Unlock()
 			if gap := time.Since(last).Milliseconds(); gap > res.MaxGapMs {
-				res.MaxGapMs = gap
+				res.MaxGapMs, res.MaxGapAtMs = gap, last.Sub(start).Milliseconds()
 			}
 			r := res
 			r.Sources = slices.Clone(res.Sources)

@@ -17,9 +17,11 @@ limitations under the License.
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"strings"
@@ -172,5 +174,36 @@ func TestStreamProgress(t *testing.T) {
 	}
 	if final.Partial || final.AtMs != 0 || len(final.Sources) != 1 || final.Received < 10 || final.Err != "" {
 		t.Fatalf("final record: %+v", final)
+	}
+}
+
+// The record says when the longest gap began, and when the flow started,
+// so a gap can be set beside the run's other clocks: a TCP peer that
+// answers, goes quiet for 400 ms from about 200 ms in, then answers again.
+func TestStreamRecordsWhenTheLongestGapBegan(t *testing.T) {
+	peer := make(chan net.Conn, 1)
+	go func() {
+		c := <-peer
+		r := bufio.NewScanner(c)
+		start := time.Now()
+		quiet := false
+		for r.Scan() {
+			if !quiet && time.Since(start) > 200*time.Millisecond {
+				quiet = true
+				time.Sleep(400 * time.Millisecond)
+			}
+			if _, err := fmt.Fprintf(c, "%s 198.51.100.1:1000\n", r.Text()); err != nil {
+				return
+			}
+		}
+	}()
+	before := time.Now()
+	res := streamFlow("tcp", "peer", time.Second, 20*time.Millisecond, streamOptions{dial: pipeDial(peer)})
+	if res.MaxGapMs < 350 || res.MaxGapAtMs < 150 || res.MaxGapAtMs > 300 {
+		t.Fatalf("longest gap %d ms from %d ms; want about 400 from about 200: %+v", res.MaxGapMs, res.MaxGapAtMs, res)
+	}
+	at, err := time.Parse(time.RFC3339Nano, res.StartedAt)
+	if err != nil || at.Before(before.Add(-time.Second)) || at.After(before.Add(time.Second)) {
+		t.Fatalf("started at %q (%v); want about %v", res.StartedAt, err, before.UTC())
 	}
 }

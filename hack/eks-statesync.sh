@@ -723,12 +723,26 @@ survived() {
 	udp_gap="$(jq -r '.maxGapMs' "$work/$1-udp.json")"
 	for p in udp tcp; do
 		r="$(cat "$work/$1-$p.json")"
+		record "$1: $p's longest gap: $(gap_when "$r" "$start")"
 		jq -e --arg pub "$2:" --argjson end $((($3 - 3) * 1000)) --argjson gap "$max_gap_ms" --argjson udpgap "$udp_gap" \
 			'(.sources | length) == 1 and (.sources[0] | startswith($pub)) and .lastMs >= $end and
 				(if .proto == "udp" then .maxGapMs < $gap else .err == null and .received == .sent and .maxGapMs < 2 * ($udpgap + 1000) + 1000 end)' <<<"$r" >/dev/null ||
 			fail "$1: the $p flow did not survive its gateway's death (UDP gap bound $max_gap_ms ms; TCP gap bound 2 x (UDP gap $udp_gap ms + 1000) + 1000): $r"
 		record "$1: $p kept one source, $(jq -r '.sources[0]' <<<"$r"); $(jq -r '.received' <<<"$r") of $(jq -r '.sent' <<<"$r") answered; longest gap $(jq -r '.maxGapMs' <<<"$r") ms; last answer at $(jq -r '.lastMs' <<<"$r") ms of ${3}s; error: $(jq -r '.err // "none"' <<<"$r")"
 	done
+}
+# gap_when RECORD DIED: when RECORD's longest gap began, on the wall clock
+# and from DIED (the failure, in epoch seconds), and how long it was, so
+# each flow's gap can be set beside the timeline and the other flow's.
+gap_when() {
+	jq -r --argjson died "$2" '
+		if (.startedAt // "") == "" then "\(.maxGapMs) ms, from \(.maxGapAtMs // "?") ms into the flow"
+		else
+			((.startedAt | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) * 1000
+				+ ((.startedAt | capture("\\.(?<f>[0-9]+)Z$").f // "0") | ("0." + .) | tonumber * 1000 | floor)
+				+ (.maxGapAtMs // 0)) as $at
+			| "\(.maxGapMs) ms, from \(($at / 1000 | floor) | strftime("%H:%M:%S")) (\(.maxGapAtMs) ms into the flow; \((($at / 1000) - $died) * 10 | round / 10)s after the failure)"
+		end' <<<"$1"
 }
 # broke CASE SECONDS: both flows lost their source or their answers, or the
 # TCP one was reset.
