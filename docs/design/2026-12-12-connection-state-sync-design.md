@@ -890,7 +890,11 @@ Only what the controller asserts, and a gateway's word about itself:
 - **This node's agent restarting.** The remembered gateways, armed or not,
   are saved in the state directory (`steered.json`) on every change and
   read at start before the first apply, with the marks (`marks.json`): a
-  restart during a takeover keeps the ghosts and their routes.
+  restart during a takeover keeps the ghosts and their routes. They are
+  kept and saved only once a pass's apply succeeded, since an expiry's
+  flush runs late in the apply: from the memory before, a failed or
+  interrupted pass is decided again. A record without a slot (none is
+  written by this design's first build) is not taken for another gateway.
 - **Double failure.** A holder that dies hands every address it holds to
   one taker; each armed mark finds the new holder of its own address.
 
