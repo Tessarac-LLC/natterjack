@@ -191,20 +191,25 @@ knows which address each of its steered connections left from. When its
 probes lose a gateway that had state sync peers, its agent keeps that
 gateway's connections where they are, rather than flushing them, and new
 connections go to the other gateways at once. As soon as another gateway
-holds the dead one's address (the controller assigned it, and its agent
-says it holds it, the connections committed), the source node sends the
-dead gateway's connections there, over the same tunnel it uses for that
-gateway's own; when the address comes home, they follow it home the same
-way. The source node trusts only what the controller writes (the pool and
-the address in each gateway's assignment) and each gateway's word about
-its own data path. Meanwhile, and between the stand-in and the home
-gateway, their packets are dropped (TCP sends them again; a host-network
-sender gets an error), never sent out of the node's own routes, and the
-dead gateway's mark takes no new connection. After `agent.steeredTakeoverWait` (60 seconds; it cannot be 0)
-with no gateway holding the address, they are flushed as without state
-sync, and end (`natterjack_agent_steered_waits_expired_total`). A dead
-gateway whose agent pod is gone keeps its packet mark on each source node
-until none of its connections is left there.
+holds the dead one's address (the controller moved it there and assigned
+it, and its agent says it holds it, the connections committed), the source
+node sends the dead gateway's connections there, over the same tunnel it
+uses for that gateway's own; when the address comes home, they follow it
+home the same way. The source node trusts only what the controller writes
+(the pool and the address in each gateway's assignment) and each
+gateway's word about its own data path, under that assignment. Meanwhile, and between the stand-in and the home gateway,
+their packets are dropped (TCP sends them again; a host-network sender
+gets an error), never sent out of the node's own routes, and the dead
+gateway's mark takes no new connection. After `agent.steeredTakeoverWait`
+(60 seconds; it cannot be 0) with no gateway holding the address, they
+are flushed as without state sync, and end
+(`natterjack_agent_steered_waits_expired_total`). A dead gateway whose
+agent pod is gone keeps its packet mark on each source node until none of
+its connections is left there, for at most `agent.steeredGhostMaxAge`
+(24 hours), and for at most `agent.steeredGhostMax` (64) such gateways
+per node; a live gateway that needs a mark always gets one first. A
+connection let go early ends
+(`natterjack_agent_steered_ghosts_evicted_total`).
 
 **Bounded takeover.** A dead slot's routes or target address wait for the
 stand-in to say it holds the address at most `controller.takeoverTimeout`
@@ -515,6 +520,7 @@ expires or the controller stops granting it the address.
 | `natterjack_egress_moves_total`, `natterjack_egress_associations_total` | The controller's moves and associations, by pool. |
 | `natterjack_takeover_waits_expired_total` | A dead slot's routes or target address stopped waiting for its stand-in and moved without its connections. |
 | `natterjack_agent_steered_followed_gateways` | On a source node, dead gateways whose steered connections wait for their address (`state="waiting"`) or follow it (`state="following"`); `ghost="true"` for those whose agent pod is gone. |
+| `natterjack_agent_steered_ghosts_evicted_total` | On a source node, dead gateways whose packet marks it let go while steered connections still carried them (`reason`: `mask-full`, `cap`, `age`); those connections ended. `mask-full` says to widen `agent.markMask`. |
 | `natterjack_agent_steered_waits_expired_total` | On a source node, dead gateways whose steered connections stopped waiting for their address and ended. |
 | `natterjack_agent_statesync_waits_expired_total` | A gateway coming home stopped waiting for its stand-in's resync; the stand-in's connections of the address ended. |
 | Event `StateSyncCARotating`, `StateSyncCARotated` on the CA Secret | A new CA was made and goes to every gateway; ten minutes after every gateway has it, it signs. |

@@ -145,6 +145,11 @@ type Agent struct {
 	// lost without warning wait for a gateway to hold its egress address;
 	// 0 is agent.DefaultFollowWait.
 	FollowWait time.Duration
+	// GhostMax and GhostMaxAge bound the lost gateways whose marks a node
+	// keeps for their flows once their pods are gone; 0 is
+	// agent.DefaultGhostMax, agent.DefaultGhostMaxAge.
+	GhostMax    int
+	GhostMaxAge time.Duration
 
 	wake     chan event.GenericEvent
 	ready    atomic.Bool
@@ -285,7 +290,7 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 		requeue = upIn
 	}
 	now := time.Now()
-	s.Now, s.FollowWait = now, a.FollowWait
+	s.Now, s.FollowWait, s.GhostMax, s.GhostMaxAge = now, a.FollowWait, a.GhostMax, a.GhostMaxAge
 	a.mu.Lock()
 	s.Follows, s.Idle = agent.CloneFollows(a.Follows), a.idle
 	a.idle = nil
@@ -398,6 +403,11 @@ func (a *Agent) follow(d *agent.Desired) {
 	a.Follows = d.Follows
 	a.mu.Unlock()
 	for _, ip := range d.Expired {
+		if why, ok := d.Evicted[ip]; ok {
+			steeredGhostsEvicted.WithLabelValues(why).Inc()
+			a.Log.Info("let a lost gateway's mark go before its steered flows ended; they are flushed and end", "gateway", ip, "egress", was[ip].Egress, "reason", why)
+			continue
+		}
 		steeredWaitsExpired.Inc()
 		a.Log.Info("no gateway took over a lost gateway's egress address within the steered takeover wait; its steered flows are flushed and end", "gateway", ip, "egress", was[ip].Egress)
 	}

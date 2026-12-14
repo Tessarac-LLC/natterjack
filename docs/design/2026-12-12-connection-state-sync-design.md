@@ -862,12 +862,20 @@ Only what the controller asserts, and a gateway's word about itself:
 - **Before the commit.** A holder says it holds an address only after its
   takeover tried to commit the dead gateway's flows of it, and the source
   node follows only then: no packet of a synced flow reaches the taker
-  before its entry, the guarantee routed flows have (c0070f4). With the
-  controller's commit-before-move ordering (branch `commit-before-move`),
-  the taker says so before the cloud moves the address: packets that reach
-  it in the second or two before the move find their entries and leave
-  from an address its interface does not have yet, so they are lost, not
-  translated anew. Either order is safe.
+  before its entry, the guarantee routed flows have (c0070f4).
+- **A claim never outlives the address.** The controller moves an address
+  before it names it in the taker's assignment, and a move that fails is
+  taken back out of the assignment in the same pass (`keepUnmoved`): an
+  assignment names only an address the taker's slot has. The controller
+  moves it away again only by writing another assignment, and a held
+  claim counts only under the hash of the assignment it was made of, so a
+  claim the holder's agent has not caught up on stops counting the moment
+  the address leaves (`TestFollowStaleClaimIsNotFollowed`); the mark then
+  waits, and the wait ends. A holder that dies is seen down by this
+  node's probes and stops counting the same way. (A branch that had the
+  taker commit before the address moved was dropped; under it the
+  assignment would have named the address first, and the redirect would
+  have needed the address's real place from the controller.)
 - **Probes first.** The source node's probes call `g` down in about 0.3 s
   (in-zone defaults); the takeover takes the controller's agreement
   (agents in two zones), the taker's commit and its held condition: a few
@@ -910,9 +918,31 @@ Only what the controller asserts, and a gateway's word about itself:
   so the redirected packet finds both.
 - **Mark bits.** None new: redirects and ghosts use marks the agent
   already allocates within `--mark-mask` (default 0x00ff0000, 255 marks).
-  A ghost holds its mark until its flows end; a cluster that loses
-  gateways faster than their flows end can fill the mask, and
-  `Marks.Assign` already reports a gateway it cannot mark.
+- **A full mask never turns steering off for ghosts.** A live gateway
+  with no mark joins no ring, and a pool whose live gateways all lack one
+  has no ring: its traffic would leave unsteered, from the node's own
+  address. So live gateways, holders among them, always win: while one
+  has no mark and ghosts hold marks, the oldest ghost (by when it was
+  lost) is let go, its flows flushed and its mark freed, until every live
+  gateway has one; a ghost that lost its mark goes too. The freed mark may
+  go to a new gateway in the same apply; the ghost's flows are flushed in
+  that apply (the mark's gateway changed), and a new connection that the
+  new gateway took in the moment between is flushed with them and steered
+  again. Ghosts are also bounded on their own: at most
+  `--steered-ghost-max` (chart `agent.steeredGhostMax`, 64, a quarter of
+  the default mask) and for at most `--steered-ghost-max-age`
+  (`agent.steeredGhostMaxAge`, 24 h) after they were lost, however long
+  their flows live (an established TCP entry lives 5 days, an active one
+  for ever), the oldest going first. Each eviction is counted in
+  `natterjack_agent_steered_ghosts_evicted_total{reason="mask-full"|"cap"|"age"}`.
+  Only live gateways themselves can still exhaust the mask; that is
+  reported as before (the agent's problem "has no free packet mark; widen
+  --mark-mask", `natterjack_agent_problems`), never caused by ghosts.
+- **A failed flush is retried.** A conntrack flush that fails fails the
+  apply, and nothing is recorded as flushed: the next apply flushes the
+  same marks, and since what a source node decided of lost gateways is
+  kept only once an apply succeeds, an expiry is decided again until its
+  flush has run.
 - **eBPF steering** diverts packets into nftables, which chooses the mark,
   so it needs nothing.
 
@@ -920,8 +950,8 @@ Only what the controller asserts, and a gateway's word about itself:
 
 Agent only: `agent.Compute` (with the remembered gateways in the snapshot
 and out of `Desired`), the dataplane's routes and a conntrack existence
-check, the daemon's state file, a flag, two metrics. No API, CRD or
-controller change, so it does not touch the controller's takeover ordering.
+check, the daemon's state file, three flags, three metrics. No API, CRD or
+controller change.
 In-zone like the rest of state sync: the address moves within its subnet;
 a source node in another zone, whose ring crossed zones, follows it the
 same way.

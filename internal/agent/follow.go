@@ -35,6 +35,22 @@ import (
 // (about 40 seconds).
 const DefaultFollowWait = 60 * time.Second
 
+// DefaultGhostMax and DefaultGhostMaxAge bound the ghosts a source node
+// keeps (Follow): at most a quarter of the default mark mask's 255 marks,
+// and for at most a day, however long their flows live. A connection
+// through a dead gateway that outlives the bound is flushed and ends.
+const (
+	DefaultGhostMax    = 64
+	DefaultGhostMaxAge = 24 * time.Hour
+)
+
+// Why a ghost was let go before its flows ended (Desired.Evicted).
+const (
+	EvictedMaskFull = "mask-full" // a live gateway needed its mark
+	EvictedCap      = "cap"       // more ghosts than the cap
+	EvictedAge      = "age"       // older than the maximum age
+)
+
 // Follow is what a source node remembers of a gateway of a pool with state
 // sync, by the gateway's node address, so that the flows it steered there
 // follow the gateway's egress address when the gateway dies.
@@ -69,6 +85,12 @@ type Follow struct {
 	// Holder is the node address of the gateway holding Egress for an
 	// armed gateway, while one does.
 	Holder netip.Addr `json:"holder,omitzero"`
+	// Lost is when the gateway was armed: ghosts are let go oldest first.
+	Lost time.Time `json:"lost,omitzero"`
+	// Expire ends the wait at the next pass, decided after this pass's
+	// marks were assigned (a holder this node has no mark for): its mark
+	// stays armed, a blackhole, until then.
+	Expire bool `json:"expire,omitempty"`
 }
 
 // gatewayInfo is one gateway pod as follow reads it.
@@ -107,6 +129,9 @@ type followIn struct {
 	// usable reports whether this node has a tunnel to the gateway at ip
 	// (an encrypted one only once it knows its key).
 	usable func(ip netip.Addr) bool
+	// ghostMax and ghostMaxAge bound the ghosts kept.
+	ghostMax    int
+	ghostMaxAge time.Duration
 }
 
 // followOut is what follow decided before marks are assigned.
@@ -115,6 +140,8 @@ type followOut struct {
 	// ghosts are armed gateways with no pod, kept in the mark allocation.
 	ghosts  []netip.Addr
 	expired []netip.Addr
+	// evicted are the ghosts let go before their flows ended, and why.
+	evicted map[netip.Addr]string
 	next    time.Duration
 }
 
@@ -122,7 +149,7 @@ type followOut struct {
 // ones lost without warning, finds the holder of each armed one's address,
 // and ends the waits that ran out.
 func follow(in followIn) followOut {
-	out := followOut{follows: map[netip.Addr]Follow{}}
+	out := followOut{follows: map[netip.Addr]Follow{}, evicted: map[netip.Addr]string{}}
 	for a, f := range in.s.Follows {
 		// A pool that stopped syncing, or is gone, ends its gateways' waits:
 		// their flows go as without state sync.
@@ -162,7 +189,7 @@ func follow(in followIn) followOut {
 		_, present := in.gateways[a]
 		switch {
 		case !f.Armed && in.s.Down[a] && f.Peers:
-			f.Armed = true
+			f.Armed, f.Lost = true, in.now
 		case !f.Armed && !present:
 			// Gone without being lost: nothing to follow.
 			delete(out.follows, a)
@@ -176,6 +203,28 @@ func follow(in followIn) followOut {
 			out.follows[a] = f
 			continue
 		}
+		if f.Expire {
+			delete(out.follows, a)
+			out.expired = append(out.expired, a)
+			continue
+		}
+		if f.Lost.IsZero() {
+			f.Lost = in.now // remembered by a build before Lost
+		}
+		// waits reports whether the wait is still on, counting it.
+		waits := func() bool {
+			if f.Since.IsZero() {
+				f.Since = in.now
+			}
+			left := f.Since.Add(in.wait).Sub(in.now)
+			if left <= 0 {
+				return false
+			}
+			if out.next == 0 || left < out.next {
+				out.next = left
+			}
+			return true
+		}
 		h, ok := holder(a, f, in)
 		switch {
 		case ok && h == a:
@@ -185,17 +234,10 @@ func follow(in followIn) followOut {
 			f.Holder, f.Since = h, time.Time{}
 		default:
 			f.Holder = netip.Addr{}
-			if f.Since.IsZero() {
-				f.Since = in.now
-			}
-			left := f.Since.Add(in.wait).Sub(in.now)
-			if left <= 0 {
+			if !waits() {
 				delete(out.follows, a)
 				out.expired = append(out.expired, a)
 				continue
-			}
-			if out.next == 0 || left < out.next {
-				out.next = left
 			}
 		}
 		out.follows[a] = f
@@ -203,7 +245,23 @@ func follow(in followIn) followOut {
 			out.ghosts = append(out.ghosts, a)
 		}
 	}
-	slices.SortFunc(out.ghosts, netip.Addr.Compare)
+	// Ghosts are bounded: by age, then by number, the oldest going first.
+	slices.SortFunc(out.ghosts, func(x, y netip.Addr) int { return out.follows[x].Lost.Compare(out.follows[y].Lost) })
+	var kept []netip.Addr
+	for i, a := range out.ghosts {
+		switch {
+		case in.ghostMaxAge > 0 && !in.now.Before(out.follows[a].Lost.Add(in.ghostMaxAge)):
+			out.evicted[a] = EvictedAge
+		case in.ghostMax > 0 && len(out.ghosts)-i > in.ghostMax:
+			out.evicted[a] = EvictedCap
+		default:
+			kept = append(kept, a)
+			continue
+		}
+		delete(out.follows, a)
+		out.expired = append(out.expired, a)
+	}
+	out.ghosts = kept
 	slices.SortFunc(out.expired, netip.Addr.Compare)
 	return out
 }
@@ -226,26 +284,31 @@ func serving(a netip.Addr, gi gatewayInfo, in followIn) (bool, netip.Addr) {
 // holder finds the gateway holding f.Egress for armed gateway a: the
 // gateway itself when it holds it again, else one of its pool this node
 // does not see down and has a tunnel to, that the controller assigned the
-// address and that says it holds it. The holder of the last pass stays one
-// while its pod says nothing of addresses (a hold's stand-in, its agent
-// restarting).
+// address and that says it holds it, under that same assignment. The
+// controller names an address in an assignment only once the cloud has
+// moved it there (a move that fails is taken back out of the assignment in
+// the same pass), and moves it away only by writing another assignment,
+// whose hash a claim made of the old one does not carry: so a claim never
+// outlives the address. The holder of the last pass stays one while its
+// pod says nothing of addresses (a hold's stand-in, its agent restarting),
+// for as long as this node does not see it down.
 func holder(a netip.Addr, f Follow, in followIn) (netip.Addr, bool) {
-	ok := func(h netip.Addr, gi gatewayInfo) bool {
-		return gi.pool == f.Pool && gi.pod.DeletionTimestamp == nil && !in.s.Down[h] && in.usable(h)
+	usable := func(h netip.Addr, gi gatewayInfo) bool {
+		return gi.pool == f.Pool && !in.s.Down[h] && in.usable(h)
 	}
-	if gi, present := in.gateways[a]; present && ok(a, gi) && gi.holds(f.Egress) {
+	if gi, present := in.gateways[a]; present && usable(a, gi) && gi.holds(f.Egress) {
 		return a, true
 	}
 	var found []netip.Addr
 	for h, gi := range in.gateways {
-		if h != a && ok(h, gi) && gi.holds(f.Egress) {
+		if h != a && usable(h, gi) && gi.holds(f.Egress) {
 			found = append(found, h)
 		}
 	}
 	if len(found) > 0 {
 		return slices.MinFunc(found, netip.Addr.Compare), true
 	}
-	if gi, present := in.gateways[f.Holder]; f.Holder.IsValid() && f.Holder != a && present && ok(f.Holder, gi) && !gi.egressInfo() {
+	if gi, present := in.gateways[f.Holder]; f.Holder.IsValid() && f.Holder != a && present && usable(f.Holder, gi) && !gi.egressInfo() {
 		return f.Holder, true
 	}
 	return netip.Addr{}, false

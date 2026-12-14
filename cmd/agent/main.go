@@ -103,6 +103,8 @@ func run() error {
 		syncPort           = flag.Uint("state-sync-port", daemon.DefaultStateSyncPort, "TCP port gateways of pools with stateSync exchange connection state on, over mutual TLS; 0 turns state sync off on this node")
 		syncWait           = flag.Duration("state-sync-wait", daemon.DefaultStateSyncWait, "how long a gateway whose egress address is on a stand-in waits for the stand-in to sync it that address's flows before taking the address back anyway (those flows end); 0 or less is the default")
 		steeredWait        = flag.Duration("steered-takeover-wait", agent.DefaultFollowWait, "how long the steered flows of a gateway of a pool with stateSync, lost without warning, wait for a gateway to take over its egress address before they are flushed (and end, as without state sync); 0 or less is the default")
+		ghostMax           = flag.Int("steered-ghost-max", agent.DefaultGhostMax, "how many lost gateways a node keeps a mark for, for steered flows that still carry it once their pods are gone; beyond it the oldest are let go and their flows flushed; 0 or less is the default")
+		ghostMaxAge        = flag.Duration("steered-ghost-max-age", agent.DefaultGhostMaxAge, "how long a node keeps a lost gateway's mark for steered flows that still carry it once its pod is gone; then they are flushed and end; 0 or less is the default")
 		selfTestURL        = flag.String("self-test-url", "https://checkip.amazonaws.com", "URL that answers with the caller's public IPv4 address")
 		selfTestEvery      = flag.Duration("self-test-interval", 30*time.Second, "how often a gateway tests its slot")
 		resync             = flag.Duration("resync", 30*time.Second, "how often the data path is re-applied when nothing changes")
@@ -289,6 +291,8 @@ func run() error {
 		InheritUntil:     time.Now().Add(inheritFor),
 		Follows:          follows,
 		FollowWait:       *steeredWait,
+		GhostMax:         *ghostMax,
+		GhostMaxAge:      *ghostMaxAge,
 		Recorder:         mgr.GetEventRecorder("natterjack-agent"),
 	}
 	if *syncPort != 0 {

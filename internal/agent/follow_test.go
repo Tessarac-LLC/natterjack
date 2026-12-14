@@ -101,7 +101,7 @@ func syncWorld(t *testing.T) *Snapshot {
 		node("a1", "zone-a", a1.String()), node("a2", "zone-a", a2.String()), node("a3", "zone-a", a3.String()),
 		node("b1", "zone-b", "10.0.2.10"), node("src", "zone-a", "10.0.1.50"),
 	}
-	return &Snapshot{
+	s := &Snapshot{
 		Node: &nodes[4], Nodes: nodes, Excluded: DefaultExcluded, Now: t0,
 		Pools: []v1.EgressPool{syncPool("web", true)},
 		Gateways: []corev1.Pod{
@@ -109,6 +109,7 @@ func syncWorld(t *testing.T) *Snapshot {
 			syncGateway(t, "web", "a2", e2, []string{e2}, "a1"),
 		},
 	}
+	return s
 }
 
 // pass computes s with marks, then carries the remembered gateways into s
@@ -751,7 +752,8 @@ func TestFollowHolderWithoutAMarkWaitsOut(t *testing.T) {
 	s.Down = map[netip.Addr]bool{a1: true}
 	pass(t, s, m)
 	// a3, with no free mark, holds e1.
-	s.Gateways = append(s.Gateways, syncGateway(t, "web", "a3", "10.0.100.34", []string{e1, "10.0.100.34"}, "a1"))
+	a3p := syncGateway(t, "web", "a3", "10.0.100.34", []string{e1, "10.0.100.34"}, "a1")
+	s.Gateways = append(s.Gateways, a3p)
 	full := func() Desired {
 		d, _ := Compute(s, m) // a3 has no mark: reported
 		s.Follows = d.Follows
@@ -763,7 +765,15 @@ func TestFollowHolderWithoutAMarkWaitsOut(t *testing.T) {
 			t.Fatalf("t+%ds: redirects %v armed %v", i, d.Redirects, d.Armed)
 		}
 	}
+	// The wait is over: the mark stays armed (a blackhole) for this pass,
+	// since it was assigned before the wait ended, and is flushed the
+	// next, which comes at once.
 	s.Now = t0.Add(11 * time.Second)
+	d = full()
+	if !slices.Contains(d.Armed, m1) || slices.Contains(d.Failed, m1) || d.FollowNext != time.Millisecond || !d.Follows[a1].Expire {
+		t.Fatalf("armed %v failed %v next %v follows %+v", d.Armed, d.Failed, d.FollowNext, d.Follows[a1])
+	}
+	s.Now = s.Now.Add(time.Millisecond)
 	d = full()
 	if slices.Contains(d.Armed, m1) || !slices.Contains(d.Failed, m1) || !slices.Equal(d.Expired, []netip.Addr{a1}) {
 		t.Fatalf("armed %v failed %v expired %v: the wait is over", d.Armed, d.Failed, d.Expired)
@@ -784,5 +794,133 @@ func TestFollowWithoutARecordedSlot(t *testing.T) {
 	d := pass(t, s, m)
 	if len(d.Expired) != 0 || len(d.Armed) != 1 {
 		t.Fatalf("expired %v armed %v", d.Expired, d.Armed)
+	}
+}
+
+// ghostWorld is s with n ghosts of pool web, lost one second apart from
+// t0, the first the oldest: gateways g0..gn-1, gone, whose addresses no
+// one holds yet.
+func ghostWorld(t *testing.T, s *Snapshot, m *Marks, n int) []netip.Addr {
+	t.Helper()
+	var ips []netip.Addr
+	for i := range n {
+		name := "g" + strconv.Itoa(i)
+		a := netip.MustParseAddr("10.0.4." + strconv.Itoa(10+i))
+		ips = append(ips, a)
+		s.Nodes = append(s.Nodes, node(name, "zone-a", a.String()))
+		setGateway(s, syncGateway(t, "web", name, "10.0.101."+strconv.Itoa(10+i), []string{"10.0.101." + strconv.Itoa(10+i)}, "a1"))
+	}
+	s.Node = &s.Nodes[4]
+	pass(t, s, m)
+	for i, a := range ips {
+		s.Now = t0.Add(time.Duration(i) * time.Second)
+		s.Down = map[netip.Addr]bool{}
+		for _, b := range ips[:i+1] {
+			s.Down[b] = true
+		}
+		pass(t, s, m)
+		dropGateway(s, "g"+strconv.Itoa(i))
+		_ = a
+	}
+	s.Down = nil
+	s.Now = t0.Add(time.Duration(n) * time.Second)
+	pass(t, s, m)
+	return ips
+}
+
+// Live gateways always win over ghosts: a full mask lets the oldest ghosts
+// go (their flows flushed) until every live gateway has a mark, so a pool
+// never loses its steering to ghosts.
+func TestGhostsGiveWayToLiveGateways(t *testing.T) {
+	m, err := NewMarks(0x000f0000) // 15 marks
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := syncWorld(t)
+	s.FollowWait = time.Hour
+	ghosts := ghostWorld(t, s, m, 13) // a1, a2 and 13 ghosts: full
+	d := pass(t, s, m)
+	if len(d.Ghosts) != 13 || len(d.Gateways) != 15 {
+		t.Fatalf("ghosts %v gateways %d", d.Ghosts, len(d.Gateways))
+	}
+	// Three new gateways of another pool: the three oldest ghosts go.
+	s.Pools = append(s.Pools, syncPool("api", false))
+	for i := range 3 {
+		name := "n" + strconv.Itoa(i)
+		s.Nodes = append(s.Nodes, node(name, "zone-a", "10.0.5."+strconv.Itoa(10+i)))
+		p := gatewayPod(name, true)
+		p.Labels[v1.LabelPool] = "api"
+		s.Gateways = append(s.Gateways, p)
+	}
+	s.Node = &s.Nodes[4]
+	d = pass(t, s, m)
+	if len(d.Ghosts) != 10 || !slices.Equal(d.Expired, ghosts[:3]) {
+		t.Fatalf("ghosts %v expired %v: the three oldest ghosts must go", d.Ghosts, d.Expired)
+	}
+	for _, g := range ghosts[:3] {
+		if d.Evicted[g] != EvictedMaskFull {
+			t.Fatalf("evicted %v", d.Evicted)
+		}
+	}
+	var api []netip.Addr
+	for _, mk := range d.Rings["api"] {
+		api = append(api, d.Gateways[mk])
+	}
+	if len(slices.Compact(slices.SortedFunc(slices.Values(api), netip.Addr.Compare))) != 3 {
+		t.Fatalf("api's ring %v: every new gateway has a mark", api)
+	}
+}
+
+// Ghosts are bounded in number and age, the oldest going first.
+func TestGhostsAreBounded(t *testing.T) {
+	m := mustMarks(t)
+	s := syncWorld(t)
+	s.FollowWait, s.GhostMax, s.GhostMaxAge = 100*time.Hour, 3, time.Hour
+	ghosts := ghostWorld(t, s, m, 5)
+	d := pass(t, s, m)
+	if len(d.Ghosts) != 3 {
+		t.Fatalf("ghosts %v over the cap of 3", d.Ghosts)
+	}
+	for _, g := range ghosts[2:] {
+		if _, ok := d.Follows[g]; !ok {
+			t.Fatalf("the newest ghosts are kept: follows %v", d.Follows)
+		}
+	}
+	s.Now = t0.Add(time.Hour + 3*time.Second)
+	d = pass(t, s, m)
+	if len(d.Ghosts) != 1 || d.Evicted[ghosts[3]] != EvictedAge || d.Evicted[ghosts[2]] != EvictedAge {
+		t.Fatalf("ghosts %v evicted %v: those lost an hour ago go", d.Ghosts, d.Evicted)
+	}
+}
+
+// A claim never outlives the address: once the controller moves the
+// address off the holder (another assignment), its claim, made under the
+// old assignment, no longer counts, the mark waits, and the wait ends.
+func TestFollowStaleClaimIsNotFollowed(t *testing.T) {
+	m := mustMarks(t)
+	s := syncWorld(t)
+	s.FollowWait = 10 * time.Second
+	d := pass(t, s, m)
+	m1, m2 := markOf(t, d, a1), markOf(t, d, a2)
+	s.Down = map[netip.Addr]bool{a1: true}
+	pass(t, s, m)
+	holder := syncGateway(t, "web", "a2", e2, []string{e1, e2}, "a1")
+	setGateway(s, holder)
+	if d = pass(t, s, m); d.Redirects[m1] != m2 {
+		t.Fatalf("redirects %v", d.Redirects)
+	}
+	// The controller moves e1 off a2 (say to a3, which has not said it
+	// holds it): a2's assignment changes; its agent has not caught up and
+	// still claims e1, under the old assignment's hash.
+	moved := syncGateway(t, "web", "a2", e2, []string{e2}, "a1")
+	moved.Status.Conditions = holder.Status.Conditions
+	setGateway(s, moved)
+	s.Now = t0.Add(time.Second)
+	if d = pass(t, s, m); len(d.Redirects) != 0 || d.FollowNext != 10*time.Second {
+		t.Fatalf("redirects %v next %v: a claim of an older assignment is followed", d.Redirects, d.FollowNext)
+	}
+	s.Now = t0.Add(11 * time.Second)
+	if d = pass(t, s, m); !slices.Contains(d.Failed, m1) || !slices.Equal(d.Expired, []netip.Addr{a1}) {
+		t.Fatalf("failed %v expired %v: the wait ends", d.Failed, d.Expired)
 	}
 }

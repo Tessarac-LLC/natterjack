@@ -94,6 +94,10 @@ type Desired struct {
 	Expired []netip.Addr
 	// FollowNext is how long until the next armed mark's wait ends, or 0.
 	FollowNext time.Duration
+	// Evicted are the ghosts let go this pass before their flows ended,
+	// and why (EvictedMaskFull, EvictedCap, EvictedAge); each is also in
+	// Expired.
+	Evicted map[netip.Addr]string
 }
 
 // Steer selects traffic for one pool.

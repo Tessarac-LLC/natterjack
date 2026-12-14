@@ -101,6 +101,10 @@ type Snapshot struct {
 	// FollowWait bounds how long an armed mark waits with no holder of
 	// its egress address; 0 is DefaultFollowWait.
 	FollowWait time.Duration
+	// GhostMax and GhostMaxAge bound the ghosts kept; 0 is
+	// DefaultGhostMax, DefaultGhostMaxAge.
+	GhostMax    int
+	GhostMaxAge time.Duration
 }
 
 // Compute derives the node's data path. Problems are reported, not fatal:
@@ -248,11 +252,20 @@ func Compute(s *Snapshot, marks *Marks) (Desired, []string) {
 	for name, ip := range ipOf {
 		stoppingIP[ip] = stopping[name]
 	}
+	ghostMax, ghostAge := s.GhostMax, s.GhostMaxAge
+	if ghostMax <= 0 {
+		ghostMax = DefaultGhostMax
+	}
+	if ghostAge <= 0 {
+		ghostAge = DefaultGhostMaxAge
+	}
 	fo := follow(followIn{
 		s: s, now: now, wait: wait, sync: syncPools(s.Pools), gateways: followGateways(s.Gateways, ipOf), stopping: stoppingIP,
-		usable: func(ip netip.Addr) bool { k, encrypted := wg[ip]; return !encrypted || k != "" },
+		usable:   func(ip netip.Addr) bool { k, encrypted := wg[ip]; return !encrypted || k != "" },
+		ghostMax: ghostMax, ghostMaxAge: ghostAge,
 	})
-	d.Follows, d.Expired, d.FollowNext = fo.follows, fo.expired, fo.next
+	d.Follows, d.Expired, d.FollowNext, d.Evicted = fo.follows, fo.expired, fo.next, fo.evicted
+	live := len(all)
 	all = append(all, fo.ghosts...)
 	// An armed mark carries a lost gateway's flows: never new ones, even
 	// while a gateway at that node address is ready again but does not
@@ -265,6 +278,35 @@ func Compute(s *Snapshot, marks *Marks) (Desired, []string) {
 		}
 	}
 	gateways, full := marks.Assign(all)
+	// Live gateways, holders among them, always win over ghosts: while one
+	// has no mark and ghosts hold marks, the oldest ghost is let go (its
+	// flows flushed, its mark freed). A full mask must not leave a pool
+	// with no marked gateway, whose traffic would then leave unsteered
+	// from the node's own address. A ghost that lost its mark goes too.
+	for {
+		ghostFull := slices.IndexFunc(full, func(ip netip.Addr) bool { return slices.Contains(all[live:], ip) })
+		liveFull := slices.ContainsFunc(full, func(ip netip.Addr) bool { return slices.Contains(all[:live], ip) })
+		var evict netip.Addr
+		switch {
+		case ghostFull >= 0:
+			evict = full[ghostFull]
+		case liveFull && len(all) > live:
+			evict = all[live] // ghosts are oldest first
+		default:
+		}
+		if !evict.IsValid() {
+			break
+		}
+		all = slices.DeleteFunc(all, func(ip netip.Addr) bool { return ip == evict })
+		fo.ghosts = slices.DeleteFunc(fo.ghosts, func(ip netip.Addr) bool { return ip == evict })
+		delete(d.Follows, evict)
+		d.Expired = append(d.Expired, evict)
+		if d.Evicted == nil {
+			d.Evicted = map[netip.Addr]string{}
+		}
+		d.Evicted[evict] = EvictedMaskFull
+		gateways, full = marks.Assign(all)
+	}
 	for _, ip := range full {
 		problems = append(problems, fmt.Sprintf("gateway %s has no free packet mark; widen --mark-mask", ip))
 	}
@@ -300,17 +342,16 @@ func Compute(s *Snapshot, marks *Marks) (Desired, []string) {
 		case f.Holder.IsValid():
 			// A holder this node has no mark for (the mask is full) is no
 			// holder: the wait goes on from when it began (follow found
-			// the holder again, and restarted it), and ends.
+			// the holder again, and restarted it), and ends at the next
+			// pass, the mark still a blackhole meanwhile: let go now, it
+			// would route as an unarmed mark for this pass.
 			f.Holder, f.Since = netip.Addr{}, now
 			if prev := s.Follows[ip]; prev.Armed && !prev.Holder.IsValid() && !prev.Since.IsZero() {
 				f.Since = prev.Since
 			}
 			left := f.Since.Add(wait).Sub(now)
 			if left <= 0 {
-				delete(d.Follows, ip)
-				d.Expired = append(d.Expired, ip)
-				d.Failed = append(d.Failed, m)
-				continue
+				f.Expire, left = true, time.Millisecond
 			}
 			d.Follows[ip] = f
 			if d.FollowNext == 0 || left < d.FollowNext {

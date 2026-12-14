@@ -67,6 +67,10 @@ var (
 		Name: "natterjack_agent_steered_waits_expired_total",
 		Help: "State sync gateways lost without warning whose steered flows on this node stopped waiting for a gateway to hold their egress address (the steered takeover wait passed): those flows were flushed, as without state sync, and end.",
 	})
+	steeredGhostsEvicted = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "natterjack_agent_steered_ghosts_evicted_total",
+		Help: "Lost gateways whose marks this node let go while steered flows still carried them, which were flushed and ended, by reason: mask-full (a live gateway needed the mark; widen --mark-mask), cap (more than --steered-ghost-max), age (lost longer than --steered-ghost-max-age ago).",
+	}, []string{"reason"})
 	tableFallbacks = prometheus.NewCounterFunc(prometheus.CounterOpts{
 		Name: "natterjack_agent_nftables_refresh_fallbacks_total",
 		Help: "Applies whose nftables tables the kernel would not update in place, so the agent replaced them whole; each may drop a new connection. Above 0, the kernel refuses an in-place update the agent relies on: report it with the kernel version and the agent's log.",
@@ -85,7 +89,7 @@ var (
 
 func init() {
 	metrics.Registry.MustRegister(gatewaysDown, gatewayServing, problemCount, applyFailures, selfTestFailuresTotal, steeringMode, divertedTotal,
-		stateSyncRunning, stateSyncWaitsExpired, steeredFollowing, steeredWaitsExpired, tableFallbacks,
+		stateSyncRunning, stateSyncWaitsExpired, steeredFollowing, steeredWaitsExpired, steeredGhostsEvicted, tableFallbacks,
 		nat64Collector{}, gwlbCollector{})
 }
 
