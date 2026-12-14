@@ -293,7 +293,9 @@ func TestEgressAndItsRoutesComeHome(t *testing.T) {
 	byName(nodes, "gw1").Agent = &Agent{Pod: "agent-gw1", Ready: true, Reported: true, Probed: 4}
 	w5 := byName(nodes, "w5")
 	w5.Agent.Gateway = &v1.Gateway{Pool: "default", SlotID: "eni-1"}
-	w5.Agent.EgressAway = "eni-1"
+	// Its gateway serves, waiting for its address, so it holds the slot
+	// (which carries its untracked group).
+	w5.Agent.EgressAway, w5.Agent.SlotHeld = "eni-1", "eni-1"
 	pools := pool(syncSpec)
 	pools[0].MovedRoutes = map[string]string{"rtb-1 0.0.0.0/0": "eni-1", "rtb-9 0.0.0.0/0": "eni-1"}
 	p := Compute(Input{Pools: pools, Slots: slots, Nodes: nodes, Now: t0})
@@ -451,7 +453,7 @@ func TestTargetFollowsEgress(t *testing.T) {
 	byName(nodes, "gw1").Agent = &Agent{Pod: "agent-gw1", Ready: true, Reported: true, Probed: 4}
 	w5 := byName(nodes, "w5")
 	w5.Agent.Gateway = &v1.Gateway{Pool: "default", SlotID: "eni-1"}
-	w5.Agent.EgressAway = "eni-1"
+	w5.Agent.EgressAway, w5.Agent.SlotHeld = "eni-1", "eni-1" // serving, so holding its slot
 	p = Compute(Input{Pools: pool(spec), Slots: slots, Nodes: nodes, Now: t0, LoadBalancers: map[string]cloud.LoadBalancerState{tg: st}})
 	if got := movesOfTargets(p); len(got) != 0 {
 		t.Fatalf("target moves home %v before its gateway holds the egress address", got)
@@ -807,5 +809,50 @@ func TestLoadBalancerTargetWithNoTakerIsDeregistered(t *testing.T) {
 	}
 	if !dereg {
 		t.Fatalf("changes %+v; want 10.0.2.103 deregistered", p.TargetChanges)
+	}
+}
+
+// The wait for the untracked group is bounded: an address does not stay
+// away from its slot because the group cannot be added (an older IAM
+// policy, the interface's group limit), nor on a stand-in that died, nor
+// come home to a slot whose group comes off this pass.
+func TestEgressComesHomeWaitIsBounded(t *testing.T) {
+	setup := func() ([]cloud.Slot, []Node) {
+		slots, nodes := egressCluster()
+		slots[0].Instance, slots[0].SecondaryIPs, slots[0].Routes = "i-w5", nil, nil
+		slots[0].Untracked, slots[0].UntrackedOn = false, nil
+		slots[0].EgressAssociation = cloud.Association{Slot: "eni-2", PrivateIP: "10.0.1.201"}
+		slots[1].SecondaryIPs = []string{"10.0.1.201", "10.0.1.202"}
+		byName(nodes, "gw1").Agent = &Agent{Pod: "agent-gw1", Ready: true, Reported: true, Probed: 4}
+		w5 := byName(nodes, "w5")
+		w5.Agent.Gateway = &v1.Gateway{Pool: "default", SlotID: "eni-1"}
+		w5.Agent.EgressAway, w5.Agent.SlotHeld = "eni-1", "eni-1"
+		return slots, nodes
+	}
+	home := []string{"10.0.1.201 eni-2->eni-1"}
+
+	// The group's addition failed: the address comes home anyway.
+	slots, nodes := setup()
+	p := Compute(Input{Pools: pool(syncSpec), Slots: slots, Nodes: nodes, Now: t0, UntrackedFailed: map[string]time.Time{"eni-1": t0.Add(-time.Second)}})
+	if got := egressMovesOf(p); !slices.Equal(got, home) {
+		t.Fatalf("moves %v; want the address home, its slot's group failing to go on", got)
+	}
+
+	// The stand-in died: the address comes home rather than stay on it.
+	slots, nodes = setup()
+	byName(nodes, "gw2").Ready = false
+	p = Compute(Input{Pools: pool(syncSpec), Slots: slots, Nodes: nodes, Now: t0})
+	if got := egressMovesOf(p); !slices.Equal(got, home) {
+		t.Fatalf("moves %v; want the address home from a dead stand-in", got)
+	}
+
+	// The slot carries the group but its gateway no longer holds it, so
+	// the group comes off this pass: the address does not come home.
+	slots, nodes = setup()
+	slots[0].Untracked, slots[0].UntrackedOn = true, []string{"sg-untracked"}
+	byName(nodes, "w5").Agent.SlotHeld = ""
+	p = Compute(Input{Pools: pool(syncSpec), Slots: slots, Nodes: nodes, Now: t0})
+	if got := egressMovesOf(p); len(got) != 0 {
+		t.Fatalf("moves %v; the address came home to a slot whose group comes off", got)
 	}
 }

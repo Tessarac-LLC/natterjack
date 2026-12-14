@@ -286,6 +286,27 @@ func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
 			}
 			return "", false
 		}
+		// awaitUntracked reports whether slot s's address, standing on
+		// holder h, waits for s to carry its untracked group while its
+		// gateway holds it (planUntracked) before coming home. It does not
+		// wait where the group cannot come: none in its VPC, groups not
+		// the cluster's on the slot, or an addition that failed (a policy
+		// without the permission, the interface's group limit), which a
+		// Warning reports; nor on a stand-in that died, whose flows are
+		// gone.
+		awaitUntracked := func(s, h cloud.Slot) bool {
+			if s.UntrackedGroup == "" || len(s.ForeignGroups) > 0 {
+				return false
+			}
+			if _, failed := in.UntrackedFailed[s.ID]; failed {
+				return false
+			}
+			if _, gone := dead(h); gone {
+				return false
+			}
+			held, _ := slotHeld(s, l, byInstance)
+			return !s.Untracked || !held
+		}
 		held := map[string]int{}
 		var missing []string
 		var owned []cloud.Slot // slots with a usable egress address, by ID
@@ -372,7 +393,7 @@ func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
 				if from != s.ID {
 					to, reason = s.ID, "back on its own slot (stateSync is off)"
 				}
-			case from != s.ID && standing(s) && s.UntrackedGroup != "" && !s.Untracked && len(s.ForeignGroups) == 0:
+			case from != s.ID && standing(s) && awaitUntracked(s, h):
 				// Not until the slot carries its untracked group: EC2 tracks
 				// connections per interface, so the address arriving on an
 				// interface that is still tracked would have it drop the
@@ -380,7 +401,7 @@ func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
 				// each one's next retransmission after the group comes on. It
 				// comes on in this pass's last step, as the gateway holds the
 				// slot; the address follows the pass after (within a
-				// second). A slot that cannot get the group does not wait.
+				// second). awaitUntracked bounds the wait.
 				if p.RequeueAfter == 0 || p.RequeueAfter > time.Second {
 					p.RequeueAfter = time.Second
 				}

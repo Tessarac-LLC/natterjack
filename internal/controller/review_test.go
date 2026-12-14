@@ -267,7 +267,7 @@ func TestReviewEgressAwayOnlyFromTheSlotsOwnAgent(t *testing.T) {
 	if len(p.EgressMoves) != 0 {
 		t.Fatalf("moves %v; another node's EgressAway brought eni-1's address home", egressMovesOf(p))
 	}
-	byName(nodes, "w5").Agent.EgressAway = "eni-1"
+	byName(nodes, "w5").Agent.EgressAway, byName(nodes, "w5").Agent.SlotHeld = "eni-1", "eni-1"
 	p = runEgress(syncSpec, slots, nodes...)
 	if got := egressMovesOf(p); !slices.Equal(got, []string{"10.0.1.201 eni-2->eni-1"}) {
 		t.Fatalf("moves %v; its own agent's EgressAway brings it home", got)
@@ -989,5 +989,30 @@ func TestStuckUntrackedGroupKeepsThePlansRequeue(t *testing.T) {
 	}
 	if res.RequeueAfter <= 0 || res.RequeueAfter > time.Second {
 		t.Fatalf("requeue %v; want the plan's, within a second, while the route waits for the taker", res.RequeueAfter)
+	}
+}
+
+// A held slot whose untracked group cannot be added is remembered, so its
+// egress address stops waiting for the group (Input.UntrackedFailed), and
+// forgotten once the group is on.
+func TestReconcilerRemembersAFailedUntrackedAdd(t *testing.T) {
+	sc := newEgressScene(t, "rfailadd", v1.StateSyncEnabled)
+	sc.h.cloud.slots["eni-1"].UntrackedGroup = "sg-untracked"
+	boot := time.Now().Truncate(time.Second)
+	sc.started("eni-1", boot)
+	sc.condition("eni-1", corev1.PodCondition{Type: v1.ConditionSlotHeld, Status: corev1.ConditionTrue, Reason: "InGatewayNamespace", Message: "eni-1", LastTransitionTime: metav1.NewTime(boot)})
+	sc.h.cloud.failUntracked = errors.New("SecurityGroupsPerInterfaceLimitExceeded")
+	sc.h.reconcile()
+	if _, ok := sc.h.r.untrackedFailed["eni-1"]; !ok {
+		t.Fatalf("failed additions %v; want eni-1's remembered", sc.h.r.untrackedFailed)
+	}
+	sc.h.cloud.failUntracked = nil
+	sc.h.reconcile() // the group goes on
+	sc.h.reconcile() // read back carrying it
+	if !sc.h.cloud.slots["eni-1"].Untracked {
+		t.Fatalf("eni-1 has no group: ops %v", sc.h.cloud.ops)
+	}
+	if _, ok := sc.h.r.untrackedFailed["eni-1"]; ok {
+		t.Fatalf("failed additions %v; want eni-1 forgotten once it carries the group", sc.h.r.untrackedFailed)
 	}
 }

@@ -142,7 +142,10 @@ reports, with its data path up, that it waits for the address
 untracked security group again (the pass after its gateway holds it,
 about a second): on an interface EC2 still tracks, the replies of every
 TCP connection the stand-in carried would be dropped until that
-connection's next retransmission after the group came on. The gateway
+connection's next retransmission after the group came on. It does not
+wait where the group cannot come (none in the VPC, a group not tagged
+for the cluster on the slot, or an addition that failed, which a
+Warning reports), nor on a stand-in that died. The gateway
 commits those connections and takes the address, and
 keeps it, with the routes or target address that came with it, while it
 passes its self-tests. Its target address comes with it; in `Direct`
