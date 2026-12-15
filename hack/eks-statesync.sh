@@ -863,6 +863,15 @@ run_case() {
 	fi
 
 	step "case $c: flows"
+	# Each flow runs $secs from its own start, and a flow that needs tries
+	# to leave through its slot eats into the others' time: if too little
+	# is left for the flows to outlast the death (the control's must still
+	# run when its gateway dies; a synced case's must outlast coming home),
+	# start them all again.
+	local need=45 attempt flows_start
+	$synced && need=100
+	for attempt in 1 2 3; do
+	flows_start=$(date +%s)
 	start_flow tcp "$secs" ""
 	# shellcheck disable=SC2034 # each *_pod is read by name (flows_done)
 	first_tcp="$flow_first" tcp_pod="$flow_pod"
@@ -891,6 +900,11 @@ run_case() {
 	if $synced; then
 		eventually 90 "$taker_node caches the flows of $victim's egress address" caches "$taker_node" 4
 	fi
+	(($(date +%s) - flows_start <= secs - need)) && break
+	echo "$c: starting the flows took $(($(date +%s) - flows_start))s of their ${secs}s; they need ${need}s left when the gateway dies: again" >&2
+	((attempt < 3)) || fail "$c: three tries to start the flows left them under ${need}s of their ${secs}s"
+	kubectl -n e2e delete pod -l "app=statesync-flow,case=$c" --grace-period=0 --wait=true >/dev/null 2>&1 || true
+	done
 	snapshot "$c, before"
 	# The timeline goes straight to $OUT, so a failure keeps it as it was.
 	tl="$OUT/statesync-timeline-$c.txt"
