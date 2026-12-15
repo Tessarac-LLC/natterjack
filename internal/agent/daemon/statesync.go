@@ -542,6 +542,8 @@ func (a *Agent) syncState(ctx context.Context, self *corev1.Pod, d *agent.Desire
 func (a *Agent) stopSyncBeforeTeardown(d *agent.Desired) {
 	if a.StateSync != nil && (d.Gateway == nil || d.Gateway.StateSync == nil) {
 		a.StateSync.Stop()
+		// The apply may fail and return before syncState says so.
+		stateSyncRunning.Set(0)
 	}
 }
 

@@ -33,6 +33,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/testr"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/vishvananda/netns"
 
 	"github.com/Tessarac-LLC/natterjack/internal/agent"
@@ -370,8 +371,14 @@ func TestSyncStopsBeforeTheGatewayIsTornDown(t *testing.T) {
 	if !s.Running() {
 		t.Fatal("a gateway that still syncs was stopped")
 	}
+	stateSyncRunning.Set(1)
 	a.stopSyncBeforeTeardown(&agent.Desired{NodeIP: d.NodeIP})
 	if s.Running() {
 		t.Fatal("still syncing into the apply that tears the gateway down")
+	}
+	// The apply after it may fail and return before syncState runs: the
+	// gauge says so already.
+	if got := testutil.ToFloat64(stateSyncRunning); got != 0 {
+		t.Fatalf("running gauge %v after the sync stopped", got)
 	}
 }
