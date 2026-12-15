@@ -123,6 +123,10 @@ datapath-e2e: chart-tools ## Send real egress traffic through a kind cluster and
 		ISTIO_VERSION=$(ISTIO_VERSION) LINKERD_VERSION=$(LINKERD_VERSION) GATEWAY_API_VERSION=$(GATEWAY_API_VERSION) \
 		MESH=$(MESH) IPFAMILY=$(IPFAMILY) TUNNEL=$(TUNNEL) ROUTE_MODE=$(ROUTE_MODE) STATE_SYNC=$(STATE_SYNC) DEATH=$(DEATH) ./hack/datapath-e2e.sh $(CNI) $(KIND_NODE_IMAGE)
 
+.PHONY: datapath-e2e-all
+datapath-e2e-all: chart-tools ## Run datapath-e2e on kindnet in Direct, GatewayLoadBalancer and NAT64 mode, each with state sync off and on, PARALLEL (default 3) at once, with a summary (needs Docker; STREAM_SECONDS, LOG_DIR, MIN_FREE_GB optional)
+	PATH="$(CHART_PATH)" KIND_NODE_IMAGE=$(KIND_NODE_IMAGE) ./hack/datapath-e2e-all.sh
+
 .PHONY: eks-e2e
 eks-e2e: chart-tools ## Run the end-to-end suite on the EKS cluster test/eks built (needs AWS credentials, OUT, TF_VAR_run_id, TF_VAR_api_allowed_cidrs)
 	PATH="$(CHART_PATH)" ./hack/eks-e2e.sh
