@@ -964,41 +964,36 @@ run_case() {
 		diag_nodes+=("$home_node")
 		eventually 120 "$victim carries the untracked group again, held on $home_node (EC2)" untracked "$victim"
 		# Off once the death is known, and never on again while the slot is
-		# on no gateway or its dead one: from the first timeline sample
-		# since the death that shows the group off, which comes within
-		# untracked_off_s, every sample showing the slot on no node, or on
-		# $victim_node (unless that node is its home again), shows the
-		# group off. A sample is stamped when it starts and reads EC2 for
-		# seconds, so the first after the death can see the moment before
-		# the controller knew (an EKS run sampled at the death's second and
-		# read the group still on; the next, 6 s later, read it off): before
-		# that first sample, the group may show on only while the slot is
-		# still on $victim_node. The controller takes it off before it
-		# detaches the slot, so no sample since the death shows it on with
-		# the slot on no node.
-		local died unheld bad off untracked_off_s=30
+		# on no instance or its dead one. Judged from the attachment samples
+		# alone: each reads the slot's attachment and its groups in one EC2
+		# call, so it shows them as they were at one moment (the timeline
+		# reads the pool's status and EC2's groups seconds apart, and a
+		# status from before an attach beside groups read after it looked
+		# like the group on a slot on no node). From the death on, the group
+		# shows only while the slot is still on its dead instance, until the
+		# first sample without it, within untracked_off_s; from then on, no
+		# sample on no instance, or on the dead one (unless the slot comes
+		# home to it), shows it. Its new instance is judged below.
+		kill "$aw" 2>/dev/null || true
+		local ugs died off bad home_instance untracked_off_s=30
+		ugs="$(untracked_ids | paste -sd'|' -)"
+		[[ -n "$ugs" ]] || fail "$c: found none of the cluster's untracked groups (EC2)"
 		died="$(date -u -d "@$start" +%H:%M:%S 2>/dev/null || date -u -r "$start" +%H:%M:%S)"
-		unheld="untracked=yes slot=[^@]*@\$"
-		[[ "$home_node" == "$victim_node" ]] || unheld="untracked=yes slot=[^@]*@($victim_node)?\$"
-		off="$(awk -v d="$died" '$1 >= d && / untracked=no / {print $1; exit}' "$tl")"
-		[[ -n "$off" ]] || fail "$c: $victim's untracked group never came off after its node died (see $tl)"
+		home_instance="$(node_instance "$home_node")"
+		off="$(awk -v d="$died" -v dead="$victim_instance" -v ugs="$ugs" '$1 >= d && ($3 == dead || $3 == "none") && $4 !~ ugs {print $1; exit}' "$aw_file")"
+		[[ -n "$off" ]] || fail "$c: $victim's untracked group never came off after its node died (see $aw_file)"
 		(($(date -u -d "1970-01-01T$off" +%s 2>/dev/null || date -u -j -f %H:%M:%S "$off" +%s) - $(date -u -d "1970-01-01T$died" +%s 2>/dev/null || date -u -j -f %H:%M:%S "$died" +%s) <= untracked_off_s)) ||
-			fail "$c: $victim's untracked group came off at $off, more than ${untracked_off_s}s after its node died at $died (see $tl)"
-		bad="$(awk -v d="$died" -v o="$off" '$1 >= d && $1 < o' "$tl" | grep -E "untracked=yes" | grep -vE "slot=[^@]*@$victim_node\$" || true)"
-		[[ -z "$bad" ]] || fail "$c: $victim carried the untracked group after its node died while not on it: $bad (see $tl)"
-		bad="$(awk -v d="$died" '$1 >= d' "$tl" | grep -E "untracked=yes slot=[^@]*@\$" || true)"
-		[[ -z "$bad" ]] || fail "$c: $victim carried the untracked group on no node after its node died: $bad (see $tl)"
-		bad="$(awk -v o="$off" '$1 >= o' "$tl" | grep -E "$unheld" || true)"
-		[[ -z "$bad" ]] || fail "$c: $victim carried the untracked group again while on no gateway or its dead node: $bad (see $tl)"
-		record "$c: $victim's untracked group off by the sample at $off (died $died), and not on again until held on its new node"
+			fail "$c: $victim's untracked group came off at $off, more than ${untracked_off_s}s after its node died at $died (see $aw_file)"
+		bad="$(awk -v d="$died" -v ugs="$ugs" '$1 >= d && $3 == "none" && $4 ~ ugs' "$aw_file")"
+		[[ -z "$bad" ]] || fail "$c: $victim carried the untracked group on no instance after its node died: $bad (see $aw_file)"
+		bad="$(awk -v o="$off" -v dead="$victim_instance" -v home="$home_instance" -v ugs="$ugs" '$1 >= o && $3 == dead && dead != home && $4 ~ ugs' "$aw_file")"
+		[[ -z "$bad" ]] || fail "$c: $victim carried the untracked group again on its dead instance: $bad (see $aw_file)"
+		record "$c: $victim's untracked group off by the sample at $off (died $died), and not on again on no instance or its dead one"
 		# Attached to its new node without the group: the first sample on
 		# that instance, and every sample still attaching, carry none of the
 		# cluster's untracked groups; it comes on only once the gateway holds
 		# the slot.
-		kill "$aw" 2>/dev/null || true
-		local ugs first_new on_new
-		ugs="$(untracked_ids | paste -sd'|' -)"
-		[[ -n "$ugs" ]] || fail "$c: found none of the cluster's untracked groups (EC2)"
+		local first_new on_new
 		first_new="$(awk -v dead="$victim_instance" '$3 != "none" && $3 != dead' "$aw_file" | head -n 1)"
 		[[ -n "$first_new" ]] || fail "$c: $aw_file never shows $victim attached to another instance"
 		! grep -qE "($ugs)" <<<"$first_new" || fail "$c: $victim was attached to its new node carrying the untracked group: $first_new (see $aw_file)"
