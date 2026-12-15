@@ -15,7 +15,7 @@ name: eks-e2e
 # Once the suite has passed, each job rebuilds its cluster's slots for
 # connection state sync (test/eks with state_sync = true) and runs
 # hack/eks-statesync.sh on the same cluster, at the release's lengths
-# (STREAM_SECONDS 300, CONTROL_SECONDS 120): Direct mode on the IPv4
+# (STREAM_SECONDS 300, CONTROL_SECONDS 180): Direct mode on the IPv4
 # Bottlerocket cluster and the NAT64 one, and behind the Gateway Load
 # Balancer on the IPv4 AL2023 one, which switches route mode to do so. The
 # suite itself runs without state sync: with it, Terraform leaves every
@@ -167,7 +167,7 @@ jobs:
       - name: Prove state sync
         env:
           STREAM_SECONDS: "300"
-          CONTROL_SECONDS: "120"
+          CONTROL_SECONDS: "180"
         run: make eks-statesync
 
       - name: Keep the results
