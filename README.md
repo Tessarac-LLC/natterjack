@@ -23,7 +23,7 @@ highly available, zone-aware egress gateways running on nodes you already have.
   instead of through a managed NAT gateway.
 - **Works with your CNI and service mesh.**
 
-Natterjack v1.2.7 supports AWS (EKS and self-managed Kubernetes on EC2).
+Natterjack v1.2.8 supports AWS (EKS and self-managed Kubernetes on EC2).
 
 ## Documentation
 
