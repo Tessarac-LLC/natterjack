@@ -919,9 +919,11 @@ Only what the controller asserts, and a gateway's word about itself:
   steered TCP both stalled 28 s). Every agent a pass's detaches and
   attaches do not touch is now told before them; the rest after, as before. The kind suite's fake
   cloud now takes as long to detach, and its state sync runs end a
-  gateway as EKS terminates one (`die_like_eks`): the node goes not
-  ready at once, its gateway stops forwarding and goes on answering
-  probes for 15 s.
+  gateway as EKS terminates one (`DEATH=eks`, `die_like_eks`): the node
+  goes not ready at once, its gateway stops forwarding and goes on
+  answering probes for 15 s; or kill it outright (`DEATH=kill`), its
+  node left ready until Kubernetes notices, so the probes and the
+  agents' votes alone see it go. The kind runs cover both.
 - **A probe blip.** `g` seen down for a moment and then up holding its
   address: the mark is disarmed with nothing moved, where today its flows
   are flushed and reset. Its packets in the blip are blackholed.

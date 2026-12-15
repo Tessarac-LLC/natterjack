@@ -74,7 +74,7 @@
 # TCP flow must break (the stand-in's interface never saw it start), which
 # the run then fails on.
 #
-# Usage: [MESH=istio|ambient|linkerd] [IPFAMILY=ipv4|ipv6] [TUNNEL=geneve|wireguard] [ROUTE_MODE=direct|gatewayLoadBalancer] [STATE_SYNC=true|false] [RESTART_LOOPS=n] hack/datapath-e2e.sh [kindnet|cilium|calico] [kindest/node image]
+# Usage: [MESH=istio|ambient|linkerd] [IPFAMILY=ipv4|ipv6] [TUNNEL=geneve|wireguard] [ROUTE_MODE=direct|gatewayLoadBalancer] [STATE_SYNC=true|false] [DEATH=eks|kill] [RESTART_LOOPS=n] hack/datapath-e2e.sh [kindnet|cilium|calico] [kindest/node image]
 # RESTART_LOOPS repeats the agent-restart step n times (1 by default), to
 # catch a rare failure there in one run.
 set -euo pipefail
@@ -109,8 +109,18 @@ case "$state_sync" in true | false) ;; *)
 	;;
 esac
 synced() { [[ "$state_sync" == true ]]; }
+# DEATH says how a state sync run's gateway dies: as EKS terminates an
+# instance (eks: see die_like_eks), or killed outright with its node left
+# ready until Kubernetes notices (kill), when only the source nodes' probes
+# and the agents' votes see it go.
+death="${DEATH:-eks}"
+case "$death" in eks | kill) ;; *)
+	echo "DEATH must be eks or kill, not $death" >&2
+	exit 2
+	;;
+esac
 # With state sync a detach takes as long as EKS's of a terminating
-# instance's slot (about 20 s): the controller waits for it in its pass.
+# instance's slot (about 20 s): the controller's passes see it through.
 detach_delay=1s
 if [[ "$state_sync" == true ]]; then detach_delay=20s; fi
 slot_sg="${SLOT_SG:-untracked}"
@@ -912,6 +922,14 @@ NFT
 		docker kill "$n" >/dev/null 2>&1
 	) &
 }
+# die NODE: a state sync run's gateway node dies as DEATH says.
+die() {
+	if [[ "$death" == eks ]]; then
+		die_like_eks "$1"
+	else
+		docker kill "$1" >/dev/null
+	fi
+}
 # zone_a_spare NODE...: the first zone-a worker that is none of NODE...: with
 # zone a's two gateways named, the only one left, where the steered flows
 # start and the dead gateway's slot comes back.
@@ -1212,7 +1230,7 @@ lb_checks() {
 
 	# Without warning: the node serving eni-a1 dies.
 	start=$(date +%s)
-	if synced; then die_like_eks "$gw"; else docker kill "$gw" >/dev/null; fi
+	if synced; then die "$gw"; else docker kill "$gw" >/dev/null; fi
 	moved() { [[ "$(holder 10.250.1.20)" == eni-a2 ]]; }
 	eventually 60 "eni-a1's target address moves to eni-a2" moved
 	all_ok() {
@@ -1313,7 +1331,8 @@ state_sync_checks() {
 	sleep 5
 
 	start=$(date +%s)
-	die_like_eks "$gw"
+	echo "$gw dies (DEATH=$death)"
+	die "$gw"
 	eventually 60 "$x's egress address moves to $y" holder_is "${egress[$x]}" "$y"
 	eventually 30 "its Elastic IP follows" associated_is "eipalloc-$x" "$y"
 	eventually 30 "the route goes with it, not across zones" route_on "$y"
