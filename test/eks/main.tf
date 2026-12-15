@@ -17,6 +17,22 @@ data "aws_availability_zones" "this" {
     name   = "opt-in-status"
     values = ["opt-in-not-required"]
   }
+
+  # Zones EKS refuses for a cluster's subnets (Amazon EKS user guide,
+  # "View Amazon EKS networking requirements for VPC and subnets").
+  exclude_zone_ids = ["use1-az3", "usw1-az2", "cac1-az3"]
+}
+
+# Where each instance type the run launches is offered: a zone without one
+# would leave a node group or an instance unable to start.
+data "aws_ec2_instance_type_offerings" "this" {
+  for_each      = toset(local.instance_types)
+  location_type = "availability-zone"
+
+  filter {
+    name   = "instance-type"
+    values = [each.key]
+  }
 }
 
 data "aws_caller_identity" "this" {}
@@ -27,9 +43,15 @@ data "aws_eks_cluster_versions" "standard" {
 }
 
 locals {
-  name  = "natterjack-e2e-${var.run_id}"
-  zones = slice(sort(data.aws_availability_zones.this.names), 0, 2)
-  cidr  = "10.40.0.0/16"
+  name = "natterjack-e2e-${var.run_id}"
+  # The first two zones, by name, that offer every instance type the run
+  # launches.
+  instance_types = distinct(concat([var.amd64_instance_type], var.bench ? [var.bench_instance_type] : [var.arm64_instance_type]))
+  zones = slice(sort([
+    for z in data.aws_availability_zones.this.names : z
+    if alltrue([for o in data.aws_ec2_instance_type_offerings.this : contains(o.locations, z)])
+  ]), 0, 2)
+  cidr = "10.40.0.0/16"
 
   # Versions are "1.N"; the newest is the largest N.
   minors             = [for v in data.aws_eks_cluster_versions.standard.cluster_versions : tonumber(split(".", v.cluster_version)[1])]
