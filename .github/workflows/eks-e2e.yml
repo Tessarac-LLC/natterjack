@@ -128,8 +128,32 @@ jobs:
           EOF
           terraform -chdir=test/eks init -input=false
 
+      # While the cluster builds (12 to 18 minutes), the runner compiles what
+      # the suite compiles first: its tools (make chart-tools) and the Go
+      # packages of the release it pushes to the cluster (hack/release.sh:
+      # ko for linux/amd64 and linux/arm64, hack/cli-dist.sh for six
+      # platforms), with the same flags, into the caches the suite reuses.
+      # Cold, they took 11 of the suite's minutes; warm, the state sync
+      # suite's release took under one. A failure here costs only that time:
+      # the suite builds again and reports its own.
       - name: Build the cluster
-        run: terraform -chdir=test/eks apply -input=false -auto-approve
+        run: |
+          (
+            set -e
+            make chart-tools
+            for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+              pkgs=(./cmd/natterjack)
+              [[ "$target" == linux/* ]] && pkgs=(./cmd/controller ./cmd/agent ./cmd/natterjack)
+              CGO_ENABLED=0 GOOS="${target%/*}" GOARCH="${target#*/}" \
+                go build -trimpath -o "$RUNNER_TEMP/warm/$target/" "${pkgs[@]}"
+            done
+          ) >"$RUNNER_TEMP/warm.log" 2>&1 &
+          warm=$!
+          terraform -chdir=test/eks apply -input=false -auto-approve
+          if ! wait "$warm"; then
+            echo "::warning::compiling ahead of the suite failed; it compiles again itself"
+            cat "$RUNNER_TEMP/warm.log"
+          fi
 
       - name: Run the suite
         run: make eks-e2e
