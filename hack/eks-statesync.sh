@@ -670,26 +670,39 @@ record "sync port: every gateway's is open to a node; from the attacker in the s
 # first, so the agent steers it from its first packet), through the
 # gateway whose public address is WANT (any of zone z's when WANT is
 # empty): a flow the load balancer or the node's ring gives another gateway
-# is ended and opened again, from another port. The pod's
-# log is the client's: a partial record as soon as the first answer comes
-# and every 5s, and the final record when it ends. Sets flow_pod and
-# flow_first, the first source outside saw (not printed: a failure inside a
-# command substitution would not end the run).
+# is ended and opened again, from another port. Where a flow may land on
+# another gateway (steered, or routed behind the load balancer, with a
+# WANT), candidates are opened four at a time and the first through WANT is
+# kept, the others ended: one at a time, the tries before a hit (seven in
+# one case of a release run, 11s each) delayed the flows, so the failure,
+# and the end of every flow, by over a minute. The pod's log is the
+# client's: a partial record as soon as the first answer comes and every
+# 5s, and the final record when it ends. Sets flow_pod and flow_first, the
+# first source outside saw (not printed: a failure inside a command
+# substitution would not end the run).
 flow_pod="" flow_first="" tcp_pod="" udp_pod="" case_name=""
 # first_source POD: the first source in POD's records, if any yet.
 # Never fails: a pod still starting has no log yet.
 first_source() { kubectl -n e2e logs "$1" 2>/dev/null | jq -Rr 'fromjson? | select(.sources | length > 0) | .sources[0]' | head -n 1 || true; }
+# flow_through FIRST WANT: FIRST, a flow's first source, is through WANT
+# (any of zone z's slots when WANT is empty).
+flow_through() { [[ -n "$1" ]] && { [[ -n "$2" && "$1" == "$2:"* ]] || [[ -z "$2" && -n "$(slot_of_ip "${1%:*}")" ]]; }; }
 start_flow() {
-	local p="$1" secs="$2" want="$3" kind="${4:-routed}" first="" i pod phase ips steer="off" cmd
+	local p="$1" secs="$2" want="$3" kind="${4:-routed}" i=0 k=1 j pod phase ips steer="off" cmd pending kept
+	local -a batch
+	local -A first=()
 	cmd="exec /usr/local/bin/stream stream -proto $p -target '$target' -duration ${secs}s -progress 5s"
 	if [[ "$kind" == steered ]]; then
 		steer=on cmd="sleep 5; $cmd"
 	fi
-	for ((i = 0; i < 20; i++)); do
-		pod="flow-$p-$case_name-$i"
-		[[ "$kind" == steered ]] && pod="steered-$p-$case_name-$i"
-		kubectl -n e2e delete pod "$pod" --ignore-not-found --grace-period=0 >/dev/null 2>&1 || true
-		kubectl -n e2e apply -f - >/dev/null <<EOF || fail "could not create $pod"
+	if [[ -n "$want" ]] && { [[ "$kind" == steered ]] || $lb; }; then k=4; fi
+	while ((i < 20)); do
+		batch=()
+		for ((j = 0; j < k && i < 20; j++, i++)); do
+			pod="flow-$p-$case_name-$i"
+			[[ "$kind" == steered ]] && pod="steered-$p-$case_name-$i"
+			kubectl -n e2e delete pod "$pod" --ignore-not-found --grace-period=0 >/dev/null 2>&1 || true
+			kubectl -n e2e apply -f - >/dev/null <<EOF || fail "could not create $pod"
 apiVersion: v1
 kind: Pod
 metadata: {name: $pod, labels: {app: statesync-flow, case: $case_name, proto: $p, steer: "$steer"}}
@@ -702,24 +715,43 @@ spec:
       image: "$stream_image"
       command: [sh, -c, "$cmd"]
 EOF
-		first=""
+			batch+=("$pod")
+			first[$pod]=""
+		done
+		# Until a candidate is through WANT, or every one has a first source
+		# or has ended ("-": ended without one).
+		kept=""
 		for _ in $(seq 90); do
-			first="$(first_source "$pod")"
-			[[ -n "$first" ]] && break
-			phase="$(kubectl -n e2e get pod "$pod" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
-			[[ "$phase" == Succeeded || "$phase" == Failed ]] && break
+			pending=0
+			for pod in "${batch[@]}"; do
+				if [[ -z "${first[$pod]}" ]]; then
+					first[$pod]="$(first_source "$pod")"
+					if [[ -z "${first[$pod]}" ]]; then
+						phase="$(kubectl -n e2e get pod "$pod" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+						if [[ "$phase" == Succeeded || "$phase" == Failed ]]; then first[$pod]="-"; else pending=$((pending + 1)); fi
+					fi
+				fi
+				if flow_through "${first[$pod]}" "$want"; then
+					kept="$pod"
+					break 2
+				fi
+			done
+			((pending == 0)) && break
 			sleep 1
 		done
-		if [[ -n "$first" ]] && { [[ -n "$want" && "$first" == "$want:"* ]] || [[ -z "$want" && -n "$(slot_of_ip "${first%:*}")" ]]; }; then
-			flow_pod="$pod" flow_first="$first"
+		for pod in "${batch[@]}"; do
+			[[ "$pod" == "$kept" ]] && continue
+			[[ -n "$kept" ]] || echo "the $kind $p flow of $pod left from \"${first[$pod]#-}\", not ${want:-a slot}; again: $(kubectl -n e2e logs "$pod" 2>&1 | tail -n 2 | tr '\n' ' ')" >&2
+			kubectl -n e2e delete pod "$pod" --grace-period=0 --wait=false >/dev/null 2>&1 || true
+		done
+		if [[ -n "$kept" ]]; then
+			flow_pod="$kept" flow_first="${first[$kept]}"
 			if $v6; then
-				ips="$(kubectl -n e2e get pod "$pod" -o jsonpath='{.status.podIPs[*].ip}')"
-				[[ "$ips" == *:* && "$ips" != *.* ]] || fail "$pod has addresses $ips, not IPv6 alone"
+				ips="$(kubectl -n e2e get pod "$kept" -o jsonpath='{.status.podIPs[*].ip}')"
+				[[ "$ips" == *:* && "$ips" != *.* ]] || fail "$kept has addresses $ips, not IPv6 alone"
 			fi
 			return 0
 		fi
-		echo "the $kind $p flow of $pod left from \"$first\", not ${want:-a slot}; again: $(kubectl -n e2e logs "$pod" 2>&1 | tail -n 2 | tr '\n' ' ')" >&2
-		kubectl -n e2e delete pod "$pod" --grace-period=0 --wait=false >/dev/null 2>&1 || true
 	done
 	fail "no $kind $p flow left through ${want:-a slot} in 20 tries"
 }
