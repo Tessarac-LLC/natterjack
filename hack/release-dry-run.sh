@@ -36,7 +36,7 @@ for c in controller agent cli; do
 	crane export --platform linux/amd64 "$ref" "$work/$c.tar"
 	grep -aq v0.0.0-dryrun.1 "$work/$c.tar" ||
 		fail "$c is not stamped with its release"
-	crane config --platform linux/arm64 "$ref" | grep -q '"architecture":"arm64"' || fail "$c arm64 image is not arm64"
+	grep -q '"architecture":"arm64"' <<<"$(crane config --platform linux/arm64 "$ref")" || fail "$c arm64 image is not arm64"
 done
 
 echo "== chart"
@@ -46,7 +46,7 @@ rendered="$(helm template e2e "$work/pull/natterjack-0.0.0-dryrun.1.tgz" --set c
 grep -qF "image: $(get controller)" <<<"$rendered" || fail "the chart does not install the released controller"
 grep -qF "image: $(get agent)" <<<"$rendered" || fail "the chart does not install the released agent"
 grep -qF "image: $(get cli)" <<<"$rendered" || fail "the chart's doctor test does not run the released CLI"
-helm show chart "$work/pull/natterjack-0.0.0-dryrun.1.tgz" | grep -qx "appVersion: v0.0.0-dryrun.1" || fail "chart appVersion is not the release"
+grep -qx "appVersion: v0.0.0-dryrun.1" <<<"$(helm show chart "$work/pull/natterjack-0.0.0-dryrun.1.tgz")" || fail "chart appVersion is not the release"
 
 echo "== CLI archives"
 want=6

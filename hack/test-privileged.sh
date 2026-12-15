@@ -25,6 +25,7 @@ subnet="172.30.$((RANDOM % 200 + 20)).0/24"
 prefix="${subnet%.0/24}"
 gateway="${prefix}.10" source="${prefix}.11" outsider="${prefix}.12"
 
+# shellcheck disable=SC2329 # run by the EXIT trap
 cleanup() {
 	docker rm -f "$net-gateway" "$net-source" "$net-outsider" >/dev/null 2>&1 || true
 	docker network rm "$net" >/dev/null 2>&1 || true

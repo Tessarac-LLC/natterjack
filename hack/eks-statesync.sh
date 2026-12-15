@@ -54,6 +54,13 @@
 #   [STATESYNC_CASES=terminate,stop,control] [STREAM_SECONDS=600] [CONTROL_SECONDS=180] \
 #   [MAX_GAP_MS=5000 Direct, 20000 load balancer] [MAX_STEERED_GAP_MS=5000] [RUN_BUDGET=9000] [KEEP_ON_FAIL=1] hack/eks-statesync.sh
 set -euo pipefail
+# The whole script is one block: bash reads it all before running any of
+# it, so editing the file while a run (an hour) is under way changes
+# nothing in that run, rather than having bash read on from a shifted
+# offset ("syntax error near unexpected token" past the end of the file).
+# Its checks run through eventually, which shellcheck cannot see inside it.
+# shellcheck disable=SC2329
+{
 ((BASH_VERSINFO[0] >= 4)) || {
 	echo "hack/eks-statesync.sh needs bash 4 or later (associative arrays); macOS: brew install bash" >&2
 	exit 1
@@ -1050,3 +1057,5 @@ step "uninstall"
 kubectl delete egresspool default --timeout=300s >/dev/null || fail "the pool was not deleted"
 helm uninstall "$release" -n "$ns" --wait --timeout 300s >/dev/null || fail "uninstall failed"
 record "PASS: $mode, $($v6 && echo NAT64 || echo IPv4), cases $cases"
+exit
+}

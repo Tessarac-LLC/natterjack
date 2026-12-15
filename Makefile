@@ -39,7 +39,12 @@ CRANE := $(BIN)/crane-$(CRANE_VERSION)
 CHART_PATH := $(BIN)/chart-tools:$(PATH)
 
 .PHONY: check
-check: verify-generated lint test vuln ## Everything CI runs on Go code
+check: verify-generated lint lint-scripts test vuln ## Everything CI runs on Go code, and the scripts' lint
+
+.PHONY: lint-scripts
+lint-scripts: ## bash -n and shellcheck on every script in hack/ (install shellcheck from https://www.shellcheck.net)
+	@for f in hack/*.sh; do bash -n "$$f" || exit 1; done
+	shellcheck hack/*.sh
 
 .PHONY: generate
 generate: $(CONTROLLER_GEN) bpf ## Regenerate deepcopy code, CRDs and the eBPF object
