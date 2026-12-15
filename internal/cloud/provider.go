@@ -48,6 +48,10 @@ type Slot struct {
 	Instance string
 	// InstanceInCluster reports whether Instance belongs to this cluster.
 	InstanceInCluster bool
+	// Detaching reports that a detach from Instance is under way: the
+	// cloud has not let the slot go yet. Its gateway is already told to
+	// stop, so it serves nothing.
+	Detaching bool
 	// RoutedSources are the only IPv4 sources a route table may send through
 	// the slot: on AWS, its VPC's IPv4 blocks, sorted.
 	RoutedSources []string

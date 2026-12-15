@@ -230,7 +230,7 @@ which every such route can fail over.
 
 | State | Meaning | Usual reasons |
 | --- | --- | --- |
-| `Pending` | Valid, not yet on a node | `detaching from an instance whose node is gone`; `moving off node …, which is not ready`, `…, which has no agent`, `…, which already serves slot …`; `moved off node …: <why>` |
+| `Pending` | Valid, not yet on a node | `detaching from an instance whose node is gone`; `detaching from instance …` (the cloud has not finished a detach; reported as `DetachFailed` after 2 minutes); `moving off node …, which is not ready`, `…, which has no agent`, `…, which already serves slot …`; `moved off node …: <why>` |
 | `Attaching` | Attached; the gateway has not yet passed its self-test | `waiting for the gateway to report ready`; `the agent on node … is restarting; the slot moves if it is not back in 45s` |
 | `Active` | Serving | Empty; with `safetyChecks: Warn`, the checks it fails |
 | `Draining` | Leaving its node; established flows continue | `node … is cordoned; moving in 12s`, or any leaving reason above |
@@ -251,7 +251,7 @@ The controller records events on the pool:
 | `SlotActive`, `SlotPending`, `SlotAttaching`, `SlotDraining`, `SlotSpare` | Normal | A slot changes state; the message carries its node and reason |
 | `SlotQuarantined`, `SlotUnschedulable`, `SlotForeign` | Warning | As above |
 | `SlotAttached`, `SlotDetached` | Normal | An attach or detach succeeded, with the reason for a detach |
-| `AttachFailed`, `DetachFailed` | Warning | The cloud refused; the message has its error |
+| `AttachFailed`, `DetachFailed` | Warning | The cloud refused, or a detach has not finished after 2 minutes; the message has its error |
 | `UnclaimedSlots` | Warning | Slots of this cluster that no pool claims, or slots tagged for another cluster |
 | `RouteTablesUntagged` | Warning | A route table sends traffic to the pool's slots without this cluster's routes tag; the message names the tables (cut at 1 kB; the condition has the full list) |
 | `RouteMoved` | Normal | A route-table entry moved off a slot whose gateway stopped serving, or back to its zone; the message names the table, the route, both slots and why |

@@ -804,6 +804,31 @@ func TestDetachTimesOut(t *testing.T) {
 	}
 }
 
+// A plain detach that hangs is issued again when forced (its instance
+// stopped answering), and the inventory reports the slot detaching
+// meanwhile, so the planner sees it through rather than serving it.
+func TestHungDetachIsForced(t *testing.T) {
+	f := newFake(goodENI("eni-a", "us-east-2a"))
+	p := newProvider(f)
+	p.detachWait = 20 * time.Millisecond
+	if err := p.Attach(context.Background(), "eni-a", "i-0a"); err != nil {
+		t.Fatal(err)
+	}
+	f.detachPolls = 1 << 30
+	if err := p.Detach(context.Background(), "eni-a", false); !errors.Is(err, cloud.ErrDetaching) {
+		t.Fatalf("want cloud.ErrDetaching, got %v", err)
+	}
+	if s := slots(t, f)["eni-a"]; !s.Detaching || s.Instance == "" {
+		t.Fatalf("slot %+v; want reported detaching from its instance", s)
+	}
+	if err := p.Detach(context.Background(), "eni-a", true); !errors.Is(err, cloud.ErrDetaching) {
+		t.Fatalf("want cloud.ErrDetaching, got %v", err)
+	}
+	if !slices.Equal(f.forced, []bool{false, true}) {
+		t.Fatalf("detach calls forced %v; want a plain one, then a forced one", f.forced)
+	}
+}
+
 func TestForcedDetach(t *testing.T) {
 	f := newFake(goodENI("eni-a", "us-east-2a"))
 	p := newProvider(f)

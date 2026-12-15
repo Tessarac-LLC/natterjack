@@ -185,6 +185,7 @@ func (p *Provider) Slots(ctx context.Context, d cloud.Discovery) ([]cloud.Slot, 
 		if e.Attachment != nil && e.Attachment.Status != types.AttachmentStatusDetached {
 			s.Instance = aws.ToString(e.Attachment.InstanceId)
 			s.InstanceInCluster = inCluster[s.Instance]
+			s.Detaching = e.Attachment.Status == types.AttachmentStatusDetaching
 		}
 		egress := egressProblems(&s, eips, eipErr)
 		s.Problems = append(problems(e, ins, igw, cidrs, s.EgressIP != ""), egress...)
@@ -961,7 +962,9 @@ func (p *Provider) Detach(ctx context.Context, slotID string, force bool) error 
 	if a == nil || a.Status == types.AttachmentStatusDetached {
 		return nil
 	}
-	if a.Status != types.AttachmentStatusDetaching {
+	// A detach under way is issued again only to force it: a plain one
+	// can hang on an instance that stopped answering.
+	if a.Status != types.AttachmentStatusDetaching || force {
 		_, err = p.ec2.DetachNetworkInterface(ctx, &ec2.DetachNetworkInterfaceInput{AttachmentId: a.AttachmentId, Force: aws.Bool(force)})
 		if err != nil && !isNotFound(err) {
 			return fmt.Errorf("detach %s: %w", slotID, err)
