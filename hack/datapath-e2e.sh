@@ -784,7 +784,7 @@ start_streams() {
 	for p in tcp udp; do
 		for _ in $(seq 20); do
 			cloud_rm "/fakecloud/out/stream-$p.first"
-			docker exec -d "$cloud" sh -c "ip netns exec $1 /fakecloud/fakecloud stream -proto $p -target '$2' -duration ${3}s -first /fakecloud/out/stream-$p.first >/fakecloud/out/stream-$p.part 2>&1; mv /fakecloud/out/stream-$p.part /fakecloud/out/stream-$p.json"
+			docker exec -d "$cloud" sh -c "echo \$\$ >/fakecloud/out/stream-$p.pid; ip netns exec $1 /fakecloud/fakecloud stream -proto $p -target '$2' -duration ${3}s -first /fakecloud/out/stream-$p.first >/fakecloud/out/stream-$p.part 2>&1; mv /fakecloud/out/stream-$p.part /fakecloud/out/stream-$p.json"
 			for _ in $(seq 75); do
 				[[ -s "$work/out/stream-$p.first" ]] && break
 				sleep 0.2
@@ -792,7 +792,9 @@ start_streams() {
 			first="$(cat "$work/out/stream-$p.first" 2>/dev/null || true)"
 			[[ "$first" == "$4:"* ]] && break
 			echo "$p flow from $1 left from \"$first\", not $4; again" >&2
-			docker exec "$cloud" pkill -f "stream -proto $p " >/dev/null 2>&1 || true
+			# By process ID: the fake cloud shares the Docker host's process
+			# namespace, where a pattern would also match another run's flows.
+			docker exec "$cloud" sh -c "s=\$(cat /fakecloud/out/stream-$p.pid) && c=\$(pgrep -P \$s); kill \$s \$c" >/dev/null 2>&1 || true
 			sleep 1
 			first=""
 		done
@@ -830,9 +832,8 @@ streams_broke() {
 # is ended and opened again, from another port. Each flow is its pod's only
 # process (namespace steer, pod stream-tcp or stream-udp), which waits a
 # few seconds first so its node's agent steers it from its first packet;
-# its arguments are in another order than start_streams' clients', whose
-# retries pkill "stream -proto P " in the fake cloud, in the host's process
-# namespace, where these run too;
+# start_streams' retries end only their own flows, by process ID, though
+# the fake cloud shares the host's process namespace, where these run too;
 # its records are the pod's log, a partial one every 5 seconds and the
 # final one last.
 start_steered() {
