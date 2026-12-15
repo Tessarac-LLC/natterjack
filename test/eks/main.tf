@@ -590,6 +590,16 @@ resource "aws_instance" "outside" {
   tags = { Name = "${local.name}-outside" }
 
   depends_on = [aws_route.outside_internet, aws_route.outside_internet6]
+
+  # "Latest AL2023" moves when AWS publishes a new image, and a later apply
+  # in the same run (the suite re-applies to recreate a deleted slot, and to
+  # rebuild the slots for state sync) would replace the instance under the
+  # suite. On release run 49616584297 new images landed at 19:05, 19:12 and
+  # 19:34 UTC, mid-run, and the outside server was replaced. A run keeps the
+  # image it started with.
+  lifecycle {
+    ignore_changes = [ami]
+  }
 }
 
 # The bench's receivers: iperf3 servers outside the VPC, reached from the
@@ -618,6 +628,16 @@ resource "aws_instance" "receiver" {
   tags = { Name = "${local.name}-receiver-${count.index}" }
 
   depends_on = [aws_route.outside_internet]
+
+  # "Latest AL2023" moves when AWS publishes a new image, and a later apply
+  # in the same run (the suite re-applies to recreate a deleted slot, and to
+  # rebuild the slots for state sync) would replace the instance under the
+  # suite. On release run 49616584297 new images landed at 19:05, 19:12 and
+  # 19:34 UTC, mid-run, and the outside server was replaced. A run keeps the
+  # image it started with.
+  lifecycle {
+    ignore_changes = [ami]
+  }
 }
 
 # A name with only an A record, for "outside": the IPv6 variant's pods reach
@@ -709,4 +729,14 @@ resource "aws_instance" "attacker" {
   tags = { Name = "${local.name}-attacker" }
 
   depends_on = [aws_route.public_internet, aws_route.public_internet6]
+
+  # "Latest AL2023" moves when AWS publishes a new image, and a later apply
+  # in the same run (the suite re-applies to recreate a deleted slot, and to
+  # rebuild the slots for state sync) would replace the instance under the
+  # suite. On release run 49616584297 new images landed at 19:05, 19:12 and
+  # 19:34 UTC, mid-run, and the outside server was replaced. A run keeps the
+  # image it started with.
+  lifecycle {
+    ignore_changes = [ami]
+  }
 }
