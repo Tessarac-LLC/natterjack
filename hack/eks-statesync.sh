@@ -1193,18 +1193,21 @@ run_case() {
 		# sample on no instance, or on the dead one (unless the slot comes
 		# home to it), shows it. Its new instance is judged below.
 		kill "$aw" 2>/dev/null || true
-		local ugs died off bad home_instance untracked_off_s=30
+		local ugs died off off_line bad home_instance untracked_off_s=30
 		ugs="$(untracked_ids | paste -sd'|' -)"
 		[[ -n "$ugs" ]] || fail "$c: found none of the cluster's untracked groups (EC2)"
 		died="$(date -u -d "@$start" +%H:%M:%S 2>/dev/null || date -u -r "$start" +%H:%M:%S)"
 		home_instance="$(node_instance "$home_node")"
-		off="$(awk -v d="$died" -v dead="$victim_instance" -v ugs="$ugs" '$1 >= d && ($3 == dead || $3 == "none") && $4 !~ ugs {print $1; exit}' "$aw_file")"
+		# The samples are in order, and more than one can share a second: the
+		# first sample without the group is found by its line, and "again"
+		# means a later line, not a later second.
+		read -r off off_line < <(awk -v d="$died" -v dead="$victim_instance" -v ugs="$ugs" '$1 >= d && ($3 == dead || $3 == "none") && $4 !~ ugs {print $1, NR; exit}' "$aw_file")
 		[[ -n "$off" ]] || fail "$c: $victim's untracked group never came off after its node died (see $aw_file)"
 		(($(date -u -d "1970-01-01T$off" +%s 2>/dev/null || date -u -j -f %H:%M:%S "$off" +%s) - $(date -u -d "1970-01-01T$died" +%s 2>/dev/null || date -u -j -f %H:%M:%S "$died" +%s) <= untracked_off_s)) ||
 			fail "$c: $victim's untracked group came off at $off, more than ${untracked_off_s}s after its node died at $died (see $aw_file)"
 		bad="$(awk -v d="$died" -v ugs="$ugs" '$1 >= d && $3 == "none" && $4 ~ ugs' "$aw_file")"
 		[[ -z "$bad" ]] || fail "$c: $victim carried the untracked group on no instance after its node died: $bad (see $aw_file)"
-		bad="$(awk -v o="$off" -v dead="$victim_instance" -v home="$home_instance" -v ugs="$ugs" '$1 >= o && $3 == dead && dead != home && $4 ~ ugs' "$aw_file")"
+		bad="$(awk -v o="$off_line" -v dead="$victim_instance" -v home="$home_instance" -v ugs="$ugs" 'NR > o && $3 == dead && dead != home && $4 ~ ugs' "$aw_file")"
 		[[ -z "$bad" ]] || fail "$c: $victim carried the untracked group again on its dead instance: $bad (see $aw_file)"
 		record "$c: $victim's untracked group off by the sample at $off (died $died), and not on again on no instance or its dead one"
 		# Attached to its new node without the group: the first sample on
