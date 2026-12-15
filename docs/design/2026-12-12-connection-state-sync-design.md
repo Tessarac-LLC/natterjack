@@ -715,7 +715,7 @@ docs; release v1.2.0.
 
 ## 3. Steered connections follow their egress address (2026-12-14)
 
-### Goal
+### Goal of section 3
 
 With `stateSync: Enabled`, a connection a source node steers (a pod or the
 node selected by a policy) keeps its public address and port when its
