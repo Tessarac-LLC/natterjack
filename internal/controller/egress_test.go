@@ -327,6 +327,33 @@ func TestEgressAndItsRoutesComeHome(t *testing.T) {
 	}
 }
 
+// Home with its address and its routes, the gateway fails a self-test
+// before it reports ready (on EKS, the first self-test after the Elastic IP
+// came home timed out): it still holds its address with the stand-in's
+// flows committed, so its routes stay with it, and are there once it
+// serves. They moved off to the stand-in and stayed there for good.
+func TestRoutesHomeStayThroughAFailedSelfTest(t *testing.T) {
+	slots, nodes := egressCluster()
+	slots[0].Instance, slots[0].SecondaryIPs = "i-w5", []string{"10.0.1.201"}
+	slots[0].Routes = []cloud.Route{{Table: "rtb-1", Destination: "0.0.0.0/0", Zone: "a"}}
+	slots[0].EgressAssociation = cloud.Association{Slot: "eni-1", PrivateIP: "10.0.1.201"}
+	slots[1].SecondaryIPs, slots[1].Routes = []string{"10.0.1.202"}, nil
+	byName(nodes, "gw1").Agent = &Agent{Pod: "agent-gw1", Ready: true, Reported: true, Probed: 4}
+	w5 := byName(nodes, "w5")
+	w5.Agent.Gateway = &v1.Gateway{Pool: "default", SlotID: "eni-1"}
+	w5.Agent.SlotHeld = "eni-1"
+	holds(w5, "10.0.1.201")
+	// SelfTestFailed: neither pending nor waiting for its address.
+	w5.Agent.Pending, w5.Agent.EgressAway, w5.Agent.GatewayReady = false, "", false
+	p := Compute(Input{Pools: pool(syncSpec), Slots: slots, Nodes: nodes, Now: t0})
+	if got := movesOf(p); len(got) != 0 {
+		t.Fatalf("route moves %v; the gateway holding its own address with its flows keeps its routes through a failed self-test", got)
+	}
+	if got := egressMovesOf(p); len(got) != 0 {
+		t.Fatalf("egress moves %v", got)
+	}
+}
+
 // A slot coming home gets its egress address back only once it carries
 // its untracked group: EC2 tracks connections per interface, and an
 // address arriving on a still-tracked interface has it drop the replies of

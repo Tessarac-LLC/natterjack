@@ -460,9 +460,13 @@ func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
 			}
 			if sync && to == s.ID && from == s.ID && !live(s) && s.Instance != "" {
 				// Pending: self-testing; EgressAway: not yet told the address
-				// is home.
+				// is home; holding it: its flows are committed there, and a
+				// self-test that fails before it reports ready (on EKS, the
+				// first after its Elastic IP came home timed out) does not
+				// send its routes, just home with it, to the stand-in for
+				// good. Agents that see it down move them.
 				if n := byInstance[s.Instance]; n != nil && n.Ready && l.down[n.Name] == "" && n.Agent != nil &&
-					(n.Agent.Pending && n.Agent.Gateway != nil && n.Agent.Gateway.SlotID == s.ID || n.Agent.EgressAway == s.ID) {
+					(n.Agent.Gateway != nil && n.Agent.Gateway.SlotID == s.ID && (n.Agent.Pending || out.held(s.ID, ip)) || n.Agent.EgressAway == s.ID) {
 					out.settling[s.ID] = true
 				}
 			}
