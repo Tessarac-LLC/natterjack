@@ -812,12 +812,18 @@ took_over() {
 # view of SLOT, until killed.
 timeline() {
 	set +e
-	local s="$1" f="$2" eg pub
+	local s="$1" f="$2" eg pub at state
 	eg="$(sfield "$s" egress_ip)" pub="$(sfield "$s" public_ip)"
 	while :; do
-		printf '%s egress-on=%s eip-on=%s path-on=%s target-health=%s untracked=%s slot=%s\n' "$(date -u +%H:%M:%S)" \
+		# The pool's view first, EC2's untracked group after it: the
+		# controller takes the group off before it detaches the slot and
+		# writes the status after both, so a sample that shows the slot on
+		# no node read the group after it came off.
+		at="$(date -u +%H:%M:%S)"
+		state="$(kubectl get egresspool default -o jsonpath="{.status.slots[?(@.id==\"$s\")].state}@{.status.slots[?(@.id==\"$s\")].node}" 2>/dev/null)"
+		printf '%s egress-on=%s eip-on=%s path-on=%s target-health=%s untracked=%s slot=%s\n' "$at" \
 			"$(holder "$eg" 2>/dev/null)" "$(eip_on "$pub" 2>/dev/null | tr ' ' /)" "$(path_on "$s" 2>/dev/null)" "$(target_health "$s" 2>/dev/null)" "$(untracked "$s" && echo yes || echo no)" \
-			"$(kubectl get egresspool default -o jsonpath="{.status.slots[?(@.id==\"$s\")].state}@{.status.slots[?(@.id==\"$s\")].node}" 2>/dev/null)" >>"$f"
+			"$state" >>"$f"
 		sleep 1
 	done
 }
@@ -951,7 +957,11 @@ run_case() {
 		# group off. A sample is stamped when it starts and reads EC2 for
 		# seconds, so the first after the death can see the moment before
 		# the controller knew (an EKS run sampled at the death's second and
-		# read the group still on; the next, 6 s later, read it off).
+		# read the group still on; the next, 6 s later, read it off): before
+		# that first sample, the group may show on only while the slot is
+		# still on $victim_node. The controller takes it off before it
+		# detaches the slot, so no sample since the death shows it on with
+		# the slot on no node.
 		local died unheld bad off untracked_off_s=30
 		died="$(date -u -d "@$start" +%H:%M:%S 2>/dev/null || date -u -r "$start" +%H:%M:%S)"
 		unheld="untracked=yes slot=[^@]*@\$"
@@ -960,6 +970,10 @@ run_case() {
 		[[ -n "$off" ]] || fail "$c: $victim's untracked group never came off after its node died (see $tl)"
 		(($(date -u -d "1970-01-01T$off" +%s 2>/dev/null || date -u -j -f %H:%M:%S "$off" +%s) - $(date -u -d "1970-01-01T$died" +%s 2>/dev/null || date -u -j -f %H:%M:%S "$died" +%s) <= untracked_off_s)) ||
 			fail "$c: $victim's untracked group came off at $off, more than ${untracked_off_s}s after its node died at $died (see $tl)"
+		bad="$(awk -v d="$died" -v o="$off" '$1 >= d && $1 < o' "$tl" | grep -E "untracked=yes" | grep -vE "slot=[^@]*@$victim_node\$" || true)"
+		[[ -z "$bad" ]] || fail "$c: $victim carried the untracked group after its node died while not on it: $bad (see $tl)"
+		bad="$(awk -v d="$died" '$1 >= d' "$tl" | grep -E "untracked=yes slot=[^@]*@\$" || true)"
+		[[ -z "$bad" ]] || fail "$c: $victim carried the untracked group on no node after its node died: $bad (see $tl)"
 		bad="$(awk -v o="$off" '$1 >= o' "$tl" | grep -E "$unheld" || true)"
 		[[ -z "$bad" ]] || fail "$c: $victim carried the untracked group again while on no gateway or its dead node: $bad (see $tl)"
 		record "$c: $victim's untracked group off by the sample at $off (died $died), and not on again until held on its new node"
