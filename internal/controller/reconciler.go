@@ -62,8 +62,10 @@ var disruptionTaints = map[string]string{
 
 const terminationHandlerTaintPrefix = "aws-node-termination-handler/"
 
-// avoidFor is how long a node that refused an attach is skipped.
-const avoidFor = 10 * time.Minute
+// DefaultAvoidFor is how long a node that refused an attach (no free
+// network interface slot) is skipped, unless Reconciler.AvoidFor says
+// otherwise.
+const DefaultAvoidFor = 10 * time.Minute
 
 // AgentRestartGrace is how long a slot stays on a node whose agent pod is
 // gone, so that a rolling update of the agents moves no slot. A node that
@@ -109,6 +111,10 @@ type Reconciler struct {
 	// wait for the taker of its egress address to hold it
 	// (DefaultTakeoverTimeout when zero).
 	TakeoverTimeout time.Duration
+	// AvoidFor is how long a node that refused an attach (no free network
+	// interface slot) is skipped before it is tried again (DefaultAvoidFor
+	// when zero).
+	AvoidFor time.Duration
 
 	mu    sync.Mutex
 	avoid map[string]avoided
@@ -1237,7 +1243,11 @@ func (r *Reconciler) avoidNode(node, reason string, now time.Time) {
 	if r.avoid == nil {
 		r.avoid = map[string]avoided{}
 	}
-	r.avoid[node] = avoided{reason: reason, until: now.Add(avoidFor)}
+	d := r.AvoidFor
+	if d <= 0 {
+		d = DefaultAvoidFor
+	}
+	r.avoid[node] = avoided{reason: reason, until: now.Add(d)}
 }
 
 // cloudError adds the identity in use, because most cloud failures at

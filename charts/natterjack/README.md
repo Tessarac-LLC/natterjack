@@ -109,6 +109,7 @@ Annotated examples for common installations are in the
 | `controller.affinity` | object | `{}` | Affinity for controller pods. Empty keeps the default: prefer nodes that serve no gateway, so one node's death does not take a gateway and the controller leader that would repoint its routes. |
 | `controller.aws.region` | string | `""` | AWS region of the cluster's VPC. Required when the controller is enabled. |
 | `controller.enabled` | bool | `true` | Install the controller. Only one controller runs per cluster. |
+| `controller.fullNodeBackoff` | string | `"10m"` | How long a node that refused a slot's attach for want of a free network interface slot is skipped before the controller tries it again. |
 | `controller.image.digest` | string | `""` | Pin by digest; takes precedence over the tag. |
 | `controller.image.repository` | string | `"ghcr.io/tessarac-llc/natterjack-controller"` | Controller image repository. |
 | `controller.image.tag` | string | `""` | Defaults to the chart's appVersion. |

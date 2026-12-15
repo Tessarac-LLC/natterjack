@@ -415,8 +415,12 @@ record "before install: nodes joined and pulled from ECR through VPC endpoints; 
 
 step "install"
 chart_version="${version#v}"
+# The interface limit step waits out the controller's skip of a full node;
+# its default, 10 minutes, would be most of that step's time. The step
+# proves the skip ends and the node is used again, at any length.
+full_backoff=2m
 helm install "$release" "oci://$registry/charts/natterjack" --version "$chart_version" -n "$ns" --create-namespace \
-	--set clusterName="$cluster" --set controller.aws.region="$region" >/dev/null
+	--set clusterName="$cluster" --set controller.aws.region="$region" --set controller.fullNodeBackoff="$full_backoff" >/dev/null
 ds=natterjack-agent
 deploy=natterjack-controller
 kubectl -n "$ns" rollout status "deploy/$deploy" --timeout=300s >/dev/null || fail "controllers did not roll out"
@@ -1002,10 +1006,10 @@ for eni in "${fillers[@]}"; do
 	aws ec2 delete-network-interface --network-interface-id "$eni"
 done
 fillers=()
-# The controller avoids a node that refused an attach for ten minutes, then
-# tries it again on a later sync.
+# The controller avoids a node that refused an attach for fullNodeBackoff
+# ($full_backoff here), then tries it again on a later sync (every 30s).
 on_spare() { [[ "$(slot "$id" state)" == Active && "$(slot "$id" node)" == "$spare" ]]; }
-eventually 720 "$id moves to $spare once it has room" on_spare
+eventually 360 "$id moves to $spare once it has room" on_spare
 kubectl uncordon "$gw" >/dev/null
 record "interface limit: once freed, $id attached to $spare"
 
