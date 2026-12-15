@@ -45,6 +45,9 @@ controller:
   # holds it, with the flows committed, before they move to another serving
   # slot without those flows. It normally takes seconds.
   takeoverTimeout: 30s
+  # -- How long a node that refused a slot's attach for want of a free
+  # network interface slot is skipped before the controller tries it again.
+  fullNodeBackoff: 10m
   leaderElection:
     # -- How long a dead leader's lease keeps the standby replica waiting.
     # Route-table traffic waits for it when the leader's node dies with a

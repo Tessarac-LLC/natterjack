@@ -1172,9 +1172,38 @@ func TestFullNodeIsSkippedAndNamed(t *testing.T) {
 	}
 
 	// Once the avoid window passes, the full node is a candidate again.
-	h.now = h.now.Add(avoidFor + time.Second)
+	h.now = h.now.Add(DefaultAvoidFor + time.Second)
 	if why := h.r.avoided(h.now)["full-1"]; why != "" {
 		t.Fatalf("still avoided: %q", why)
+	}
+}
+
+func TestFullNodeAvoidWindowIsConfigurable(t *testing.T) {
+	h := newHarness(t, "fullwin")
+	h.r.AvoidFor = 2 * time.Minute
+	h.create(&v1.EgressPool{ObjectMeta: metav1.ObjectMeta{Name: "lifecycle"}})
+	h.node("fullwin-1", "us-east-2a")
+	h.agent("fullwin", "fullwin-1")
+	h.cloud.full = map[string]bool{"i-fullwin-1": true}
+	h.cloud.slots["eni-1"] = &cloud.Slot{ID: "eni-1", Zone: "us-east-2a", PublicIP: "203.0.113.1", MAC: "02:00:00:00:00:01", PrivateIP: "10.0.0.5", SubnetCIDR: "10.0.0.0/24", Tags: map[string]string{}}
+
+	refused := h.now
+	if _, err := h.r.Reconcile(h.ctx, request); !errors.Is(err, cloud.ErrNoFreeDeviceIndex) {
+		t.Fatalf("want the attach failure, got %v", err)
+	}
+	if why := h.r.avoided(refused.Add(h.r.AvoidFor - time.Second))["fullwin-1"]; why == "" {
+		t.Fatal("the full node is not avoided within the configured window")
+	}
+	if why := h.r.avoided(refused.Add(h.r.AvoidFor + time.Second))["fullwin-1"]; why != "" {
+		t.Fatalf("still avoided past the configured window: %q", why)
+	}
+
+	// Freed and past the window, the next pass attaches the slot to it.
+	h.cloud.full = nil
+	h.now = refused.Add(h.r.AvoidFor + time.Second)
+	h.reconcile()
+	if h.cloud.instanceOf("eni-1") != "i-fullwin-1" {
+		t.Fatalf("slot on %q, want i-fullwin-1", h.cloud.instanceOf("eni-1"))
 	}
 }
 

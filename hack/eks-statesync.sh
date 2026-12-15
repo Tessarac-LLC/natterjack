@@ -192,6 +192,7 @@ registry="$(out registry)"
 registry_host="${registry%%/*}"
 outside_ip="$(out outside.public_ip)"
 attacker_id="$(out attacker.instance_id)"
+outside_id="$(out outside.instance_id)"
 pool_route="$(out egress_pool_route)"
 grep -qx 'stateSync: Enabled' <<<"$pool_route" || fail "the module's egress_pool_route does not turn stateSync on: $pool_route"
 read -r -a zones <<<"$(jq -r '.zones.value | join(" ")' <<<"$outputs")"
@@ -459,6 +460,163 @@ ct_script='for f in ipv4 ipv6; do
 	nsenter --net=/run/natterjack/netns/gateway conntrack -L -f "$f" 2>&1 | grep -E "port=7000|conntrack" || true
 done'
 
+# The path of the flows across their slot coming home, packet by packet,
+# from the stand-in's takeover until path_secs later: where a TCP flow
+# stalls longer than its UDP sibling (a run on v1.2.6 had steered TCP stall
+# 6.8 s against UDP's 1.4 s at the coming home, and the records could not
+# say which hop lost its packets).
+#
+# path_capture NODE: a throwaway privileged pod on NODE that, for
+# path_secs, prints every packet to or from outside's stream port that the
+# host namespace sees (the pods' links, the tunnel's inner packets, the
+# gateway link) and, from the moment it exists, the gateway namespace (the
+# slot), each with its time (tcpdump -tt); counts the packets of those
+# flows that each namespace's conntrack finds invalid (counters only, no
+# verdict); and ends with conntrack's own statistics in both. Read with
+# path_fetch.
+path_secs="${PATH_CAPTURE_SECONDS:-180}"
+path_pods=()
+path_capture() {
+	local pod
+	pod="path-$(date +%s)-$RANDOM"
+	kubectl -n e2e apply -f - >/dev/null <<EOF || return 1
+apiVersion: v1
+kind: Pod
+metadata: {name: $pod, labels: {app: statesync-path}}
+spec:
+  nodeName: $1
+  hostNetwork: true
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 0
+  tolerations: [{operator: Exists}]
+  containers:
+    - name: path
+      image: "$test_image"
+      command: [bash, -c, $(jq -Rn --arg s "$path_script" '$s'), path, "$path_secs"]
+      securityContext: {privileged: true}
+      volumeMounts: [{name: run, mountPath: /run/natterjack, mountPropagation: HostToContainer}]
+  volumes: [{name: run, hostPath: {path: /run/natterjack}}]
+EOF
+	path_pods+=("$1=$pod")
+}
+# shellcheck disable=SC2016 # expanded on the node, not here
+path_script='secs="$1" gw=/run/natterjack/netns/gateway
+counters() {
+	"$@" nft -f - <<NFT
+table inet njpath
+delete table inet njpath
+table inet njpath {
+	chain prerouting {
+		type filter hook prerouting priority -150; policy accept;
+		meta l4proto tcp th sport 7000 ct state invalid counter
+		meta l4proto tcp th dport 7000 ct state invalid counter
+		meta l4proto udp th sport 7000 ct state invalid counter
+		meta l4proto udp th dport 7000 ct state invalid counter
+	}
+	chain forward {
+		type filter hook forward priority -150; policy accept;
+		meta l4proto tcp th sport 7000 ct state invalid counter
+		meta l4proto tcp th dport 7000 ct state invalid counter
+	}
+}
+NFT
+}
+capture() {
+	local tag="$1"
+	shift
+	"$@" tcpdump -l -n -tt -i any "port 7000" 2>/dev/null | awk -v t="$tag" "{print t, \$0; fflush()}" &
+}
+end=$(($(date +%s) + secs))
+counters
+capture host
+in_gw=false
+while (($(date +%s) < end)); do
+	if ! $in_gw && [[ -e $gw ]] && nsenter --net=$gw true 2>/dev/null; then
+		counters nsenter --net=$gw
+		capture gw nsenter --net=$gw
+		echo "gw namespace watched from $EPOCHREALTIME"
+		in_gw=true
+	fi
+	sleep 0.2
+done
+pkill tcpdump
+sleep 1
+echo "-- invalid packets of port 7000, host namespace"
+nft list table inet njpath
+nft delete table inet njpath
+echo "-- conntrack statistics, host namespace"
+conntrack -S
+if $in_gw; then
+	echo "-- invalid packets of port 7000, gateway namespace"
+	nsenter --net=$gw nft list table inet njpath
+	nsenter --net=$gw nft delete table inet njpath
+	echo "-- conntrack statistics, gateway namespace"
+	nsenter --net=$gw conntrack -S
+fi'
+# path_client POD FILE: the steered TCP client's socket, sampled every
+# 200 ms for path_secs: its retransmission timer, backoff and counts.
+path_client() {
+	# shellcheck disable=SC2016 # expanded in the pod
+	kubectl -n e2e exec "$1" -- bash -c 'end=$(($(date +%s) + $1)); while (($(date +%s) < end)); do echo "@ $EPOCHREALTIME"; ss -tinH state established "( dport = :7000 )"; sleep 0.2; done' path "$path_secs" >"$2" 2>&1 &
+	bg+=("$!")
+}
+# path_outside PORTS...: on outside, per second, the packets of the given
+# ports of the slot's Elastic IP (the steered flows') in and out, so a stall
+# shows on which side of the internet it is. Lines are "SECOND PORT:in=N
+# PORT:out=N ...".
+path_cid=""
+# shellcheck disable=SC2016 # expanded on outside, not here
+path_awk='{
+	for (i = 1; i < NF; i++) if ($i == "IP") { src = $(i + 1); dst = $(i + 3) }
+	sub(/:$/, "", dst)
+	if (src ~ /\.7000$/) { p = dst; d = "out" } else { p = src; d = "in" }
+	sub(/.*\./, "", p)
+	s = int($1); k = p ":" d
+	if (!(s in seen)) { seen[s] = 1; order[++m] = s }
+	n[s, k]++; keys[k] = 1
+}
+END {
+	for (i = 1; i <= m; i++) {
+		s = order[i]; line = s
+		for (k in keys) if ((s, k) in n) line = line " " k "=" n[s, k]
+		print line
+	}
+}'
+path_outside() {
+	local f cmd
+	f="$(printf ' or port %s' "$@")"
+	cmd="command -v tcpdump >/dev/null || dnf -y -q install tcpdump >/dev/null 2>&1
+timeout $path_secs tcpdump -l -n -tt 'port 7000 and (${f# or })' 2>/dev/null | awk '$path_awk'"
+	path_cid="$(aws ssm send-command --instance-ids "$outside_id" --document-name AWS-RunShellScript \
+		--parameters "$(jq -n --arg c "$cmd" --arg t "$((path_secs + 120))" '{commands: [$c], executionTimeout: [$t]}')" \
+		--query Command.CommandId --output text 2>/dev/null)" || path_cid=""
+}
+# path_fetch DIR: every capture into DIR; the pods are deleted.
+path_fetch() {
+	local e n pod i phase s
+	for e in "${path_pods[@]}"; do
+		n="${e%%=*}" pod="${e#*=}"
+		for ((i = 0; i < 30; i++)); do
+			phase="$(kubectl -n e2e get pod "$pod" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+			[[ "$phase" == Succeeded || "$phase" == Failed || -z "$phase" ]] && break
+			sleep 2
+		done
+		kubectl -n e2e logs "$pod" >"$1/path-$n.txt" 2>&1 || true
+		kubectl -n e2e delete pod "$pod" --wait=false >/dev/null 2>&1 || true
+	done
+	path_pods=()
+	if [[ -n "$path_cid" ]]; then
+		for ((i = 0; i < 60; i++)); do
+			s="$(aws ssm get-command-invocation --command-id "$path_cid" --instance-id "$outside_id" --query Status --output text 2>/dev/null || echo Pending)"
+			[[ "$s" =~ ^(Pending|InProgress|Delayed)$ ]] || break
+			sleep 2
+		done
+		aws ssm get-command-invocation --command-id "$path_cid" --instance-id "$outside_id" \
+			--query StandardOutputContent --output text >"$1/path-outside.txt" 2>&1 || true
+		path_cid=""
+	fi
+}
+
 # diag: everything that explains a failure, into $OUT/statesync-diag-*.
 diag() {
 	local d p s n
@@ -506,6 +664,7 @@ diag() {
 		gw_conntrack "$n" >"$d/conntrack-$n.txt" 2>&1 || true
 	done
 	snapshot "at the failure" >"$d/metrics.txt" 2>&1 || true
+	path_fetch "$d"
 	kubectl get egresspools -o yaml >&2 2>/dev/null || true
 	kubectl -n "$ns" get pods -o wide >&2 2>/dev/null || true
 	kubectl get events -A --field-selector involvedObject.kind=EgressPool >&2 2>/dev/null || true
@@ -644,7 +803,8 @@ for n in $(gateways); do
 	eventually 60 "$n's sync port answers a node" sync_port "$n"
 done
 # Nothing outside the nodes reaches it: not the attacker in a slot subnet,
-# on the gateways' own addresses or on any slot address.
+# on the gateways' own addresses or on any slot address. The addresses are
+# probed at once, each for 4 s: one after another they took over a minute.
 probe_ips=("${gw_ips[@]}")
 for s in $(slot_ids); do
 	probe_ips+=("$(sfield "$s" egress_ip)")
@@ -652,7 +812,7 @@ for s in $(slot_ids); do
 	probe_ips+=("$(aws ec2 describe-network-interfaces --network-interface-ids "$s" --query 'NetworkInterfaces[0].PrivateIpAddress' --output text)")
 done
 cid="$(aws ssm send-command --instance-ids "$attacker_id" --document-name AWS-RunShellScript \
-	--parameters "$(jq -n --arg c "for ip in ${probe_ips[*]}; do if timeout 4 bash -c \"exec 3<>/dev/tcp/\$ip/6087\" 2>/dev/null; then echo \"\$ip open\"; else echo \"\$ip closed\"; fi; done" '{commands: [$c]}')" \
+	--parameters "$(jq -n --arg c "for ip in ${probe_ips[*]}; do (if timeout 4 bash -c \"exec 3<>/dev/tcp/\$ip/6087\" 2>/dev/null; then echo \"\$ip open\"; else echo \"\$ip closed\"; fi) & done; wait" '{commands: [$c]}')" \
 	--query Command.CommandId --output text)" || fail "could not run the attacker's probe"
 ssm_done() { [[ "$(aws ssm get-command-invocation --command-id "$cid" --instance-id "$attacker_id" --query Status --output text 2>/dev/null)" =~ ^(Success|Failed|TimedOut|Cancelled)$ ]]; }
 eventually 300 "the attacker's probe of the sync port finished" ssm_done
@@ -669,26 +829,39 @@ record "sync port: every gateway's is open to a node; from the attacker in the s
 # first, so the agent steers it from its first packet), through the
 # gateway whose public address is WANT (any of zone z's when WANT is
 # empty): a flow the load balancer or the node's ring gives another gateway
-# is ended and opened again, from another port. The pod's
-# log is the client's: a partial record as soon as the first answer comes
-# and every 5s, and the final record when it ends. Sets flow_pod and
-# flow_first, the first source outside saw (not printed: a failure inside a
-# command substitution would not end the run).
+# is ended and opened again, from another port. Where a flow may land on
+# another gateway (steered, or routed behind the load balancer, with a
+# WANT), candidates are opened four at a time and the first through WANT is
+# kept, the others ended: one at a time, the tries before a hit (seven in
+# one case of a release run, 11s each) delayed the flows, so the failure,
+# and the end of every flow, by over a minute. The pod's log is the
+# client's: a partial record as soon as the first answer comes and every
+# 5s, and the final record when it ends. Sets flow_pod and flow_first, the
+# first source outside saw (not printed: a failure inside a command
+# substitution would not end the run).
 flow_pod="" flow_first="" tcp_pod="" udp_pod="" case_name=""
 # first_source POD: the first source in POD's records, if any yet.
 # Never fails: a pod still starting has no log yet.
 first_source() { kubectl -n e2e logs "$1" 2>/dev/null | jq -Rr 'fromjson? | select(.sources | length > 0) | .sources[0]' | head -n 1 || true; }
+# flow_through FIRST WANT: FIRST, a flow's first source, is through WANT
+# (any of zone z's slots when WANT is empty).
+flow_through() { [[ -n "$1" ]] && { [[ -n "$2" && "$1" == "$2:"* ]] || [[ -z "$2" && -n "$(slot_of_ip "${1%:*}")" ]]; }; }
 start_flow() {
-	local p="$1" secs="$2" want="$3" kind="${4:-routed}" first="" i pod phase ips steer="off" cmd
+	local p="$1" secs="$2" want="$3" kind="${4:-routed}" i=0 k=1 j pod phase ips steer="off" cmd pending kept
+	local -a batch
+	local -A first=()
 	cmd="exec /usr/local/bin/stream stream -proto $p -target '$target' -duration ${secs}s -progress 5s"
 	if [[ "$kind" == steered ]]; then
 		steer=on cmd="sleep 5; $cmd"
 	fi
-	for ((i = 0; i < 20; i++)); do
-		pod="flow-$p-$case_name-$i"
-		[[ "$kind" == steered ]] && pod="steered-$p-$case_name-$i"
-		kubectl -n e2e delete pod "$pod" --ignore-not-found --grace-period=0 >/dev/null 2>&1 || true
-		kubectl -n e2e apply -f - >/dev/null <<EOF || fail "could not create $pod"
+	if [[ -n "$want" ]] && { [[ "$kind" == steered ]] || $lb; }; then k=4; fi
+	while ((i < 20)); do
+		batch=()
+		for ((j = 0; j < k && i < 20; j++, i++)); do
+			pod="flow-$p-$case_name-$i"
+			[[ "$kind" == steered ]] && pod="steered-$p-$case_name-$i"
+			kubectl -n e2e delete pod "$pod" --ignore-not-found --grace-period=0 >/dev/null 2>&1 || true
+			kubectl -n e2e apply -f - >/dev/null <<EOF || fail "could not create $pod"
 apiVersion: v1
 kind: Pod
 metadata: {name: $pod, labels: {app: statesync-flow, case: $case_name, proto: $p, steer: "$steer"}}
@@ -701,24 +874,43 @@ spec:
       image: "$stream_image"
       command: [sh, -c, "$cmd"]
 EOF
-		first=""
+			batch+=("$pod")
+			first[$pod]=""
+		done
+		# Until a candidate is through WANT, or every one has a first source
+		# or has ended ("-": ended without one).
+		kept=""
 		for _ in $(seq 90); do
-			first="$(first_source "$pod")"
-			[[ -n "$first" ]] && break
-			phase="$(kubectl -n e2e get pod "$pod" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
-			[[ "$phase" == Succeeded || "$phase" == Failed ]] && break
+			pending=0
+			for pod in "${batch[@]}"; do
+				if [[ -z "${first[$pod]}" ]]; then
+					first[$pod]="$(first_source "$pod")"
+					if [[ -z "${first[$pod]}" ]]; then
+						phase="$(kubectl -n e2e get pod "$pod" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+						if [[ "$phase" == Succeeded || "$phase" == Failed ]]; then first[$pod]="-"; else pending=$((pending + 1)); fi
+					fi
+				fi
+				if flow_through "${first[$pod]}" "$want"; then
+					kept="$pod"
+					break 2
+				fi
+			done
+			((pending == 0)) && break
 			sleep 1
 		done
-		if [[ -n "$first" ]] && { [[ -n "$want" && "$first" == "$want:"* ]] || [[ -z "$want" && -n "$(slot_of_ip "${first%:*}")" ]]; }; then
-			flow_pod="$pod" flow_first="$first"
+		for pod in "${batch[@]}"; do
+			[[ "$pod" == "$kept" ]] && continue
+			[[ -n "$kept" ]] || echo "the $kind $p flow of $pod left from \"${first[$pod]#-}\", not ${want:-a slot}; again: $(kubectl -n e2e logs "$pod" 2>&1 | tail -n 2 | tr '\n' ' ')" >&2
+			kubectl -n e2e delete pod "$pod" --grace-period=0 --wait=false >/dev/null 2>&1 || true
+		done
+		if [[ -n "$kept" ]]; then
+			flow_pod="$kept" flow_first="${first[$kept]}"
 			if $v6; then
-				ips="$(kubectl -n e2e get pod "$pod" -o jsonpath='{.status.podIPs[*].ip}')"
-				[[ "$ips" == *:* && "$ips" != *.* ]] || fail "$pod has addresses $ips, not IPv6 alone"
+				ips="$(kubectl -n e2e get pod "$kept" -o jsonpath='{.status.podIPs[*].ip}')"
+				[[ "$ips" == *:* && "$ips" != *.* ]] || fail "$kept has addresses $ips, not IPv6 alone"
 			fi
 			return 0
 		fi
-		echo "the $kind $p flow of $pod left from \"$first\", not ${want:-a slot}; again: $(kubectl -n e2e logs "$pod" 2>&1 | tail -n 2 | tr '\n' ' ')" >&2
-		kubectl -n e2e delete pod "$pod" --grace-period=0 --wait=false >/dev/null 2>&1 || true
 	done
 	fail "no $kind $p flow left through ${want:-a slot} in 20 tries"
 }
@@ -962,6 +1154,18 @@ run_case() {
 		gw_conntrack "$taker_node" >"$OUT/statesync-conntrack-$c-standin.txt" 2>&1 || true
 		record "$c: the stand-in's connection tracking for port 7000 in statesync-conntrack-$c-standin.txt; flows so far:"
 		progress | tee -a "$results"
+		# From here to well past the coming home: the packets at the source,
+		# the stand-in, every node the slot may come home to, and outside,
+		# and the steered TCP client's socket.
+		local pn st su
+		for pn in "$src_a" "$taker_node" $(eligible_in "$z"); do
+			[[ "$pn" == "$victim_node" || " ${path_pods[*]} " == *" $pn="* ]] && continue
+			path_capture "$pn" || echo "$c: could not capture on $pn" >&2
+		done
+		st="$(first_source "$steered_tcp_pod")" su="$(first_source "$steered_udp_pod")"
+		path_outside "${st##*:}" "${su##*:}"
+		path_client "$steered_tcp_pod" "$OUT/statesync-path-$c-client.txt"
+		record "$c: capturing the flows' path for ${path_secs}s on ${#path_pods[@]} nodes and outside (statesync-path-$c-*)"
 	else
 		# Without state sync the address stays with its slot; only the
 		# route or target address fails over.
@@ -1026,6 +1230,8 @@ run_case() {
 		eventually $((secs + 120)) "the flows finish" flows_done
 		kill "$wd" 2>/dev/null || true
 		fetch_flows "$c"
+		mkdir -p "$OUT/statesync-path-$c"
+		path_fetch "$OUT/statesync-path-$c"
 		survived "$c" "$victim_pub" "$secs"
 		took_over "$eg" 2 "$since"
 		# The order EC2 and the controller moved things in: the fast samples

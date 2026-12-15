@@ -68,6 +68,7 @@ func run() error {
 		resync         = flag.Duration("resync", 30*time.Second, "how often to re-read the cloud when nothing in the cluster changes")
 		caSecret       = flag.String("state-sync-ca-secret", "natterjack-statesync-ca", "Secret, in --namespace, holding the CA that signs the certificates gateways of pools with stateSync present to each other; created when first needed and rotated before it expires. Empty signs none")
 		takeover       = flag.Duration("takeover-timeout", controller.DefaultTakeoverTimeout, "with stateSync, how long a dead slot's routes and target address wait for the gateway that took its egress address to say it holds it before moving without its flows")
+		fullBackoff    = flag.Duration("full-node-backoff", controller.DefaultAvoidFor, "how long a node that refused a slot's attach for want of a free network interface slot is skipped before it is tried again")
 		showVersion    = flag.Bool("version", false, "print the release and exit")
 	)
 	opts := zap.Options{}
@@ -90,6 +91,9 @@ func run() error {
 	sel, err := labels.Parse(*agentSelector)
 	if err != nil || sel.Empty() {
 		return fmt.Errorf("--agent-selector %q must be a non-empty label selector", *agentSelector)
+	}
+	if *fullBackoff <= 0 {
+		return fmt.Errorf("--full-node-backoff %s must be positive", *fullBackoff)
 	}
 	ctlSel, err := labels.Parse(*ctlSelector)
 	if err != nil {
@@ -148,6 +152,7 @@ func run() error {
 		IdentityHint:       hint,
 		Resync:             *resync,
 		TakeoverTimeout:    *takeover,
+		AvoidFor:           *fullBackoff,
 		Health:             health,
 		Now:                time.Now,
 		CASecret:           *caSecret,

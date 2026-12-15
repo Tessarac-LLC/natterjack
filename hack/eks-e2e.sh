@@ -415,8 +415,12 @@ record "before install: nodes joined and pulled from ECR through VPC endpoints; 
 
 step "install"
 chart_version="${version#v}"
+# The interface limit step waits out the controller's skip of a full node;
+# its default, 10 minutes, would be most of that step's time. The step
+# proves the skip ends and the node is used again, at any length.
+full_backoff=2m
 helm install "$release" "oci://$registry/charts/natterjack" --version "$chart_version" -n "$ns" --create-namespace \
-	--set clusterName="$cluster" --set controller.aws.region="$region" >/dev/null
+	--set clusterName="$cluster" --set controller.aws.region="$region" --set controller.fullNodeBackoff="$full_backoff" >/dev/null
 ds=natterjack-agent
 deploy=natterjack-controller
 kubectl -n "$ns" rollout status "deploy/$deploy" --timeout=300s >/dev/null || fail "controllers did not roll out"
@@ -1002,10 +1006,10 @@ for eni in "${fillers[@]}"; do
 	aws ec2 delete-network-interface --network-interface-id "$eni"
 done
 fillers=()
-# The controller avoids a node that refused an attach for ten minutes, then
-# tries it again on a later sync.
+# The controller avoids a node that refused an attach for fullNodeBackoff
+# ($full_backoff here), then tries it again on a later sync (every 30s).
 on_spare() { [[ "$(slot "$id" state)" == Active && "$(slot "$id" node)" == "$spare" ]]; }
-eventually 720 "$id moves to $spare once it has room" on_spare
+eventually 360 "$id moves to $spare once it has room" on_spare
 kubectl uncordon "$gw" >/dev/null
 record "interface limit: once freed, $id attached to $spare"
 
@@ -1034,60 +1038,10 @@ gap="$(flow_gap steered-a)"
 flows_in_zone steered-a "${zones[0]}" || fail "a new connection left outside ${zones[0]} after the gateway died"
 record "failover: longest run of failed new connections ${gap}ms; $id active on $(slot "$id" node) after ${moved_after}s"
 if $v6; then routed_check "gateway terminated" "$id" "$held"; fi
-eventually 900 "the node group replaces the terminated node" nodes_ready
-label_gateways
-
-step "gateway node rebooted"
-# The VPC CNI manages every interface on a node that is not tagged no_manage.
-# Across a reboot it must leave the slots alone: a slot it managed would get
-# secondary addresses for pods, and its Elastic IP would leave from them.
-slot_enis() { jq -r '.slots.value[].network_interface_id' <<<"$outputs"; }
-unmanaged() {
-	local eni
-	local want=1
-	# The IPv6 variant's slots have one IPv6 address from the module; the VPC
-	# CNI of an IPv6 cluster would add prefixes.
-	$v6 && want=$'1\t0\t1'
-	for eni in $(slot_enis); do
-		if $v6; then
-			# shellcheck disable=SC2016 # a JMESPath literal, not a shell expansion
-			[[ "$(aws ec2 describe-network-interfaces --network-interface-ids "$eni" \
-				--query 'NetworkInterfaces[0].[length(PrivateIpAddresses), length(Ipv6Prefixes || `[]`), length(Ipv6Addresses || `[]`)]' \
-				--output text)" == "$want" ]] || return 1
-		else
-			[[ "$(aws ec2 describe-network-interfaces --network-interface-ids "$eni" \
-				--query 'length(NetworkInterfaces[0].PrivateIpAddresses)' --output text)" == "$want" ]] || return 1
-		fi
-	done
-}
-gw="$(gw_in "${zones[0]}")"
-id="$(kubectl get egresspool default -o jsonpath="{.status.slots[?(@.node==\"$gw\")].id}")"
-watch_flows steered-a 600
-held=""
-if $v6; then
-	held="$(route_eni "${zones[0]}" "$nat64_prefix" || true)"
-	[[ "$held" == eni-* ]] || fail "could not read which slot ${zones[0]}'s NAT64 route names: $held"
-fi
-if $v6; then watch_flows routed-a 600; fi
-sleep 5
-start=$(date +%s)
-aws ec2 reboot-instances --instance-ids "$(node_instance "$gw")" >/dev/null
-node_down() { [[ "$(kubectl get node "$gw" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" != True ]]; }
-eventually 300 "$gw goes down" node_down
-node_up() { ! node_down; }
-eventually 600 "$gw comes back" node_up
-up_after=$(($(date +%s) - start))
-kubectl -n "$ns" rollout status "ds/$ds" --timeout=300s >/dev/null || fail "the agent on $gw did not come back"
-eventually 300 "every slot active after the reboot" all_active
-for n in $(gateways); do eventually 120 "$n passes its self-test" gw_ready "$n"; done
-sleep 10
-stop_flows steered-a
-gap="$(flow_gap steered-a)"
-((gap <= 3000)) || gap_fail steered-a "new connections failed for ${gap}ms after $gw rebooted"
-flows_in_zone steered-a "${zones[0]}" || fail "a new connection left outside ${zones[0]} after $gw rebooted"
-unmanaged || fail "the VPC CNI added addresses to a slot interface after the reboot"
-record "reboot: $gw back after ${up_after}s; $id on $(slot "$id" node); longest run of failed new connections ${gap}ms; no slot interface gained a secondary address"
-if $v6; then routed_check reboot "$id" "$held"; fi
+# The node group replaces the terminated node while the next two steps run:
+# they need no spare in ${zones[0]} (the slot deleted is in ${zones[1]}, and
+# losing the workload identity moves no slot). The reboot does: its slot
+# moves to the replacement.
 
 step "slot deleted"
 id="$(jq -r --arg z "${zones[1]}" '.slots.value[$z + "/1"].network_interface_id' <<<"$outputs")"
@@ -1181,6 +1135,60 @@ replicas_ready() {
 }
 eventually 120 "every controller replica ready, credentials included" replicas_ready
 record "identity restored: CloudAccess True after $restarts restart(s); every controller replica ready"
+
+step "gateway node rebooted"
+eventually 900 "the node group replaces the terminated node" nodes_ready
+label_gateways
+# The VPC CNI manages every interface on a node that is not tagged no_manage.
+# Across a reboot it must leave the slots alone: a slot it managed would get
+# secondary addresses for pods, and its Elastic IP would leave from them.
+slot_enis() { jq -r '.slots.value[].network_interface_id' <<<"$outputs"; }
+unmanaged() {
+	local eni
+	local want=1
+	# The IPv6 variant's slots have one IPv6 address from the module; the VPC
+	# CNI of an IPv6 cluster would add prefixes.
+	$v6 && want=$'1\t0\t1'
+	for eni in $(slot_enis); do
+		if $v6; then
+			# shellcheck disable=SC2016 # a JMESPath literal, not a shell expansion
+			[[ "$(aws ec2 describe-network-interfaces --network-interface-ids "$eni" \
+				--query 'NetworkInterfaces[0].[length(PrivateIpAddresses), length(Ipv6Prefixes || `[]`), length(Ipv6Addresses || `[]`)]' \
+				--output text)" == "$want" ]] || return 1
+		else
+			[[ "$(aws ec2 describe-network-interfaces --network-interface-ids "$eni" \
+				--query 'length(NetworkInterfaces[0].PrivateIpAddresses)' --output text)" == "$want" ]] || return 1
+		fi
+	done
+}
+gw="$(gw_in "${zones[0]}")"
+id="$(kubectl get egresspool default -o jsonpath="{.status.slots[?(@.node==\"$gw\")].id}")"
+watch_flows steered-a 600
+held=""
+if $v6; then
+	held="$(route_eni "${zones[0]}" "$nat64_prefix" || true)"
+	[[ "$held" == eni-* ]] || fail "could not read which slot ${zones[0]}'s NAT64 route names: $held"
+fi
+if $v6; then watch_flows routed-a 600; fi
+sleep 5
+start=$(date +%s)
+aws ec2 reboot-instances --instance-ids "$(node_instance "$gw")" >/dev/null
+node_down() { [[ "$(kubectl get node "$gw" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" != True ]]; }
+eventually 300 "$gw goes down" node_down
+node_up() { ! node_down; }
+eventually 600 "$gw comes back" node_up
+up_after=$(($(date +%s) - start))
+kubectl -n "$ns" rollout status "ds/$ds" --timeout=300s >/dev/null || fail "the agent on $gw did not come back"
+eventually 300 "every slot active after the reboot" all_active
+for n in $(gateways); do eventually 120 "$n passes its self-test" gw_ready "$n"; done
+sleep 10
+stop_flows steered-a
+gap="$(flow_gap steered-a)"
+((gap <= 3000)) || gap_fail steered-a "new connections failed for ${gap}ms after $gw rebooted"
+flows_in_zone steered-a "${zones[0]}" || fail "a new connection left outside ${zones[0]} after $gw rebooted"
+unmanaged || fail "the VPC CNI added addresses to a slot interface after the reboot"
+record "reboot: $gw back after ${up_after}s; $id on $(slot "$id" node); longest run of failed new connections ${gap}ms; no slot interface gained a secondary address"
+if $v6; then routed_check reboot "$id" "$held"; fi
 
 step "Terraform sees no drift"
 set +e

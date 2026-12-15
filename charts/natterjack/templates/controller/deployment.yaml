@@ -46,6 +46,7 @@ spec:
             - --health-probe-bind-address=:{{ .Values.controller.ports.health }}
             - --resync={{ .Values.controller.resync }}
             - --takeover-timeout={{ .Values.controller.takeoverTimeout }}
+            - --full-node-backoff={{ .Values.controller.fullNodeBackoff }}
             - --state-sync-ca-secret={{ include "natterjack.fullname" . }}-statesync-ca
             - --leader-lease-duration={{ .Values.controller.leaderElection.leaseDuration }}
             - --leader-renew-deadline={{ .Values.controller.leaderElection.renewDeadline }}
