@@ -241,3 +241,34 @@ func TestHungDetachIsForcedWhenItsNodeGoesNotReady(t *testing.T) {
 		t.Fatalf("ops %v: forced %d times; want once", h.cloud.ops, forced)
 	}
 }
+
+// A detach the cloud finishes within a pass's Detach leaves its slot free
+// with no attach planned (the plan saw it still detaching): the next pass,
+// which attaches it, comes within a second, not after the 5 s that only
+// observes attachments; until then the zone has one gateway fewer.
+func TestFinishedDetachIsAttachedPromptly(t *testing.T) {
+	h, gw, other := detachCluster(t, "prompt", 30)
+	h.setNode(gw, func(n *corev1.Node) { n.Spec.Unschedulable = true }, false)
+	h.reconcile()
+	h.now = h.now.Add(31 * time.Second)
+	h.cloud.slowDetach = map[string]int{"eni-1": 2}
+	h.reconcile()
+	h.now = h.now.Add(time.Second)
+	h.reconcile()
+	h.now = h.now.Add(time.Second)
+	res, err := h.r.Reconcile(h.ctx, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.cloud.slots["eni-1"].Instance != "" {
+		t.Fatalf("eni-1 on %q; want its detach finished this pass", h.cloud.slots["eni-1"].Instance)
+	}
+	if res.RequeueAfter <= 0 || res.RequeueAfter > time.Second {
+		t.Fatalf("requeue after %s once eni-1 is free with no attach planned; want within 1s", res.RequeueAfter)
+	}
+	h.now = h.now.Add(res.RequeueAfter)
+	h.reconcile()
+	if to := h.cloud.instanceOf("eni-1"); to != "i-"+other {
+		t.Fatalf("eni-1 on %q the pass after; want %s", to, other)
+	}
+}
