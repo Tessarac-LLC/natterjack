@@ -19,7 +19,7 @@ hero:
       - {comment: "Slots come from your Terraform; then:"}
       - {command: "helm install natterjack \\"}
       - {cont: "oci://ghcr.io/tessarac-llc/charts/natterjack \\"}
-      - {cont: "--version 1.2.4 \\"}
+      - {cont: "--version 1.2.5 \\"}
       - {cont: "--namespace natterjack \\"}
       - {cont: "--create-namespace \\"}
       - {cont: "--set clusterName=prod-east \\"}
