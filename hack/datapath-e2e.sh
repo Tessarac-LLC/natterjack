@@ -102,6 +102,14 @@ case "$send_next" in true | false) ;; *)
 	exit 2
 	;;
 esac
+# STREAM_SECONDS: how long a state sync run's flows last. They must outlast
+# the gateway's death, its slot's move and its coming home: about 60 s
+# after they start on kind (measured), so 120 leaves as much again.
+stream_secs="${STREAM_SECONDS:-120}"
+if [[ ! "$stream_secs" =~ ^[0-9]+$ ]] || ((stream_secs < 90)); then
+	echo "STREAM_SECONDS must be a whole number from 90, not '$stream_secs'" >&2
+	exit 2
+fi
 state_sync="${STATE_SYNC:-false}"
 case "$state_sync" in true | false) ;; *)
 	echo "STATE_SYNC must be true or false, not $state_sync" >&2
@@ -1218,7 +1226,7 @@ lb_checks() {
 	# node, so that coming home is proven with them open too.
 	local secs=90
 	if synced; then
-		secs=240
+		secs=$stream_secs
 		# Two flows are steered, from a pod on zone a's third node, where
 		# eni-a1 comes back.
 		src="$(zone_a_spare "$gw" "$gw2")"
@@ -1328,8 +1336,8 @@ state_sync_checks() {
 	# comes back.
 	src="$(zone_a_spare "$gw" "$gw2")"
 	[[ -n "$src" ]] || fail "zone a has no worker besides its gateways $gw and $gw2 for the steered flows"
-	start_steered "$src" "${public[$x]}" 420
-	start_streams "$inst" "$(at 203.0.113.1):7000" 240 "${public[$x]}"
+	start_steered "$src" "${public[$x]}" $((stream_secs + 180))
+	start_streams "$inst" "$(at 203.0.113.1):7000" "$stream_secs" "${public[$x]}"
 	eventually 90 "$gw2 caches the flows of $x's egress address" caches "$gw2" 4
 	watch_invalid
 	sleep 5
@@ -1364,10 +1372,10 @@ state_sync_checks() {
 	echo "$x's gateway self-tests failed on purpose on its way home: $((1 - $(self_test_faults_left "${public[$x]}"))) of 1"
 	streams_done && fail "the flows ended before $x came home: lengthen them"
 	steered_done && fail "the steered flows ended before $x came home: lengthen them: $(steered_state)"
-	eventually 300 "the long flows finish" streams_done
-	streams_survived "${public[$x]}" 240
+	eventually $((stream_secs + 60)) "the long flows finish" streams_done
+	streams_survived "${public[$x]}" "$stream_secs"
 	eventually 240 "the steered flows finish" steered_done
-	steered_survived "${public[$x]}" 420
+	steered_survived "${public[$x]}" $((stream_secs + 180))
 	took_over "${egress[$x]}" 2
 	no_invalid "$gw2" "$(slot "$x" node)"
 	if [[ "$slot_sg" == untracked ]]; then
