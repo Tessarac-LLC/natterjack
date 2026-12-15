@@ -540,6 +540,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 		}
 	}
 	detaching := map[string]bool{}
+	freed := false
 	for _, d := range plan.Detaches {
 		if a := agentOn(nodes, d.Node); a != "" {
 			if err := r.setAgent(ctx, agents[a], nil); err != nil {
@@ -578,6 +579,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 		}
 		delete(starts, d.Slot)
 		detached(d.Slot, st.node, st.reason)
+		if !slices.ContainsFunc(plan.Attaches, func(a Attach) bool { return a.Slot == d.Slot }) {
+			// Free now, but planned while still attached: the next pass
+			// attaches it.
+			freed = true
+		}
 	}
 	r.mu.Lock()
 	r.detachStarts = starts
@@ -660,8 +666,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 		// Observe the attachments the cloud just made.
 		after = min(after, 5*time.Second)
 	}
-	if len(detaching) > 0 {
-		// Attach the slots still detaching once they are free.
+	if len(detaching) > 0 || freed {
+		// Attach the slots still detaching once they are free, and those
+		// whose detach finished this pass at once: until then their zone
+		// has a gateway fewer.
 		after = min(after, time.Second)
 	}
 	if len(untrackedErrs) > 0 {
