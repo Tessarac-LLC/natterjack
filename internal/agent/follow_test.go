@@ -277,8 +277,8 @@ func TestFollowTakeoverAndComingHome(t *testing.T) {
 	setGateway(s, withHeld(syncGateway(t, "web", "a3", e1, []string{e1}, "a2")))
 	s.Now = t0.Add(31 * time.Second)
 	d = pass(t, s, m)
-	if len(d.Redirects) != 0 || !slices.Equal(d.Armed, []uint32{m1}) || d.FollowNext != DefaultFollowWait {
-		t.Fatalf("redirects %v armed %v next %v: between holders a1's mark waits", d.Redirects, d.Armed, d.FollowNext)
+	if d.Redirects[m1] != m2 || !slices.Equal(d.Armed, []uint32{m1}) || d.FollowNext != DefaultHandoverWait {
+		t.Fatalf("redirects %v armed %v next %v: between holders a1's flows stay with a2", d.Redirects, d.Armed, d.FollowNext)
 	}
 	// a3 commits a2's flows of e1 and says it holds it.
 	setGateway(s, syncGateway(t, "web", "a3", e1, []string{e1}, "a2"))
@@ -512,9 +512,15 @@ func TestFollowHolderThroughItsAgentRestart(t *testing.T) {
 	if d = pass(t, s, m); d.Redirects[m1] != m2 {
 		t.Fatalf("redirects %v through the holder's restart", d.Redirects)
 	}
+	// The controller takes the address off a2 and no gateway claims it
+	// yet: a2 carries the flows it tracks for the handover wait, no longer.
 	setGateway(s, syncGateway(t, "web", "a2", e2, []string{e2}, "a1"))
+	if d = pass(t, s, m); d.Redirects[m1] != m2 {
+		t.Fatalf("redirects %v: the holder of the last pass is kept while the address moves", d.Redirects)
+	}
+	s.Now = t0.Add(DefaultHandoverWait)
 	if d = pass(t, s, m); len(d.Redirects) != 0 {
-		t.Fatalf("redirects %v to a gateway assigned without the address", d.Redirects)
+		t.Fatalf("redirects %v to a gateway assigned without the address past the handover wait", d.Redirects)
 	}
 }
 
@@ -916,8 +922,15 @@ func TestFollowStaleClaimIsNotFollowed(t *testing.T) {
 	moved.Status.Conditions = holder.Status.Conditions
 	setGateway(s, moved)
 	s.Now = t0.Add(time.Second)
-	if d = pass(t, s, m); len(d.Redirects) != 0 || d.FollowNext != 10*time.Second {
-		t.Fatalf("redirects %v next %v: a claim of an older assignment is followed", d.Redirects, d.FollowNext)
+	// Its claim is not followed: a2 is kept only as the holder of the last
+	// pass while the address moves, for the handover wait (here the
+	// shorter follow wait), which the wait then counts from.
+	if d = pass(t, s, m); d.Redirects[m1] != m2 || d.FollowNext != 10*time.Second {
+		t.Fatalf("redirects %v next %v: the holder of the last pass is kept for the handover", d.Redirects, d.FollowNext)
+	}
+	s.Now = t0.Add(10 * time.Second)
+	if d = pass(t, s, m); d.Redirects[m1] != m2 || d.FollowNext != time.Second {
+		t.Fatalf("redirects %v next %v: within the handover", d.Redirects, d.FollowNext)
 	}
 	s.Now = t0.Add(11 * time.Second)
 	if d = pass(t, s, m); !slices.Contains(d.Failed, m1) || !slices.Equal(d.Expired, []netip.Addr{a1}) {
@@ -1108,4 +1121,123 @@ func TestFollowTakenOverNeedsAUsableHolderAndPeers(t *testing.T) {
 			t.Fatalf("armed %v towards a holder without a tunnel", d.Armed)
 		}
 	})
+}
+
+// notServing is p with its agent not serving its slot yet (self-tests
+// pending), whatever it holds.
+func notServing(p corev1.Pod) corev1.Pod {
+	p = *p.DeepCopy()
+	for i, c := range p.Status.Conditions {
+		if c.Type == v1.ConditionGatewayReady {
+			p.Status.Conditions[i].Status = corev1.ConditionFalse
+		}
+	}
+	return p
+}
+
+// Coming home, the home commits the synced flows and claims its address
+// before its self-tests pass, and blackholes what is sent to it until it
+// serves (measured on EKS: about 5 s), while the stand-in still forwards
+// and translates the flows it tracks. The flows stay with the stand-in
+// until the home serves, for at most the handover wait.
+func TestFollowStaysWithTheStandInUntilTheHomeServes(t *testing.T) {
+	setup := func(t *testing.T) (*Snapshot, *Marks, uint32, uint32) {
+		m := mustMarks(t)
+		s := syncWorld(t)
+		d := pass(t, s, m)
+		m1, m2 := markOf(t, d, a1), markOf(t, d, a2)
+		s.Down = map[netip.Addr]bool{a1: true}
+		pass(t, s, m)
+		setGateway(s, syncGateway(t, "web", "a2", e2, []string{e1, e2}, "a1"))
+		if d = pass(t, s, m); d.Redirects[m1] != m2 {
+			t.Fatalf("redirects %v: a1's flows follow e1 to a2", d.Redirects)
+		}
+		dropGateway(s, "a1")
+		// The controller moves e1 home to a3, which has committed a2's
+		// flows and claims it, its self-tests pending.
+		setGateway(s, syncGateway(t, "web", "a2", e2, []string{e2}, "a3"))
+		setGateway(s, notServing(syncGateway(t, "web", "a3", e1, []string{e1}, "a2")))
+		s.Now = t0.Add(10 * time.Second)
+		if d = pass(t, s, m); d.Redirects[m1] != m2 || d.FollowNext != DefaultHandoverWait {
+			t.Fatalf("redirects %v next %v: a1's flows stay with a2 while a3 does not serve", d.Redirects, d.FollowNext)
+		}
+		s.Now = t0.Add(15 * time.Second)
+		if d = pass(t, s, m); d.Redirects[m1] != m2 || d.FollowNext != DefaultHandoverWait-5*time.Second {
+			t.Fatalf("redirects %v next %v: still with a2", d.Redirects, d.FollowNext)
+		}
+		return s, m, m1, m2
+	}
+
+	t.Run("home serves", func(t *testing.T) {
+		s, m, m1, _ := setup(t)
+		setGateway(s, syncGateway(t, "web", "a3", e1, []string{e1}, "a2"))
+		s.Now = t0.Add(16 * time.Second)
+		d := pass(t, s, m)
+		if m3 := markOf(t, d, a3); d.Redirects[m1] != m3 || d.FollowNext != 0 {
+			t.Fatalf("redirects %v next %v: a1's flows follow e1 home to a3 (%#x) once it serves", d.Redirects, d.FollowNext, m3)
+		}
+		if f := d.Follows[a1]; !f.Handover.IsZero() || f.Holder != a3 {
+			t.Fatalf("follow %+v", f)
+		}
+	})
+
+	t.Run("bound", func(t *testing.T) {
+		s, m, m1, _ := setup(t)
+		s.Now = t0.Add(10*time.Second + DefaultHandoverWait)
+		d := pass(t, s, m)
+		if m3 := markOf(t, d, a3); d.Redirects[m1] != m3 {
+			t.Fatalf("redirects %v: past the handover wait a1's flows go to a3 (%#x), serving or not", d.Redirects, m3)
+		}
+	})
+
+	t.Run("no claim, bound", func(t *testing.T) {
+		// a3 never claims: a2 is kept for the handover wait, then the
+		// mark waits, the follow wait counted from the handover's start.
+		s, m, m1, m2 := setup(t)
+		setGateway(s, withHeld(notServing(syncGateway(t, "web", "a3", e1, []string{e1}, "a2"))))
+		s.Now = t0.Add(29 * time.Second)
+		if d := pass(t, s, m); d.Redirects[m1] != m2 {
+			t.Fatalf("redirects %v: within the handover", d.Redirects)
+		}
+		s.Now = t0.Add(30 * time.Second)
+		d := pass(t, s, m)
+		if len(d.Redirects) != 0 || d.FollowNext != DefaultFollowWait-DefaultHandoverWait {
+			t.Fatalf("redirects %v next %v: past the handover the mark waits what is left of the follow wait", d.Redirects, d.FollowNext)
+		}
+	})
+
+	t.Run("stand-in down", func(t *testing.T) {
+		s, m, m1, _ := setup(t)
+		s.Down[a2] = true
+		d := pass(t, s, m)
+		if m3 := markOf(t, d, a3); d.Redirects[m1] != m3 {
+			t.Fatalf("redirects %v: a stand-in seen down is not kept", d.Redirects)
+		}
+	})
+
+	t.Run("stand-in drained", func(t *testing.T) {
+		s, m, m1, _ := setup(t)
+		p := syncGateway(t, "web", "a2", e2, []string{e2}, "a3")
+		p.Annotations[v1.AnnotationDrainStarted] = "now"
+		setGateway(s, p)
+		d := pass(t, s, m)
+		if m3 := markOf(t, d, a3); d.Redirects[m1] != m3 {
+			t.Fatalf("redirects %v: a draining stand-in is not kept", d.Redirects)
+		}
+	})
+}
+
+// A first takeover is never delayed: with no holder before it, a taker
+// that claims the address is followed at once, serving or not.
+func TestFollowFirstTakerNotServingIsFollowed(t *testing.T) {
+	m := mustMarks(t)
+	s := syncWorld(t)
+	d := pass(t, s, m)
+	m1, m2 := markOf(t, d, a1), markOf(t, d, a2)
+	s.Down = map[netip.Addr]bool{a1: true}
+	pass(t, s, m)
+	setGateway(s, notServing(syncGateway(t, "web", "a2", e2, []string{e1, e2}, "a1")))
+	if d = pass(t, s, m); d.Redirects[m1] != m2 {
+		t.Fatalf("redirects %v", d.Redirects)
+	}
 }

@@ -419,6 +419,8 @@ func (a *Agent) follow(d *agent.Desired) {
 			a.Log.Info("steered flows of a lost gateway wait for its egress address", "gateway", ip, "egress", f.Egress)
 		case f.Armed && f.Holder.IsValid() && f.Holder != old.Holder:
 			a.Log.Info("steered flows of a lost gateway follow its egress address", "gateway", ip, "egress", f.Egress, "to", f.Holder)
+		case f.Armed && !f.Handover.IsZero() && old.Handover.IsZero():
+			a.Log.Info("steered flows of a lost gateway stay with its holder while its egress address moves to a gateway not serving yet", "gateway", ip, "egress", f.Egress, "holder", f.Holder)
 		case f.Armed && !f.Holder.IsValid() && old.Holder.IsValid():
 			a.Log.Info("steered flows of a lost gateway wait: no gateway holds its egress address now", "gateway", ip, "egress", f.Egress, "was", old.Holder)
 		case !f.Armed && old.Armed:
