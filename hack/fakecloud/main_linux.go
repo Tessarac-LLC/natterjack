@@ -107,7 +107,7 @@ func run(configPath, listen, out string, detachDelay time.Duration) error {
 	}
 	serveStream(ctx, streamTCP, streamUDP)
 	errs := make(chan error, 3)
-	whoamiSrv := &http.Server{Handler: http.HandlerFunc(whoami), ReadHeaderTimeout: 10 * time.Second}
+	whoamiSrv := &http.Server{Handler: selfTest(whoami), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		errs <- whoamiSrv.Serve(tls.NewListener(tlsLn, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}))
 	}()

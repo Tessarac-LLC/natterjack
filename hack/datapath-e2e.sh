@@ -639,6 +639,10 @@ whoami_from() { docker exec "$1" curl -fsS --max-time 5 http://203.0.113.1/; }
 # The fake's admin API is asked from a node: the kind network is not
 # routable from the host on every platform (Docker Desktop on macOS).
 fake_state() { docker exec "$cluster-control-plane" curl -fsS --max-time 5 "http://$cloud_ip:4566/_fake/state"; }
+# fail_self_tests IP N: the next N self-tests from public address IP fail;
+# self_test_faults_left IP: how many of them have not happened yet.
+fail_self_tests() { docker exec "$cluster-control-plane" curl -fsS --max-time 5 -X POST "http://$cloud_ip:4566/_fake/fail-self-test?ip=$1&count=$2"; }
+self_test_faults_left() { docker exec "$cluster-control-plane" curl -fsS --max-time 5 "http://$cloud_ip:4566/_fake/fail-self-test?ip=$1"; }
 # holder IP: the slot holding secondary address IP; associated ALLOC: the
 # slot its Elastic IP is associated on.
 holder() { fake_state | jq -r --arg ip "$1" '.secondary[$ip] // ""'; }
@@ -1351,8 +1355,13 @@ state_sync_checks() {
 	# The flows run throughout.
 	elsewhere() { [[ -n "$(slot "$x" node)" && "$(slot "$x" node)" != "$gw" ]]; }
 	eventually 180 "$x moves to another node" elsewhere
+	# Its new gateway's first self-test once its address and Elastic IP
+	# are home fails, as one did on EKS: the gateway holds its address with
+	# the stand-in's flows, and the route home with it stays.
+	fail_self_tests "${public[$x]}" 1
 	home() { [[ "$(holder "${egress[$x]}")" == "$x" && "$(associated "eipalloc-$x")" == "$x" ]] && slot_is "$x" Active && route_on "$x"; }
 	eventually 180 "$x serves again, with its egress address, Elastic IP and route" home
+	echo "$x's gateway self-tests failed on purpose on its way home: $((1 - $(self_test_faults_left "${public[$x]}"))) of 1"
 	streams_done && fail "the flows ended before $x came home: lengthen them"
 	steered_done && fail "the steered flows ended before $x came home: lengthen them: $(steered_state)"
 	eventually 300 "the long flows finish" streams_done
