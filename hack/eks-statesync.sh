@@ -644,7 +644,8 @@ for n in $(gateways); do
 	eventually 60 "$n's sync port answers a node" sync_port "$n"
 done
 # Nothing outside the nodes reaches it: not the attacker in a slot subnet,
-# on the gateways' own addresses or on any slot address.
+# on the gateways' own addresses or on any slot address. The addresses are
+# probed at once, each for 4 s: one after another they took over a minute.
 probe_ips=("${gw_ips[@]}")
 for s in $(slot_ids); do
 	probe_ips+=("$(sfield "$s" egress_ip)")
@@ -652,7 +653,7 @@ for s in $(slot_ids); do
 	probe_ips+=("$(aws ec2 describe-network-interfaces --network-interface-ids "$s" --query 'NetworkInterfaces[0].PrivateIpAddress' --output text)")
 done
 cid="$(aws ssm send-command --instance-ids "$attacker_id" --document-name AWS-RunShellScript \
-	--parameters "$(jq -n --arg c "for ip in ${probe_ips[*]}; do if timeout 4 bash -c \"exec 3<>/dev/tcp/\$ip/6087\" 2>/dev/null; then echo \"\$ip open\"; else echo \"\$ip closed\"; fi; done" '{commands: [$c]}')" \
+	--parameters "$(jq -n --arg c "for ip in ${probe_ips[*]}; do (if timeout 4 bash -c \"exec 3<>/dev/tcp/\$ip/6087\" 2>/dev/null; then echo \"\$ip open\"; else echo \"\$ip closed\"; fi) & done; wait" '{commands: [$c]}')" \
 	--query Command.CommandId --output text)" || fail "could not run the attacker's probe"
 ssm_done() { [[ "$(aws ssm get-command-invocation --command-id "$cid" --instance-id "$attacker_id" --query Status --output text 2>/dev/null)" =~ ^(Success|Failed|TimedOut|Cancelled)$ ]]; }
 eventually 300 "the attacker's probe of the sync port finished" ssm_done
