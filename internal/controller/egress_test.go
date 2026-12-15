@@ -394,6 +394,37 @@ func TestEgressComesHomeOnlyToAnUntrackedSlot(t *testing.T) {
 	}
 }
 
+// A gateway coming up on a slot (its data path up, waiting for its
+// address) does not answer the agents' probes yet: on EKS every agent saw it
+// down for 10 s. It holds the slot all the same, so the group stays on;
+// before, it came off a second after it went on, and on again once the
+// probes answered, and the address came home that much later. A gateway
+// that served and stopped answering still loses it.
+func TestUntrackedGroupStaysOnAGatewayComingUp(t *testing.T) {
+	slots, nodes := egressCluster()
+	slots[0].Instance, slots[0].SecondaryIPs, slots[0].Routes = "i-w5", nil, nil
+	slots[0].EgressAssociation = cloud.Association{Slot: "eni-2", PrivateIP: "10.0.1.201"}
+	slots[1].SecondaryIPs = []string{"10.0.1.201", "10.0.1.202"}
+	byName(nodes, "gw1").Agent = &Agent{Pod: "agent-gw1", Ready: true, Reported: true, Probed: 4}
+	w5 := byName(nodes, "w5")
+	w5.Agent.Gateway = &v1.Gateway{Pool: "default", SlotID: "eni-1"}
+	w5.Agent.EgressAway, w5.Agent.SlotHeld = "eni-1", "eni-1"
+	sees(nodes, w5.Addr, "gw2", "gw3", "gw4", "w6")
+	off := func(p Plan) bool {
+		return slices.ContainsFunc(p.UntrackedChanges, func(c UntrackedChange) bool { return c.Slot == "eni-1" && !c.On })
+	}
+	if p := Compute(Input{Pools: pool(syncSpec), Slots: slots, Nodes: nodes, Now: t0}); off(p) {
+		t.Fatalf("changes %+v; the group came off a slot its gateway holds while coming up", p.UntrackedChanges)
+	}
+	// Serving, then not answering: off.
+	w5.Agent.EgressAway, w5.Agent.GatewayReady = "", true
+	slots[0].SecondaryIPs, slots[1].SecondaryIPs = []string{"10.0.1.201"}, []string{"10.0.1.202"}
+	slots[0].EgressAssociation = cloud.Association{Slot: "eni-1", PrivateIP: "10.0.1.201"}
+	if p := Compute(Input{Pools: pool(syncSpec), Slots: slots, Nodes: nodes, Now: t0}); !off(p) {
+		t.Fatalf("changes %+v; want the group off a serving gateway the agents see down", p.UntrackedChanges)
+	}
+}
+
 // A slot whose gateway is attached but has not said it waits for its
 // address (an older agent, or one not up yet) does not get it back: the
 // stand-in keeps carrying the flows. Its status says where the address is.
