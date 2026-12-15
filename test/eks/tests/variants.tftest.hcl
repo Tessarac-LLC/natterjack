@@ -6,6 +6,9 @@ mock_provider "aws" {
   mock_data "aws_availability_zones" {
     defaults = { names = ["us-east-2a", "us-east-2b", "us-east-2c"] }
   }
+  mock_data "aws_ec2_instance_type_offerings" {
+    defaults = { locations = ["us-east-2a", "us-east-2b", "us-east-2c"] }
+  }
   mock_data "aws_eks_cluster_versions" {
     defaults = { cluster_versions = [{ cluster_version = "1.34" }, { cluster_version = "1.35" }] }
   }
@@ -395,5 +398,21 @@ run "bench_accepts_18xlarge" {
   assert {
     condition     = aws_eks_node_group.this["gateway"].instance_types[0] == "i8ge.18xlarge"
     error_message = "A 72-vCPU Graviton type is accepted."
+  }
+}
+
+# A zone that lacks one of the run's instance types is skipped: the run
+# takes the first two zones, by name, that offer all of them.
+run "zones_offer_every_instance_type" {
+  command = plan
+
+  override_data {
+    target = data.aws_ec2_instance_type_offerings.this["m7g.large"]
+    values = { locations = ["us-east-2b", "us-east-2c"] }
+  }
+
+  assert {
+    condition     = tolist(output.zones) == tolist(["us-east-2b", "us-east-2c"])
+    error_message = "The run's zones must offer every instance type it launches; us-east-2a lacks m7g.large here."
   }
 }

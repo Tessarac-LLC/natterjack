@@ -3,16 +3,31 @@ name: eks-e2e
 # Builds a throwaway EKS cluster with no NAT gateway from test/eks, runs
 # hack/eks-e2e.sh against it (install, failover, interface limits, broken
 # identity, IaC drift, attacks, throughput, uninstall) and destroys it. It
-# does so twice: as an IPv4 cluster, and as an EKS IPv6 cluster with DNS64
-# where the slots also translate NAT64 (test/eks with ip_family = "ipv6").
-# One after the other: each needs four Elastic IPs, and a region's default
-# quota is five.
+# does so three times: as an IPv4 cluster, as an EKS IPv6 cluster with DNS64
+# where the slots also translate NAT64 (test/eks with ip_family = "ipv6"),
+# and as an IPv4 cluster of Bottlerocket nodes. The three run at once, each in
+# a region of its own: a run holds four Elastic IPs and about 20 vCPUs, and
+# the test account's Elastic IP quota is five in us-west-2 and us-east-1 (ten
+# in us-east-2), so a region takes one run at a time. Each job's concurrency
+# group is its region, so another run of this workflow (the weekly one and a
+# release's) waits for that region instead of sharing it.
+#
+# Once the suite has passed, each job rebuilds its cluster's slots for
+# connection state sync (test/eks with state_sync = true) and runs
+# hack/eks-statesync.sh on the same cluster, at the release's lengths
+# (STREAM_SECONDS 300, CONTROL_SECONDS 120): Direct mode on the IPv4
+# Bottlerocket cluster and the NAT64 one, and behind the Gateway Load
+# Balancer on the IPv4 AL2023 one, which switches route mode to do so. The
+# suite itself runs without state sync: with it, Terraform leaves every
+# Elastic IP to the controller, which associates them only for a pool with
+# stateSync Enabled, and the suite's pool has none.
 #
 # It runs in an AWS account of its own, as a role that trusts only this
 # repository's eks-e2e environment, whose deployment policy admits main and
 # release tags alone: pull requests never reach it. The environment's
-# variables (role, permissions boundary, state bucket, region) are written by
-# Terraform from the account's own outputs.
+# variables (role, permissions boundary, state bucket, the bucket's region)
+# are written by Terraform from the account's own outputs; the role and the
+# test OU's SCP admit the three regions below.
 
 on:
   schedule:
@@ -21,11 +36,6 @@ on:
   workflow_call:
 
 permissions: {}
-
-# A cancelled run would strand a cluster; runs queue instead.
-concurrency:
-  group: eks-e2e
-  cancel-in-progress: false
 
 env:
   GOWORK: "off"
@@ -39,27 +49,36 @@ jobs:
     # timeout still has half an hour.
     timeout-minutes: 210
     environment: eks-e2e
+    # One run per region at a time, never cancelled by another: a cancelled
+    # run would strand a cluster. A job cancelled by hand still destroys its
+    # cluster (the last step runs always), and its state stays in S3.
+    concurrency:
+      group: eks-e2e-${{ matrix.region }}
+      cancel-in-progress: false
     permissions:
       contents: read
       id-token: write # assume the e2e AWS role through GitHub OIDC
     strategy:
       fail-fast: false
-      max-parallel: 1
       matrix:
-        ip_family: [ipv4, ipv6]
-        node_os: [al2023]
         include:
+          # State sync behind the load balancer runs where it has passed
+          # before: AL2023 nodes, us-east-2.
+          - {ip_family: ipv4, node_os: al2023, region: us-east-2, statesync_route: gatewayLoadBalancer}
+          - {ip_family: ipv6, node_os: al2023, region: us-west-2, statesync_route: direct}
           # Bottlerocket enforces SELinux, under which the unprivileged agent
-          # must still program its node.
-          - {ip_family: ipv4, node_os: bottlerocket}
+          # must still program its node, and sync and take over flows.
+          - {ip_family: ipv4, node_os: bottlerocket, region: us-east-1, statesync_route: direct}
     env:
       TF_VAR_run_id: gh${{ github.run_id }}-${{ github.run_attempt }}${{ matrix.ip_family == 'ipv6' && '-v6' || '' }}${{ matrix.node_os == 'bottlerocket' && '-br' || '' }}
       TF_VAR_ip_family: ${{ matrix.ip_family }}
       TF_VAR_node_os: ${{ matrix.node_os }}
       TF_VAR_permissions_boundary: ${{ vars.AWS_PERMISSIONS_BOUNDARY }}
-      AWS_REGION: ${{ vars.AWS_REGION }}
-      TF_VAR_region: ${{ vars.AWS_REGION }}
-      REGION: ${{ vars.AWS_REGION }} # hack/eks-e2e-sweep.sh
+      # The cluster's region; the state bucket stays in its own.
+      AWS_REGION: ${{ matrix.region }}
+      TF_VAR_region: ${{ matrix.region }}
+      REGION: ${{ matrix.region }} # hack/eks-e2e-sweep.sh
+      STATE_REGION: ${{ vars.AWS_REGION }}
       OUT: ${{ github.workspace }}/out
     steps:
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -81,7 +100,7 @@ jobs:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           role-session-name: natterjack-eks-e2e-${{ github.run_id }}
           role-duration-seconds: 14400
-          aws-region: ${{ vars.AWS_REGION }}
+          aws-region: ${{ matrix.region }}
 
       # The cluster's public API endpoint admits only this runner.
       - name: Find this runner's address
@@ -101,7 +120,7 @@ jobs:
             backend "s3" {
               bucket       = "$STATE_BUCKET"
               key          = "runs/$TF_VAR_run_id.tfstate"
-              region       = "$AWS_REGION"
+              region       = "$STATE_REGION"
               encrypt      = true
               use_lockfile = true
             }
@@ -115,11 +134,47 @@ jobs:
       - name: Run the suite
         run: make eks-e2e
 
+      # The same cluster, its slots rebuilt for state sync: an egress address
+      # on each (Direct slots made without one are replaced; switching to the
+      # load balancer replaces them anyway), the untracked group and the sync
+      # port. The suite uninstalled Natterjack, so no slot is attached. The
+      # variables go to the environment first, so the destroy below plans
+      # what this apply built, whether it finished or not.
+      - name: Rebuild the slots for state sync
+        env:
+          ROUTE_MODE: ${{ matrix.statesync_route }}
+        run: |
+          {
+            echo "TF_VAR_state_sync=true"
+            echo "TF_VAR_route_mode=$ROUTE_MODE"
+          } >> "$GITHUB_ENV"
+          export TF_VAR_state_sync=true TF_VAR_route_mode="$ROUTE_MODE"
+          replace=()
+          if [[ "$ROUTE_MODE" == direct ]]; then
+            while read -r a; do
+              replace+=("-replace=$a")
+            done < <(terraform -chdir=test/eks state list | grep -F 'module.natterjack.aws_network_interface.slot[')
+            ((${#replace[@]} == 4)) || { echo "found ${#replace[@]} Direct slots, not 4: ${replace[*]}" >&2; exit 1; }
+          fi
+          terraform -chdir=test/eks apply -input=false -auto-approve "${replace[@]}"
+          # The suite's test pods and node roles; the state sync suite labels
+          # its own.
+          export KUBECONFIG="$RUNNER_TEMP/kubeconfig"
+          aws eks update-kubeconfig --name "natterjack-e2e-$TF_VAR_run_id" >/dev/null
+          kubectl delete namespace e2e --ignore-not-found --wait=true --timeout=5m
+          kubectl label nodes --all natterjack-e2e/role-
+
+      - name: Prove state sync
+        env:
+          STREAM_SECONDS: "300"
+          CONTROL_SECONDS: "120"
+        run: make eks-statesync
+
       - name: Keep the results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: eks-e2e-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.ip_family }}-${{ matrix.node_os }}
+          name: eks-e2e-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.ip_family }}-${{ matrix.node_os }}-${{ matrix.region }}
           path: out/
           if-no-files-found: ignore
 

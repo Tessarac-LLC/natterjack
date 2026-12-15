@@ -49,6 +49,13 @@
 # removed, and on success Natterjack is uninstalled. RUN_BUDGET bounds the
 # whole run (seconds). Destroy the cluster afterwards (hack/eks-e2e-sweep.sh
 # first, if a run stopped part-way).
+# STREAM_SECONDS (at least 240) is how long each case's flows last: once the
+# slot is home they must still run, and there they were 105 to 165 s old on
+# EKS (26 cases), so 300 leaves over two minutes for a slower move.
+# CONTROL_SECONDS (at least 90): the control's flows must run past the
+# gateway's death and the route's move, 47 to 72 s and some 5 s more into
+# them on EKS, so 120 leaves over half a minute. The usage below shows the
+# longer values a release's evidence run asks for.
 #
 # Usage: OUT=dir TF_VAR_run_id=... TF_VAR_api_allowed_cidrs=... \
 #   [STATESYNC_CASES=terminate,stop,control] [STREAM_SECONDS=600] [CONTROL_SECONDS=180] \
@@ -71,8 +78,8 @@ tf="$root/test/eks"
 : "${OUT:?OUT is required: where results are written}"
 : "${TF_VAR_run_id:?TF_VAR_run_id is required, as when test/eks was applied}"
 cases="${STATESYNC_CASES:-terminate,stop,control}"
-stream_secs="${STREAM_SECONDS:-600}"
-control_secs="${CONTROL_SECONDS:-180}"
+stream_secs="${STREAM_SECONDS:-300}"
+control_secs="${CONTROL_SECONDS:-120}"
 max_gap_ms="${MAX_GAP_MS:-}"
 steered_gap_ms="${MAX_STEERED_GAP_MS:-5000}"
 budget="${RUN_BUDGET:-9000}"
