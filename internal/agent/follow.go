@@ -329,12 +329,31 @@ func holder(a netip.Addr, f Follow, in followIn) (netip.Addr, bool) {
 	return netip.Addr{}, false
 }
 
-// takenOver reports whether another gateway of a's pool holds the egress
-// address remembered for a: assigned it by the controller, and saying it
-// holds it under that assignment.
+// takenOver reports whether a is lost to another gateway of its pool that
+// holds the egress address remembered for it: assigned it by the controller
+// and saying it holds it under that assignment, and reachable from this node
+// (a tunnel, its key known), so a's flows are not armed into a blackhole.
+// Only a gateway with peers has a taker, and only one whose own word no
+// longer stands for the address is lost: gone, unassigned it, or stood for
+// by a hold's copy, whose claim is stripped (its agent stopped). A gateway
+// that holds it, or that the controller still names with a claim of its
+// own, is live: another's claim is then the stale word of the previous
+// holder, whose agent has yet to see its assignment rewritten as the
+// address comes home.
 func takenOver(a netip.Addr, f Follow, in followIn) bool {
+	if !f.Peers {
+		return false
+	}
+	if gi, present := in.gateways[a]; present {
+		if gi.holds(f.Egress) {
+			return false
+		}
+		if _, hash := v1.EgressHeld(gi.pod); hash != "" && gi.ok && slices.Contains(gi.g.EgressIPs, f.Egress.String()) {
+			return false
+		}
+	}
 	for h, gi := range in.gateways {
-		if h != a && gi.pool == f.Pool && !in.s.Down[h] && gi.holds(f.Egress) {
+		if h != a && gi.pool == f.Pool && !in.s.Down[h] && in.usable(h) && gi.holds(f.Egress) {
 			return true
 		}
 	}

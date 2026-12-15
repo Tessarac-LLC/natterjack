@@ -970,8 +970,17 @@ func TestFollowArmsWhenAnotherGatewayHoldsItsAddress(t *testing.T) {
 	d := pass(t, s, m)
 	m1, m2 := markOf(t, d, a1), markOf(t, d, a2)
 	// Not seen down; its node shutting down; e1 moved to a2, which holds it.
+	// a1's own word still stands: not lost yet.
 	s.Nodes[0].Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse, Message: "node is shutting down"}}
 	setGateway(s, syncGateway(t, "web", "a2", e2, []string{e1, e2}, "a1"))
+	if d = pass(t, s, m); len(d.Armed) != 0 {
+		t.Fatalf("armed %v while a1 still claims e1 under its assignment", d.Armed)
+	}
+	// The controller clears a1's pod before it detaches the slot; the hold
+	// stands in for it with a copy, its claim stripped: lost.
+	copied := *s.Gateways[0].DeepCopy()
+	copied.Status.Conditions = slices.DeleteFunc(copied.Status.Conditions, func(c corev1.PodCondition) bool { return c.Type == v1.ConditionEgressHeld })
+	setGateway(s, copied)
 	d = pass(t, s, m)
 	if !slices.Equal(d.Armed, []uint32{m1}) || d.Redirects[m1] != m2 || slices.Contains(d.Failed, m1) {
 		t.Fatalf("armed %v redirects %v failed %v: a1's address is held elsewhere, its flows follow it", d.Armed, d.Redirects, d.Failed)
@@ -1022,4 +1031,81 @@ func TestFollowHolderThroughAnAssignmentRewrite(t *testing.T) {
 	if d = pass(t, s, m); d.Redirects[m1] != m2 {
 		t.Fatalf("redirects %v through the holder's restart", d.Redirects)
 	}
+}
+
+// Coming home, the controller moves e1 back to a1, which holds and serves it
+// again, while the agent of a2, its holder meanwhile, has yet to see its
+// assignment rewritten: a2's claim still matches its own assignment. a1 is
+// live and holds its address: its flows stay home.
+func TestFollowStaleTakerDoesNotArmALiveGateway(t *testing.T) {
+	m := mustMarks(t)
+	s := syncWorld(t)
+	setGateway(s, syncGateway(t, "web", "a2", e2, []string{e1, e2}, "a1"))
+	d := pass(t, s, m)
+	if len(d.Armed) != 0 || len(d.Redirects) != 0 {
+		t.Fatalf("armed %v redirects %v: a1 holds e1, a2's claim is stale", d.Armed, d.Redirects)
+	}
+	// Its own assignment rewritten (new peers), a1's claim lags a moment:
+	// it is still the one the controller names, not lost.
+	rewritten := syncGateway(t, "web", "a1", e1, []string{e1}, "a2", "a3")
+	rewritten.Status.Conditions = s.Gateways[0].Status.Conditions
+	setGateway(s, rewritten)
+	if d = pass(t, s, m); len(d.Armed) != 0 {
+		t.Fatalf("armed %v while a1's claim of its own address lags", d.Armed)
+	}
+}
+
+// A gateway the controller unassigned (its agent's word stripped by the
+// hold) is lost once another gateway holds its address, but only to a
+// holder this node can reach, and only with peers to take its flows.
+func TestFollowTakenOverNeedsAUsableHolderAndPeers(t *testing.T) {
+	gone := func(p corev1.Pod) corev1.Pod {
+		p = *p.DeepCopy()
+		p.Status.Conditions = slices.DeleteFunc(p.Status.Conditions, func(c corev1.PodCondition) bool { return c.Type == v1.ConditionEgressHeld })
+		return p
+	}
+	t.Run("unassigned", func(t *testing.T) {
+		m := mustMarks(t)
+		s := syncWorld(t)
+		d := pass(t, s, m)
+		m1, m2 := markOf(t, d, a1), markOf(t, d, a2)
+		setGateway(s, gone(s.Gateways[0]))
+		setGateway(s, syncGateway(t, "web", "a2", e2, []string{e1, e2}, "a3"))
+		if d = pass(t, s, m); !slices.Equal(d.Armed, []uint32{m1}) || d.Redirects[m1] != m2 {
+			t.Fatalf("armed %v redirects %v: a1 unassigned, e1 held by a2", d.Armed, d.Redirects)
+		}
+	})
+	t.Run("no peers", func(t *testing.T) {
+		m := mustMarks(t)
+		s := syncWorld(t)
+		setGateway(s, syncGateway(t, "web", "a1", e1, []string{e1}))
+		pass(t, s, m)
+		setGateway(s, gone(s.Gateways[len(s.Gateways)-1]))
+		setGateway(s, syncGateway(t, "web", "a2", e2, []string{e1, e2}))
+		if d := pass(t, s, m); len(d.Armed) != 0 {
+			t.Fatalf("armed %v without peers", d.Armed)
+		}
+	})
+	t.Run("no tunnel", func(t *testing.T) {
+		m := mustMarks(t)
+		s := syncWorld(t)
+		pass(t, s, m)
+		setGateway(s, gone(s.Gateways[0]))
+		holder := syncGateway(t, "web", "a2", e2, []string{e1, e2}, "a3")
+		var g v1.Gateway
+		_ = json.Unmarshal([]byte(holder.Annotations[v1.AnnotationGateway]), &g)
+		g.Tunnel = v1.TunnelWireGuard
+		raw := gatewayAnnotation(t, g)
+		holder.Annotations[v1.AnnotationGateway] = raw
+		for i, c := range holder.Status.Conditions {
+			if c.Type == v1.ConditionEgressHeld {
+				holder.Status.Conditions[i].Reason = v1.EgressHeldReason(raw)
+			}
+		}
+		setGateway(s, holder)
+		s.Agents = []corev1.Pod{holder}
+		if d := pass(t, s, m); len(d.Armed) != 0 {
+			t.Fatalf("armed %v towards a holder without a tunnel", d.Armed)
+		}
+	})
 }

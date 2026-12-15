@@ -754,10 +754,13 @@ mark's table sends packets:
   the agent remembers, by `g`'s node address: the pool, the slot, that
   egress address, and whether the assignment named any state sync peer
   (without one no gateway can take the address over).
-- **Arm.** When this node's probes call `g` down and it is remembered with
-  peers, or another gateway of its pool holds its address (assigned it,
-  and saying so under that assignment; the controller moves the address
-  only off a gateway that died), its mark is armed: it is not added to `Failed`, so its flows are
+- **Arm.** When `g` is remembered with peers and this node's probes call
+  it down, or another gateway of its pool that this node has a tunnel to
+  holds its address (assigned it, and saying so under that assignment;
+  the controller moves the address only off a gateway that died) while
+  `g`'s own word no longer stands for it (its pod gone or unassigned, or
+  stood for by a hold's copy, whose claim is stripped), its mark is
+  armed: it is not added to `Failed`, so its flows are
   not flushed, and it is left out of the ring, so new flows go elsewhere
   at once; an armed mark never carries a new flow. A gateway lost without warning is the only case:
   one drained, unassigned or deleted while serving is not armed, and its
@@ -889,7 +892,15 @@ Only what the controller asserts, and a gateway's word about itself:
   forwarding and still answered probes, for 15 s; source nodes that
   waited for their probes stalled the flows 10 to 13 s more than the
   routed ones. The taker holding the address arms the mark too, so the
-  flows follow it as soon as it holds it.
+  flows follow it as soon as it holds it. The controller clears `g`'s
+  pod in the pass that tells the taker, before the taker can commit and
+  claim, so `g` stands only as a hold's copy by then. A gateway that
+  holds its address, or that the controller still names with a claim of
+  its own, is never armed by another's claim: coming home, the previous
+  holder's claim still matches its own assignment until its agent sees
+  that rewritten, and arming on it would send a live gateway's flows to
+  a gateway that no longer has the address. Nor is a mark armed towards
+  a holder this node has no tunnel to, or without peers to take it.
 - **Through the holder's rewrites.** In one takeover the controller
   rewrites the taker's assignment several times (its peers, its target
   addresses, its certificate bundle), and each rewrite changes the hash
