@@ -55,8 +55,9 @@ jobs:
       - name: Image scan
         run: make image-scan
 
-  # The whole suite on a real EKS cluster: nothing is published unless it
-  # passes on this commit.
+  # The whole suite on a real EKS cluster, then state sync on the same
+  # cluster (Direct over IPv4 and NAT64, and behind the Gateway Load
+  # Balancer): nothing is published unless both pass on this commit.
   eks-e2e:
     needs: verify
     permissions:

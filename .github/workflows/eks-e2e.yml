@@ -12,6 +12,16 @@ name: eks-e2e
 # group is its region, so another run of this workflow (the weekly one and a
 # release's) waits for that region instead of sharing it.
 #
+# Once the suite has passed, each job rebuilds its cluster's slots for
+# connection state sync (test/eks with state_sync = true) and runs
+# hack/eks-statesync.sh on the same cluster, at the release's lengths
+# (STREAM_SECONDS 600, CONTROL_SECONDS 180): Direct mode on the IPv4
+# Bottlerocket cluster and the NAT64 one, and behind the Gateway Load
+# Balancer on the IPv4 AL2023 one, which switches route mode to do so. The
+# suite itself runs without state sync: with it, Terraform leaves every
+# Elastic IP to the controller, which associates them only for a pool with
+# stateSync Enabled, and the suite's pool has none.
+#
 # It runs in an AWS account of its own, as a role that trusts only this
 # repository's eks-e2e environment, whose deployment policy admits main and
 # release tags alone: pull requests never reach it. The environment's
@@ -52,11 +62,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {ip_family: ipv4, node_os: al2023, region: us-east-2}
-          - {ip_family: ipv6, node_os: al2023, region: us-west-2}
+          # State sync behind the load balancer runs where it has passed
+          # before: AL2023 nodes, us-east-2.
+          - {ip_family: ipv4, node_os: al2023, region: us-east-2, statesync_route: gatewayLoadBalancer}
+          - {ip_family: ipv6, node_os: al2023, region: us-west-2, statesync_route: direct}
           # Bottlerocket enforces SELinux, under which the unprivileged agent
-          # must still program its node.
-          - {ip_family: ipv4, node_os: bottlerocket, region: us-east-1}
+          # must still program its node, and sync and take over flows.
+          - {ip_family: ipv4, node_os: bottlerocket, region: us-east-1, statesync_route: direct}
     env:
       TF_VAR_run_id: gh${{ github.run_id }}-${{ github.run_attempt }}${{ matrix.ip_family == 'ipv6' && '-v6' || '' }}${{ matrix.node_os == 'bottlerocket' && '-br' || '' }}
       TF_VAR_ip_family: ${{ matrix.ip_family }}
@@ -121,6 +133,42 @@ jobs:
 
       - name: Run the suite
         run: make eks-e2e
+
+      # The same cluster, its slots rebuilt for state sync: an egress address
+      # on each (Direct slots made without one are replaced; switching to the
+      # load balancer replaces them anyway), the untracked group and the sync
+      # port. The suite uninstalled Natterjack, so no slot is attached. The
+      # variables go to the environment first, so the destroy below plans
+      # what this apply built, whether it finished or not.
+      - name: Rebuild the slots for state sync
+        env:
+          ROUTE_MODE: ${{ matrix.statesync_route }}
+        run: |
+          {
+            echo "TF_VAR_state_sync=true"
+            echo "TF_VAR_route_mode=$ROUTE_MODE"
+          } >> "$GITHUB_ENV"
+          export TF_VAR_state_sync=true TF_VAR_route_mode="$ROUTE_MODE"
+          replace=()
+          if [[ "$ROUTE_MODE" == direct ]]; then
+            while read -r a; do
+              replace+=("-replace=$a")
+            done < <(terraform -chdir=test/eks state list | grep -F 'module.natterjack.aws_network_interface.slot[')
+            ((${#replace[@]} == 4)) || { echo "found ${#replace[@]} Direct slots, not 4: ${replace[*]}" >&2; exit 1; }
+          fi
+          terraform -chdir=test/eks apply -input=false -auto-approve "${replace[@]}"
+          # The suite's test pods and node roles; the state sync suite labels
+          # its own.
+          export KUBECONFIG="$RUNNER_TEMP/kubeconfig"
+          aws eks update-kubeconfig --name "natterjack-e2e-$TF_VAR_run_id" >/dev/null
+          kubectl delete namespace e2e --ignore-not-found --wait=true --timeout=5m
+          kubectl label nodes --all natterjack-e2e/role-
+
+      - name: Prove state sync
+        env:
+          STREAM_SECONDS: "600"
+          CONTROL_SECONDS: "180"
+        run: make eks-statesync
 
       - name: Keep the results
         if: always()
