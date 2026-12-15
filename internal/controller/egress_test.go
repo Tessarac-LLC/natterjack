@@ -327,6 +327,33 @@ func TestEgressAndItsRoutesComeHome(t *testing.T) {
 	}
 }
 
+// Home with its address and its routes, the gateway fails a self-test
+// before it reports ready (on EKS, the first self-test after the Elastic IP
+// came home timed out): it still holds its address with the stand-in's
+// flows committed, so its routes stay with it, and are there once it
+// serves. They moved off to the stand-in and stayed there for good.
+func TestRoutesHomeStayThroughAFailedSelfTest(t *testing.T) {
+	slots, nodes := egressCluster()
+	slots[0].Instance, slots[0].SecondaryIPs = "i-w5", []string{"10.0.1.201"}
+	slots[0].Routes = []cloud.Route{{Table: "rtb-1", Destination: "0.0.0.0/0", Zone: "a"}}
+	slots[0].EgressAssociation = cloud.Association{Slot: "eni-1", PrivateIP: "10.0.1.201"}
+	slots[1].SecondaryIPs, slots[1].Routes = []string{"10.0.1.202"}, nil
+	byName(nodes, "gw1").Agent = &Agent{Pod: "agent-gw1", Ready: true, Reported: true, Probed: 4}
+	w5 := byName(nodes, "w5")
+	w5.Agent.Gateway = &v1.Gateway{Pool: "default", SlotID: "eni-1"}
+	w5.Agent.SlotHeld = "eni-1"
+	holds(w5, "10.0.1.201")
+	// SelfTestFailed: neither pending nor waiting for its address.
+	w5.Agent.Pending, w5.Agent.EgressAway, w5.Agent.GatewayReady = false, "", false
+	p := Compute(Input{Pools: pool(syncSpec), Slots: slots, Nodes: nodes, Now: t0})
+	if got := movesOf(p); len(got) != 0 {
+		t.Fatalf("route moves %v; the gateway holding its own address with its flows keeps its routes through a failed self-test", got)
+	}
+	if got := egressMovesOf(p); len(got) != 0 {
+		t.Fatalf("egress moves %v", got)
+	}
+}
+
 // A slot coming home gets its egress address back only once it carries
 // its untracked group: EC2 tracks connections per interface, and an
 // address arriving on a still-tracked interface has it drop the replies of
@@ -854,5 +881,131 @@ func TestEgressComesHomeWaitIsBounded(t *testing.T) {
 	p = Compute(Input{Pools: pool(syncSpec), Slots: slots, Nodes: nodes, Now: t0})
 	if got := egressMovesOf(p); len(got) != 0 {
 		t.Fatalf("moves %v; the address came home to a slot whose group comes off", got)
+	}
+}
+
+// A detach waits until the cloud lets the interface go (some 20 s on EKS
+// for a terminating instance's slot): the taker of the dead slot's
+// address is told before it, so it commits, says it holds the address and
+// has the routes follow without waiting for the detach.
+func TestTakerIsToldBeforeTheDeadSlotIsDetached(t *testing.T) {
+	h := newHarness(t, "taker")
+	h.create(&v1.EgressPool{ObjectMeta: metav1.ObjectMeta{Name: "taker"}, Spec: v1.EgressPoolSpec{StateSync: v1.StateSyncEnabled}})
+	addr := map[string]string{"tk-1": "10.0.0.1", "tk-2": "10.0.0.2", "tk-3": "10.0.0.3"}
+	for name, zone := range map[string]string{"tk-1": "us-east-2a", "tk-2": "us-east-2a", "tk-3": "us-east-2b"} {
+		h.node(name, zone)
+		n := &corev1.Node{}
+		if err := k8s.Get(h.ctx, client.ObjectKey{Name: name}, n); err != nil {
+			t.Fatal(err)
+		}
+		n.Status.Addresses = []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: addr[name]}}
+		if err := k8s.Status().Update(h.ctx, n); err != nil {
+			t.Fatal(err)
+		}
+		h.agent("taker", name)
+	}
+	mk := func(id, mac, priv, egress string) *cloud.Slot {
+		return &cloud.Slot{
+			ID: id, Zone: "us-east-2a", SubnetID: "subnet-a", PublicIP: "203.0.113." + id[4:], MAC: mac, PrivateIP: priv, SubnetCIDR: "10.0.0.0/24",
+			EgressIP: egress, EgressAllocationID: "eipalloc-" + id, SecondaryIPs: []string{egress}, Tags: map[string]string{}, UntrackedGroup: "sg-untracked",
+		}
+	}
+	h.cloud.slots["eni-1"] = mk("eni-1", "02:00:00:00:00:01", "10.0.0.5", "10.0.0.51")
+	h.cloud.slots["eni-2"] = mk("eni-2", "02:00:00:00:00:02", "10.0.0.6", "10.0.0.61")
+	h.reconcile()
+	nodeOf := map[string]string{}
+	for _, slot := range []string{"eni-1", "eni-2"} {
+		nodeOf[slot] = strings.TrimPrefix(h.cloud.instanceOf(slot), "i-")
+		p := h.pod("agent-" + nodeOf[slot])
+		p.Status.Conditions = append(p.Status.Conditions, corev1.PodCondition{Type: v1.ConditionGatewayReady, Status: corev1.ConditionTrue, Message: v1.GatewayReadyMessage(slot)})
+		if err := k8s.Status().Update(h.ctx, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.reconcile()
+	taker := "agent-" + nodeOf["eni-2"]
+	var toldAtDetach, opsAtDetach []string
+	detached := false
+	h.cloud.onDetach = func(slot string) {
+		if slot != "eni-1" {
+			return
+		}
+		detached = true
+		opsAtDetach = slices.Clone(h.cloud.ops)
+		var g v1.Gateway
+		_ = json.Unmarshal([]byte(h.pod(taker).Annotations[v1.AnnotationGateway]), &g)
+		toldAtDetach = g.EgressIPs
+	}
+	// eni-1's node goes not ready (an instance shutting down): its slot is
+	// detached and its address goes to eni-2 in the same pass.
+	n := &corev1.Node{}
+	if err := k8s.Get(h.ctx, client.ObjectKey{Name: nodeOf["eni-1"]}, n); err != nil {
+		t.Fatal(err)
+	}
+	n.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse, Reason: "KubeletNotReady", Message: "node is shutting down", LastHeartbeatTime: metav1.Now(), LastTransitionTime: metav1.Now()}}
+	if err := k8s.Status().Update(h.ctx, n); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile()
+	if !detached {
+		t.Fatalf("eni-1 was not detached: ops %v", h.cloud.ops)
+	}
+	if !slices.Equal(toldAtDetach, []string{"10.0.0.51", "10.0.0.61"}) {
+		t.Fatalf("at eni-1's detach the taker was told %v; want both addresses already", toldAtDetach)
+	}
+	// Its Elastic IP follows the address there before the detach too.
+	if !slices.Contains(opsAtDetach, "associate eipalloc-eni-1 10.0.0.51 eni-2") {
+		t.Fatalf("ops at eni-1's detach %v; want its Elastic IP already on eni-2", opsAtDetach)
+	}
+}
+
+// A detach the cloud is slow to finish (20 s for a terminating instance's
+// slot on EKS) does not hold the pass up: the next pass, which moves the
+// routes to the taker once it holds the address, comes within seconds, and
+// the slot is detached and attached elsewhere once it is free.
+func TestSlowDetachDoesNotHoldThePassUp(t *testing.T) {
+	h := newHarness(t, "slowdetach")
+	h.create(&v1.EgressPool{ObjectMeta: metav1.ObjectMeta{Name: "slowdetach"}, Spec: v1.EgressPoolSpec{StateSync: v1.StateSyncEnabled}})
+	for name, zone := range map[string]string{"sd-1": "us-east-2a", "sd-2": "us-east-2a", "sd-3": "us-east-2a"} {
+		h.node(name, zone)
+		h.agent("slowdetach", name)
+	}
+	h.cloud.slots["eni-1"] = &cloud.Slot{ID: "eni-1", Zone: "us-east-2a", SubnetID: "subnet-a", PublicIP: "203.0.113.1", MAC: "02:00:00:00:00:01", PrivateIP: "10.0.0.5", SubnetCIDR: "10.0.0.0/24", Tags: map[string]string{}}
+	h.reconcile()
+	gw := strings.TrimPrefix(h.cloud.instanceOf("eni-1"), "i-")
+	if gw == "" {
+		t.Fatal("eni-1 was not attached")
+	}
+	n := &corev1.Node{}
+	if err := k8s.Get(h.ctx, client.ObjectKey{Name: gw}, n); err != nil {
+		t.Fatal(err)
+	}
+	n.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse, Reason: "KubeletNotReady", Message: "node is shutting down", LastHeartbeatTime: metav1.Now(), LastTransitionTime: metav1.Now()}}
+	if err := k8s.Status().Update(h.ctx, n); err != nil {
+		t.Fatal(err)
+	}
+	h.cloud.slowDetach = map[string]int{"eni-1": 1}
+	h.cloud.ops = nil
+	res, err := h.r.Reconcile(h.ctx, request)
+	if err != nil {
+		t.Fatalf("a detach still in progress failed the pass: %v", err)
+	}
+	if res.RequeueAfter == 0 || res.RequeueAfter > time.Second {
+		t.Fatalf("requeue %s; want the pass back within a second to attach the slot once free", res.RequeueAfter)
+	}
+	if slices.ContainsFunc(h.cloud.ops, func(o string) bool { return strings.HasPrefix(o, "attach ") }) {
+		t.Fatalf("ops %v: attached while still detaching", h.cloud.ops)
+	}
+	for _, name := range []string{"sd-1", "sd-2", "sd-3"} {
+		p := h.pod("agent-" + name)
+		if name != gw && p.Annotations[v1.AnnotationGateway] != "" {
+			t.Fatalf("%s was told eni-1 before it is free", name)
+		}
+	}
+	h.cloud.ops = nil
+	h.reconcile() // free now: detached
+	h.reconcile() // attached elsewhere
+	if to := strings.TrimPrefix(h.cloud.instanceOf("eni-1"), "i-"); to == "" || to == gw {
+		t.Fatalf("eni-1 on %q once free (ops %v); want another node", to, h.cloud.ops)
 	}
 }

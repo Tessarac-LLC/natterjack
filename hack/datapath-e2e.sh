@@ -74,7 +74,7 @@
 # TCP flow must break (the stand-in's interface never saw it start), which
 # the run then fails on.
 #
-# Usage: [MESH=istio|ambient|linkerd] [IPFAMILY=ipv4|ipv6] [TUNNEL=geneve|wireguard] [ROUTE_MODE=direct|gatewayLoadBalancer] [STATE_SYNC=true|false] [RESTART_LOOPS=n] hack/datapath-e2e.sh [kindnet|cilium|calico] [kindest/node image]
+# Usage: [MESH=istio|ambient|linkerd] [IPFAMILY=ipv4|ipv6] [TUNNEL=geneve|wireguard] [ROUTE_MODE=direct|gatewayLoadBalancer] [STATE_SYNC=true|false] [DEATH=eks|kill] [RESTART_LOOPS=n] hack/datapath-e2e.sh [kindnet|cilium|calico] [kindest/node image]
 # RESTART_LOOPS repeats the agent-restart step n times (1 by default), to
 # catch a rare failure there in one run.
 set -euo pipefail
@@ -109,6 +109,20 @@ case "$state_sync" in true | false) ;; *)
 	;;
 esac
 synced() { [[ "$state_sync" == true ]]; }
+# DEATH says how a state sync run's gateway dies: as EKS terminates an
+# instance (eks: see die_like_eks), or killed outright with its node left
+# ready until Kubernetes notices (kill), when only the source nodes' probes
+# and the agents' votes see it go.
+death="${DEATH:-eks}"
+case "$death" in eks | kill) ;; *)
+	echo "DEATH must be eks or kill, not $death" >&2
+	exit 2
+	;;
+esac
+# With state sync a detach takes as long as EKS's of a terminating
+# instance's slot (about 20 s): the controller's passes see it through.
+detach_delay=1s
+if [[ "$state_sync" == true ]]; then detach_delay=20s; fi
 slot_sg="${SLOT_SG:-untracked}"
 case "$slot_sg" in untracked | tracked) ;; *)
 	echo "SLOT_SG must be untracked or tracked, not $slot_sg" >&2
@@ -615,7 +629,7 @@ mkdir -p "$work/out"
 packages="nftables iproute2 tcpdump ethtool curl"
 docker run -d --name "$cloud" --privileged --pid=host --network kind \
 	-v "$work:/fakecloud" "$alpine" \
-	sh -c "apk add -q --no-progress $packages >/dev/null && exec /fakecloud/fakecloud" >/dev/null
+	sh -c "apk add -q --no-progress $packages >/dev/null && exec /fakecloud/fakecloud -detach-delay $detach_delay" >/dev/null
 cloud_ip="$(docker inspect -f '{{.NetworkSettings.Networks.kind.IPAddress}}' "$cloud")"
 eventually 120 "fake cloud ready" test -f "$work/out/ready"
 for n in $(kind get nodes --name "$cluster"); do
@@ -625,6 +639,10 @@ whoami_from() { docker exec "$1" curl -fsS --max-time 5 http://203.0.113.1/; }
 # The fake's admin API is asked from a node: the kind network is not
 # routable from the host on every platform (Docker Desktop on macOS).
 fake_state() { docker exec "$cluster-control-plane" curl -fsS --max-time 5 "http://$cloud_ip:4566/_fake/state"; }
+# fail_self_tests IP N: the next N self-tests from public address IP fail;
+# self_test_faults_left IP: how many of them have not happened yet.
+fail_self_tests() { docker exec "$cluster-control-plane" curl -fsS --max-time 5 -X POST "http://$cloud_ip:4566/_fake/fail-self-test?ip=$1&count=$2"; }
+self_test_faults_left() { docker exec "$cluster-control-plane" curl -fsS --max-time 5 "http://$cloud_ip:4566/_fake/fail-self-test?ip=$1"; }
 # holder IP: the slot holding secondary address IP; associated ALLOC: the
 # slot its Elastic IP is associated on.
 holder() { fake_state | jq -r --arg ip "$1" '.secondary[$ip] // ""'; }
@@ -782,7 +800,7 @@ streams_survived() {
 	for p in tcp udp; do
 		r="$(cat "$work/out/stream-$p.json")"
 		jq -e --arg pub "$1:" --argjson end $((($2 - 3) * 1000)) \
-			'(.sources | length) == 1 and (.sources[0] | startswith($pub)) and .lastMs >= $end and .maxGapMs < 15000 and (.proto == "udp" or .err == null)' <<<"$r" >/dev/null ||
+			'(.sources | length) == 1 and (.sources[0] | startswith($pub)) and .lastMs >= $end and .maxGapMs < 15000 and (.proto == "udp" or (.err == null and .received == .sent))' <<<"$r" >/dev/null ||
 			fail "the $p flow did not survive its gateway's death: $r"
 		echo "$p: one source, $(jq -r '.sources[0]' <<<"$r"), $(jq -r '.received' <<<"$r") of $(jq -r '.sent' <<<"$r") answered, longest gap $(jq -r '.maxGapMs' <<<"$r") ms"
 	done
@@ -795,6 +813,138 @@ streams_broke() {
 		jq -e --argjson end $((($1 - 3) * 1000)) '(.sources | length) > 1 or .lastMs < $end or (.proto == "tcp" and .err != null)' <<<"$r" >/dev/null ||
 			fail "the $p flow survived its gateway's death without state sync: $r"
 		echo "$p broke, as it does without state sync: $r"
+	done
+}
+# start_steered NODE PUBLIC SECONDS: a TCP connection and a UDP flow from a
+# pod on NODE that an EgressPolicy selects, so its node's agent steers them,
+# to the internet host's stream port, for SECONDS, each through the gateway
+# that leaves from PUBLIC: a flow the node's ring deals to another gateway
+# is ended and opened again, from another port. Each flow is its pod's only
+# process (namespace steer, pod stream-tcp or stream-udp), which waits a
+# few seconds first so its node's agent steers it from its first packet;
+# its arguments are in another order than start_streams' clients', whose
+# retries pkill "stream -proto P " in the fake cloud, in the host's process
+# namespace, where these run too;
+# its records are the pod's log, a partial one every 5 seconds and the
+# final one last.
+start_steered() {
+	local node="$1" pub="$2" secs="$3" p first
+	kubectl create namespace steer --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+	kubectl apply -f - >/dev/null <<EOF
+apiVersion: natterjack.io/v1alpha1
+kind: EgressPolicy
+metadata: {name: stream, namespace: steer}
+spec:
+  poolName: default
+  podSelector: {matchLabels: {app: stream}}
+EOF
+	for p in tcp udp; do
+		for _ in $(seq 20); do
+			kubectl -n steer delete pod "stream-$p" --ignore-not-found --grace-period=0 --force --wait=true >/dev/null 2>&1 || true
+			kubectl -n steer apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: stream-$p, labels: {app: stream}}
+spec:
+  nodeName: $node
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 0
+  containers:
+    - name: c
+      image: natterjack-e2e/stream:test
+      imagePullPolicy: Never
+      command: [sh, -c, "sleep 5; exec /fakecloud stream -target '$(at 203.0.113.1):7000' -proto $p -duration ${secs}s -progress 5s"]
+EOF
+			first=""
+			for _ in $(seq 100); do
+				first="$(kubectl -n steer logs "stream-$p" 2>/dev/null | head -n 1 | jq -r '.sources[0] // empty' 2>/dev/null || true)"
+				[[ -n "$first" ]] && break
+				sleep 0.2
+			done
+			[[ "$first" == "$pub:"* ]] && break
+			echo "steered $p flow from $node left from \"$first\", not $pub; again" >&2
+			first=""
+		done
+		[[ -n "$first" ]] || fail "no steered $p flow from $node left from $pub in 20 tries"
+		echo "steered $p flow from a pod on $node leaves from $first"
+	done
+}
+# steered_state: each steered flow's pod, its phase and its last record.
+steered_state() {
+	local p
+	for p in tcp udp; do
+		printf '%s: %s %s; ' "stream-$p" "$(kubectl -n steer get pod "stream-$p" -o jsonpath='{.status.phase} {.status.reason} {.status.startTime}' 2>&1)" "$(kubectl -n steer logs "stream-$p" 2>&1 | tail -n 1)"
+	done
+}
+# steered_done: both steered flows' pods have ended.
+steered_done() {
+	local p
+	for p in tcp udp; do
+		case "$(kubectl -n steer get pod "stream-$p" -o jsonpath='{.status.phase}' 2>/dev/null)" in Succeeded | Failed) ;; *) return 1 ;; esac
+	done
+}
+# steered_survived PUBLIC SECONDS: both steered flows kept one source, on
+# PUBLIC, and were answered until their end, within the EKS suite's bounds
+# (their path does not depend on the load balancer): UDP's longest gap
+# under 5 s, TCP's under what its retransmission backoff makes of that.
+steered_survived() {
+	local p r udp_gap
+	for p in udp tcp; do
+		r="$(kubectl -n steer logs "stream-$p" | tail -n 1)"
+		[[ "$p" == udp ]] && udp_gap="$(jq -r '.maxGapMs' <<<"$r")"
+		jq -e --arg pub "$1:" --argjson end $((($2 - 3) * 1000)) --argjson udpgap "${udp_gap:-0}" \
+			'(.partial | not) and (.sources | length) == 1 and (.sources[0] | startswith($pub)) and .lastMs >= $end and
+				(if .proto == "udp" then .maxGapMs < 5000 else .err == null and .received == .sent and .maxGapMs < 2 * ($udpgap + 1000) + 1000 end)' <<<"$r" >/dev/null ||
+			fail "the steered $p flow did not survive its gateway's death (UDP gap bound 5000 ms, TCP's 2 x (UDP gap + 1000) + 1000, as on EKS): $r; $(steered_state)"
+		echo "steered $p: one source, $(jq -r '.sources[0]' <<<"$r"), $(jq -r '.received' <<<"$r") of $(jq -r '.sent' <<<"$r") answered, longest gap $(jq -r '.maxGapMs' <<<"$r") ms"
+	done
+	kubectl delete namespace steer --wait=false >/dev/null
+}
+# die_like_eks NODE: NODE's instance is terminated as EKS terminates one:
+# its kubelet says at once that the node is shutting down, its gateway
+# stops forwarding, and it goes on answering probes (EKS: some 15 s,
+# measured) until it is gone. Here: the kubelet stops, the node's Ready
+# condition says it is shutting down, the gateway namespace drops every
+# forwarded packet (probes are answered before netfilter), and the node is
+# killed 15 s later. A docker kill alone fails probes at once and leaves
+# the node ready for 40 s: neither what a source node sees nor what the
+# controller does on EKS.
+die_like_eks() {
+	local n="$1" now
+	now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+	docker exec "$n" systemctl stop kubelet
+	kubectl patch node "$n" --subresource=status --type=strategic -p "{\"status\":{\"conditions\":[{\"type\":\"Ready\",\"status\":\"False\",\"reason\":\"KubeletNotReady\",\"message\":\"node is shutting down\",\"lastHeartbeatTime\":\"$now\",\"lastTransitionTime\":\"$now\"}]}}" >/dev/null
+	docker exec -i "$n" nsenter --net=/run/natterjack/netns/gateway nft -f - <<'NFT'
+table inet njdying {
+	chain forward {
+		type filter hook forward priority -300; policy drop;
+	}
+}
+NFT
+	(
+		sleep 15
+		docker kill "$n" >/dev/null 2>&1
+	) &
+}
+# die NODE: a state sync run's gateway node dies as DEATH says.
+die() {
+	if [[ "$death" == eks ]]; then
+		die_like_eks "$1"
+	else
+		docker kill "$1" >/dev/null
+	fi
+}
+# zone_a_spare NODE...: the first zone-a worker that is none of NODE...: with
+# zone a's two gateways named, the only one left, where the steered flows
+# start and the dead gateway's slot comes back.
+zone_a_spare() {
+	local i n
+	for i in "${!workers[@]}"; do
+		n="$(node "${workers[$i]}")"
+		if [[ "${zones[$i]}" == zone-a && " $* " != *" $n "* ]]; then
+			printf '%s' "$n"
+			return
+		fi
 	done
 }
 [[ "$(whoami_from "$(node worker)")" == 198.51.100.200 ]] || fail "a node does not reach the fake internet through the fake NAT"
@@ -838,6 +988,14 @@ done
 # whose other platforms the Docker host never pulled.
 printf 'FROM %s\n' "$alpine" | docker build -q --provenance=false --platform="$platform" -t natterjack-e2e/alpine:test - >/dev/null
 kind load docker-image --name "$cluster" natterjack-e2e/alpine:test
+if synced; then
+	# The stream client in a pod of its own, for steered flows.
+	mkdir -p "$work/stream-image"
+	cp "$work/fakecloud" "$work/stream-image/fakecloud"
+	printf 'FROM %s\nCOPY fakecloud /fakecloud\n' "$alpine" |
+		docker build -q --provenance=false --platform="$platform" -t natterjack-e2e/stream:test -f - "$work/stream-image" >/dev/null
+	kind load docker-image --name "$cluster" natterjack-e2e/stream:test
+fi
 
 step "install"
 helm install "$release" "$root/charts/natterjack" -n "$ns" --create-namespace \
@@ -1041,7 +1199,7 @@ lb_checks() {
 
 	# A TCP connection and a UDP flow through eni-a1's gateway stay open
 	# across its death with state sync, and break without.
-	local gw start ok gw2
+	local gw start ok gw2 src
 	gw="$(slot eni-a1 node)" gw2="$(slot eni-a2 node)"
 	if synced; then
 		for s in eni-a1 eni-a2 eni-b1; do
@@ -1059,17 +1217,24 @@ lb_checks() {
 	# With state sync the flows run until eni-a1 is home again, on another
 	# node, so that coming home is proven with them open too.
 	local secs=90
-	if synced; then secs=240; fi
+	if synced; then
+		secs=240
+		# Two flows are steered, from a pod on zone a's third node, where
+		# eni-a1 comes back.
+		src="$(zone_a_spare "$gw" "$gw2")"
+		[[ -n "$src" ]] || fail "zone a has no worker besides its gateways $gw and $gw2 for the steered flows"
+		start_steered "$src" 198.51.100.11 $((secs + 180))
+	fi
 	start_streams vpc-subnet-a 203.0.113.1:7000 "$secs" 198.51.100.11
 	if synced; then
-		eventually 90 "$gw2 caches the flows of eni-a1's egress address" caches "$gw2" 2
+		eventually 90 "$gw2 caches the flows of eni-a1's egress address" caches "$gw2" 4
 		watch_invalid
 	fi
 	sleep 5
 
 	# Without warning: the node serving eni-a1 dies.
-	docker kill "$gw" >/dev/null
 	start=$(date +%s)
+	if synced; then die "$gw"; else docker kill "$gw" >/dev/null; fi
 	moved() { [[ "$(holder 10.250.1.20)" == eni-a2 ]]; }
 	eventually 60 "eni-a1's target address moves to eni-a2" moved
 	all_ok() {
@@ -1100,8 +1265,11 @@ lb_checks() {
 		home() { [[ "$(holder 10.250.1.20)" == eni-a1 && "$(holder 10.250.1.30)" == eni-a1 && "$(associated eipalloc-eni-a1)" == eni-a1 ]] && slot_is eni-a1 Active; }
 		eventually 180 "eni-a1 serves again and its target and egress addresses come home" home
 		streams_done && fail "the flows ended before eni-a1 came home: lengthen them"
+		steered_done && fail "the steered flows ended before eni-a1 came home: lengthen them: $(steered_state)"
 		eventually $((secs + 60)) "the long flows finish" streams_done
 		streams_survived 198.51.100.11 "$secs"
+		eventually 240 "the steered flows finish" steered_done
+		steered_survived 198.51.100.11 $((secs + 180))
 		took_over 10.250.1.30 2
 		no_invalid "$gw2" "$(slot eni-a1 node)"
 		if [[ "$slot_sg" == untracked ]]; then
@@ -1129,7 +1297,7 @@ lb_checks() {
 # shellcheck disable=SC2329 # its checks run through eventually
 state_sync_checks() {
 	step "state sync"
-	local inst table gw gw2 start s x y
+	local inst table gw gw2 start s x y src
 	inst=vpc-subnet-a-private table=defaults
 	if v6; then inst=vpc-subnet-a table=nat64; fi
 	route() { fake_state | jq -r --arg s "${inst#vpc-}" ".${table}[\$s] // \"\""; }
@@ -1155,14 +1323,20 @@ state_sync_checks() {
 		done
 		probe_slots "$inst"
 	fi
-	# The flows run until the slot is home again, on another node.
+	# The flows run until the slot is home again, on another node. Two of
+	# them are steered, from a pod on zone a's third node, where the slot
+	# comes back.
+	src="$(zone_a_spare "$gw" "$gw2")"
+	[[ -n "$src" ]] || fail "zone a has no worker besides its gateways $gw and $gw2 for the steered flows"
+	start_steered "$src" "${public[$x]}" 420
 	start_streams "$inst" "$(at 203.0.113.1):7000" 240 "${public[$x]}"
-	eventually 90 "$gw2 caches the flows of $x's egress address" caches "$gw2" 2
+	eventually 90 "$gw2 caches the flows of $x's egress address" caches "$gw2" 4
 	watch_invalid
 	sleep 5
 
 	start=$(date +%s)
-	docker kill "$gw" >/dev/null
+	echo "$gw dies (DEATH=$death)"
+	die "$gw"
 	eventually 60 "$x's egress address moves to $y" holder_is "${egress[$x]}" "$y"
 	eventually 30 "its Elastic IP follows" associated_is "eipalloc-$x" "$y"
 	eventually 30 "the route goes with it, not across zones" route_on "$y"
@@ -1181,11 +1355,19 @@ state_sync_checks() {
 	# The flows run throughout.
 	elsewhere() { [[ -n "$(slot "$x" node)" && "$(slot "$x" node)" != "$gw" ]]; }
 	eventually 180 "$x moves to another node" elsewhere
+	# Its new gateway's first self-test once its address and Elastic IP
+	# are home fails, as one did on EKS: the gateway holds its address with
+	# the stand-in's flows, and the route home with it stays.
+	fail_self_tests "${public[$x]}" 1
 	home() { [[ "$(holder "${egress[$x]}")" == "$x" && "$(associated "eipalloc-$x")" == "$x" ]] && slot_is "$x" Active && route_on "$x"; }
 	eventually 180 "$x serves again, with its egress address, Elastic IP and route" home
+	echo "$x's gateway self-tests failed on purpose on its way home: $((1 - $(self_test_faults_left "${public[$x]}"))) of 1"
 	streams_done && fail "the flows ended before $x came home: lengthen them"
+	steered_done && fail "the steered flows ended before $x came home: lengthen them: $(steered_state)"
 	eventually 300 "the long flows finish" streams_done
 	streams_survived "${public[$x]}" 240
+	eventually 240 "the steered flows finish" steered_done
+	steered_survived "${public[$x]}" 420
 	took_over "${egress[$x]}" 2
 	no_invalid "$gw2" "$(slot "$x" node)"
 	if [[ "$slot_sg" == untracked ]]; then

@@ -86,6 +86,7 @@ cp "$work/natterjack-$chart_version.tgz" "$OUT/"
 echo "chart $REGISTRY/charts/natterjack:$chart_version@$chart_digest"
 
 VERSION="$VERSION" OUT="$OUT" "$root/hack/cli-dist.sh"
+# shellcheck disable=SC2012 # the archives' names are ours: no spaces
 archives="$(cd "$OUT" && ls "natterjack_${VERSION}_"* | python3 -I -c 'import json,sys; print(json.dumps(sys.stdin.read().split()))')"
 
 cat >"$OUT/release.json" <<JSON

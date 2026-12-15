@@ -186,16 +186,21 @@ func (d *Dataplane) applyRoutes6(want *agent.Desired, tun tunnels, serving bool)
 	routes := map[int][]netlink.Route{}
 	var rules []netlink.Rule
 	gw := net.IP(gatewayLL.AsSlice())
-	for m, ip := range want.Gateways {
+	follow := newFollowRoutes(want)
+	for m := range want.Gateways {
 		t := d.table(m)
-		r := netlink.Route{Table: t, Dst: defaultDst6(), LinkIndex: d.geneveTo(tun, want, ip).Attrs().Index, Encap: &tunnelEncap{ID: VNI, Dst: ip}}
-		if _, encrypted := want.WireGuard[m]; encrypted && ip != want.NodeIP {
+		to, ip, ok := follow.target(want, m)
+		r := netlink.Route{}
+		if ok {
+			r = netlink.Route{Table: t, Dst: defaultDst6(), LinkIndex: d.geneveTo(tun, want, ip).Attrs().Index, Encap: &tunnelEncap{ID: VNI, Dst: ip}}
+		}
+		if _, encrypted := want.WireGuard[to]; ok && encrypted && ip != want.NodeIP {
 			r = netlink.Route{}
-			if l, ok := tun.wireGuard[m]; ok {
+			if l, ok := tun.wireGuard[to]; ok {
 				r = netlink.Route{Table: t, Dst: defaultDst6(), LinkIndex: l.Attrs().Index}
 			}
 		}
-		if ip == want.NodeIP {
+		if ok && ip == want.NodeIP {
 			// This node's own gateway: straight into its namespace, when it
 			// serves and translates.
 			r = netlink.Route{}
@@ -203,8 +208,12 @@ func (d *Dataplane) applyRoutes6(want *agent.Desired, tun tunnels, serving bool)
 				r = netlink.Route{Table: t, Dst: defaultDst6(), LinkIndex: veth, Gw: gw}
 			}
 		}
-		if r.Table != 0 {
+		switch {
+		case r.Table != 0:
 			routes[t] = append(routes[t], r)
+		case follow.armed[m]:
+			// As for IPv4 (applyRoutes): an armed mark never falls through.
+			routes[t] = append(routes[t], netlink.Route{Table: t, Dst: defaultDst6(), Type: unix.RTN_BLACKHOLE})
 		}
 		rule := netlink.NewRule()
 		rule.Priority, rule.Table, rule.Mark, rule.Family = d.cfg.RulePriority+2, t, m, unix.AF_INET6

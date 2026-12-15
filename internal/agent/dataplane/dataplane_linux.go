@@ -267,7 +267,9 @@ func (d *Dataplane) Apply(want *agent.Desired) (Status, error) {
 	} else if err := d.removeEBPF(); err != nil {
 		return st, err
 	}
-	d.flushStale(want)
+	if err := d.flushStale(want); err != nil {
+		return st, err
+	}
 	if err := SaveMarks(d.cfg.StateDir, want.Gateways); err != nil {
 		return st, err
 	}
@@ -520,19 +522,24 @@ func (d *Dataplane) applyRoutes(want *agent.Desired, tun tunnels, serving bool) 
 		}
 		veth = l.Attrs().Index
 	}
-	for m, ip := range want.Gateways {
+	follow := newFollowRoutes(want)
+	for m := range want.Gateways {
 		t := d.table(m)
-		r := netlink.Route{Table: t, Dst: defaultDst(), LinkIndex: d.geneveTo(tun, want, ip).Attrs().Index, Encap: &tunnelEncap{ID: VNI, Dst: ip}}
-		if _, encrypted := want.WireGuard[m]; encrypted && ip != want.NodeIP {
+		to, ip, ok := follow.target(want, m)
+		r := netlink.Route{}
+		if ok {
+			r = netlink.Route{Table: t, Dst: defaultDst(), LinkIndex: d.geneveTo(tun, want, ip).Attrs().Index, Encap: &tunnelEncap{ID: VNI, Dst: ip}}
+		}
+		if _, encrypted := want.WireGuard[to]; ok && encrypted && ip != want.NodeIP {
 			// An encrypted gateway is reached only through its WireGuard
 			// device; until the device exists (no key yet) the table stays
 			// empty, never falling back to GENEVE.
 			r = netlink.Route{}
-			if l, ok := tun.wireGuard[m]; ok {
+			if l, ok := tun.wireGuard[to]; ok {
 				r = netlink.Route{Table: t, Dst: defaultDst(), LinkIndex: l.Attrs().Index}
 			}
 		}
-		if ip == want.NodeIP {
+		if ok && ip == want.NodeIP {
 			if !serving {
 				// This node's own gateway is not up: leave the table empty so
 				// the fwmark rule falls through rather than loop the tunnel.
@@ -541,10 +548,22 @@ func (d *Dataplane) applyRoutes(want *agent.Desired, tun tunnels, serving bool) 
 				r = netlink.Route{Table: t, Dst: defaultDst(), LinkIndex: veth, Gw: gwAddr}
 			}
 		}
-		if r.Table != 0 {
+		switch {
+		case r.Table != 0:
 			// The tunnel looks up its outer packet with the inner packet's
 			// mark: send it past this table, or it loops back into the tunnel.
 			routes[t] = append(routes[t], r, netlink.Route{Table: t, Dst: hostPrefix(ip), Type: unix.RTN_THROW})
+		case follow.armed[m]:
+			// An armed mark's flows wait for their egress address: never
+			// through the node's own routes, which would send them out
+			// untranslated, and the server would reset them.
+			routes[t] = append(routes[t], netlink.Route{Table: t, Dst: defaultDst(), Type: unix.RTN_BLACKHOLE})
+		}
+		if follow.armed[m] && !follow.ghost[m] {
+			// Its probes still go to its own gateway, whatever its flows
+			// do: probes carry the mark too, and redirected they would be
+			// answered by the holder, and the lost gateway seen up.
+			routes[t] = append(routes[t], d.probeRoute(want, tun, serving, veth, gwAddr, m)...)
 		}
 		rule := netlink.NewRule()
 		rule.Priority, rule.Table, rule.Mark = d.cfg.RulePriority+2, t, m
@@ -768,8 +787,12 @@ func (f anyMark) MatchConntrackFlow(flow *netlink.ConntrackFlow) bool { return f
 
 // flushStale removes conntrack entries pinned to a gateway that is gone or
 // newly down, so the next packet of each flow is steered afresh instead of
-// leaving through the node's own route or into a dead tunnel.
-func (d *Dataplane) flushStale(want *agent.Desired) {
+// leaving through the node's own route or into a dead tunnel. An armed
+// mark (agent.Follow) keeps its flows. A flush that fails is an error, and
+// nothing is recorded as done: the next apply flushes the same marks again
+// (and the agent keeps what it decided of lost gateways only once an apply
+// succeeds, so an expired one's flush is not lost either).
+func (d *Dataplane) flushStale(want *agent.Desired) error {
 	stale := map[uint32]bool{}
 	for m, ip := range d.lastMark {
 		if want.Gateways[m] != ip {
@@ -777,28 +800,95 @@ func (d *Dataplane) flushStale(want *agent.Desired) {
 		}
 	}
 	failed := map[uint32]bool{}
+	armed := newFollowRoutes(want).armed
 	for _, m := range want.Failed {
+		if armed[m] {
+			// Its flows wait for, or follow, its egress address: never
+			// flushed while armed, and flushed once failed and not.
+			continue
+		}
 		failed[m] = true
 		if !d.failed[m] {
 			stale[m] = true
 		}
 	}
-	d.lastMark, d.failed = want.Gateways, failed
-	if len(stale) == 0 {
-		return
-	}
-	families := []netlink.InetFamily{unix.AF_INET}
-	if ipv6Available() {
-		families = append(families, unix.AF_INET6)
-	}
-	for _, f := range families {
-		n, err := netlink.ConntrackDeleteFilters(netlink.ConntrackTable, f, markFilter{mask: d.cfg.MarkMask, marks: stale})
-		if err != nil {
-			d.log.Error(err, "flush flows of stale gateways", "family", f)
-			continue
+	if len(stale) > 0 {
+		families := []netlink.InetFamily{unix.AF_INET}
+		if ipv6Available() {
+			families = append(families, unix.AF_INET6)
 		}
-		d.log.Info("flushed flows of stale gateways", "flows", n, "marks", len(stale), "family", f)
+		for _, f := range families {
+			n, err := deleteFlows(netlink.ConntrackTable, f, markFilter{mask: d.cfg.MarkMask, marks: stale})
+			if err != nil {
+				return fmt.Errorf("flush the flows of stale or failed gateways (family %d): %w", f, err)
+			}
+			d.log.Info("flushed flows of stale gateways", "flows", n, "marks", len(stale), "family", f)
+		}
 	}
+	d.lastMark, d.failed = want.Gateways, failed
+	return nil
+}
+
+// deleteFlows deletes conntrack entries; a variable so tests can fail it.
+var deleteFlows = netlink.ConntrackDeleteFilters
+
+// probeRoute is the route of armed mark m's table for its probes (to the
+// gateway address), to m's own gateway whatever its flows' route: GENEVE,
+// its WireGuard device, or this node's own namespace; a blackhole when
+// there is none, which fails the probes, as a dead tunnel would.
+func (d *Dataplane) probeRoute(want *agent.Desired, tun tunnels, serving bool, veth int, gwAddr net.IP, m uint32) []netlink.Route {
+	t, ip := d.table(m), want.Gateways[m]
+	dst := hostPrefix(d.cfg.GatewayAddr())
+	_, encrypted := want.WireGuard[m]
+	switch {
+	case ip == want.NodeIP && serving:
+		return []netlink.Route{{Table: t, Dst: dst, LinkIndex: veth, Gw: gwAddr}}
+	case ip == want.NodeIP:
+	case encrypted:
+		if l, ok := tun.wireGuard[m]; ok {
+			return []netlink.Route{{Table: t, Dst: dst, LinkIndex: l.Attrs().Index}}
+		}
+	default:
+		return []netlink.Route{
+			{Table: t, Dst: dst, LinkIndex: d.geneveTo(tun, want, ip).Attrs().Index, Encap: &tunnelEncap{ID: VNI, Dst: ip}},
+			{Table: t, Dst: hostPrefix(ip), Type: unix.RTN_THROW},
+		}
+	}
+	return []netlink.Route{{Table: t, Dst: dst, Type: unix.RTN_BLACKHOLE}}
+}
+
+// followRoutes says where each mark's table sends its packets when state
+// sync gateways are followed (agent.Follow).
+type followRoutes struct {
+	armed, ghost map[uint32]bool
+}
+
+func newFollowRoutes(want *agent.Desired) followRoutes {
+	f := followRoutes{armed: map[uint32]bool{}, ghost: map[uint32]bool{}}
+	for _, m := range want.Armed {
+		f.armed[m] = true
+	}
+	for _, m := range want.Ghosts {
+		f.ghost[m] = true
+	}
+	return f
+}
+
+// target is the mark whose gateway mark m's packets go to, and that
+// gateway's node address: m's own, or for a redirected mark the holder of
+// its egress address. ok is false for an armed mark with no holder: its
+// packets go nowhere until one holds its address, not even to its own
+// gateway, which may be up again and not have committed the flows yet.
+func (f followRoutes) target(want *agent.Desired, m uint32) (to uint32, ip netip.Addr, ok bool) {
+	if !f.armed[m] {
+		return m, want.Gateways[m], true
+	}
+	if r, redirected := want.Redirects[m]; redirected {
+		if a, known := want.Gateways[r]; known {
+			return r, a, true
+		}
+	}
+	return m, netip.Addr{}, false
 }
 
 // SetMarks seeds the previous mark table after a restart, so gateways that

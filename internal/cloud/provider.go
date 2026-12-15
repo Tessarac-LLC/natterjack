@@ -48,6 +48,10 @@ type Slot struct {
 	Instance string
 	// InstanceInCluster reports whether Instance belongs to this cluster.
 	InstanceInCluster bool
+	// Detaching reports that a detach from Instance is under way: the
+	// cloud has not let the slot go yet. Its gateway is already told to
+	// stop, so it serves nothing.
+	Detaching bool
 	// RoutedSources are the only IPv4 sources a route table may send through
 	// the slot: on AWS, its VPC's IPv4 blocks, sorted.
 	RoutedSources []string
@@ -184,8 +188,10 @@ type Provider interface {
 	// Attach attaches the slot to the instance. Attaching a slot to the
 	// instance it is already attached to succeeds without change.
 	Attach(ctx context.Context, slotID, instanceID string) error
-	// Detach detaches the slot from whatever it is attached to and waits until
-	// it is free. Detaching an unattached slot succeeds without change. Force
+	// Detach detaches the slot from whatever it is attached to and waits,
+	// briefly, until it is free: ErrDetaching when it is not free yet, the
+	// detach going on (a later Detach waits for it again without detaching
+	// twice). Detaching an unattached slot succeeds without change. Force
 	// is for an instance that no longer responds.
 	Detach(ctx context.Context, slotID string, force bool) error
 	// Strays lists slots tagged for egress that belong to no cluster or to a
@@ -273,6 +279,10 @@ var (
 	// ErrAttachedElsewhere is returned by Attach when the slot is attached to
 	// another instance. The caller must detach it first.
 	ErrAttachedElsewhere = errors.New("slot is attached to another instance")
+	// ErrDetaching is returned by Detach when the cloud has not let the
+	// interface go within the provider's short wait: the detach goes on,
+	// and a later Detach of the same slot waits for it again.
+	ErrDetaching = errors.New("slot is still detaching")
 	// ErrNotFound is returned when a slot or instance does not exist.
 	ErrNotFound = errors.New("not found")
 	// ErrNoFreeDeviceIndex is returned when the instance has no room for

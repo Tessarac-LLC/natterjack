@@ -185,9 +185,11 @@ it. Those flows' next packets go to another live gateway in the zone, or to
 another zone when the zone has none left. Connections that were open through
 the lost gateway are reset by the remote end, because their public source
 address has changed. New connections and retries succeed at once. With
-[state sync](../state-sync/), route-table and load-balanced connections
-survive instead: another gateway of the zone takes over the dead gateway's
-public address and its connections.
+[state sync](../state-sync/), they survive instead, steered, route-table
+and load-balanced alike: another gateway of the zone takes over the dead
+gateway's public address and its connections, and source nodes send the
+dead gateway's steered connections after the address rather than flushing
+them.
 
 A gateway instance that is terminated can stop forwarding through its slot
 well before it stops answering probes, which keep arriving over its primary

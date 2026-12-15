@@ -180,6 +180,23 @@ agent:
   # address back anyway (those connections then end). Peers resync every
   # minute. It cannot be 0: a gateway never waits for ever.
   stateSyncWait: 3m
+  # -- How long the steered connections of a gateway of a pool with
+  # `stateSync: Enabled`, lost without warning, wait for another gateway to
+  # take over its egress address before they are flushed (and end, as
+  # without state sync). The controller moves the address within seconds
+  # once agents agree the gateway is down, or about 40 seconds after its
+  # node stops reporting. It cannot be 0.
+  steeredTakeoverWait: 60s
+  # -- How many lost gateways each node keeps a packet mark for while steered
+  # connections still carry it, once the gateway's pod is gone. Beyond it,
+  # the oldest are let go and their connections end. Live gateways always
+  # take a mark first: with the mark mask full, the oldest are let go
+  # whatever this says.
+  steeredGhostMax: 64
+  # -- How long each node keeps a lost gateway's packet mark for steered
+  # connections that still carry it, once the gateway's pod is gone; then
+  # they end.
+  steeredGhostMaxAge: 24h
   # -- Link-local /30 between the host and gateway namespaces.
   gatewayLink: 169.254.73.0/30
   # -- TCP MSS ceiling for flows leaving a slot. NAT64 flows get 20 less,

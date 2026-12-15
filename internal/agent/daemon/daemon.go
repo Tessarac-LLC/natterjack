@@ -28,6 +28,7 @@ import (
 	"net/http"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -70,6 +71,9 @@ type Dataplane interface {
 	// SetHealthy sets what a Gateway Load Balancer's health check of this
 	// gateway answers.
 	SetHealthy(healthy bool)
+	// MarksInUse reports which of marks a conntrack entry on the node
+	// still carries; one it could not read counts as in use.
+	MarksInUse(marks []uint32) (map[uint32]bool, error)
 }
 
 // SelfTester checks that traffic dialed through dial leaves from want.
@@ -133,6 +137,19 @@ type Agent struct {
 	// Recorder records events on the agent's pod, such as a takeover's
 	// result; nil records none.
 	Recorder events.EventRecorder
+	// Follows is what the previous agent on this node remembered of state
+	// sync gateways (agent.Follow), read from StateDir at start; the agent
+	// keeps it current and saves it there.
+	Follows map[netip.Addr]agent.Follow
+	// FollowWait bounds how long the steered flows of a state sync gateway
+	// lost without warning wait for a gateway to hold its egress address;
+	// 0 is agent.DefaultFollowWait.
+	FollowWait time.Duration
+	// GhostMax and GhostMaxAge bound the lost gateways whose marks a node
+	// keeps for their flows once their pods are gone; 0 is
+	// agent.DefaultGhostMax, agent.DefaultGhostMaxAge.
+	GhostMax    int
+	GhostMaxAge time.Duration
 
 	wake     chan event.GenericEvent
 	ready    atomic.Bool
@@ -161,7 +178,17 @@ type Agent struct {
 	rememberedPorts map[string]remembered[[]uint16]
 	// logged is what logOnce last logged, by key.
 	logged map[string]string
+	// followsSaved is the Follows last written to StateDir, encoded.
+	followsSaved string
+	// idle are ghost gateways whose marks no flow on the node carries, for
+	// the next pass; ghostsChecked is when that was last asked.
+	idle          map[netip.Addr]bool
+	ghostsChecked time.Time
 }
+
+// ghostCheckEvery is how often the agent asks the kernel whether a ghost
+// mark (agent.Follow) still carries flows.
+const ghostCheckEvery = 30 * time.Second
 
 // selfTest is the self-test of the slot being served.
 type selfTest struct {
@@ -262,7 +289,16 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 	if upIn > 0 && (requeue == 0 || upIn < requeue) {
 		requeue = upIn
 	}
+	now := time.Now()
+	s.Now, s.FollowWait, s.GhostMax, s.GhostMaxAge = now, a.FollowWait, a.GhostMax, a.GhostMaxAge
+	a.mu.Lock()
+	s.Follows, s.Idle = agent.CloneFollows(a.Follows), a.idle
+	a.idle = nil
+	a.mu.Unlock()
 	d, problems := agent.Compute(s, a.Marks)
+	if d.FollowNext > 0 && (requeue == 0 || d.FollowNext < requeue) {
+		requeue = d.FollowNext
+	}
 	a.report(problems)
 	problemCount.Set(float64(len(problems)))
 	gatewaysDown.Set(float64(len(s.Down)))
@@ -275,6 +311,7 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 	if a.StateSync != nil {
 		a.recordTakeovers(ctx, s.Self, a.StateSync.Takeover(&d))
 	}
+	a.stopSyncBeforeTeardown(&d)
 	st, err := a.Dataplane.Apply(&d)
 	if err != nil {
 		applyFailures.Inc()
@@ -285,6 +322,15 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 	}
 	// Once applied: until then, new flows still follow the last rings.
 	a.reportRings(&d)
+	// What Compute decided of lost gateways is kept, and saved, only once
+	// applied: an expiry's flush (Failed) runs late in the apply, and a
+	// failed apply or a crash before it would otherwise lose it, the next
+	// pass starting from memory that no longer names the gateway. From
+	// the memory before, the next pass decides the same again.
+	a.follow(&d)
+	if next := a.checkGhosts(&d, now); next > 0 && (requeue == 0 || next < requeue) {
+		requeue = next
+	}
 	// Again, now that the apply has opened the tunnel devices: on a fresh
 	// node they did not exist above, and the ports must be out before the
 	// agent is ready, when its peers stop using what they remembered.
@@ -347,6 +393,101 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 	a.Dataplane.SetHealthy(status == corev1.ConditionTrue)
 	a.setCondition(ctx, s.Self, v1.ConditionGatewayReady, d.Gateway != nil, status, reason, msg)
 	return reconcile.Result{RequeueAfter: requeue}, nil
+}
+
+// follow keeps what Compute decided of state sync gateways (agent.Follow):
+// it saves it, so a restart keeps the waits and redirects, logs each
+// change, and counts the waits that ended.
+func (a *Agent) follow(d *agent.Desired) {
+	a.mu.Lock()
+	was := a.Follows
+	a.Follows = d.Follows
+	a.mu.Unlock()
+	for _, ip := range d.Expired {
+		if why, ok := d.Evicted[ip]; ok {
+			steeredGhostsEvicted.WithLabelValues(why).Inc()
+			a.Log.Info("let a lost gateway's mark go before its steered flows ended; they are flushed and end", "gateway", ip, "egress", was[ip].Egress, "reason", why)
+			continue
+		}
+		steeredWaitsExpired.Inc()
+		a.Log.Info("no gateway took over a lost gateway's egress address within the steered takeover wait; its steered flows are flushed and end", "gateway", ip, "egress", was[ip].Egress)
+	}
+	for ip, f := range d.Follows {
+		old := was[ip]
+		switch {
+		case f.Armed && !old.Armed:
+			a.Log.Info("steered flows of a lost gateway wait for its egress address", "gateway", ip, "egress", f.Egress)
+		case f.Armed && f.Holder.IsValid() && f.Holder != old.Holder:
+			a.Log.Info("steered flows of a lost gateway follow its egress address", "gateway", ip, "egress", f.Egress, "to", f.Holder)
+		case f.Armed && !f.Holder.IsValid() && old.Holder.IsValid():
+			a.Log.Info("steered flows of a lost gateway wait: no gateway holds its egress address now", "gateway", ip, "egress", f.Egress, "was", old.Holder)
+		case !f.Armed && old.Armed:
+			a.Log.Info("a lost gateway holds its egress address again; its steered flows go to it", "gateway", ip, "egress", f.Egress)
+		}
+	}
+	for ip, f := range was {
+		if _, ok := d.Follows[ip]; !ok && f.Armed && !slices.Contains(d.Expired, ip) {
+			a.Log.Info("a lost gateway's steered flows are all gone; its mark is free", "gateway", ip, "egress", f.Egress)
+		}
+	}
+	ghost := map[netip.Addr]bool{}
+	for _, m := range d.Ghosts {
+		ghost[d.Gateways[m]] = true
+	}
+	steeredFollowing.Reset()
+	for ip, f := range d.Follows {
+		if !f.Armed {
+			continue
+		}
+		state := "waiting"
+		if f.Holder.IsValid() {
+			state = "following"
+		}
+		steeredFollowing.WithLabelValues(state, strconv.FormatBool(ghost[ip])).Inc()
+	}
+	if a.StateDir == "" {
+		return
+	}
+	b, err := json.Marshal(d.Follows)
+	if err != nil || string(b) == a.followsSaved {
+		return
+	}
+	if err := dataplane.SaveFollows(a.StateDir, d.Follows); err != nil {
+		a.Log.Error(err, "save the remembered state sync gateways; a restart would flush the steered flows of a lost gateway")
+		return
+	}
+	a.followsSaved = string(b)
+}
+
+// checkGhosts asks the kernel, at most every ghostCheckEvery, which ghost
+// marks still carry flows; the next pass lets the others go. It returns
+// when to look again, or 0 when there is no ghost.
+func (a *Agent) checkGhosts(d *agent.Desired, now time.Time) time.Duration {
+	if len(d.Ghosts) == 0 {
+		return 0
+	}
+	if left := a.ghostsChecked.Add(ghostCheckEvery).Sub(now); left > 0 {
+		return left
+	}
+	a.ghostsChecked = now
+	used, err := a.Dataplane.MarksInUse(d.Ghosts)
+	if err != nil {
+		a.Log.Error(err, "read whether lost gateways' marks still carry flows; keeping them")
+		return ghostCheckEvery
+	}
+	idle := map[netip.Addr]bool{}
+	for _, m := range d.Ghosts {
+		if !used[m] {
+			idle[d.Gateways[m]] = true
+		}
+	}
+	if len(idle) == 0 {
+		return ghostCheckEvery
+	}
+	a.mu.Lock()
+	a.idle = idle
+	a.mu.Unlock()
+	return time.Millisecond
 }
 
 // nodeIPv4 finds the node's IPv4 address and publishes it.
@@ -607,6 +748,10 @@ func (a *Agent) targets(s *agent.Snapshot, d *agent.Desired, pools []v1.EgressPo
 	}
 	out := map[netip.Addr]agent.ProbeTarget{}
 	for mark, ip := range d.Gateways {
+		if slices.Contains(d.Ghosts, mark) {
+			// Gone: nothing to probe, and nothing to report down.
+			continue
+		}
 		t := agent.ProbeTarget{Mark: mark, Interval: defaultProbeInterval, Threshold: defaultProbeThreshold}
 		pool := poolOf[ip]
 		if p := byName[pool]; p != nil {

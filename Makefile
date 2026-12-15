@@ -39,7 +39,12 @@ CRANE := $(BIN)/crane-$(CRANE_VERSION)
 CHART_PATH := $(BIN)/chart-tools:$(PATH)
 
 .PHONY: check
-check: verify-generated lint test vuln ## Everything CI runs on Go code
+check: verify-generated lint lint-scripts test vuln ## Everything CI runs on Go code, and the scripts' lint
+
+.PHONY: lint-scripts
+lint-scripts: ## bash -n and shellcheck on every script in hack/ (install shellcheck from https://www.shellcheck.net)
+	@for f in hack/*.sh; do bash -n "$$f" || exit 1; done
+	shellcheck --severity=warning hack/*.sh
 
 .PHONY: generate
 generate: $(CONTROLLER_GEN) bpf ## Regenerate deepcopy code, CRDs and the eBPF object
@@ -110,12 +115,13 @@ IPFAMILY ?= ipv4
 TUNNEL ?= geneve
 ROUTE_MODE ?= direct
 STATE_SYNC ?= false
+DEATH ?= eks
 
 .PHONY: datapath-e2e
-datapath-e2e: chart-tools ## Send real egress traffic through a kind cluster and a fake EC2 under CNI=kindnet|cilium|calico, optionally MESH=istio|ambient|linkerd, or IPFAMILY=ipv6 for NAT64 on an IPv6 cluster, and TUNNEL=wireguard for an encrypted pool, or ROUTE_MODE=gatewayLoadBalancer behind a fake Gateway Load Balancer, and STATE_SYNC=true for a pool with stateSync Enabled (needs Docker)
+datapath-e2e: chart-tools ## Send real egress traffic through a kind cluster and a fake EC2 under CNI=kindnet|cilium|calico, optionally MESH=istio|ambient|linkerd, or IPFAMILY=ipv6 for NAT64 on an IPv6 cluster, and TUNNEL=wireguard for an encrypted pool, or ROUTE_MODE=gatewayLoadBalancer behind a fake Gateway Load Balancer, and STATE_SYNC=true for a pool with stateSync Enabled, its gateway dying as EKS terminates an instance (DEATH=eks) or killed outright, its node left ready (DEATH=kill) (needs Docker)
 	PATH="$(CHART_PATH)" CILIUM_VERSION=$(CILIUM_VERSION) CALICO_VERSION=$(CALICO_VERSION) \
 		ISTIO_VERSION=$(ISTIO_VERSION) LINKERD_VERSION=$(LINKERD_VERSION) GATEWAY_API_VERSION=$(GATEWAY_API_VERSION) \
-		MESH=$(MESH) IPFAMILY=$(IPFAMILY) TUNNEL=$(TUNNEL) ROUTE_MODE=$(ROUTE_MODE) STATE_SYNC=$(STATE_SYNC) ./hack/datapath-e2e.sh $(CNI) $(KIND_NODE_IMAGE)
+		MESH=$(MESH) IPFAMILY=$(IPFAMILY) TUNNEL=$(TUNNEL) ROUTE_MODE=$(ROUTE_MODE) STATE_SYNC=$(STATE_SYNC) DEATH=$(DEATH) ./hack/datapath-e2e.sh $(CNI) $(KIND_NODE_IMAGE)
 
 .PHONY: eks-e2e
 eks-e2e: chart-tools ## Run the end-to-end suite on the EKS cluster test/eks built (needs AWS credentials, OUT, TF_VAR_run_id, TF_VAR_api_allowed_cidrs)

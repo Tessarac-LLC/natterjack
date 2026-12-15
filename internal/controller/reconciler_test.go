@@ -134,6 +134,11 @@ type fakeCloud struct {
 	onRoute func()
 	// failUntracked fails every SetUntracked.
 	failUntracked error
+	// onDetach, when set, runs at each detach, before it.
+	onDetach func(slot string)
+	// slowDetach holds, by slot, how many more Detach calls report it
+	// still detaching.
+	slowDetach map[string]int
 }
 
 func (f *fakeCloud) MoveEgressIP(_ context.Context, ip, slot string) error {
@@ -338,14 +343,36 @@ func (f *fakeCloud) Attach(_ context.Context, slot, instance string) error {
 	return nil
 }
 
-func (f *fakeCloud) Detach(_ context.Context, slot string, _ bool) error {
+func (f *fakeCloud) Detach(_ context.Context, slot string, force bool) error {
+	if f.onDetach != nil {
+		f.onDetach(slot)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.slowDetach[slot] > 0 {
+		f.slowDetach[slot]--
+		op := "detaching " + slot
+		if force {
+			op += " force"
+		}
+		f.ops = append(f.ops, op)
+		f.slots[slot].Detaching = true
+		return fmt.Errorf("detach %s: still detaching: %w", slot, cloud.ErrDetaching)
+	}
 	f.detaches = append(f.detaches, slot)
 	f.ops = append(f.ops, "detach "+slot)
 	s := f.slots[slot]
-	s.Instance, s.InstanceInCluster = "", false
+	s.Instance, s.InstanceInCluster, s.Detaching = "", false, false
 	return nil
+}
+
+// finishDetach is the cloud letting a detaching slot go between passes.
+func (f *fakeCloud) finishDetach(slot string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.slowDetach, slot)
+	s := f.slots[slot]
+	s.Instance, s.InstanceInCluster, s.Detaching = "", false, false
 }
 
 func (f *fakeCloud) instanceOf(slot string) string {

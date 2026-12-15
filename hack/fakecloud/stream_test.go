@@ -97,7 +97,7 @@ func TestStreamEndsOnTimeWhenThePeerStopsReading(t *testing.T) {
 	res := streamFlow("tcp", "peer", 1500*time.Millisecond, 20*time.Millisecond, streamOptions{dial: pipeDial(peer)})
 	took := time.Since(start)
 	_ = (<-peer).Close()
-	if took > 1500*time.Millisecond+stallTimeout+shutdownGrace+500*time.Millisecond {
+	if took > 1500*time.Millisecond+stallTimeout+shutdownGrace+readerStop+500*time.Millisecond {
 		t.Fatalf("the client took %s for a 1.5s stream", took)
 	}
 	if res.WriteStalls == 0 || res.Sent != 0 || res.Received != 0 {
@@ -126,7 +126,7 @@ func TestStreamEndsWhenItsReaderIsStuck(t *testing.T) {
 	}
 	start := time.Now()
 	res := streamFlow("udp", "peer", 300*time.Millisecond, 20*time.Millisecond, streamOptions{dial: dial})
-	if took := time.Since(start); took > 300*time.Millisecond+stallTimeout+shutdownGrace+500*time.Millisecond {
+	if took := time.Since(start); took > 300*time.Millisecond+stallTimeout+shutdownGrace+readerStop+500*time.Millisecond {
 		t.Fatalf("the client took %s for a 300ms stream", took)
 	}
 	if res.Err != "the reader did not stop" {
@@ -205,5 +205,51 @@ func TestStreamRecordsWhenTheLongestGapBegan(t *testing.T) {
 	at, err := time.Parse(time.RFC3339Nano, res.StartedAt)
 	if err != nil || at.Before(before.Add(-time.Second)) || at.After(before.Add(time.Second)) {
 		t.Fatalf("started at %q (%v); want about %v", res.StartedAt, err, before.UTC())
+	}
+}
+
+// Answers still on their way when the duration is up are awaited: a slow
+// path must not count its last messages unanswered.
+func TestStreamAwaitsTheLastAnswers(t *testing.T) {
+	dial := func(context.Context, string, string) (net.Conn, error) {
+		a, b := net.Pipe()
+		go func() {
+			r := bufio.NewScanner(b)
+			for r.Scan() {
+				line := r.Text()
+				time.AfterFunc(200*time.Millisecond, func() { _, _ = fmt.Fprintf(b, "%s 192.0.2.1:7\n", line) })
+			}
+		}()
+		return a, nil
+	}
+	res := streamFlow("tcp", "peer", 500*time.Millisecond, 20*time.Millisecond, streamOptions{dial: dial})
+	if res.Sent < 10 || res.Received != res.Sent || res.Err != "" {
+		t.Fatalf("%d of %d answered (%q): the last answers were cut", res.Received, res.Sent, res.Err)
+	}
+}
+
+// A datagram lost near the end is not a gap: waiting for its answer after
+// the end does not count.
+func TestStreamWaitForALostAnswerIsNoGap(t *testing.T) {
+	dial := func(context.Context, string, string) (net.Conn, error) {
+		a, b := net.Pipe()
+		go func() {
+			buf := make([]byte, 128)
+			for n := 0; ; n++ {
+				k, err := b.Read(buf)
+				if err != nil {
+					return
+				}
+				if n == 5 {
+					continue // lost
+				}
+				_, _ = fmt.Fprintf(b, "%s 192.0.2.1:7", buf[:k])
+			}
+		}()
+		return a, nil
+	}
+	res := streamFlow("udp", "peer", 400*time.Millisecond, 20*time.Millisecond, streamOptions{dial: dial})
+	if res.Received != res.Sent-1 || res.MaxGapMs > 500 {
+		t.Fatalf("%d of %d answered, longest gap %d ms: the wait after the end counted as a gap", res.Received, res.Sent, res.MaxGapMs)
 	}
 }

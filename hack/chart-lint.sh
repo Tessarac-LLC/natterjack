@@ -28,6 +28,8 @@ renders=(
 	"--set agent.tunnelMTU=8965"
 	"--set agent.conntrack.udpTimeout=45s"
 	"--set agent.stateSyncWait=90s"
+	"--set agent.steeredTakeoverWait=2m"
+	"--set agent.steeredGhostMax=8 --set agent.steeredGhostMaxAge=2h"
 	"--set controller.image.digest=sha256:$(printf '0%.0s' {1..64})"
 	"--set images.pullSecrets={regcred}"
 	"--set doctor.enabled=false"
@@ -70,6 +72,11 @@ refuse "/agent/rulePriority" "${required[@]}" --set agent.rulePriority=40000
 refuse "/agent/stateSyncWait" "${required[@]}" --set agent.stateSyncWait=0
 refuse "/agent/stateSyncWait" "${required[@]}" --set agent.stateSyncWait=0s
 refuse "/agent/stateSyncWait" "${required[@]}" --set agent.stateSyncWait=0m0.0s
+# Nor do a lost gateway's steered connections wait for ever for a taker.
+refuse "/agent/steeredTakeoverWait" "${required[@]}" --set agent.steeredTakeoverWait=0
+refuse "/agent/steeredTakeoverWait" "${required[@]}" --set agent.steeredTakeoverWait=10
+refuse "/agent/steeredGhostMax" "${required[@]}" --set agent.steeredGhostMax=0
+refuse "/agent/steeredGhostMaxAge" "${required[@]}" --set agent.steeredGhostMaxAge=0s
 refuse "/agent/selfTest/url" "${required[@]}" --set agent.selfTest.url=http://checkip.example
 refuse "/agent/resync" "${required[@]}" --set agent.resync=30
 refuse "/agent/steering" "${required[@]}" --set agent.steering=bpf

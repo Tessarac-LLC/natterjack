@@ -461,6 +461,18 @@ func (pp *planner) run(slots []cloud.Slot, owners map[string][]string) []v1.Slot
 		switch {
 		case s.Instance != "" && !s.InstanceInCluster:
 			set(s, v1.SlotForeign, "", fmt.Sprintf("attached to instance %s, which is not in this cluster; Natterjack never touches it", s.Instance))
+		case s.Instance != "" && s.Detaching:
+			// A detach this controller started is under way: its gateway
+			// was told to stop when it began. It is seen through, never
+			// drained or served again (a drain would open a new window
+			// and hand the slot back to the agent it is leaving), and
+			// forced once its node is not ready or gone.
+			name, force := "", true
+			if node != nil {
+				name, force = node.Name, !node.Ready
+			}
+			pp.detach(s, name, force, "its detach finished")
+			set(s, v1.SlotPending, "", "detaching from instance "+s.Instance)
 		case s.Instance != "" && node == nil:
 			pp.detach(s, "", true, fmt.Sprintf("instance %s has no node in the cluster", s.Instance))
 			set(s, v1.SlotPending, "", "detaching from an instance whose node is gone")

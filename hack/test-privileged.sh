@@ -25,6 +25,7 @@ subnet="172.30.$((RANDOM % 200 + 20)).0/24"
 prefix="${subnet%.0/24}"
 gateway="${prefix}.10" source="${prefix}.11" outsider="${prefix}.12"
 
+# shellcheck disable=SC2329 # run by the EXIT trap
 cleanup() {
 	docker rm -f "$net-gateway" "$net-source" "$net-outsider" >/dev/null 2>&1 || true
 	docker network rm "$net" >/dev/null 2>&1 || true
@@ -49,7 +50,7 @@ run() { # name, ip, env..., -- test args; TEST picks the test binary
 docker network create --subnet "$subnet" "$net" >/dev/null
 
 echo "--- one node"
-run "$net-gateway" "" -- -test.run 'TestSingleNodeGateway|TestApplyKeepsTables|TestTableRefresh|TestApplyTablesFallback|TestSlotGuardDropsTrafficForSlots|TestGatewayTranslatesToItsEgressAddress|TestGatewayFlowsRewrittenElsewhereAreFlushed|TestPreparedGatewayNamespace|TestStaleFlowsAreFlushed|TestMarkUse|TestMarkUseJumps|TestOwnRulesStayInTheMask|TestMarkConflicts|TestRulesAhead'
+run "$net-gateway" "" -- -test.run 'TestSingleNodeGateway|TestApplyKeepsTables|TestTableRefresh|TestApplyTablesFallback|TestSlotGuardDropsTrafficForSlots|TestGatewayTranslatesToItsEgressAddress|TestGatewayFlowsRewrittenElsewhereAreFlushed|TestPreparedGatewayNamespace|TestStaleFlowsAreFlushed|TestFollowedMarks|TestFailedFlushIsRetried|TestMarkUse|TestMarkUseJumps|TestOwnRulesStayInTheMask|TestMarkConflicts|TestRulesAhead'
 docker rm "$net-gateway" >/dev/null
 
 echo "--- NAT64"

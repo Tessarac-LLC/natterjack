@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"time"
 )
 
 // Buckets is the number of hash buckets per pool. New flows hash into a
@@ -75,6 +76,28 @@ type Desired struct {
 	// NAT64 holds the NAT64 prefix of every pool that translates IPv6 to
 	// IPv4. A pool not in it has no IPv6 anywhere in the data path.
 	NAT64 map[string]netip.Prefix
+	// Follows is what this node remembers of state sync gateways after
+	// this pass (Follow), for the next pass and the agent's state file.
+	Follows map[netip.Addr]Follow
+	// Armed are the marks, sorted, of gateways lost without warning whose
+	// flows wait for or follow their egress address: never flushed, and
+	// never routed through the node's own tables.
+	Armed []uint32
+	// Redirects send an armed mark's packets the way the mark of the
+	// gateway holding its egress address goes.
+	Redirects map[uint32]uint32
+	// Ghosts are the armed marks, sorted, whose gateway has no pod any
+	// more: not probed, and kept until no flow carries them.
+	Ghosts []uint32
+	// Expired are the gateways, sorted, whose flows stopped waiting for
+	// their egress address this pass: they are flushed.
+	Expired []netip.Addr
+	// FollowNext is how long until the next armed mark's wait ends, or 0.
+	FollowNext time.Duration
+	// Evicted are the ghosts let go this pass before their flows ended,
+	// and why (EvictedMaskFull, EvictedCap, EvictedAge); each is also in
+	// Expired.
+	Evicted map[netip.Addr]string
 }
 
 // Steer selects traffic for one pool.

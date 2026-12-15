@@ -16,7 +16,9 @@ connections to the other gateways of its pool in its zone. When it dies,
 one of them takes over its public address, writes its connections into its
 own kernel, and carries them on. The server sees the same address and port;
 the client sees a pause of a few seconds, then the connection continues. It
-works for TCP, UDP and ICMP echo, over IPv4 and NAT64, in both route modes.
+works for TCP, UDP and ICMP echo, over IPv4 and NAT64, in both route modes,
+for connections that route tables or a load balancer send to the gateway
+and for those that agents steer there from pods and nodes.
 
 It is off by default in v1.2.0: an upgrade changes nothing until a pool
 turns it on.
@@ -180,6 +182,34 @@ be 0, so a gateway never waits for ever) without the stand-in's resync,
 the gateway takes the address back anyway, and the connections the
 stand-in carried for it end
 (`natterjack_agent_statesync_waits_expired_total`).
+
+**Steered connections.** A connection that an agent steers (from a pod
+or node a policy selects) carries, in its node's connection tracking, the
+mark of the gateway it was given, and every gateway of a state sync pool
+translates new connections to its own egress address. So the source node
+knows which address each of its steered connections left from. When its
+probes lose a gateway that had state sync peers, its agent keeps that
+gateway's connections where they are, rather than flushing them, and new
+connections go to the other gateways at once. As soon as another gateway
+holds the dead one's address (the controller moved it there and assigned
+it, and its agent says it holds it, the connections committed), the source
+node sends the dead gateway's connections there, over the same tunnel it
+uses for that gateway's own; when the address comes home, they follow it
+home the same way. The source node trusts only what the controller writes
+(the pool and the address in each gateway's assignment) and each
+gateway's word about its own data path, under that assignment. Meanwhile, and between the stand-in and the home gateway,
+their packets are dropped (TCP sends them again; a host-network sender
+gets an error), never sent out of the node's own routes, and the dead
+gateway's mark takes no new connection. After `agent.steeredTakeoverWait`
+(60 seconds; it cannot be 0) with no gateway holding the address, they
+are flushed as without state sync, and end
+(`natterjack_agent_steered_waits_expired_total`). A dead gateway whose
+agent pod is gone keeps its packet mark on each source node until none of
+its connections is left there, for at most `agent.steeredGhostMaxAge`
+(24 hours), and for at most `agent.steeredGhostMax` (64) such gateways
+per node; a live gateway that needs a mark always gets one first. A
+connection let go early ends
+(`natterjack_agent_steered_ghosts_evicted_total`).
 
 **Bounded takeover.** A dead slot's routes or target address wait for the
 stand-in to say it holds the address at most `controller.takeoverTimeout`
@@ -431,8 +461,13 @@ expires or the controller stops granting it the address.
   load balancer does not cross zones: a zone's last gateway dying loses its
   connections. A route that fails over to another zone carries new
   connections only, as without state sync.
-- **Steered traffic.** Traffic from pods and nodes that agents steer goes to whichever gateway the source node picks for each
-  connection; when a gateway dies, its steered connections still end.
+- **Steered traffic a source node did not see served.** A source node
+  follows only gateways its agent saw serve with state sync, and only once
+  its own probes lose them: an agent that started after the gateway died
+  (without its state from `/run/natterjack`), or a gateway taken away
+  while this node still reaches it (its kubelet lost, say), ends those
+  connections as without state sync. A gateway drained on purpose is not
+  followed either.
 - **Connections opened on a stand-in.** In `Direct` mode, while a stand-in
   carries a dead slot's routes it translates new connections to its own
   address; when the routes go home with the slot's address, those
@@ -484,6 +519,9 @@ expires or the controller stops granting it the address.
 | `natterjack_agent_statesync_refused_connections_total` | Sync connections refused or closed, by reason (`handshake` for a certificate the gateway does not trust, `expired` for one that expired while connected). |
 | `natterjack_egress_moves_total`, `natterjack_egress_associations_total` | The controller's moves and associations, by pool. |
 | `natterjack_takeover_waits_expired_total` | A dead slot's routes or target address stopped waiting for its stand-in and moved without its connections. |
+| `natterjack_agent_steered_followed_gateways` | On a source node, dead gateways whose steered connections wait for their address (`state="waiting"`) or follow it (`state="following"`); `ghost="true"` for those whose agent pod is gone. |
+| `natterjack_agent_steered_ghosts_evicted_total` | On a source node, dead gateways whose packet marks it let go while steered connections still carried them (`reason`: `mask-full`, `cap`, `age`); those connections ended. `mask-full` says to widen `agent.markMask`. |
+| `natterjack_agent_steered_waits_expired_total` | On a source node, dead gateways whose steered connections stopped waiting for their address and ended. |
 | `natterjack_agent_statesync_waits_expired_total` | A gateway coming home stopped waiting for its stand-in's resync; the stand-in's connections of the address ended. |
 | Event `StateSyncCARotating`, `StateSyncCARotated` on the CA Secret | A new CA was made and goes to every gateway; ten minutes after every gateway has it, it signs. |
 | `natterjack_statesync_ca_rotation_pending_seconds`, Warning `StateSyncCARotationStalled` | A new CA has waited an hour or more to sign: passes keep failing to give every gateway its bundle. 0 when none is pending, no pool syncs, or the CA could not be read that pass (the controller's log says why). |

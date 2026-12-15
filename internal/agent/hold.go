@@ -116,6 +116,14 @@ func (h *Hold) Apply(s *Snapshot, now time.Time) time.Duration {
 			next = left
 		}
 		p := g.pod.DeepCopy() // taken while it served, so not terminating
+		// A copy's word about its data path is from before it went, and
+		// cannot be taken back: it says nothing of the egress addresses it
+		// held. (A lost gateway's node that comes back, held here meanwhile,
+		// would otherwise still seem to hold the address that moved on, and
+		// a source node would send its steered flows back to it.)
+		p.Status.Conditions = slices.DeleteFunc(p.Status.Conditions, func(c corev1.PodCondition) bool {
+			return c.Type == v1.ConditionEgressHeld
+		})
 		s.Gateways = slices.DeleteFunc(slices.Clone(s.Gateways), func(g corev1.Pod) bool { return g.Spec.NodeName == node })
 		s.Gateways = append(s.Gateways, *p)
 		// First, so a key the new agent publishes wins.

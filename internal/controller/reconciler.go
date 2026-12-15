@@ -70,6 +70,10 @@ const avoidFor = 10 * time.Minute
 // fails goes not ready and loses its slot at once.
 const AgentRestartGrace = 60 * time.Second
 
+// detachTimeout is how long a slot may stay detaching before the detach is
+// reported as failed: a Warning and the cloud error metric each pass.
+const detachTimeout = 2 * time.Minute
+
 // Reconciler assigns every pool's slots to nodes. It runs as one reconcile
 // for all pools, because a node holds at most one slot whatever the pool.
 type Reconciler struct {
@@ -132,6 +136,18 @@ type Reconciler struct {
 	followSince  map[string]time.Time
 	// untrackedFailed is Input.UntrackedFailed.
 	untrackedFailed map[string]time.Time
+	// detachStarts are the detaches the cloud has not finished, by slot.
+	detachStarts map[string]detachStart
+}
+
+// detachStart is a detach under way: when it was first issued, for which
+// node and why (its SlotDetached event says so once it is done), and
+// whether it was issued with force (once is enough).
+type detachStart struct {
+	at     time.Time
+	node   string
+	reason string
+	forced bool
 }
 
 type agentSeen struct {
@@ -444,6 +460,86 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 		// A slot whose group came off may be attached next pass.
 		changed = true
 	}
+	// Every agent this pass's detaches and attaches do not touch is told
+	// its assignment now, before them: a detach waits until the cloud has
+	// let the interface go (on EKS, some 20 s for a terminating instance's
+	// slot), and a taker told only after it commits the dead gateway's
+	// flows, says it holds its address and has its routes and target
+	// address follow that much later, its connections stalled meanwhile.
+	told := map[string]bool{}
+	touched := map[string]bool{}
+	for _, d := range plan.Detaches {
+		touched[agentOn(nodes, d.Node)] = true
+	}
+	for _, a := range plan.Attaches {
+		touched[agentOn(nodes, a.Node)] = true
+	}
+	tell := func(name string) {
+		told[name] = true
+		var want *AgentWant
+		if w, ok := plan.Agents[name]; ok {
+			want = &w
+		}
+		if err := r.setAgent(ctx, agents[name], want); err != nil {
+			errs = append(errs, err)
+			if want != nil && want.Gateway.StateSync != nil {
+				allSynced = false
+			}
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(agents)) {
+		// A terminating agent keeps what it has: clearing it could make
+		// it tear down the gateway its replacement takes over.
+		if !touched[name] && agents[name].DeletionTimestamp == nil {
+			tell(name)
+		}
+	}
+	// So do the Elastic IPs of the addresses on the slots of the agents
+	// just told: they follow their address once its gateway is told.
+	late := map[string]bool{}
+	for name := range touched {
+		if w, ok := plan.Agents[name]; ok {
+			late[w.Gateway.SlotID] = true
+		}
+	}
+	early, rest := plan, plan
+	early.EgressAssociations, rest.EgressAssociations = nil, nil
+	for _, a := range plan.EgressAssociations {
+		if late[a.Slot] {
+			rest.EgressAssociations = append(rest.EgressAssociations, a)
+		} else {
+			early.EgressAssociations = append(early.EgressAssociations, a)
+		}
+	}
+	associated, failedAssoc := r.associateEgress(ctx, early, poolsByName, unmoved)
+	if associated {
+		changed = true
+	}
+	errs = append(errs, failedAssoc...)
+	detached := func(slot, node, reason string) {
+		changed = true
+		slotMoves.WithLabelValues(poolOf(plan, slot)).Inc()
+		r.event(poolsByName, plan, slot, corev1.EventTypeNormal, "SlotDetached", "Detach", "detached slot %s from node %s: %s", slot, node, reason)
+	}
+	// The detaches the cloud finished between passes.
+	inventory := map[string]cloud.Slot{}
+	for _, s := range slots {
+		inventory[s.ID] = s
+	}
+	starts := map[string]detachStart{}
+	r.mu.Lock()
+	maps.Copy(starts, r.detachStarts)
+	r.mu.Unlock()
+	for _, slot := range slices.Sorted(maps.Keys(starts)) {
+		if s, ok := inventory[slot]; !ok || s.Instance == "" || !s.Detaching {
+			if ok && s.Instance == "" {
+				st := starts[slot]
+				detached(slot, st.node, st.reason)
+			}
+			delete(starts, slot)
+		}
+	}
+	detaching := map[string]bool{}
 	for _, d := range plan.Detaches {
 		if a := agentOn(nodes, d.Node); a != "" {
 			if err := r.setAgent(ctx, agents[a], nil); err != nil {
@@ -451,16 +547,47 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 				continue
 			}
 		}
-		if err := r.Provider.Detach(ctx, d.Slot, d.Force); err != nil {
+		st, started := starts[d.Slot]
+		if !started {
+			st = detachStart{at: now, node: d.Node, reason: d.Reason}
+		}
+		// A detach under way is issued again only to force it, once:
+		// a plain one can hang on an instance that stopped answering.
+		force := d.Force && !st.forced
+		err := r.Provider.Detach(ctx, d.Slot, force)
+		st.forced = st.forced || force
+		if errors.Is(err, cloud.ErrDetaching) {
+			// The cloud has not let it go yet (a terminating instance's
+			// slot can take 20 s): the pass does not wait for it, so the
+			// next one, which moves the routes and target addresses to a
+			// taker once it holds its addresses, is not held up. The next
+			// passes see it through and attach it once free; one that
+			// takes longer than detachTimeout is reported.
+			starts[d.Slot] = st
+			detaching[d.Slot] = true
+			if took := now.Sub(st.at); took >= detachTimeout {
+				err = fmt.Errorf("still detaching after %s: %w", took.Round(time.Second), err)
+				errs = append(errs, r.cloudError("detach "+d.Slot, err))
+				r.event(poolsByName, plan, d.Slot, corev1.EventTypeWarning, "DetachFailed", "Detach", "detaching slot %s: %v", d.Slot, err)
+			}
+			continue
+		} else if err != nil {
 			errs = append(errs, r.cloudError("detach "+d.Slot, err))
 			r.event(poolsByName, plan, d.Slot, corev1.EventTypeWarning, "DetachFailed", "Detach", "detaching slot %s: %v", d.Slot, err)
 			continue
 		}
-		changed = true
-		slotMoves.WithLabelValues(poolOf(plan, d.Slot)).Inc()
-		r.event(poolsByName, plan, d.Slot, corev1.EventTypeNormal, "SlotDetached", "Detach", "detached slot %s from node %s: %s", d.Slot, d.Node, d.Reason)
+		delete(starts, d.Slot)
+		detached(d.Slot, st.node, st.reason)
 	}
+	r.mu.Lock()
+	r.detachStarts = starts
+	r.mu.Unlock()
 	for _, a := range plan.Attaches {
+		if detaching[a.Slot] {
+			// Not free yet: its new node is told nothing this pass.
+			delete(plan.Agents, agentOn(nodes, a.Node))
+			continue
+		}
 		err := r.Provider.Attach(ctx, a.Slot, a.Instance)
 		if err != nil {
 			delete(plan.Agents, agentOn(nodes, a.Node))
@@ -474,21 +601,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 		changed = true
 		r.event(poolsByName, plan, a.Slot, corev1.EventTypeNormal, "SlotAttached", "Attach", "attached slot %s to node %s", a.Slot, a.Node)
 	}
+	// The rest: the agents of nodes a slot left or joined this pass (an
+	// attach that failed took its agent's assignment out of the plan).
 	for _, name := range slices.Sorted(maps.Keys(agents)) {
-		// A terminating agent keeps what it has: clearing it could make
-		// it tear down the gateway its replacement takes over.
-		if agents[name].DeletionTimestamp != nil {
-			continue
-		}
-		var want *AgentWant
-		if w, ok := plan.Agents[name]; ok {
-			want = &w
-		}
-		if err := r.setAgent(ctx, agents[name], want); err != nil {
-			errs = append(errs, err)
-			if want != nil && want.Gateway.StateSync != nil {
-				allSynced = false
-			}
+		if !told[name] && agents[name].DeletionTimestamp == nil {
+			tell(name)
 		}
 	}
 	for name, w := range plan.Agents {
@@ -504,7 +621,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 
 	// Last, a held slot gets its untracked security group.
 	untrackedErrs = append(untrackedErrs, r.setUntracked(ctx, plan, true, poolsByName)...)
-	associated, failedAssoc := r.associateEgress(ctx, plan, poolsByName, unmoved)
+	associated, failedAssoc = r.associateEgress(ctx, rest, poolsByName, unmoved)
 	if associated {
 		changed = true
 	}
@@ -542,6 +659,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 	if changed {
 		// Observe the attachments the cloud just made.
 		after = min(after, 5*time.Second)
+	}
+	if len(detaching) > 0 {
+		// Attach the slots still detaching once they are free.
+		after = min(after, time.Second)
 	}
 	if len(untrackedErrs) > 0 {
 		after = min(after, untrackedRetry)

@@ -1204,7 +1204,8 @@ func (f *EC2) state() State {
 	return st
 }
 
-// admin serves GET /_fake/state and POST /_fake/fault?action=&code=&count=.
+// admin serves GET /_fake/state, POST /_fake/fault?action=&code=&count=,
+// and POST (fail) or GET (how many are left) /_fake/fail-self-test?ip=&count=.
 func (f *EC2) admin(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -1219,6 +1220,23 @@ func (f *EC2) admin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		f.faults[r.URL.Query().Get("action")] = &fault{Code: r.URL.Query().Get("code"), Count: n}
+		w.WriteHeader(http.StatusNoContent)
+	case r.URL.Path == "/_fake/fail-self-test":
+		ip, err := netip.ParseAddr(r.URL.Query().Get("ip"))
+		if err != nil {
+			http.Error(w, "want ip", http.StatusBadRequest)
+			return
+		}
+		if r.Method == http.MethodGet {
+			_, _ = fmt.Fprintln(w, selfTestFaultsLeft(ip))
+			return
+		}
+		n, err := strconv.Atoi(r.URL.Query().Get("count"))
+		if err != nil {
+			http.Error(w, "want count", http.StatusBadRequest)
+			return
+		}
+		failSelfTests(ip, n)
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		http.NotFound(w, r)

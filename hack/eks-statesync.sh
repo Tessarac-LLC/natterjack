@@ -5,13 +5,15 @@
 # no policy selects holds a TCP connection and a UDP flow open to "outside"
 # through its route (Direct: the zone's route table names a slot; behind a
 # Gateway Load Balancer: the zone's endpoint, which picks a gateway per
-# flow), IPv4 or, on the IPv6 variant, NAT64. The gateway they leave through
-# dies without warning, and the suite proves:
+# flow), IPv4 or, on the IPv6 variant, NAT64; beside them, pods on the same
+# node that an EgressPolicy selects hold another TCP connection and UDP
+# flow, which the node's agent steers through the same gateway. The gateway
+# they leave through dies without warning, and the suite proves:
 #   1. before anything dies, EC2 itself (not only the pool's status) shows
 #      every slot holding its egress address with its Elastic IP associated
 #      on it, and the sync port is open between nodes and to nothing else;
-#   2. both flows keep exactly one public source, address AND port, at the
-#      receiver for their whole life, are answered to their end, and the TCP
+#   2. all four flows, routed and steered, keep exactly one public source,
+#      address AND port, at the receiver for their whole life, are answered to their end, and the TCP
 #      connection is never reset, every TCP message is answered; the
 #      longest gap between answers is measured and bounded: the UDP one,
 #      the path's, by MAX_GAP_MS, the TCP one by what TCP's retransmission
@@ -23,8 +25,8 @@
 #      IP and route or target address, while the flows still run, and they
 #      go on through the return; gateways recorded committing the address's
 #      flows twice (the takeover and the coming home);
-#   5. the control: with stateSync Disabled the same flows break on the same
-#      failure, so the checks above can fail.
+#   5. the control: with stateSync Disabled the same flows, routed and
+#      steered, break on the same failure, so the checks above can fail.
 # Failures (STATESYNC_CASES, comma-separated, in this order):
 #   terminate  aws ec2 terminate-instances on the gateway's node: EC2 shuts
 #              it down and detaches the slot itself.
@@ -50,8 +52,15 @@
 #
 # Usage: OUT=dir TF_VAR_run_id=... TF_VAR_api_allowed_cidrs=... \
 #   [STATESYNC_CASES=terminate,stop,control] [STREAM_SECONDS=600] [CONTROL_SECONDS=180] \
-#   [MAX_GAP_MS=5000 Direct, 20000 load balancer] [RUN_BUDGET=9000] [KEEP_ON_FAIL=1] hack/eks-statesync.sh
+#   [MAX_GAP_MS=5000 Direct, 20000 load balancer] [MAX_STEERED_GAP_MS=5000] [RUN_BUDGET=9000] [KEEP_ON_FAIL=1] hack/eks-statesync.sh
 set -euo pipefail
+# The whole script is one block: bash reads it all before running any of
+# it, so editing the file while a run (an hour) is under way changes
+# nothing in that run, rather than having bash read on from a shifted
+# offset ("syntax error near unexpected token" past the end of the file).
+# Its checks run through eventually, which shellcheck cannot see inside it.
+# shellcheck disable=SC2329
+{
 ((BASH_VERSINFO[0] >= 4)) || {
 	echo "hack/eks-statesync.sh needs bash 4 or later (associative arrays); macOS: brew install bash" >&2
 	exit 1
@@ -65,6 +74,7 @@ cases="${STATESYNC_CASES:-terminate,stop,control}"
 stream_secs="${STREAM_SECONDS:-600}"
 control_secs="${CONTROL_SECONDS:-180}"
 max_gap_ms="${MAX_GAP_MS:-}"
+steered_gap_ms="${MAX_STEERED_GAP_MS:-5000}"
 budget="${RUN_BUDGET:-9000}"
 keep="${KEEP_ON_FAIL:-0}"
 whole() {
@@ -76,6 +86,7 @@ whole() {
 whole STREAM_SECONDS "$stream_secs"
 whole CONTROL_SECONDS "$control_secs"
 [[ -z "$max_gap_ms" ]] || whole MAX_GAP_MS "$max_gap_ms"
+whole MAX_STEERED_GAP_MS "$steered_gap_ms"
 whole RUN_BUDGET "$budget"
 # The flows must outlast a failure, a move and a coming home.
 ((stream_secs >= 240)) || {
@@ -195,6 +206,11 @@ if [[ -z "$max_gap_ms" ]]; then
 	max_gap_ms=5000
 	$lb && max_gap_ms=20000
 fi
+# Steered flows never pass the load balancer: the source node tunnels them
+# to a gateway, which sends them out of its slot. Their path is back once
+# the stand-in holds the address, in either route mode, so their UDP gap
+# has the Direct bound in both (MAX_STEERED_GAP_MS, 5000 by default); their
+# TCP gap, as the routed one's, follows from it.
 # Where the flows go: outside's stream port, over NAT64 on the IPv6 variant,
 # and which route a Direct zone sends them by.
 target="$outside_ip:7000"
@@ -533,8 +549,11 @@ helm upgrade --install "$release" "oci://$registry/charts/natterjack" --version 
 	--set clusterName="$cluster" --set controller.aws.region="$region" >/dev/null
 kubectl -n "$ns" rollout status deploy/natterjack-controller --timeout=300s >/dev/null || fail "controller did not roll out"
 kubectl -n "$ns" rollout status ds/natterjack-agent --timeout=600s >/dev/null || fail "agents did not become ready"
-# Steered flows do not survive a gateway (the docs' limits): only routed
-# flows are tested, and nothing may steer them.
+# Only the suite's own policy may steer: another could steer the routed
+# flows, or steer the steered ones to another pool.
+# A run's own policy, left by a run before (its namespace is deleted
+# without waiting), is not another.
+kubectl -n e2e delete egresspolicy statesync-steered --ignore-not-found >/dev/null 2>&1 || true
 policies="$(kubectl get egresspolicies -A -o name 2>/dev/null; kubectl get clusteregresspolicies -o name 2>/dev/null)"
 [[ -z "$policies" ]] || fail "policies would steer the test's flows; remove them first: $policies"
 # The pool's route settings and stateSync come from the module's output.
@@ -572,6 +591,16 @@ fi
 step "test pods and metrics access"
 kubectl create namespace e2e --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 sa_ready() { kubectl -n e2e get serviceaccount default >/dev/null 2>&1; }
+# The steered flows' pods, and no others, are selected: the routed ones
+# carry steer: "off".
+kubectl apply -f - >/dev/null <<EOF
+apiVersion: natterjack.io/v1alpha1
+kind: EgressPolicy
+metadata: {name: statesync-steered, namespace: e2e}
+spec:
+  poolName: default
+  podSelector: {matchLabels: {steer: "on"}}
+EOF
 eventually 60 "namespace e2e has its default service account" sa_ready
 kubectl -n "$ns" create serviceaccount e2e-statesync-metrics --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 kubectl create clusterrole e2e-statesync-metrics --verb=get --non-resource-url=/metrics --dry-run=client -o yaml | kubectl apply -f - >/dev/null
@@ -626,11 +655,14 @@ probed="$(aws ssm get-command-invocation --command-id "$cid" --instance-id "$att
 record "sync port: every gateway's is open to a node; from the attacker in the slot subnet, all ${#probe_ips[@]} gateway and slot addresses were closed"
 
 # --- The flows ----------------------------------------------------------------
-# start_flow PROTO SECONDS WANT: a PROTO flow to outside's stream port for
-# SECONDS, from a pod of its own on the source node that no policy selects
-# (its flows follow the route), through the gateway whose public address is
-# WANT (any of zone z's when WANT is empty): a flow the load balancer gives
-# another gateway is ended and opened again, from another port. The pod's
+# start_flow PROTO SECONDS WANT [steered]: a PROTO flow to outside's stream
+# port for SECONDS, from a pod of its own on the source node that no policy
+# selects (its flows follow the route) or, with "steered", that the suite's
+# policy selects (its node's agent steers them; the client waits 5 seconds
+# first, so the agent steers it from its first packet), through the
+# gateway whose public address is WANT (any of zone z's when WANT is
+# empty): a flow the load balancer or the node's ring gives another gateway
+# is ended and opened again, from another port. The pod's
 # log is the client's: a partial record as soon as the first answer comes
 # and every 5s, and the final record when it ends. Sets flow_pod and
 # flow_first, the first source outside saw (not printed: a failure inside a
@@ -640,14 +672,19 @@ flow_pod="" flow_first="" tcp_pod="" udp_pod="" case_name=""
 # Never fails: a pod still starting has no log yet.
 first_source() { kubectl -n e2e logs "$1" 2>/dev/null | jq -Rr 'fromjson? | select(.sources | length > 0) | .sources[0]' | head -n 1 || true; }
 start_flow() {
-	local p="$1" secs="$2" want="$3" first="" i pod phase ips
+	local p="$1" secs="$2" want="$3" kind="${4:-routed}" first="" i pod phase ips steer="off" cmd
+	cmd="exec /usr/local/bin/stream stream -proto $p -target '$target' -duration ${secs}s -progress 5s"
+	if [[ "$kind" == steered ]]; then
+		steer=on cmd="sleep 5; $cmd"
+	fi
 	for ((i = 0; i < 20; i++)); do
 		pod="flow-$p-$case_name-$i"
+		[[ "$kind" == steered ]] && pod="steered-$p-$case_name-$i"
 		kubectl -n e2e delete pod "$pod" --ignore-not-found --grace-period=0 >/dev/null 2>&1 || true
 		kubectl -n e2e apply -f - >/dev/null <<EOF || fail "could not create $pod"
 apiVersion: v1
 kind: Pod
-metadata: {name: $pod, labels: {app: statesync-flow, case: $case_name, proto: $p}}
+metadata: {name: $pod, labels: {app: statesync-flow, case: $case_name, proto: $p, steer: "$steer"}}
 spec:
   nodeName: $src_a
   restartPolicy: Never
@@ -655,7 +692,7 @@ spec:
   containers:
     - name: stream
       image: "$stream_image"
-      command: [/usr/local/bin/stream, stream, -proto, $p, -target, "$target", -duration, ${secs}s, -progress, 5s]
+      command: [sh, -c, "$cmd"]
 EOF
 		first=""
 		for _ in $(seq 90); do
@@ -673,20 +710,28 @@ EOF
 			fi
 			return 0
 		fi
-		echo "the $p flow of $pod left from \"$first\", not ${want:-a slot}; again: $(kubectl -n e2e logs "$pod" 2>&1 | tail -n 2 | tr '\n' ' ')" >&2
+		echo "the $kind $p flow of $pod left from \"$first\", not ${want:-a slot}; again: $(kubectl -n e2e logs "$pod" 2>&1 | tail -n 2 | tr '\n' ' ')" >&2
 		kubectl -n e2e delete pod "$pod" --grace-period=0 --wait=false >/dev/null 2>&1 || true
 	done
-	fail "no $p flow left through ${want:-a slot} in 20 tries"
+	fail "no $kind $p flow left through ${want:-a slot} in 20 tries"
 }
+# The flows by name: the routed pair, then the steered one.
+flow_names=(tcp udp steered-tcp steered-udp)
 pod_phase() { kubectl -n e2e get pod "$1" -o jsonpath='{.status.phase}'; }
-flows_done() { [[ "$(pod_phase "$tcp_pod")" =~ ^(Succeeded|Failed)$ && "$(pod_phase "$udp_pod")" =~ ^(Succeeded|Failed)$ ]]; }
+flows_done() {
+	local p pod
+	for p in "${flow_names[@]}"; do
+		pod="${p//-/_}_pod"
+		[[ "$(pod_phase "${!pod}")" =~ ^(Succeeded|Failed)$ ]] || return 1
+	done
+}
 # fetch_flows CASE: every record of both flows into $OUT, and each final
 # record into $work. A client that did not end well is a failure that says
 # how far its flow got.
 fetch_flows() {
 	local p pod
-	for p in tcp udp; do
-		pod="${p}_pod"
+	for p in "${flow_names[@]}"; do
+		pod="${p//-/_}_pod"
 		pod="${!pod}"
 		kubectl -n e2e logs "$pod" >"$OUT/statesync-$1-$p.log" 2>&1 || fail "could not read $pod's records"
 		jq -Rc 'fromjson? | select(.partial != true)' "$OUT/statesync-$1-$p.log" | tail -n 1 >"$work/$1-$p.json"
@@ -698,8 +743,8 @@ fetch_flows() {
 # progress: how far each flow has got, from its last record.
 progress() {
 	local p pod
-	for p in tcp udp; do
-		pod="${p}_pod"
+	for p in "${flow_names[@]}"; do
+		pod="${p//-/_}_pod"
 		pod="${!pod}"
 		[[ -n "$pod" ]] || continue
 		echo "   $p ($pod): $(kubectl -n e2e logs "$pod" 2>/dev/null | tail -n 1)"
@@ -719,15 +764,19 @@ progress() {
 # TCP 1.78 and 1.74 s against UDP 1.3 and 1.1 s, load balancer 27.7 s
 # against 13.9 s; on 21aa943 load balancer 9.2 s against 4.0 s.
 survived() {
-	local p r udp_gap
-	udp_gap="$(jq -r '.maxGapMs' "$work/$1-udp.json")"
-	for p in udp tcp; do
+	local p r udp_gap gap
+	for p in udp tcp steered-udp steered-tcp; do
+		# Each TCP flow's bound is its own UDP twin's gap: the routed and
+		# the steered path are back at different moments.
+		[[ "$p" == *udp ]] && udp_gap="$(jq -r '.maxGapMs' "$work/$1-$p.json")"
 		r="$(cat "$work/$1-$p.json")"
+		gap="$max_gap_ms"
+		[[ "$p" == steered-* ]] && gap="$steered_gap_ms"
 		record "$1: $p's longest gap: $(gap_when "$r" "$start")"
-		jq -e --arg pub "$2:" --argjson end $((($3 - 3) * 1000)) --argjson gap "$max_gap_ms" --argjson udpgap "$udp_gap" \
+		jq -e --arg pub "$2:" --argjson end $((($3 - 3) * 1000)) --argjson gap "$gap" --argjson udpgap "$udp_gap" \
 			'(.sources | length) == 1 and (.sources[0] | startswith($pub)) and .lastMs >= $end and
 				(if .proto == "udp" then .maxGapMs < $gap else .err == null and .received == .sent and .maxGapMs < 2 * ($udpgap + 1000) + 1000 end)' <<<"$r" >/dev/null ||
-			fail "$1: the $p flow did not survive its gateway's death (UDP gap bound $max_gap_ms ms; TCP gap bound 2 x (UDP gap $udp_gap ms + 1000) + 1000): $r"
+			fail "$1: the $p flow did not survive its gateway's death (UDP gap bound $gap ms; TCP gap bound 2 x (UDP gap $udp_gap ms + 1000) + 1000): $r"
 		record "$1: $p kept one source, $(jq -r '.sources[0]' <<<"$r"); $(jq -r '.received' <<<"$r") of $(jq -r '.sent' <<<"$r") answered; longest gap $(jq -r '.maxGapMs' <<<"$r") ms; last answer at $(jq -r '.lastMs' <<<"$r") ms of ${3}s; error: $(jq -r '.err // "none"' <<<"$r")"
 	done
 }
@@ -748,7 +797,7 @@ gap_when() {
 # TCP one was reset.
 broke() {
 	local p r
-	for p in tcp udp; do
+	for p in "${flow_names[@]}"; do
 		r="$(cat "$work/$1-$p.json")"
 		jq -e --argjson end $((($2 - 3) * 1000)) '(.sources | length) > 1 or .lastMs < $end or (.proto == "tcp" and .err != null)' <<<"$r" >/dev/null ||
 			fail "$1: the $p flow survived its gateway's death without state sync, so the suite cannot tell: $r"
@@ -770,12 +819,18 @@ took_over() {
 # view of SLOT, until killed.
 timeline() {
 	set +e
-	local s="$1" f="$2" eg pub
+	local s="$1" f="$2" eg pub at state
 	eg="$(sfield "$s" egress_ip)" pub="$(sfield "$s" public_ip)"
 	while :; do
-		printf '%s egress-on=%s eip-on=%s path-on=%s target-health=%s untracked=%s slot=%s\n' "$(date -u +%H:%M:%S)" \
+		# The pool's view first, EC2's untracked group after it: the
+		# controller takes the group off before it detaches the slot and
+		# writes the status after both, so a sample that shows the slot on
+		# no node read the group after it came off.
+		at="$(date -u +%H:%M:%S)"
+		state="$(kubectl get egresspool default -o jsonpath="{.status.slots[?(@.id==\"$s\")].state}@{.status.slots[?(@.id==\"$s\")].node}" 2>/dev/null)"
+		printf '%s egress-on=%s eip-on=%s path-on=%s target-health=%s untracked=%s slot=%s\n' "$at" \
 			"$(holder "$eg" 2>/dev/null)" "$(eip_on "$pub" 2>/dev/null | tr ' ' /)" "$(path_on "$s" 2>/dev/null)" "$(target_health "$s" 2>/dev/null)" "$(untracked "$s" && echo yes || echo no)" \
-			"$(kubectl get egresspool default -o jsonpath="{.status.slots[?(@.id==\"$s\")].state}@{.status.slots[?(@.id==\"$s\")].node}" 2>/dev/null)" >>"$f"
+			"$state" >>"$f"
 		sleep 1
 	done
 }
@@ -784,7 +839,7 @@ timeline() {
 run_case() {
 	local c="$1" synced=true secs="$stream_secs" first_tcp victim_pub victim taker victim_node taker_node victim_instance eg start since tl wd mv n leader leader_node held home_node
 	[[ "$c" == control ]] && synced=false secs="$control_secs"
-	case_name="$c" tcp_pod="" udp_pod="" diag_nodes=()
+	case_name="$c" tcp_pod="" udp_pod="" steered_tcp_pod="" steered_udp_pod="" diag_nodes=()
 	step "case $c: preconditions"
 	eventually 1500 "every slot active" all_active
 	eventually 300 "every slot holds its egress address with its Elastic IP (EC2)" all_egress_home
@@ -802,12 +857,18 @@ run_case() {
 
 	step "case $c: flows"
 	start_flow tcp "$secs" ""
+	# shellcheck disable=SC2034 # each *_pod is read by name (flows_done)
 	first_tcp="$flow_first" tcp_pod="$flow_pod"
 	victim_pub="${first_tcp%:*}"
 	victim="$(slot_of_ip "$victim_pub")"
 	[[ "$(sfield "$victim" availability_zone)" == "$z" ]] || fail "the flow left from $victim_pub, a slot outside $z"
 	start_flow udp "$secs" "$victim_pub"
 	udp_pod="$flow_pod"
+	start_flow tcp "$secs" "$victim_pub" steered
+	steered_tcp_pod="$flow_pod"
+	start_flow udp "$secs" "$victim_pub" steered
+	# shellcheck disable=SC2034 # read by name (flows_done)
+	steered_udp_pod="$flow_pod"
 	taker="$(zone_slots "$z" | grep -vxF "$victim")"
 	[[ "$(grep -c . <<<"$taker")" == 1 ]] || fail "$z has slots $(zone_slots "$z" | tr '\n' ' '); the suite needs two"
 	victim_node="$(slot "$victim" node)" taker_node="$(slot "$taker" node)"
@@ -816,12 +877,12 @@ run_case() {
 	diag_nodes=("$taker_node")
 	eg="$(sfield "$victim" egress_ip)"
 	path_is "$victim" "$victim" || fail "the flows leave from $victim_pub, but $victim's route or target address is on $(path_on "$victim")"
-	record "$c: TCP from $first_tcp and UDP from $flow_first, through $victim (egress $eg) on $victim_node ($victim_instance); its stand-in is $taker on $taker_node"
+	record "$c: TCP from $first_tcp and UDP from $(first_source "$udp_pod"), routed, and steered TCP from $(first_source "$steered_tcp_pod") and UDP from $flow_first, through $victim (egress $eg) on $victim_node ($victim_instance); its stand-in is $taker on $taker_node"
 	leader="$(kubectl -n "$ns" get lease natterjack-controller -o jsonpath='{.spec.holderIdentity}' 2>/dev/null || true)"
 	leader_node="$(kubectl -n "$ns" get pod "${leader%%_*}" -o jsonpath='{.spec.nodeName}' 2>/dev/null || true)"
 	record "$c: controller leader ${leader%%_*} on ${leader_node:-?}$([[ "$leader_node" == "$victim_node" ]] && echo ", which dies with the gateway")"
 	if $synced; then
-		eventually 90 "$taker_node caches the flows of $victim's egress address" caches "$taker_node" 2
+		eventually 90 "$taker_node caches the flows of $victim's egress address" caches "$taker_node" 4
 	fi
 	snapshot "$c, before"
 	# The timeline goes straight to $OUT, so a failure keeps it as it was.
@@ -895,16 +956,34 @@ run_case() {
 		home_node="$(slot "$victim" node)"
 		diag_nodes+=("$home_node")
 		eventually 120 "$victim carries the untracked group again, held on $home_node (EC2)" untracked "$victim"
-		# Never on while the slot was on no gateway or its dead one: every
-		# timeline sample since the death showing it on no node, or on
+		# Off once the death is known, and never on again while the slot is
+		# on no gateway or its dead one: from the first timeline sample
+		# since the death that shows the group off, which comes within
+		# untracked_off_s, every sample showing the slot on no node, or on
 		# $victim_node (unless that node is its home again), shows the
-		# group off.
-		local died unheld bad
+		# group off. A sample is stamped when it starts and reads EC2 for
+		# seconds, so the first after the death can see the moment before
+		# the controller knew (an EKS run sampled at the death's second and
+		# read the group still on; the next, 6 s later, read it off): before
+		# that first sample, the group may show on only while the slot is
+		# still on $victim_node. The controller takes it off before it
+		# detaches the slot, so no sample since the death shows it on with
+		# the slot on no node.
+		local died unheld bad off untracked_off_s=30
 		died="$(date -u -d "@$start" +%H:%M:%S 2>/dev/null || date -u -r "$start" +%H:%M:%S)"
 		unheld="untracked=yes slot=[^@]*@\$"
 		[[ "$home_node" == "$victim_node" ]] || unheld="untracked=yes slot=[^@]*@($victim_node)?\$"
-		bad="$(awk -v d="$died" '$1 >= d' "$tl" | grep -E "$unheld" || true)"
-		[[ -z "$bad" ]] || fail "$c: $victim carried the untracked group while on no gateway or its dead node: $bad (see $tl)"
+		off="$(awk -v d="$died" '$1 >= d && / untracked=no / {print $1; exit}' "$tl")"
+		[[ -n "$off" ]] || fail "$c: $victim's untracked group never came off after its node died (see $tl)"
+		(($(date -u -d "1970-01-01T$off" +%s 2>/dev/null || date -u -j -f %H:%M:%S "$off" +%s) - $(date -u -d "1970-01-01T$died" +%s 2>/dev/null || date -u -j -f %H:%M:%S "$died" +%s) <= untracked_off_s)) ||
+			fail "$c: $victim's untracked group came off at $off, more than ${untracked_off_s}s after its node died at $died (see $tl)"
+		bad="$(awk -v d="$died" -v o="$off" '$1 >= d && $1 < o' "$tl" | grep -E "untracked=yes" | grep -vE "slot=[^@]*@$victim_node\$" || true)"
+		[[ -z "$bad" ]] || fail "$c: $victim carried the untracked group after its node died while not on it: $bad (see $tl)"
+		bad="$(awk -v d="$died" '$1 >= d' "$tl" | grep -E "untracked=yes slot=[^@]*@\$" || true)"
+		[[ -z "$bad" ]] || fail "$c: $victim carried the untracked group on no node after its node died: $bad (see $tl)"
+		bad="$(awk -v o="$off" '$1 >= o' "$tl" | grep -E "$unheld" || true)"
+		[[ -z "$bad" ]] || fail "$c: $victim carried the untracked group again while on no gateway or its dead node: $bad (see $tl)"
+		record "$c: $victim's untracked group off by the sample at $off (died $died), and not on again until held on its new node"
 		# Attached to its new node without the group: the first sample on
 		# that instance, and every sample still attaching, carry none of the
 		# cluster's untracked groups; it comes on only once the gateway holds
@@ -978,3 +1057,5 @@ step "uninstall"
 kubectl delete egresspool default --timeout=300s >/dev/null || fail "the pool was not deleted"
 helm uninstall "$release" -n "$ns" --wait --timeout 300s >/dev/null || fail "uninstall failed"
 record "PASS: $mode, $($v6 && echo NAT64 || echo IPv4), cases $cases"
+exit
+}
