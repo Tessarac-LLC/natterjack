@@ -132,12 +132,17 @@ func slotHeld(s cloud.Slot, l liveness, byInstance map[string]*Node) (bool, stri
 		return false, "the slot is on no node of this cluster"
 	case !n.Ready:
 		return false, "node " + n.Name + " is not ready"
-	case l.down[n.Name] != "":
-		return false, l.down[n.Name]
 	case n.Agent == nil || !n.Agent.Ready:
 		return false, "the agent on node " + n.Name + " is not running"
 	case n.Agent.Gateway == nil || n.Agent.Gateway.SlotID != s.ID || n.Agent.SlotHeld != s.ID:
 		return false, "the gateway on node " + n.Name + " does not hold the slot in its gateway namespace"
+	case l.down[n.Name] != "" && n.Agent.GatewayReady:
+		// A gateway that served and stopped answering the agents' probes.
+		// One still coming up (self-testing, waiting for its address or
+		// its flows) answers none yet, and holds the slot all the same:
+		// on EKS every agent saw it down for 10 s, and the group came off
+		// a second after it went on, and on again once it answered.
+		return false, l.down[n.Name]
 	}
 	return true, ""
 }
