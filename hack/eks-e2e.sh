@@ -730,6 +730,62 @@ flow_gap() {
 }
 # keep_flows POD: keep the record of a pod's requests in $OUT.
 keep_flows() { cp "$work/flows-$1" "$OUT/flows-$1-$(date -u +%H%M%S)"; }
+# flow_gateways POD: which gateway each of POD's recent connections to the
+# outside server took, from its node's conntrack (an entry outlives its
+# connection: 120 s for an unanswered SYN, as long for TIME_WAIT). A
+# connection's mark names its gateway in the node agent's mark table
+# (marks.json in its state directory); an [UNREPLIED] entry is a request
+# that failed, so a failed request names its gateway and slot. Output only;
+# never fails.
+flow_gateways() {
+	local node ip dst family mask dir out marks
+	node="$(kubectl -n e2e get pod "$1" -o jsonpath='{.spec.nodeName}' 2>/dev/null)" || return 0
+	ip="$(kubectl -n e2e get pod "$1" -o jsonpath='{.status.podIP}' 2>/dev/null)" || true
+	dst="$(dest "$1")"
+	family=ipv4
+	[[ "$dst" == *:* ]] && family=ipv6
+	mask="$(kubectl -n "$ns" get daemonset -l app.kubernetes.io/component=agent -o json 2>/dev/null |
+		jq -r '[.items[].spec.template.spec.containers[].args[]? | select(startswith("--mark-mask=")) | ltrimstr("--mark-mask=")][0] // "0x00ff0000"')"
+	[[ "$mask" =~ ^(0x[0-9a-fA-F]+|[0-9]+)$ ]] || mask=0x00ff0000
+	dir="$(kubectl -n "$ns" get daemonset -l app.kubernetes.io/component=agent -o json 2>/dev/null |
+		jq -r '[.items[].spec.template.spec.volumes[]? | select(.name == "state") | .hostPath.path][0] // "/run/natterjack"')"
+	[[ "$dir" =~ ^/[A-Za-z0-9/._-]+$ ]] || dir=/run/natterjack
+	out="$(node_exec "$node" "cat /proc/1/root$dir/marks.json; echo; conntrack -L -f $family -p tcp -d $dst --dport 80 2>/dev/null" 2>"$work/flow-gateways-$1.err")" || {
+		echo "  could not read $node's conntrack: $(cat "$work/flow-gateways-$1.err")"
+		return 0
+	}
+	marks="$(head -n 1 <<<"$out")"
+	jq -e 'type == "object"' <<<"$marks" >/dev/null 2>&1 || marks='{}'
+	# Each gateway's node: its name, and the slot it serves with its egress
+	# address, from the pool's status.
+	local slots nodes
+	slots="$(kubectl get egresspools -o json 2>/dev/null | jq -c '[.items[].status.slots[]? | select(.node) | {node, id, publicIP}]' || echo '[]')"
+	nodes="$(kubectl get nodes -o json 2>/dev/null | jq -c '[.items[] | {name: .metadata.name, ips: [.status.addresses[] | select(.type == "InternalIP") | .address]}]' || echo '[]')"
+	echo "  $1's connections to $dst in $node's conntrack (mark: gateway node, slot, egress address):"
+	local line m gw name slot n=0
+	while read -r line; do
+		[[ "$line" == *" dst=$dst "* ]] || continue
+		if [[ -n "$ip" && -z "${hostnet[$1]:-}" && "$line" != *"src=$ip "* ]]; then continue; fi
+		m="$(grep -oE 'mark=[0-9]+' <<<"$line" | head -n 1 | cut -d= -f2)"
+		gw="none (unsteered)"
+		if [[ -n "$m" ]] && (((m & mask) != 0)); then
+			gw="$(jq -r --arg k "$((m & mask))" '.[$k] // "unknown mark"' <<<"$marks")"
+			name="$(jq -r --arg ip "$gw" '[.[] | select(.ips | index($ip)) | .name][0] // ""' <<<"$nodes")"
+			slot="$(jq -r --arg n "$name" '[.[] | select(.node == $n) | "\(.id) \(.publicIP // "")"][0] // "no slot now"' <<<"$slots")"
+			gw="$gw ($name, $slot)"
+		fi
+		if [[ "$line" == *UNREPLIED* ]]; then
+			echo "    UNREPLIED $(grep -oE 'sport=[0-9]+' <<<"$line" | head -n 1) mark=${m:-0}: $gw"
+		fi
+		n=$((n + 1))
+		echo "$gw" >>"$work/flow-gateways-$1"
+	done < <(tail -n +2 <<<"$out")
+	if [[ -s "$work/flow-gateways-$1" ]]; then
+		echo "    all $n entries by gateway:"
+		sort "$work/flow-gateways-$1" | uniq -c | sed 's/^/     /'
+	fi
+	rm -f "$work/flow-gateways-$1" "$work/flow-gateways-$1.err"
+}
 # gap_fail POD MESSAGE: keeps the record of POD's requests, prints each
 # failed request with its time and where every agent ran and since when,
 # then fails with MESSAGE.
@@ -740,6 +796,9 @@ gap_fail() {
 	awk '$2 == "FAIL"' "$work/flows-$1" | while read -r ms rest; do
 		echo "  $(jq -rn --argjson s "$((ms / 1000))" '$s | strftime("%H:%M:%S")').$(printf '%03d' $((ms % 1000))) $rest"
 	done >&2
+	# The gateway each failed request took (a success's line already names
+	# its egress address).
+	flow_gateways "$1" >&2 || true
 	echo "agents (node, started, container started):" >&2
 	kubectl -n "$ns" get pods -l app.kubernetes.io/component=agent \
 		-o jsonpath='{range .items[*]}  {.metadata.name} {.spec.nodeName} {.status.startTime} {.status.containerStatuses[0].state.running.startedAt}{"\n"}{end}' >&2 || true
