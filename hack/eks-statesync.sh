@@ -123,7 +123,7 @@ ns=natterjack
 release=natterjack
 work="$(mktemp -d)"
 export KUBECONFIG="$work/kubeconfig"
-netshoot=docker.io/nicolaka/netshoot:v0.16@sha256:b09d9b21381f47a79b3cbcb30da25266dc17186ea00ae65e99fdc51396f48e70
+netshoot=ghcr.io/nicolaka/netshoot:v0.16@sha256:b09d9b21381f47a79b3cbcb30da25266dc17186ea00ae65e99fdc51396f48e70
 role=natterjack-e2e/role
 
 failed=false

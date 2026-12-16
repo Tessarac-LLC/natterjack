@@ -42,7 +42,7 @@ release=natterjack
 work="$(mktemp -d)"
 export KUBECONFIG="$work/kubeconfig"
 trap 'rm -rf "$work"' EXIT
-netshoot=docker.io/nicolaka/netshoot:v0.16@sha256:b09d9b21381f47a79b3cbcb30da25266dc17186ea00ae65e99fdc51396f48e70
+netshoot=ghcr.io/nicolaka/netshoot:v0.16@sha256:b09d9b21381f47a79b3cbcb30da25266dc17186ea00ae65e99fdc51396f48e70
 # Set once the chart is installed: only then is there anything to diagnose
 # or remove.
 installed=false

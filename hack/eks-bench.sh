@@ -41,7 +41,7 @@ work="$(mktemp -d)"
 export KUBECONFIG="$work/kubeconfig"
 trap 'rm -rf "$work"' EXIT
 # The test image (iperf3), as the EKS suite pins it.
-netshoot=docker.io/nicolaka/netshoot:v0.16@sha256:b09d9b21381f47a79b3cbcb30da25266dc17186ea00ae65e99fdc51396f48e70
+netshoot=ghcr.io/nicolaka/netshoot:v0.16@sha256:b09d9b21381f47a79b3cbcb30da25266dc17186ea00ae65e99fdc51396f48e70
 
 step() { printf '\n== %s (%s)\n' "$*" "$(date -u +%H:%M:%S)"; }
 fail() {
