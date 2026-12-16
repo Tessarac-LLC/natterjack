@@ -87,10 +87,12 @@ func dialFrom(t *testing.T, l *lab, laddr string, timeout time.Duration) (string
 		la := netip.MustParseAddrPort(laddr)
 		d := net.Dialer{Timeout: timeout, LocalAddr: net.TCPAddrFromAddrPort(la)}
 		start := time.Now()
-		c, err := d.DialContext(context.Background(), "tcp4", serverIP+":9000")
+		// A failed dial is the result, not a failure of the test's
+		// namespace switch, so it goes back in dialErr.
+		var c net.Conn
+		c, dialErr = d.DialContext(context.Background(), "tcp4", serverIP+":9000")
 		took = time.Since(start)
-		if err != nil {
-			dialErr = err
+		if c == nil {
 			return nil
 		}
 		f := &flow{name: laddr, conn: c}
