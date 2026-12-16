@@ -95,6 +95,24 @@ failed, on the controller defect fixed below and on test timing.
   balancer. The install guide covers the bandwidth limits of each mode.
   ([#81](https://github.com/Tessarac-LLC/natterjack/pull/81))
 
+### Upgrading
+
+- 1.1.0 to 1.2.1 defaulted `route_mode` to `gatewayLoadBalancer`. An install
+  built with one of those releases that never set it has Gateway Load Balancer
+  slots. Upgrading without setting it replaces them with Direct slots while its
+  EgressPools still say `routeMode: GatewayLoadBalancer`, and routed egress
+  stops until every pool is changed. To keep the load balancer, set
+  `route_mode = "gatewayLoadBalancer"` (Terraform) or pass
+  `RouteMode=gatewayLoadBalancer` (CloudFormation). Every Terraform plan warns
+  through the check `route_mode_matches_existing_slots`. See the
+  [install guide](https://natterjack.io/docs/install/#the-route-mode).
+
+### Known issue
+
+- State sync keeps routed connections alive through a gateway's death, but
+  pods' steered connections that were open through it still end; their new
+  connections fail over at once. Fixed in 1.2.6.
+
 ## [1.2.1] - 2026-12-14
 
 ### Fixed
@@ -116,6 +134,15 @@ failed, on the controller defect fixed below and on test timing.
   their connection state to each other over mutual TLS (port 6087), and a
   stand-in takes over the dead gateway's egress address.
   ([#78](https://github.com/Tessarac-LLC/natterjack/pull/78))
+
+### Known issues
+
+- A new connection during an agent update: the agent replaced its nftables
+  tables whole on every update, so a new connection whose first packet was in
+  flight at that moment could be dropped or leave unsteered. Fixed in 1.2.1.
+- State sync in Gateway Load Balancer mode: a TCP flow paused for up to 6.9 s
+  when the dead gateway's slot came home, against 2.6–3.7 s in Direct mode.
+  Every segment was answered and the flow kept its source address.
 
 ## [1.1.0] - 2026-12-13
 
@@ -173,6 +200,17 @@ failed, on the controller defect fixed below and on test timing.
   ([#76](https://github.com/Tessarac-LLC/natterjack/pull/76))
 - A condition's message is cleared when it empties.
   ([#65](https://github.com/Tessarac-LLC/natterjack/pull/65))
+
+### Known issues
+
+- Gateway Load Balancer mode, right after install: in one EKS validation run,
+  routed flows took about 46 s to start working, because the controller moved
+  two target addresses while the slots were coming up. Once the pool settled,
+  routed flows worked normally.
+- NAT64, agent restarts: in one EKS validation run, one new connection from a
+  steered NAT64 workload timed out while the agent on that workload's node
+  restarted. A rerun of the same commit passed. Existing connections are not
+  affected.
 
 ## [1.0.2] - 2026-11-18
 
