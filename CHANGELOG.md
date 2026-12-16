@@ -9,6 +9,25 @@ but not published is listed under the release that shipped its changes.
 The release workflow publishes a version only if this file has an entry for
 it, and puts that entry at the top of the GitHub release notes.
 
+## [1.2.10] - 2026-12-16
+
+### Fixed
+
+- A new connection through a slot that just moved to another node no longer
+  times out (the known issue in 1.2.9). The EKS drain runs' VPC flow logs
+  showed the cause outside Natterjack: the gateway sent the connection's SYN
+  and the server answered, but AWS lost every packet of that one connection,
+  for 7 s in one region and 32 s in another, while connections opened around it
+  through the same slot got through. A client's retry keeps its connection's
+  ports, so it met the same loss. A gateway now forgets the translation of a
+  connection whose SYN has had no answer for 800 ms: the client's retry, a
+  second later, leaves on a new port and connects. It does this once per
+  connection, so a server slower than 800 ms to answer still connects on a
+  later retry. New chart value `agent.synRetryAfter` (`0s` turns it off) and
+  metrics `natterjack_agent_syn_retries_total` and
+  `natterjack_agent_syn_retry_missed_total`.
+  ([#105](https://github.com/Tessarac-LLC/natterjack/pull/105))
+
 ## [1.2.9] - 2026-12-16
 
 v1.2.7 and v1.2.8 were tagged but not published: their release EKS runs
@@ -263,6 +282,7 @@ The first release.
 - End-to-end suites on kind (kindnet, Cilium, Calico, Istio, Linkerd) and on
   EKS with no NAT gateway.
 
+[1.2.10]: https://github.com/Tessarac-LLC/natterjack/compare/v1.2.9...v1.2.10
 [1.2.9]: https://github.com/Tessarac-LLC/natterjack/compare/v1.2.6...v1.2.9
 [1.2.6]: https://github.com/Tessarac-LLC/natterjack/compare/v1.2.3...v1.2.6
 [1.2.3]: https://github.com/Tessarac-LLC/natterjack/compare/v1.2.2...v1.2.3

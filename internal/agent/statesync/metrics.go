@@ -78,9 +78,18 @@ var (
 		Name: "natterjack_agent_statesync_committed_flows_total",
 		Help: "Cached flows a takeover wrote to conntrack, by result: created, existing (already there with the same binding), replaced (there with another binding and not assured, so replaced), conflict (there with another binding and assured, or its translated tuple held by another flow), refused (outside the policy), failed.",
 	}, []string{"result"})
+	synRetries = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "natterjack_agent_syn_retries_total",
+		Help: "Translated SYNs still unanswered after the re-port wait, by result: retried (the entry was deleted, so the client's retry leaves on a new port), answered (answered in the meantime), gone (the entry ended or was replaced), failed (conntrack refused the read or delete).",
+	}, []string{"result"})
+	synRetryMissed = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "natterjack_agent_syn_retry_missed_total",
+		Help: "Translated SYNs the re-port could not wait on, by reason: kernel (conntrack events lost to a full socket buffer), full (the most SYNs allowed were waiting).",
+	}, []string{"reason"})
 )
 
 func init() {
 	metrics.Registry.MustRegister(sourceEvents, sourceDropped, sentRecords, peerDropped, resyncs, dialFailures,
-		refusedPeers, receivedRecords, cachedFlows, cacheRejected, cacheDropped, sweepsThrottled, acceptErrors, committed)
+		refusedPeers, receivedRecords, cachedFlows, cacheRejected, cacheDropped, sweepsThrottled, acceptErrors, committed,
+		synRetries, synRetryMissed)
 }

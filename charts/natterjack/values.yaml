@@ -200,6 +200,12 @@ agent:
   # connections that still carry it, once the gateway's pod is gone; then
   # they end.
   steeredGhostMaxAge: 24h
+  # -- How long a gateway waits for the answer to a connection's SYN before
+  # it forgets the connection's translation, so the client's retry leaves
+  # on a new port. After a slot moves, the VPC can lose one connection's
+  # packets for half a minute while others pass; the retry on a new port
+  # gets through. Once per connection. 0s turns it off.
+  synRetryAfter: 800ms
   # -- Link-local /30 between the host and gateway namespaces.
   gatewayLink: 169.254.73.0/30
   # -- TCP MSS ceiling for flows leaving a slot. NAT64 flows get 20 less,
