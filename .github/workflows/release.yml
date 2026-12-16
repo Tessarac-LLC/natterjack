@@ -44,6 +44,10 @@ jobs:
             { echo "::error::$TAG is not vMAJOR.MINOR.PATCH[-PRERELEASE]"; exit 1; }
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main ||
             { echo "::error::$TAG is not on main"; exit 1; }
+      - name: CHANGELOG.md has an entry for the tag
+        env:
+          TAG: ${{ github.ref_name }}
+        run: hack/changelog.sh check "$TAG"
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
@@ -186,6 +190,13 @@ jobs:
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            CHANGELOG.md
+            hack/changelog.sh
+          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release
@@ -201,7 +212,14 @@ jobs:
           cli="$(jq -r .cli dist/release.json)"
           chart_version="$(jq -r .chartVersion dist/release.json)"
           identity="https://github.com/$REPO/.github/workflows/release.yml@refs/tags/$TAG"
-          cat >notes.md <<NOTES
+          # The changelog entry leads the notes; verify refused a tag without one.
+          {
+            echo "## What's changed"
+            echo
+            hack/changelog.sh notes "$TAG" | sed -e 's/^### /#### /'
+            echo
+          } >notes.md
+          cat >>notes.md <<NOTES
           ## Install
 
           \`\`\`sh
@@ -249,5 +267,5 @@ jobs:
           prerelease=()
           [[ "$TAG" == *-* ]] && prerelease=(--prerelease)
           gh release create "$TAG" --repo "$REPO" --verify-tag --title "$TAG" \
-            --notes-file notes.md --generate-notes "${prerelease[@]}" \
+            --notes-file notes.md "${prerelease[@]}" \
             dist/*

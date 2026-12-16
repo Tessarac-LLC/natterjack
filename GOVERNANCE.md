@@ -36,6 +36,13 @@ runs in the protected `release` environment, which needs a maintainer's
 approval, and publishes images, the Helm chart, an SBOM and SLSA provenance,
 all signed with Sigstore. Published releases are immutable.
 
+Every release has an entry in [`CHANGELOG.md`](CHANGELOG.md), written in the
+pull request that points the install docs at the new version. CI fails while
+the version the install guide names has no entry, the release workflow refuses
+a tag without one, and the entry leads the release's notes on GitHub. The
+site's [changelog page](https://natterjack.io/docs/changelog/) shows the same
+file.
+
 ## Becoming a maintainer
 
 A contributor with a sustained record of high-quality reviews and merged

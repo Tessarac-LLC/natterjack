@@ -1,0 +1,10 @@
+{{/* The repository's CHANGELOG.md (mounted at assets/changelog.md by
+     hugo.toml), rendered here so the site never keeps a second copy. Its
+     title and introduction are left out: the page carries its own. */ -}}
+{{ with resources.Get "changelog.md" -}}
+  {{ $body := replaceRE `(?s)\A.*?(^|\n)(## \[)` "$2" .Content -}}
+  {{ if not (hasPrefix $body "## [") }}{{ errorf "CHANGELOG.md has no '## [VERSION]' entry" }}{{ end -}}
+  {{ $body | $.Page.RenderString (dict "display" "block") -}}
+{{ else -}}
+  {{ errorf "the changelog shortcode found no assets/changelog.md" -}}
+{{ end -}}

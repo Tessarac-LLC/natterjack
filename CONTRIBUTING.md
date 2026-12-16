@@ -41,7 +41,7 @@ Commits made in the GitHub web editor are signed off automatically.
 | Check | What it runs |
 | --- | --- |
 | `lint / actions` | actionlint and zizmor on every workflow |
-| `lint / markdown` | markdownlint on all documentation |
+| `lint / markdown` | markdownlint on all documentation, and a `CHANGELOG.md` entry for the version the install guide names |
 | `dco` | Sign-off on every commit |
 | `scan / secrets` | TruffleHog on the pull request's changes |
 | `scan / dependencies` | GitHub dependency review: no new vulnerable or disallowed-licence dependencies |

@@ -29,5 +29,5 @@
   pages: [/docs/security, /docs/security/verify]
 - title: Reference
   icon: fa-solid fa-book
-  text: Every setting Natterjack reads.
-  pages: [/docs/reference/helm-values]
+  text: Every setting Natterjack reads, and what changed in each release.
+  pages: [/docs/reference/helm-values, /docs/changelog]
