@@ -602,6 +602,70 @@ resource "aws_instance" "outside" {
   }
 }
 
+# --- Flow logs -----------------------------------------------------------------
+
+# VPC flow logs on every slot and on outside, a record a minute per flow and
+# interface, so a request lost during a drain shows whether its packet left
+# the slot's interface and reached outside's: they are recorded at the
+# interface, past anything the instance can see. The suite reads them back
+# for a failed drain (hack/eks-e2e.sh).
+resource "aws_cloudwatch_log_group" "flows" {
+  name              = "/natterjack-e2e/${var.run_id}/${var.ip_family}-${var.node_os}/flows"
+  retention_in_days = 1
+}
+
+data "aws_iam_policy_document" "flow_logs_trust" {
+  statement {
+    actions = ["sts:AssumeRole"]
+    principals {
+      type        = "Service"
+      identifiers = ["vpc-flow-logs.amazonaws.com"]
+    }
+  }
+}
+
+resource "aws_iam_role" "flow_logs" {
+  name_prefix          = "nj-e2e-${var.run_id}-flows-"
+  permissions_boundary = var.permissions_boundary
+  assume_role_policy   = data.aws_iam_policy_document.flow_logs_trust.json
+}
+
+data "aws_iam_policy_document" "flow_logs" {
+  statement {
+    actions   = ["logs:CreateLogStream", "logs:PutLogEvents", "logs:DescribeLogStreams"]
+    resources = ["${aws_cloudwatch_log_group.flows.arn}:*"]
+  }
+}
+
+resource "aws_iam_role_policy" "flow_logs" {
+  role   = aws_iam_role.flow_logs.id
+  policy = data.aws_iam_policy_document.flow_logs.json
+}
+
+locals {
+  # Interface, direction, the packet's own addresses, ports, protocol,
+  # packets, the OR of the TCP flags seen, the record's window, verdict.
+  flow_log_format = "$${interface-id} $${flow-direction} $${pkt-srcaddr} $${srcport} $${pkt-dstaddr} $${dstport} $${protocol} $${packets} $${tcp-flags} $${start} $${end} $${action} $${log-status}"
+  flow_log_enis = merge(
+    { for k, s in module.natterjack.slots : "slot ${k}" => s.network_interface_id },
+    { outside = aws_instance.outside.primary_network_interface_id },
+  )
+}
+
+resource "aws_flow_log" "this" {
+  for_each = local.flow_log_enis
+
+  eni_id                   = each.value
+  traffic_type             = "ALL"
+  log_destination_type     = "cloud-watch-logs"
+  log_destination          = aws_cloudwatch_log_group.flows.arn
+  iam_role_arn             = aws_iam_role.flow_logs.arn
+  max_aggregation_interval = 60
+  log_format               = local.flow_log_format
+
+  depends_on = [aws_iam_role_policy.flow_logs]
+}
+
 # The bench's receivers: iperf3 servers outside the VPC, reached from the
 # slots' Elastic IPs only, like "outside".
 data "aws_ssm_parameter" "al2023_arm64" {

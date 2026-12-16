@@ -47,7 +47,9 @@ output "outside" {
   description = "The internet-side server."
   value = {
     instance_id = aws_instance.outside.id
-    public_ip   = aws_instance.outside.public_ip
+    # Its interface: its flow-log stream is named after it.
+    network_interface_id = aws_instance.outside.primary_network_interface_id
+    public_ip            = aws_instance.outside.public_ip
     # IPv6 variant only: its own IPv6 address, from which it probes the
     # slots', and a name with only an A record for it, in the cluster VPC.
     ipv6_address = local.ipv6 ? one(aws_instance.outside.ipv6_addresses) : null
@@ -113,4 +115,9 @@ output "state_sync" {
 output "egress_pool_route" {
   description = "The module's route settings for an EgressPool, as YAML to merge into its spec: the route mode, the load balancer's target group, and stateSync."
   value       = module.natterjack.egress_pool_route
+}
+
+output "flow_log_group" {
+  description = "CloudWatch log group of the slots' and outside's flow logs: one stream per interface."
+  value       = aws_cloudwatch_log_group.flows.name
 }

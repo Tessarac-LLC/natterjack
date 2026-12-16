@@ -89,12 +89,14 @@ capture() {
 	shift
 	"$@" tcpdump -l -n -tt -i any "port $port" 2>/dev/null | awk -v t="$tag" "{print t, \$0; fflush()}" &
 }
-# ena WHEN: the slot interface'"'"'s ENA drop counters (on EC2: packets the
-# instance'"'"'s allowances, connection tracking among them, refused), with
-# the time; nothing where the interface has none.
+# ena WHEN: the slot interface'"'"'s counters, with the time: every ENA
+# statistic (on EC2: the packets the instance'"'"'s allowances, connection
+# tracking among them, refused; per queue, what the driver sent and failed
+# to; the device'"'"'s resets) and the kernel'"'"'s own drops and errors.
 ena() {
 	echo "-- slot interface counters at $EPOCHREALTIME ($1):"
-	nsenter --net=$gw ethtool -S egress0 2>/dev/null | grep -E "allowance|exceeded" || true
+	nsenter --net=$gw ethtool -S egress0 2>/dev/null || true
+	nsenter --net=$gw ip -s -s link show egress0 2>/dev/null || true
 }
 end=$(($(date +%s) + secs))
 counters

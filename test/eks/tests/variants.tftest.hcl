@@ -52,6 +52,9 @@ mock_provider "aws" {
   mock_resource "aws_eip" {
     defaults = { public_ip = "198.51.100.7" }
   }
+  mock_resource "aws_cloudwatch_log_group" {
+    defaults = { arn = "arn:aws:logs:us-east-2:111122223333:log-group:/natterjack-e2e/unit/flows" }
+  }
 }
 
 variables {
