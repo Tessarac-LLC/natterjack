@@ -1007,6 +1007,22 @@ run_case() {
 	kubectl -n e2e delete pod -l "app=statesync-flow,case=$c" --grace-period=0 --wait=true >/dev/null 2>&1 || true
 	done
 	snapshot "$c, before"
+	if $synced; then
+		# From before the death to well past the coming home: the packets at
+		# the source, the stand-in, every node the slot may come home to,
+		# and outside, and the steered TCP client's socket. Started now, as
+		# the coming home can be 30 s after the death and starting these
+		# takes about 20 s; a node that joins later is captured once the
+		# slot is assigned to it.
+		local pn
+		for pn in "$src_a" "$taker_node" $(eligible_in "$z"); do
+			[[ "$pn" == "$victim_node" || " ${path_pods[*]} " == *" $pn="* ]] && continue
+			path_capture "$pn" || echo "$c: could not capture on $pn" >&2
+		done
+		path_outside "$victim_pub"
+		path_client "$steered_tcp_pod" "$OUT/statesync-path-$c-client.txt"
+		record "$c: capturing the flows' path for ${path_secs}s on ${#path_pods[@]} nodes and outside (statesync-path-$c-*)"
+	fi
 	# The timeline goes straight to $OUT, so a failure keeps it as it was.
 	tl="$OUT/statesync-timeline-$c.txt"
 	: >"$tl"
@@ -1063,17 +1079,6 @@ run_case() {
 		gw_conntrack "$taker_node" >"$OUT/statesync-conntrack-$c-standin.txt" 2>&1 || true
 		record "$c: the stand-in's connection tracking for port 7000 in statesync-conntrack-$c-standin.txt; flows so far:"
 		progress | tee -a "$results"
-		# From here to well past the coming home: the packets at the source,
-		# the stand-in, every node the slot may come home to, and outside,
-		# and the steered TCP client's socket.
-		local pn
-		for pn in "$src_a" "$taker_node" $(eligible_in "$z"); do
-			[[ "$pn" == "$victim_node" || " ${path_pods[*]} " == *" $pn="* ]] && continue
-			path_capture "$pn" || echo "$c: could not capture on $pn" >&2
-		done
-		path_outside "$victim_pub"
-		path_client "$steered_tcp_pod" "$OUT/statesync-path-$c-client.txt"
-		record "$c: capturing the flows' path for ${path_secs}s on ${#path_pods[@]} nodes and outside (statesync-path-$c-*)"
 	else
 		# Without state sync the address stays with its slot; only the
 		# route or target address fails over.
@@ -1083,6 +1088,10 @@ run_case() {
 	elsewhere() { [[ -n "$(slot "$victim" node)" && "$(slot "$victim" node)" != "$victim_node" ]]; }
 	eventually 900 "$victim moves to another node" elsewhere
 	record "$c: $victim assigned to $(slot "$victim" node) after $(t); untracked group on it now: $(untracked "$victim" && echo yes || echo no)"
+	if $synced && [[ " ${path_pods[*]} " != *" $(slot "$victim" node)="* ]]; then
+		path_capture "$(slot "$victim" node)" || echo "$c: could not capture on $(slot "$victim" node)" >&2
+		record "$c: capturing on $(slot "$victim" node) too, from $(t)"
+	fi
 	if $synced; then
 		home() { egress_home "$victim" && [[ "$(slot "$victim" state)" == Active ]] && path_is "$victim" "$victim"; }
 		eventually 900 "$victim serves again with its egress address, Elastic IP and $($lb && echo "target address" || echo route) home" home

@@ -790,3 +790,69 @@ func TestStartWithdrawsTheSlotHeldClaim(t *testing.T) {
 		t.Fatalf("slot-held after serving: %+v; want a fresh True", c)
 	}
 }
+
+// A slot whose attachment has long settled when its self-tests start, as
+// when its egress address comes home from a stand-in, serves after one pass,
+// and is retried quickly until then: nothing answers for its egress address
+// while it waits.
+func TestSettledSlotServesAfterOneQuickPass(t *testing.T) {
+	node(t, "gw-q", "10.0.1.11")
+	create(t, &v1.EgressPool{ObjectMeta: metav1.ObjectMeta{Name: "quick"}, Spec: v1.EgressPoolSpec{Probe: v1.Probe{IntervalMilliseconds: 40, FailureThreshold: 5}}})
+	gw := v1.Gateway{Pool: "quick", SlotID: "eni-q", MAC: "02:00:00:00:00:0a", PrivateIP: "10.0.9.21", SubnetCIDR: "10.0.9.0/24", PublicIP: "203.0.113.10", Tunnel: v1.TunnelGeneve}
+	self := agentPod(t, "gw-q", &gw)
+	marks, err := agent.NewMarks(0x00ff0000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prober := agent.NewProber(func(context.Context, uint32, netip.AddrPort) (net.Conn, error) {
+		return nil, errors.New("no tunnel in this test")
+	}, netip.MustParseAddrPort("169.254.73.2:6086"))
+	tests := make(selfTests)
+	calls := make(chan time.Time, 16)
+	dp := &fakeDataplane{status: dataplane.Status{Serving: true}}
+	a := &Agent{
+		Client: k8s, Agents: k8s, AgentSelector: labels.SelectorFromSet(agentLabels),
+		Dataplane: dp, Marks: marks, Prober: prober,
+		Node: "gw-q", Namespace: ns, Pod: self.Name,
+		Excluded: agent.DefaultExcluded, SelfTestURL: "https://checkip.example", SelfTestInterval: time.Minute,
+		SelfTest: func(ctx context.Context, d agent.Dialer, url string, want netip.Addr) error {
+			calls <- time.Now()
+			return tests.run(ctx, d, url, want)
+		},
+		Resync: time.Minute, Log: logr.Discard(),
+		wake: make(chan event.GenericEvent, 1),
+	}
+	defer a.Close()
+	// The slot has been in the gateway namespace for a minute.
+	a.servingSlot, a.servingSince = "eni-q", time.Now().Add(-time.Minute)
+	reconcileOnce := func() {
+		t.Helper()
+		if _, err := a.Reconcile(t.Context(), reconcile.Request{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := func(status corev1.ConditionStatus, reason, msg string) {
+		t.Helper()
+		c := condition(t, self.Name)
+		if c == nil || c.Status != status || c.Reason != reason || (msg != "" && c.Message != msg) {
+			t.Fatalf("gateway readiness %+v; want %s %s %q", c, status, reason, msg)
+		}
+	}
+
+	reconcileOnce()
+	want(corev1.ConditionFalse, "SelfTestPending", "waiting for a self-test through the slot")
+
+	// A failed test is retried within selfTestQuickEvery, not a second later.
+	first := <-calls
+	tests <- errors.New("address not associated yet")
+	<-a.wake
+	second := <-calls
+	if gap := second.Sub(first); gap > selfTestQuickEvery+300*time.Millisecond {
+		t.Fatalf("retried after %v; want about %v", gap, selfTestQuickEvery)
+	}
+	// One pass and it serves.
+	tests <- nil
+	<-a.wake
+	reconcileOnce()
+	want(corev1.ConditionTrue, "Serving", v1.GatewayReadyMessage("eni-q"))
+}

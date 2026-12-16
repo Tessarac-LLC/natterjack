@@ -41,7 +41,7 @@ creates, for one cluster:
 
 ```hcl
 module "natterjack" {
-  source = "github.com/Tessarac-LLC/natterjack//deploy/terraform/aws?ref=v1.2.8"
+  source = "github.com/Tessarac-LLC/natterjack//deploy/terraform/aws?ref=v1.2.9"
 
   cluster_name            = "prod-east"
   slot_subnets            = zipmap(module.vpc.azs, module.vpc.public_subnets)
@@ -157,7 +157,7 @@ much, is in [Sizing](../sizing/).
 
 ```sh
 helm install natterjack oci://ghcr.io/tessarac-llc/charts/natterjack \
-  --version 1.2.8 --namespace natterjack --create-namespace \
+  --version 1.2.9 --namespace natterjack --create-namespace \
   --set clusterName=prod-east --set controller.aws.region=us-east-1
 ```
 
@@ -347,9 +347,9 @@ internet:
 
    ```sh
    for i in natterjack-controller natterjack-agent natterjack; do
-     crane copy ghcr.io/tessarac-llc/$i:v1.2.8 <account>.dkr.ecr.<region>.amazonaws.com/$i:v1.2.8
+     crane copy ghcr.io/tessarac-llc/$i:v1.2.9 <account>.dkr.ecr.<region>.amazonaws.com/$i:v1.2.9
    done
-   crane copy ghcr.io/tessarac-llc/charts/natterjack:1.2.8 <account>.dkr.ecr.<region>.amazonaws.com/charts/natterjack:1.2.8
+   crane copy ghcr.io/tessarac-llc/charts/natterjack:1.2.9 <account>.dkr.ecr.<region>.amazonaws.com/charts/natterjack:1.2.9
    ```
 
    Install from there, pointing `controller.image.repository`,
