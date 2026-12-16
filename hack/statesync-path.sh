@@ -89,6 +89,13 @@ capture() {
 	shift
 	"$@" tcpdump -l -n -tt -i any "port $port" 2>/dev/null | awk -v t="$tag" "{print t, \$0; fflush()}" &
 }
+# ena WHEN: the slot interface'"'"'s ENA drop counters (on EC2: packets the
+# instance'"'"'s allowances, connection tracking among them, refused), with
+# the time; nothing where the interface has none.
+ena() {
+	echo "-- slot interface counters at $EPOCHREALTIME ($1):"
+	nsenter --net=$gw ethtool -S egress0 2>/dev/null | grep -E "allowance|exceeded" || true
+}
 end=$(($(date +%s) + secs))
 counters
 capture host
@@ -98,12 +105,14 @@ while (($(date +%s) < end)); do
 		counters nsenter --net=$gw
 		capture gw nsenter --net=$gw
 		echo "gw namespace watched from $EPOCHREALTIME"
+		ena "the gateway namespace appeared"
 		in_gw=true
 	fi
 	sleep 0.2
 done
 pkill tcpdump
 sleep 1
+! $in_gw || ena "the capture ended"
 echo "-- invalid packets of port $port, host namespace"
 nft list table inet njpath
 nft delete table inet njpath
