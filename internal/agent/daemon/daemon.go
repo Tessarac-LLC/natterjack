@@ -93,6 +93,15 @@ const (
 	// its attachment and then drop the next flow.
 	selfTestSettle      = 3
 	selfTestSettleEvery = time.Second
+	// selfTestSettled is how long a slot must have been in the gateway
+	// namespace for its attachment to count as settled. A slot already that
+	// old when its self-tests start, as when its egress address comes home
+	// from a stand-in, serves after one pass. Until then it is tested every
+	// selfTestQuickEvery, each attempt within selfTestQuickTimeout, because
+	// nothing answers for its egress address while it waits.
+	selfTestSettled      = selfTestSettle * selfTestSettleEvery
+	selfTestQuickEvery   = 200 * time.Millisecond
+	selfTestQuickTimeout = 2 * time.Second
 	// gatewayHold is how long a gateway stays in use while its agent
 	// restarts; longer than the controller's grace for the same restart.
 	gatewayHold = 90 * time.Second
@@ -151,11 +160,14 @@ type Agent struct {
 	GhostMax    int
 	GhostMaxAge time.Duration
 
-	wake     chan event.GenericEvent
-	ready    atomic.Bool
-	mu       sync.Mutex
-	test     selfTest
-	problems string
+	wake  chan event.GenericEvent
+	ready atomic.Bool
+	mu    sync.Mutex
+	test  selfTest
+	// servingSlot is the slot in the gateway namespace, since servingSince.
+	servingSlot  string
+	servingSince time.Time
+	problems     string
 	// heldWithdrawn is whether this start's ConditionSlotHeld False was
 	// published (Reconcile).
 	heldWithdrawn bool
@@ -195,7 +207,9 @@ type selfTest struct {
 	key      string // slot and public IP under test; empty when idle
 	cancel   context.CancelFunc
 	done     chan struct{}
-	passed   bool // has passed selfTestSettle times in a row since the key was set
+	passed   bool // has passed need times in a row since the key was set
+	need     int  // passes in a row that make the slot serve
+	quick    bool // the attachment had settled when testing started
 	passes   int  // consecutive passes
 	failures int  // consecutive failures
 	err      error
@@ -794,8 +808,15 @@ func (a *Agent) serve(role *agent.GatewayRole, st dataplane.Status) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if role == nil {
+		a.servingSlot = ""
 		a.stopSelfTest()
 		return
+	}
+	switch {
+	case !st.Serving:
+		a.servingSlot = ""
+	case a.servingSlot != role.SlotID:
+		a.servingSlot, a.servingSince = role.SlotID, time.Now()
 	}
 	// A slot whose egress address is on another slot has no public address
 	// of its own to test.
@@ -809,6 +830,16 @@ func (a *Agent) serve(role *agent.GatewayRole, st dataplane.Status) {
 	} else {
 		gatewayServing.Set(0)
 	}
+}
+
+func selfTestPendingMessage(need int) string {
+	if need == 1 {
+		return "waiting for a self-test through the slot"
+	}
+	if need == 0 {
+		need = selfTestSettle
+	}
+	return fmt.Sprintf("waiting for %d self-tests in a row through the slot", need)
 }
 
 // gatewayCondition is the readiness the agent reports for its slot.
@@ -828,13 +859,13 @@ func (a *Agent) gatewayCondition(role *agent.GatewayRole, st dataplane.Status) (
 		return corev1.ConditionFalse, v1.ReasonEgressAway, v1.EgressAwayMessage(role.SlotID)
 	}
 	a.mu.Lock()
-	passed, failures, err := a.test.passed, a.test.failures, a.test.err
+	passed, failures, err, need := a.test.passed, a.test.failures, a.test.err, a.test.need
 	a.mu.Unlock()
 	switch {
 	case failures >= selfTestFailures || (!passed && err != nil):
 		return corev1.ConditionFalse, "SelfTestFailed", err.Error()
 	case !passed:
-		return corev1.ConditionFalse, v1.ReasonSelfTestPending, fmt.Sprintf("waiting for %d self-tests in a row through the slot", selfTestSettle)
+		return corev1.ConditionFalse, v1.ReasonSelfTestPending, selfTestPendingMessage(need)
 	case role.Draining:
 		return corev1.ConditionFalse, "Draining", "established flows continue; new flows go to other gateways"
 	}
@@ -893,7 +924,12 @@ func (a *Agent) startSelfTest(role *agent.GatewayRole) {
 	}
 	a.stopSelfTest()
 	ctx, cancel := context.WithCancel(context.Background())
-	a.test = selfTest{key: key, cancel: cancel, done: make(chan struct{})}
+	quick := a.servingSlot == role.SlotID && time.Since(a.servingSince) >= selfTestSettled
+	need := selfTestSettle
+	if quick {
+		need = 1
+	}
+	a.test = selfTest{key: key, cancel: cancel, done: make(chan struct{}), need: need, quick: quick}
 	go a.selfTestLoop(ctx, key, role.Public, role.NAT64, a.test.done)
 }
 
@@ -912,15 +948,22 @@ func (a *Agent) stopSelfTest() {
 
 func (a *Agent) selfTestLoop(ctx context.Context, key string, public netip.Addr, nat64 netip.Prefix, done chan struct{}) {
 	defer close(done)
+	a.mu.Lock()
+	quick := a.test.key == key && a.test.quick
+	a.mu.Unlock()
 	for {
-		tctx, cancel := context.WithTimeout(ctx, selfTestTimeout)
+		timeout := selfTestTimeout
+		if quick {
+			timeout = selfTestQuickTimeout
+		}
+		tctx, cancel := context.WithTimeout(ctx, timeout)
 		err := a.SelfTest(tctx, a.Dataplane.DialGateway, a.SelfTestURL, public)
 		cancel()
 		if err == nil && nat64.IsValid() {
 			// A gateway of a translating pool serves only when NAT64 works
 			// too: the same check, over IPv6 through the translator, with a
 			// deadline of its own.
-			tctx, cancel = context.WithTimeout(ctx, selfTestTimeout)
+			tctx, cancel = context.WithTimeout(ctx, timeout)
 			if err = a.SelfTest(tctx, agent.NAT64Dialer(a.Dataplane.DialGateway, nat64), a.SelfTestURL, public); err != nil {
 				err = fmt.Errorf("NAT64: %w", err)
 			}
@@ -938,7 +981,7 @@ func (a *Agent) selfTestLoop(ctx context.Context, key string, public netip.Addr,
 		if err == nil {
 			a.test.passes++
 			a.test.failures, a.test.err = 0, nil
-			if a.test.passes >= selfTestSettle {
+			if a.test.passes >= a.test.need {
 				a.test.passed = true
 			}
 		} else {
@@ -953,6 +996,11 @@ func (a *Agent) selfTestLoop(ctx context.Context, key string, public netip.Addr,
 		every := a.SelfTestInterval
 		if !a.test.passed && every > selfTestSettleEvery {
 			every = selfTestSettleEvery
+		}
+		if a.test.passed {
+			quick = false // tested at the usual interval, within the usual time
+		} else if quick {
+			every = selfTestQuickEvery
 		}
 		a.mu.Unlock()
 		if before != after || first {

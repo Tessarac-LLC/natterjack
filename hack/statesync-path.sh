@@ -5,7 +5,7 @@
 # bash, tcpdump, nft and conntrack) and the namespace e2e.
 
 # The path of the flows across their slot coming home, packet by packet,
-# from the stand-in's takeover until path_secs later: where a TCP flow
+# from just before the gateway dies until path_secs later: where a TCP flow
 # stalls longer than its UDP sibling (a run on v1.2.6 had steered TCP stall
 # 6.8 s against UDP's 1.4 s at the coming home, and the records could not
 # say which hop lost its packets).
@@ -25,7 +25,7 @@
 # after that. A v1.2.7 run's capture on the node its slot came home to came
 # back as its last 25 s of 180, without the coming home. The pod keeps the
 # file for path_keep seconds after the capture ends, for path_fetch_nodes.
-path_secs="${PATH_CAPTURE_SECONDS:-180}"
+path_secs="${PATH_CAPTURE_SECONDS:-240}"
 path_keep=3600
 path_pods=()
 path_capture() {
