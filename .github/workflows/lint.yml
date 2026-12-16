@@ -63,3 +63,7 @@ jobs:
             **/*.md
             !site/node_modules/**
             !.github/PULL_REQUEST_TEMPLATE.md
+      # The version the install guide names must have a CHANGELOG.md entry, so a
+      # docs bump for a release carries that release's changelog.
+      - name: changelog
+        run: hack/changelog.sh docs

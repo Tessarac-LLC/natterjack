@@ -30,6 +30,10 @@ disableKinds = ["taxonomy"]
   [[module.mounts]]
     source = "assets"
     target = "assets"
+  # The repository's changelog, rendered by the changelog shortcode.
+  [[module.mounts]]
+    source = "../CHANGELOG.md"
+    target = "assets/changelog.md"
   [[module.mounts]]
     source = "node_modules/@fontsource-variable/inter/files"
     target = "static/fonts"

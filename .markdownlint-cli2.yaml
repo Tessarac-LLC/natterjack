@@ -1,5 +1,7 @@
 config:
   default: true
+  MD024:
+    siblings_only: true  # CHANGELOG.md repeats Added/Fixed under each release
   MD013: false        # line length: prose wraps naturally, tables and URLs run long
   MD033:
     allowed_elements: [br, details, summary, img, a, p, i]
