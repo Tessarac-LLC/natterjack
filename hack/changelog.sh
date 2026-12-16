@@ -48,7 +48,13 @@ notes)
 	check "${2:-}"
 	v="${2#v}"
 	link="$(grep -E "^\[${v//./\\.}\]: " "$changelog" | sed -e 's/^[^ ]* //')"
-	entry "$v"
+	# GitHub shows a release's single newlines as line breaks, so each wrapped
+	# paragraph and list item is joined onto one line.
+	entry "$v" | awk '
+		/^$/ || /^#/ || /^- / || /^```/ { if (buf != "") print buf; buf = ""; if (/^$/ || /^#/) print; else buf = $0; next }
+		{ sub(/^ +/, ""); buf = (buf == "" ? $0 : buf " " $0) }
+		END { if (buf != "") print buf }
+	'
 	printf '\n**Full changelog:** %s\n' "$link"
 	;;
 docs)
