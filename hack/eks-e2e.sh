@@ -68,8 +68,11 @@ release=natterjack
 work="$(mktemp -d)"
 export KUBECONFIG="$work/kubeconfig"
 # Pinned: the test pods' image (curl, iperf3), copied into the run's ECR
-# because nodes cannot reach Docker Hub before Natterjack runs.
-netshoot=docker.io/nicolaka/netshoot:v0.16@sha256:b09d9b21381f47a79b3cbcb30da25266dc17186ea00ae65e99fdc51396f48e70
+# because nodes cannot reach the internet before Natterjack runs. From
+# GHCR, the same digest as Docker Hub's: on 2026-12-16 Docker Hub refused
+# the runners' anonymous pulls for over an hour (429, "too many failed login
+# attempts for username or IP address"), in every region.
+netshoot=ghcr.io/nicolaka/netshoot:v0.16@sha256:b09d9b21381f47a79b3cbcb30da25266dc17186ea00ae65e99fdc51396f48e70
 # Pulled from Docker Hub by a node once Natterjack runs.
 pullable=docker.io/library/busybox:1.38.0@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4
 
