@@ -856,3 +856,84 @@ func TestSettledSlotServesAfterOneQuickPass(t *testing.T) {
 	reconcileOnce()
 	want(corev1.ConditionTrue, "Serving", v1.GatewayReadyMessage("eni-q"))
 }
+
+// A slot that has just moved into the gateway namespace takes new flows only
+// once its attachment has settled, however many self-tests it passes before:
+// on EKS, replies to some flows a moved interface starts in its first seconds
+// never arrive, while its self-tests pass.
+func TestMovedSlotServesOnlyOnceSettled(t *testing.T) {
+	node(t, "gw-m", "10.0.1.12")
+	create(t, &v1.EgressPool{ObjectMeta: metav1.ObjectMeta{Name: "moved"}, Spec: v1.EgressPoolSpec{Probe: v1.Probe{IntervalMilliseconds: 40, FailureThreshold: 5}}})
+	gw := v1.Gateway{Pool: "moved", SlotID: "eni-m", MAC: "02:00:00:00:00:0b", PrivateIP: "10.0.9.22", SubnetCIDR: "10.0.9.0/24", PublicIP: "203.0.113.11", Tunnel: v1.TunnelGeneve}
+	self := agentPod(t, "gw-m", &gw)
+	marks, err := agent.NewMarks(0x00ff0000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prober := agent.NewProber(func(context.Context, uint32, netip.AddrPort) (net.Conn, error) {
+		return nil, errors.New("no tunnel in this test")
+	}, netip.MustParseAddrPort("169.254.73.2:6086"))
+	const settle = 6 * time.Second
+	tests := make(selfTests)
+	dp := &fakeDataplane{status: dataplane.Status{Serving: true}}
+	a := &Agent{
+		Client: k8s, Agents: k8s, AgentSelector: labels.SelectorFromSet(agentLabels),
+		Dataplane: dp, Marks: marks, Prober: prober,
+		Node: "gw-m", Namespace: ns, Pod: self.Name,
+		Excluded: agent.DefaultExcluded, SelfTestURL: "https://checkip.example", SelfTestInterval: 20 * time.Millisecond,
+		SelfTest: tests.run, AttachSettle: settle,
+		Resync: time.Minute, Log: logr.Discard(),
+		wake: make(chan event.GenericEvent, 1),
+	}
+	defer a.Close()
+	reconcileOnce := func() {
+		t.Helper()
+		if _, err := a.Reconcile(t.Context(), reconcile.Request{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start := time.Now()
+	reconcileOnce()
+	if c := condition(t, self.Name); c == nil || c.Reason != "SelfTestPending" {
+		t.Fatalf("gateway readiness %+v; want SelfTestPending", c)
+	}
+
+	// Three passes in a row, and a fourth to be sure the third was counted:
+	// still waiting, for the attachment.
+	for range 4 {
+		tests <- nil
+	}
+	reconcileOnce()
+	c := condition(t, self.Name)
+	if elapsed := time.Since(start); elapsed >= settle {
+		t.Fatalf("4 passes took %v, longer than the %v this test waits for", elapsed, settle)
+	}
+	if c == nil || c.Status != corev1.ConditionFalse || c.Reason != "SelfTestPending" || !strings.Contains(c.Message, "attachment to settle") {
+		t.Fatalf("gateway readiness %+v after 4 passes in %v; want SelfTestPending, waiting for the attachment to settle", c, time.Since(start))
+	}
+
+	// Passing on, it serves once the attachment has settled, not before.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() {
+		for {
+			select {
+			case tests <- nil:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	select {
+	case <-a.wake:
+	case <-time.After(settle + 5*time.Second):
+		t.Fatal("never passed")
+	}
+	if waited := time.Since(start); waited < settle {
+		t.Fatalf("passed after %v; want no sooner than %v", waited, settle)
+	}
+	reconcileOnce()
+	if c := condition(t, self.Name); c == nil || c.Status != corev1.ConditionTrue || c.Reason != "Serving" {
+		t.Fatalf("gateway readiness %+v; want Serving", c)
+	}
+}

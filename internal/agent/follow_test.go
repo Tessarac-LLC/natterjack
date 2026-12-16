@@ -1195,11 +1195,11 @@ func TestFollowStaysWithTheStandInUntilTheHomeServes(t *testing.T) {
 		// mark waits, the follow wait counted from the handover's start.
 		s, m, m1, m2 := setup(t)
 		setGateway(s, withHeld(notServing(syncGateway(t, "web", "a3", e1, []string{e1}, "a2"))))
-		s.Now = t0.Add(29 * time.Second)
+		s.Now = t0.Add(10*time.Second + DefaultHandoverWait - time.Second)
 		if d := pass(t, s, m); d.Redirects[m1] != m2 {
 			t.Fatalf("redirects %v: within the handover", d.Redirects)
 		}
-		s.Now = t0.Add(30 * time.Second)
+		s.Now = t0.Add(10*time.Second + DefaultHandoverWait)
 		d := pass(t, s, m)
 		if len(d.Redirects) != 0 || d.FollowNext != DefaultFollowWait-DefaultHandoverWait {
 			t.Fatalf("redirects %v next %v: past the handover the mark waits what is left of the follow wait", d.Redirects, d.FollowNext)
