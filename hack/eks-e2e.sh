@@ -915,6 +915,45 @@ step "drain"
 # there which hop lost it.
 drain_rounds="${DRAIN_ROUNDS:-1}"
 [[ "$drain_rounds" =~ ^[1-9][0-9]?$ ]] || fail "DRAIN_ROUNDS must be 1 to 99, not $drain_rounds"
+# The far end too: outside records every SYN, FIN and RST of port 80, with
+# its time, from a minute before the first drain to the last, and its
+# interface's ENA drop counters around each round. A request whose answer
+# comes late through the new gateway (run 49787100757: a SYN-ACK 3.1 s
+# after its SYN, the same SYN's timestamp echoed) shows there whether the
+# SYN reached outside late or its SYN-ACKs left on time and were lost on
+# the way back, and whether the slot's address had used the same port to
+# outside before the slot moved. A failed round takes outside's records
+# from 5 minutes before it into drain-path-ROUND/outside.txt.
+outside_dev='dev=$(ip -o route show default | awk '"'"'{print $5; exit}'"'"')'
+ssm "$outside_id" "dnf -y -q install tcpdump ethtool >/dev/null 2>&1
+$outside_dev
+systemctl stop drain-cap >/dev/null 2>&1 || true
+systemd-run --unit=drain-cap --collect sh -c \"exec timeout 14400 tcpdump -l -nn -tt -i \$dev 'tcp port 80 and tcp[tcpflags] & (tcp-syn|tcp-fin|tcp-rst) != 0' >/tmp/drain-cap.txt 2>/tmp/drain-cap.err\"
+sleep 2
+systemctl is-active drain-cap" >/dev/null || fail "could not start the capture on outside"
+outside_ena() {
+	ssm "$outside_id" "$outside_dev
+echo \"-- outside's interface counters at \$(date +%s.%N):\"
+ethtool -S \$dev | grep -E 'allowance|exceeded'" 2>&1 || true
+}
+# outside_fetch FROM FILE: outside's records from epoch second FROM on,
+# into FILE, through SSM's 24,000-character output in parts.
+outside_fetch() {
+	local total off=0 part
+	total="$(ssm "$outside_id" "awk -v a=$1 '\$1 >= a' /tmp/drain-cap.txt | gzip -9 | base64 -w 0 >/tmp/drain-fetch.b64; wc -c </tmp/drain-fetch.b64")" || {
+		echo "-- outside's records could not be read" >"$2"
+		return 0
+	}
+	: >"$2.b64"
+	while ((off < total)); do
+		part="$(ssm "$outside_id" "cut -c$((off + 1))-$((off + 20000)) /tmp/drain-fetch.b64")" || break
+		printf %s "$(tr -d '\n' <<<"$part")" >>"$2.b64"
+		off=$((off + 20000))
+	done
+	base64 -d <"$2.b64" | gunzip >"$2" 2>/dev/null || echo "-- outside's records came back incomplete ($(wc -c <"$2.b64") of $total characters)" >>"$2"
+	rm -f "$2.b64"
+}
+sleep 60
 # shellcheck source=hack/statesync-path.sh
 source "$root/hack/statesync-path.sh"
 path_port=80
@@ -935,6 +974,7 @@ for round in $(seq "$drain_rounds"); do
 		[[ "$held" == eni-* ]] || fail "could not read which slot ${zones[0]}'s NAT64 route names: $held"
 	fi
 	if $v6; then watch_flows routed-a 300; fi
+	ena_before="$(outside_ena)"
 	start=$(date +%s)
 	cordoned+=("$gw")
 	kubectl drain "$gw" --ignore-daemonsets --delete-emptydir-data --timeout=300s >/dev/null || fail "drain of $gw failed"
@@ -954,7 +994,9 @@ for round in $(seq "$drain_rounds"); do
 	else
 		mkdir -p "$OUT/drain-path-$round"
 		path_fetch_nodes "$OUT/drain-path-$round"
-		echo "round $round: $id from $gw to $(slot "$id" node)" >"$OUT/drain-path-$round/README"
+		echo "round $round: $id from $gw to $(slot "$id" node), drain started at $start" >"$OUT/drain-path-$round/README"
+		printf '%s\n%s\n' "$ena_before" "$(outside_ena)" >"$OUT/drain-path-$round/outside-ena.txt"
+		outside_fetch $((start - 300)) "$OUT/drain-path-$round/outside.txt"
 		gap_fail steered-a "new connections failed for ${gap}ms while $gw drained (round $round of $drain_rounds; captures in drain-path-$round)"
 	fi
 	flows_in_zone steered-a "${zones[0]}" || fail "a connection left outside ${zones[0]} during the drain"
@@ -970,6 +1012,7 @@ for round in $(seq "$drain_rounds"); do
 	  record "drain: the detach took $((moved_after - 20))s past the drain window; console output in drain-console-$gw.txt"
 	fi
 done
+ssm "$outside_id" "systemctl stop drain-cap" >/dev/null 2>&1 || true
 
 step "interface limit"
 # The zone's spare node is filled to its interface limit with extra ENIs,
