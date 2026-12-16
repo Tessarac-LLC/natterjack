@@ -128,10 +128,6 @@ type Agent struct {
 	SelfTestURL      string
 	SelfTestInterval time.Duration
 	SelfTest         SelfTester
-	// AttachSettle is how long a slot must have been in the gateway
-	// namespace before its gateway takes new flows, however many self-tests
-	// it passed (agent.DefaultAttachSettle in production).
-	AttachSettle time.Duration
 	// Resync re-asserts the kernel state when nothing changes.
 	Resync time.Duration
 	Log    logr.Logger
@@ -208,17 +204,14 @@ const ghostCheckEvery = 30 * time.Second
 
 // selfTest is the self-test of the slot being served.
 type selfTest struct {
-	key    string // slot and public IP under test; empty when idle
-	cancel context.CancelFunc
-	done   chan struct{}
-	passed bool // has passed need times in a row since the key was set
-	need   int  // passes in a row that make the slot serve
-	quick  bool // the attachment had settled when testing started
-	// settled is when the slot's attachment counts as settled; passes before
-	// it do not make the slot serve.
-	settled  time.Time
-	passes   int // consecutive passes
-	failures int // consecutive failures
+	key      string // slot and public IP under test; empty when idle
+	cancel   context.CancelFunc
+	done     chan struct{}
+	passed   bool // has passed need times in a row since the key was set
+	need     int  // passes in a row that make the slot serve
+	quick    bool // the attachment had settled when testing started
+	passes   int  // consecutive passes
+	failures int  // consecutive failures
 	err      error
 }
 
@@ -839,10 +832,7 @@ func (a *Agent) serve(role *agent.GatewayRole, st dataplane.Status) {
 	}
 }
 
-func selfTestPendingMessage(need int, settling time.Duration) string {
-	if settling > 0 {
-		return fmt.Sprintf("waiting %s for the slot's attachment to settle", settling.Round(time.Second))
-	}
+func selfTestPendingMessage(need int) string {
 	if need == 1 {
 		return "waiting for a self-test through the slot"
 	}
@@ -870,16 +860,12 @@ func (a *Agent) gatewayCondition(role *agent.GatewayRole, st dataplane.Status) (
 	}
 	a.mu.Lock()
 	passed, failures, err, need := a.test.passed, a.test.failures, a.test.err, a.test.need
-	var settling time.Duration
-	if a.test.passes >= need {
-		settling = time.Until(a.test.settled)
-	}
 	a.mu.Unlock()
 	switch {
 	case failures >= selfTestFailures || (!passed && err != nil):
 		return corev1.ConditionFalse, "SelfTestFailed", err.Error()
 	case !passed:
-		return corev1.ConditionFalse, v1.ReasonSelfTestPending, selfTestPendingMessage(need, settling)
+		return corev1.ConditionFalse, v1.ReasonSelfTestPending, selfTestPendingMessage(need)
 	case role.Draining:
 		return corev1.ConditionFalse, "Draining", "established flows continue; new flows go to other gateways"
 	}
@@ -938,17 +924,12 @@ func (a *Agent) startSelfTest(role *agent.GatewayRole) {
 	}
 	a.stopSelfTest()
 	ctx, cancel := context.WithCancel(context.Background())
-	since := time.Now()
-	if a.servingSlot == role.SlotID {
-		since = a.servingSince
-	}
-	settled := since.Add(a.AttachSettle)
-	quick := time.Since(since) >= max(selfTestSettled, a.AttachSettle)
+	quick := a.servingSlot == role.SlotID && time.Since(a.servingSince) >= selfTestSettled
 	need := selfTestSettle
 	if quick {
 		need = 1
 	}
-	a.test = selfTest{key: key, cancel: cancel, done: make(chan struct{}), need: need, quick: quick, settled: settled}
+	a.test = selfTest{key: key, cancel: cancel, done: make(chan struct{}), need: need, quick: quick}
 	go a.selfTestLoop(ctx, key, role.Public, role.NAT64, a.test.done)
 }
 
@@ -1000,9 +981,7 @@ func (a *Agent) selfTestLoop(ctx context.Context, key string, public netip.Addr,
 		if err == nil {
 			a.test.passes++
 			a.test.failures, a.test.err = 0, nil
-			// A slot passes only once its attachment has settled; until
-			// then it keeps being tested, selfTestSettleEvery apart.
-			if a.test.passes >= a.test.need && !time.Now().Before(a.test.settled) {
+			if a.test.passes >= a.test.need {
 				a.test.passed = true
 			}
 		} else {

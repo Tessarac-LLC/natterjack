@@ -37,10 +37,9 @@ Before a gateway takes traffic, its agent sends a request through the slot
 to a service that echoes the caller's public address
 (`https://checkip.amazonaws.com` by default) and checks that the answer is
 the slot's address. Once three tests in a row, a second apart, have passed,
-and the slot has been attached to the node for 20 seconds, it sets the
-`natterjack.io/gateway-ready` condition on its own pod: while the cloud is
-still settling a fresh attachment, the interface can pass a test and still
-lose the replies of other new connections. The self-test repeats every 30 seconds while the
+it sets the `natterjack.io/gateway-ready` condition on its own pod: a freshly
+attached interface can answer once while the cloud is still settling the
+attachment. The self-test repeats every 30 seconds while the
 gateway serves, and three failures in a row take the gateway out of
 service.
 

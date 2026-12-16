@@ -9,23 +9,6 @@ but not published is listed under the release that shipped its changes.
 The release workflow publishes a version only if this file has an entry for
 it, and puts that entry at the top of the GitHub release notes.
 
-## [1.2.10] - 2026-12-16
-
-### Fixed
-
-- A new connection no longer times out, now and then, through the gateway that
-  took over a drained or failed gateway's slot (the known issue in 1.2.9). On
-  EKS, replies to some connections a moved slot interface starts in its first
-  seconds never arrive, while other connections through it in the same second
-  work and its self-tests pass; every such loss seen started within 13 s of
-  the move. A gateway now takes new connections only once its slot has been
-  attached for 20 s, as well as passing three self-tests in a row; until then
-  they leave through the zone's other gateways, or another zone's.
-  ([#101](https://github.com/Tessarac-LLC/natterjack/pull/101))
-- With state sync on, a pod's flows wait on the stand-in gateway for a home
-  coming back for up to 30 s, not 20 s, so that a home whose slot has just
-  moved can serve before they leave. ([#101](https://github.com/Tessarac-LLC/natterjack/pull/101))
-
 ## [1.2.9] - 2026-12-16
 
 v1.2.7 and v1.2.8 were tagged but not published: their release EKS runs
@@ -280,7 +263,6 @@ The first release.
 - End-to-end suites on kind (kindnet, Cilium, Calico, Istio, Linkerd) and on
   EKS with no NAT gateway.
 
-[1.2.10]: https://github.com/Tessarac-LLC/natterjack/compare/v1.2.9...v1.2.10
 [1.2.9]: https://github.com/Tessarac-LLC/natterjack/compare/v1.2.6...v1.2.9
 [1.2.6]: https://github.com/Tessarac-LLC/natterjack/compare/v1.2.3...v1.2.6
 [1.2.3]: https://github.com/Tessarac-LLC/natterjack/compare/v1.2.2...v1.2.3

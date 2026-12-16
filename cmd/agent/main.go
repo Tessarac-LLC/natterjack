@@ -284,7 +284,6 @@ func run() error {
 		SelfTestURL:      *selfTestURL,
 		SelfTestInterval: *selfTestEvery,
 		SelfTest:         agent.SelfTest,
-		AttachSettle:     agent.DefaultAttachSettle,
 		Resync:           *resync,
 		Log:              log,
 		StateDir:         cfg.StateDir,

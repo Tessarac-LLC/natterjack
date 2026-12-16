@@ -35,14 +35,6 @@ import (
 // (about 40 seconds).
 const DefaultFollowWait = 60 * time.Second
 
-// DefaultAttachSettle is how long a slot must have been in the gateway
-// namespace before its gateway takes new flows. On EKS, replies to some
-// flows a moved interface starts in its first seconds never arrive, while
-// other flows through it in the same second work and its self-tests pass:
-// across six such losses, every lost flow started within 13 seconds of the
-// move.
-const DefaultAttachSettle = 20 * time.Second
-
 // DefaultHandoverWait bounds how long the steered flows of a lost gateway
 // stay with the gateway that carried them (its stand-in) while its egress
 // address moves to a gateway that is not serving yet (one coming home,
@@ -50,10 +42,8 @@ const DefaultAttachSettle = 20 * time.Second
 // has yet to pass its self-tests): measured on EKS, a home took about 5 s
 // to serve after its claim, and blackholed what was sent to it meanwhile,
 // while the stand-in still forwarded and translated the flows it tracks.
-// A home can claim its address as soon as its slot moves in, and serves no
-// sooner than DefaultAttachSettle after, so the wait outlasts that by 10 s.
 // It never exceeds the follow wait.
-const DefaultHandoverWait = DefaultAttachSettle + 10*time.Second
+const DefaultHandoverWait = 20 * time.Second
 
 // DefaultGhostMax and DefaultGhostMaxAge bound the ghosts a source node
 // keeps (Follow): at most a quarter of the default mark mask's 255 marks,
