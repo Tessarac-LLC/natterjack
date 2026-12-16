@@ -9,26 +9,31 @@ but not published is listed under the release that shipped its changes.
 The release workflow publishes a version only if this file has an entry for
 it, and puts that entry at the top of the GitHub release notes.
 
-## [1.2.8] - 2026-12-16
+## [1.2.9] - 2026-12-16
 
-v1.2.7 was tagged but not published: its release EKS runs showed the pause
-fixed below.
+v1.2.7 and v1.2.8 were tagged but not published: their release EKS runs
+showed the pause fixed below.
 
 ### Added
 
 - `controller.fullNodeBackoff` sets how long the controller waits before
   retrying a node that has no room for another interface (default 10m).
   ([#92](https://github.com/Tessarac-LLC/natterjack/pull/92))
+- A changelog: this file, on the site, and leading each release's notes.
+  ([#98](https://github.com/Tessarac-LLC/natterjack/pull/98))
 
 ### Fixed
 
-- With state sync on, pods' connections no longer pause when a slot comes
-  back to its home gateway after a gateway died. A pod's flows now stay on the
-  stand-in gateway until the home gateway is serving, for at most 20 s.
-  Before, they moved as soon as the home claimed the address, about 5 s before
-  it served, and a TCP connection could pause for up to 7 s. This was the
-  known issue in 1.2.6.
+- With state sync on, pods' connections no longer pause for seconds when a
+  slot comes back to its home gateway after a gateway died (the known issue in
+  1.2.6, up to 7 s for TCP). A pod's flows stay on the stand-in gateway until
+  the home gateway is serving, for at most 20 s, instead of moving as soon as
+  the home claims the address.
   ([#97](https://github.com/Tessarac-LLC/natterjack/pull/97))
+- A home that already holds its flows serves after one self-test, retried
+  every 200 ms, instead of three a second apart; for those seconds nothing
+  answered for its address. A freshly attached slot still needs three.
+  ([#99](https://github.com/Tessarac-LLC/natterjack/pull/99))
 
 ### Known issue
 
@@ -66,7 +71,7 @@ failed, on the controller defect fixed below and on test timing.
 
 - With state sync on, a pod's TCP connection can pause for up to about 7 s
   when a slot comes back to a replacement node after its gateway died. Fixed
-  in 1.2.8.
+  in 1.2.9.
 
 ## [1.2.3] - 2026-12-15
 
@@ -258,7 +263,7 @@ The first release.
 - End-to-end suites on kind (kindnet, Cilium, Calico, Istio, Linkerd) and on
   EKS with no NAT gateway.
 
-[1.2.8]: https://github.com/Tessarac-LLC/natterjack/compare/v1.2.6...v1.2.8
+[1.2.9]: https://github.com/Tessarac-LLC/natterjack/compare/v1.2.6...v1.2.9
 [1.2.6]: https://github.com/Tessarac-LLC/natterjack/compare/v1.2.3...v1.2.6
 [1.2.3]: https://github.com/Tessarac-LLC/natterjack/compare/v1.2.2...v1.2.3
 [1.2.2]: https://github.com/Tessarac-LLC/natterjack/compare/v1.2.1...v1.2.2
