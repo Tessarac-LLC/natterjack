@@ -16,7 +16,9 @@
 # gateway link) and, from the moment it exists, the gateway namespace (the
 # slot), each with its time (tcpdump -tt); counts the packets of those
 # flows that each namespace's conntrack finds invalid (counters only, no
-# verdict); and ends with conntrack's own statistics in both. Read with
+# verdict); and ends with conntrack's own statistics in both and the TCP
+# connections each still holds unanswered (an unanswered SYN stays 120 s).
+# Read with
 # path_fetch_nodes.
 #
 # The capture goes to a file in the pod, not its log: on a gateway it prints
@@ -26,6 +28,10 @@
 # back as its last 25 s of 180, without the coming home. The pod keeps the
 # file for path_keep seconds after the capture ends, for path_fetch_nodes.
 path_secs="${PATH_CAPTURE_SECONDS:-240}"
+# path_port is the port captured: the stream port of hack/eks-statesync.sh,
+# or another a caller sets (hack/eks-e2e.sh's drain captures its HTTP
+# requests on 80).
+path_port=7000
 path_keep=3600
 path_pods=()
 path_capture() {
@@ -45,7 +51,7 @@ spec:
   containers:
     - name: path
       image: "${test_image:?}"
-      command: [bash, -c, $(jq -Rn --arg s "$run" '$s'), path, "$path_secs"]
+      command: [bash, -c, $(jq -Rn --arg s "$run" '$s'), path, "$path_secs", "$path_port"]
       securityContext: {privileged: true}
       volumeMounts:
         - {name: run, mountPath: /run/natterjack, mountPropagation: HostToContainer}
@@ -57,7 +63,7 @@ EOF
 	path_pods+=("$1=$pod")
 }
 # shellcheck disable=SC2016 # expanded on the node, not here
-path_script='secs="$1" gw=/run/natterjack/netns/gateway
+path_script='secs="$1" port="${2:-7000}" gw=/run/natterjack/netns/gateway
 counters() {
 	"$@" nft -f - <<NFT
 table inet njpath
@@ -65,15 +71,15 @@ delete table inet njpath
 table inet njpath {
 	chain prerouting {
 		type filter hook prerouting priority -150; policy accept;
-		meta l4proto tcp th sport 7000 ct state invalid counter
-		meta l4proto tcp th dport 7000 ct state invalid counter
-		meta l4proto udp th sport 7000 ct state invalid counter
-		meta l4proto udp th dport 7000 ct state invalid counter
+		meta l4proto tcp th sport $port ct state invalid counter
+		meta l4proto tcp th dport $port ct state invalid counter
+		meta l4proto udp th sport $port ct state invalid counter
+		meta l4proto udp th dport $port ct state invalid counter
 	}
 	chain forward {
 		type filter hook forward priority -150; policy accept;
-		meta l4proto tcp th sport 7000 ct state invalid counter
-		meta l4proto tcp th dport 7000 ct state invalid counter
+		meta l4proto tcp th sport $port ct state invalid counter
+		meta l4proto tcp th dport $port ct state invalid counter
 	}
 }
 NFT
@@ -81,7 +87,7 @@ NFT
 capture() {
 	local tag="$1"
 	shift
-	"$@" tcpdump -l -n -tt -i any "port 7000" 2>/dev/null | awk -v t="$tag" "{print t, \$0; fflush()}" &
+	"$@" tcpdump -l -n -tt -i any "port $port" 2>/dev/null | awk -v t="$tag" "{print t, \$0; fflush()}" &
 }
 end=$(($(date +%s) + secs))
 counters
@@ -98,17 +104,21 @@ while (($(date +%s) < end)); do
 done
 pkill tcpdump
 sleep 1
-echo "-- invalid packets of port 7000, host namespace"
+echo "-- invalid packets of port $port, host namespace"
 nft list table inet njpath
 nft delete table inet njpath
 echo "-- conntrack statistics, host namespace"
 conntrack -S
+echo "-- unanswered connections of port $port, host namespace"
+conntrack -L -p tcp --dport "$port" 2>/dev/null | grep UNREPLIED || true
 if $in_gw; then
-	echo "-- invalid packets of port 7000, gateway namespace"
+	echo "-- invalid packets of port $port, gateway namespace"
 	nsenter --net=$gw nft list table inet njpath
 	nsenter --net=$gw nft delete table inet njpath
 	echo "-- conntrack statistics, gateway namespace"
 	nsenter --net=$gw conntrack -S
+	echo "-- unanswered connections of port $port, gateway namespace"
+	nsenter --net=$gw conntrack -L -p tcp --dport "$port" 2>/dev/null | grep UNREPLIED || true
 fi'
 # path_fetch_nodes DIR: every node's capture into DIR as path-NODE.txt,
 # read from the pod's file once the capture ends (or, past path_secs and a

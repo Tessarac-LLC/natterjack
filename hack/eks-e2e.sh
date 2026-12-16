@@ -906,42 +906,70 @@ wait "$stream_a" "$stream_b" 2>/dev/null || true
 record "agent restart: no slot moved in $checks checks, no new connection failed, both long connections lived on"
 
 step "drain"
-gw="$(gw_in "${zones[0]}")"
-spare="$(spare_in "${zones[0]}")"
-id="$(kubectl get egresspool default -o jsonpath="{.status.slots[?(@.node==\"$gw\")].id}")"
-# The test pods are on the source nodes, so draining a gateway leaves them.
-watch_flows steered-a 300
-held=""
-if $v6; then
-	held="$(route_eni "${zones[0]}" "$nat64_prefix" || true)"
-	[[ "$held" == eni-* ]] || fail "could not read which slot ${zones[0]}'s NAT64 route names: $held"
-fi
-if $v6; then watch_flows routed-a 300; fi
-start=$(date +%s)
-cordoned+=("$gw")
-kubectl drain "$gw" --ignore-daemonsets --delete-emptydir-data --timeout=300s >/dev/null || fail "drain of $gw failed"
-seen_draining() { [[ "$(slot "$id" state)" == Draining ]]; }
-eventually 30 "$id drains" seen_draining
-moved() { [[ "$(slot "$id" state)" == Active && "$(slot "$id" node)" != "$gw" && -n "$(slot "$id" node)" ]]; }
-eventually 300 "$id moves off the drained node" moved
-moved_after=$(($(date +%s) - start))
-[[ "$(node_zone "$(slot "$id" node)")" == "${zones[0]}" ]] || fail "$id moved out of its zone"
-sleep 5
-stop_flows steered-a
-gap="$(flow_gap steered-a)"
-((gap == 0)) || gap_fail steered-a "new connections failed for ${gap}ms while $gw drained"
-flows_in_zone steered-a "${zones[0]}" || fail "a connection left outside ${zones[0]} during the drain"
-kubectl uncordon "$gw" >/dev/null
-record "drain: $id moved from $gw to $(slot "$id" node) after ${moved_after}s (drainSeconds 20); no new connection failed"
-if $v6; then routed_check drain "$id" "$held"; fi
-if ((moved_after > 90)); then
-  # EC2 waits for the guest to release the interface; keep what the guest
-  # said about it while the node still exists.
-  aws ec2 get-console-output --instance-id "$(node_instance "$gw")" --latest --output text \
-    --query Output >"$OUT/drain-console-$gw.txt" 2>&1 || true
-  kubectl get events -A --field-selector involvedObject.kind=EgressPool -o wide >"$OUT/drain-events.txt" 2>&1 || true
-  record "drain: the detach took $((moved_after - 20))s past the drain window; console output in drain-console-$gw.txt"
-fi
+# DRAIN_ROUNDS drains (1 unless set), each of the node then holding the
+# zone's slot, so a rare failure can be met on purpose. Each round captures
+# the watched requests' packets (port 80) on steered-a's node and on every
+# node the slot can move to, host and gateway namespace, into
+# $OUT/drain-path-ROUND: a request that times out through the node that took
+# the slot over (one in a few drains, in its first seconds of serving) shows
+# there which hop lost it.
+drain_rounds="${DRAIN_ROUNDS:-1}"
+[[ "$drain_rounds" =~ ^[1-9][0-9]?$ ]] || fail "DRAIN_ROUNDS must be 1 to 99, not $drain_rounds"
+# shellcheck source=hack/statesync-path.sh
+source "$root/hack/statesync-path.sh"
+path_port=80
+path_secs=120
+for round in $(seq "$drain_rounds"); do
+	gw="$(gw_in "${zones[0]}")"
+	spare="$(spare_in "${zones[0]}")"
+	id="$(kubectl get egresspool default -o jsonpath="{.status.slots[?(@.node==\"$gw\")].id}")"
+	path_capture "$(kubectl -n e2e get pod steered-a -o jsonpath='{.spec.nodeName}')" || fail "could not start the capture on steered-a's node"
+	for n in $(eligible_in "${zones[0]}"); do
+		[[ "$n" == "$gw" ]] || path_capture "$n" || fail "could not start the capture on $n"
+	done
+	# The test pods are on the source nodes, so draining a gateway leaves them.
+	watch_flows steered-a 300
+	held=""
+	if $v6; then
+		held="$(route_eni "${zones[0]}" "$nat64_prefix" || true)"
+		[[ "$held" == eni-* ]] || fail "could not read which slot ${zones[0]}'s NAT64 route names: $held"
+	fi
+	if $v6; then watch_flows routed-a 300; fi
+	start=$(date +%s)
+	cordoned+=("$gw")
+	kubectl drain "$gw" --ignore-daemonsets --delete-emptydir-data --timeout=300s >/dev/null || fail "drain of $gw failed"
+	seen_draining() { [[ "$(slot "$id" state)" == Draining ]]; }
+	eventually 30 "$id drains" seen_draining
+	moved() { [[ "$(slot "$id" state)" == Active && "$(slot "$id" node)" != "$gw" && -n "$(slot "$id" node)" ]]; }
+	eventually 300 "$id moves off the drained node" moved
+	moved_after=$(($(date +%s) - start))
+	[[ "$(node_zone "$(slot "$id" node)")" == "${zones[0]}" ]] || fail "$id moved out of its zone"
+	sleep 5
+	stop_flows steered-a
+	gap="$(flow_gap steered-a)"
+	if ((gap == 0)); then
+		# Nothing to explain: the captures end without being read.
+		for e in "${path_pods[@]}"; do kubectl -n e2e delete pod "${e#*=}" --wait=false >/dev/null 2>&1 || true; done
+		path_pods=()
+	else
+		mkdir -p "$OUT/drain-path-$round"
+		path_fetch_nodes "$OUT/drain-path-$round"
+		echo "round $round: $id from $gw to $(slot "$id" node)" >"$OUT/drain-path-$round/README"
+		gap_fail steered-a "new connections failed for ${gap}ms while $gw drained (round $round of $drain_rounds; captures in drain-path-$round)"
+	fi
+	flows_in_zone steered-a "${zones[0]}" || fail "a connection left outside ${zones[0]} during the drain"
+	kubectl uncordon "$gw" >/dev/null
+	record "drain: $id moved from $gw to $(slot "$id" node) after ${moved_after}s (drainSeconds 20, round $round of $drain_rounds); no new connection failed"
+	if $v6; then routed_check drain "$id" "$held"; fi
+	if ((moved_after > 90)); then
+	  # EC2 waits for the guest to release the interface; keep what the guest
+	  # said about it while the node still exists.
+	  aws ec2 get-console-output --instance-id "$(node_instance "$gw")" --latest --output text \
+	    --query Output >"$OUT/drain-console-$gw.txt" 2>&1 || true
+	  kubectl get events -A --field-selector involvedObject.kind=EgressPool -o wide >"$OUT/drain-events.txt" 2>&1 || true
+	  record "drain: the detach took $((moved_after - 20))s past the drain window; console output in drain-console-$gw.txt"
+	fi
+done
 
 step "interface limit"
 # The zone's spare node is filled to its interface limit with extra ENIs,
