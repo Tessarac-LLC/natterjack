@@ -141,6 +141,8 @@ registry="$(out registry)"
 registry_host="${registry%%/*}"
 outside_ip="$(out outside.public_ip)"
 outside_id="$(out outside.instance_id)"
+outside_eni="$(out outside.network_interface_id)"
+flow_group="$(out flow_log_group)"
 attacker_id="$(out attacker.instance_id)"
 slot_sg="$(out slot_security_group_id)"
 read -r -a zones <<<"$(jq -r '.zones.value | join(" ")' <<<"$outputs")"
@@ -924,6 +926,14 @@ drain_rounds="${DRAIN_ROUNDS:-1}"
 # the way back, and whether the slot's address had used the same port to
 # outside before the slot moved. A failed round takes outside's records
 # from 5 minutes before it into drain-path-ROUND/outside.txt.
+#
+# Run 49816457106 then showed a SYN the new gateway sent out of the slot,
+# 66 s after the move, that outside never received, with no ENA
+# allowance drop either end. A failed round now also keeps every ENA
+# statistic and the kernel's drop counts, the slot's and outside's, and
+# the flow-log records of the slots' and outside's interfaces (test/eks),
+# taken at the interface, past anything the instance sees: whether that
+# packet left the slot's interface, and reached outside's.
 outside_dev='dev=$(ip -o route show default | awk '"'"'{print $5; exit}'"'"')'
 ssm "$outside_id" "dnf -y -q install tcpdump ethtool >/dev/null 2>&1
 $outside_dev
@@ -934,7 +944,34 @@ systemctl is-active drain-cap" >/dev/null || fail "could not start the capture o
 outside_ena() {
 	ssm "$outside_id" "$outside_dev
 echo \"-- outside's interface counters at \$(date +%s.%N):\"
-ethtool -S \$dev | grep -E 'allowance|exceeded'" 2>&1 || true
+ethtool -S \$dev
+ip -s -s link show \$dev" 2>&1 || true
+}
+# flows_fetch FROM TO SLOT FILE: the flow-log records of the slots and
+# outside from epoch second FROM - 60 to TO + 60, into FILE, one record a
+# line: interface, direction, source, port, destination, port, protocol,
+# packets, TCP flags (2 SYN, 18 SYN-ACK, 1 FIN, 4 RST, ORed), window,
+# verdict. CloudWatch gets a minute's records minutes after it closes, so
+# it waits, up to 15 minutes, until SLOT's interface and outside's both
+# have a record from after TO + 60.
+flows_fetch() {
+	local from=$((($1 - 60) * 1000)) to=$((($2 + 60) * 1000)) deadline=$(($(date +%s) + 900)) eni ready
+	while :; do
+		ready=true
+		for eni in "$3" "$outside_eni"; do
+			[[ "$(aws logs filter-log-events --log-group-name "$flow_group" --log-stream-name-prefix "$eni" \
+				--start-time "$to" --max-items 1 --query 'length(events)' --output text 2>/dev/null)" == [1-9]* ]] || ready=false
+		done
+		$ready && break
+		if (($(date +%s) > deadline)); then
+			echo "-- the flow logs had not caught up after 15 minutes; what had arrived:" >"$4"
+			break
+		fi
+		sleep 30
+	done
+	aws logs filter-log-events --log-group-name "$flow_group" --start-time "$from" --end-time "$to" \
+		--output json | jq -r '.events[].message' | sort -k10,10n >>"$4" 2>&1 ||
+		echo "-- the flow logs could not be read" >>"$4"
 }
 # outside_fetch FROM FILE: outside's records from epoch second FROM on,
 # into FILE, through SSM's 24,000-character output in parts.
@@ -997,6 +1034,7 @@ for round in $(seq "$drain_rounds"); do
 		echo "round $round: $id from $gw to $(slot "$id" node), drain started at $start" >"$OUT/drain-path-$round/README"
 		printf '%s\n%s\n' "$ena_before" "$(outside_ena)" >"$OUT/drain-path-$round/outside-ena.txt"
 		outside_fetch $((start - 300)) "$OUT/drain-path-$round/outside.txt"
+		flows_fetch "$start" "$(date +%s)" "$id" "$OUT/drain-path-$round/flows.txt"
 		gap_fail steered-a "new connections failed for ${gap}ms while $gw drained (round $round of $drain_rounds; captures in drain-path-$round)"
 	fi
 	flows_in_zone steered-a "${zones[0]}" || fail "a connection left outside ${zones[0]} during the drain"
