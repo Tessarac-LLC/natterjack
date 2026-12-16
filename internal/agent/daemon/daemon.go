@@ -143,6 +143,9 @@ type Agent struct {
 	// when the pool asks for it (spec.stateSync); nil turns it off on this
 	// node.
 	StateSync *Syncer
+	// SynRetry re-ports a gateway's connections whose SYN goes unanswered,
+	// so a retry leaves on a new port; nil turns it off on this node.
+	SynRetry *SynRetrier
 	// Recorder records events on the agent's pod, such as a takeover's
 	// result; nil records none.
 	Recorder events.EventRecorder
@@ -372,6 +375,7 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 	a.Prober.Update(a.targets(s, &d, pools))
 	a.serve(d.Gateway, st)
 	a.syncState(ctx, s.Self, &d, st)
+	a.retrySyns(ctx, &d, st)
 	// The egress addresses the data path holds now, each taken over only
 	// after its flows were committed (above, before the apply): the
 	// controller moves routes and target addresses to this gateway only
@@ -581,13 +585,16 @@ func (a *Agent) saveRole(self *corev1.Pod, d *agent.Desired) {
 	a.savedRole, a.roleSaved = role, true
 }
 
-// Close stops probing, self-testing and state sync. The kernel state stays,
-// the probe responder with it: traffic keeps flowing while the agent
-// restarts.
+// Close stops probing, self-testing, state sync and the re-port of
+// unanswered SYNs. The kernel state stays, the probe responder with it:
+// traffic keeps flowing while the agent restarts.
 func (a *Agent) Close() {
 	a.Prober.Stop()
 	if a.StateSync != nil {
 		a.StateSync.Stop()
+	}
+	if a.SynRetry != nil {
+		a.SynRetry.Stop()
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()

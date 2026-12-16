@@ -14,7 +14,8 @@
 #      WireGuard), and an outsider that tries to.
 #   5. Connection-state sync: one gateway streams its NATed flows to another
 #      over mutual TLS, dies, and the other takes its flows over; and the
-#      cost of committing 10,000 flows.
+#      cost of committing 10,000 flows; and the re-port of a connection
+#      whose SYN goes unanswered, through a server that loses one tuple.
 set -euo pipefail
 
 image="alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f"
@@ -66,7 +67,7 @@ run "$net-gateway" "" -- -test.run 'TestSteerPrograms|TestEBPFFastPath|TestEBPFF
 docker rm "$net-gateway" >/dev/null
 
 echo "--- state sync"
-TEST=statesync run "$net-gateway" "" -- -test.run 'TestTakeover|TestCommitUnknownEgress|TestForgedRecordsOpenNoPinhole|TestResyncSnapshotIsFresh|TestCommitSettlesExistingEntries|TestCreateICMPQueries|TestNAT64LegKeepsItsPort|TestNAT64CollisionKeepsOwnFlow|TestSourceResyncsOnGain' -test.bench Commit10k -test.benchtime 20x
+TEST=statesync run "$net-gateway" "" -- -test.run 'TestTakeover|TestCommitUnknownEgress|TestForgedRecordsOpenNoPinhole|TestResyncSnapshotIsFresh|TestCommitSettlesExistingEntries|TestCreateICMPQueries|TestNAT64LegKeepsItsPort|TestNAT64CollisionKeepsOwnFlow|TestSourceResyncsOnGain|TestSynRetry' -test.bench Commit10k -test.benchtime 20x
 docker rm "$net-gateway" >/dev/null
 
 status=0

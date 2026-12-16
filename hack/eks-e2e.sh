@@ -700,30 +700,38 @@ if $v6; then
 	record "NAT64 attack: flows to embedded private addresses ($attacker_private, $src_b's kubelet, 10.0.0.1), steered and routed, went nowhere; the capture saw the control packet from $control_ip"
 fi
 
-# watch_flows POD SECONDS: in POD, detached from this exec session, opens a
-# new connection every 200ms for up to SECONDS and records "<epoch ms>
-# <address>", or "<epoch ms> FAIL curl=<exit code>". stop_flows ends it and
-# copies the record to $work/flows-POD. A stream held open through the API
-# server for minutes can lose bytes or be reset, so none is.
+# watch_flows POD SECONDS [TIMEOUT]: in POD, detached from this exec
+# session, opens a new connection every 200ms for up to SECONDS, each given
+# TIMEOUT seconds (1 by default), and records "<epoch ms> <address>
+# <seconds taken>", or "<epoch ms> FAIL curl=<exit code>". stop_flows ends
+# it and copies the record to $work/flows-POD. A stream held open through
+# the API server for minutes can lose bytes or be reset, so none is.
 watch_flows() {
 	kubectl -n e2e exec -i "$1" -- bash -c 'cat >/tmp/flows.sh' <<'WATCH'
 echo $$ >/tmp/flows.pid
 end=$((SECONDS + $1))
 while ((SECONDS < end)); do
-	a=$(curl -gfsS --max-time 1 "http://$2/" 2>/dev/null) || a="FAIL curl=$?"
-	echo "$((${EPOCHREALTIME/./} / 1000)) ${a:-EMPTY}"
+	a=$(curl -gfsS --max-time "$3" -w ' %{time_total}' "http://$2/" 2>/dev/null) || a="FAIL curl=$?"
+	[[ "$a" == " "* ]] && a="EMPTY$a"
+	echo "$((${EPOCHREALTIME/./} / 1000)) $a"
 	sleep 0.2
 done
 WATCH
-	kubectl -n e2e exec "$1" -- bash -c "rm -f /tmp/flows /tmp/flows.pid; nohup bash /tmp/flows.sh $2 '$(url_host "$1")' </dev/null >/tmp/flows 2>/dev/null &" ||
+	kubectl -n e2e exec "$1" -- bash -c "rm -f /tmp/flows /tmp/flows.pid; nohup bash /tmp/flows.sh $2 '$(url_host "$1")' ${3:-1} </dev/null >/tmp/flows 2>/dev/null &" ||
 		fail "could not start watching $1's connections"
 	eventually 10 "$1's connection watch started" kubectl -n e2e exec "$1" -- test -s /tmp/flows.pid
 }
 # flows_copied POD: copies POD's record to $work/flows-POD, whole: every
-# line an epoch millisecond and an address, or a failure.
+# line an epoch millisecond, an address and the seconds it took, or a
+# failure.
 flows_copied() {
 	kubectl -n e2e exec "$1" -- cat /tmp/flows >"$work/flows-$1" 2>/dev/null &&
-		awk '$1 !~ /^[0-9]+$/ || !(NF == 2 || NF == 3 && $2 == "FAIL") { bad = 1 } END { exit bad }' "$work/flows-$1"
+		awk '$1 !~ /^[0-9]+$/ || NF != 3 || $2 != "FAIL" && $3 !~ /^[0-9]+\.[0-9]+$/ { bad = 1 } END { exit bad }' "$work/flows-$1"
+}
+# flow_retried POD: how many of POD's connections took over a second (a
+# lost SYN retried) and the longest, "N MS".
+flow_retried() {
+	awk '$2 != "FAIL" && $3 > 1 { n++; if ($3 > m) m = $3 } END { printf "%d %d\n", n, m * 1000 }' "$work/flows-$1"
 }
 stop_flows() {
 	kubectl -n e2e exec "$1" -- bash -c "kill \$(cat /tmp/flows.pid) 2>/dev/null; true" >/dev/null 2>&1 || true
@@ -1004,13 +1012,19 @@ for round in $(seq "$drain_rounds"); do
 		[[ "$n" == "$gw" ]] || path_capture "$n" || fail "could not start the capture on $n"
 	done
 	# The test pods are on the source nodes, so draining a gateway leaves them.
-	watch_flows steered-a 300
+	# Each request has 3 s: the client's one SYN retransmission (at 1 s),
+	# not two. After a slot moves the VPC can lose one connection's packets
+	# for half a minute while the others pass (run 49853626081's flow
+	# logs); a gateway re-ports a SYN unanswered for --syn-retry-after, so
+	# that retransmission leaves on a new port and connects. A request
+	# still failing in 3 s is one the re-port did not save.
+	watch_flows steered-a 300 3
 	held=""
 	if $v6; then
 		held="$(route_eni "${zones[0]}" "$nat64_prefix" || true)"
 		[[ "$held" == eni-* ]] || fail "could not read which slot ${zones[0]}'s NAT64 route names: $held"
 	fi
-	if $v6; then watch_flows routed-a 300; fi
+	if $v6; then watch_flows routed-a 300 3; fi
 	ena_before="$(outside_ena)"
 	start=$(date +%s)
 	cordoned+=("$gw")
@@ -1039,7 +1053,8 @@ for round in $(seq "$drain_rounds"); do
 	fi
 	flows_in_zone steered-a "${zones[0]}" || fail "a connection left outside ${zones[0]} during the drain"
 	kubectl uncordon "$gw" >/dev/null
-	record "drain: $id moved from $gw to $(slot "$id" node) after ${moved_after}s (drainSeconds 20, round $round of $drain_rounds); no new connection failed"
+	read -r retried longest <<<"$(flow_retried steered-a)"
+	record "drain: $id moved from $gw to $(slot "$id" node) after ${moved_after}s (drainSeconds 20, round $round of $drain_rounds); no new connection failed; $retried took a SYN retry (longest ${longest}ms)"
 	if $v6; then routed_check drain "$id" "$held"; fi
 	if ((moved_after > 90)); then
 	  # EC2 waits for the guest to release the interface; keep what the guest

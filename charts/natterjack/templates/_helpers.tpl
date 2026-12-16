@@ -94,6 +94,7 @@ so both see the same configuration.
 - --steered-takeover-wait={{ .Values.agent.steeredTakeoverWait }}
 - --steered-ghost-max={{ .Values.agent.steeredGhostMax }}
 - --steered-ghost-max-age={{ .Values.agent.steeredGhostMaxAge }}
+- --syn-retry-after={{ .Values.agent.synRetryAfter }}
 - --gateway-link={{ .Values.agent.gatewayLink }}
 - --state-dir={{ .Values.agent.stateDir }}
 - --mss={{ .Values.agent.mss }}

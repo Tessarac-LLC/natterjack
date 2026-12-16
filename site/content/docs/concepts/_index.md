@@ -286,6 +286,16 @@ Handler or as out of service, the controller tells its agent to stop taking
 new flows. Established flows keep the gateway for `drainSeconds`
 before the slot moves.
 
+For a while after a slot moves to another instance, AWS can lose the
+packets of a few connections through it, each for up to half a minute,
+while the connections around them get through: the EKS drain runs' VPC
+flow logs show replies leaving the server and never reaching the slot. A
+client retrying a connection keeps its ports and would meet the same loss.
+So a gateway forgets the translation of a connection whose SYN has had no
+answer for `agent.synRetryAfter` (800 ms): the client's retry, a second
+later, leaves on a new port and connects. It does this once per connection.
+`natterjack_agent_syn_retries_total{result="retried"}` counts these.
+
 Restarting an agent, as every upgrade does, disrupts nothing. The gateway's
 namespace, tunnels, address translation and open flows live in the kernel,
 not in the agent, and so does the program that answers probes: it keeps

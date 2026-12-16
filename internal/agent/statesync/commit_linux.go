@@ -274,7 +274,7 @@ func (c *Committer) acks(sock *nlSocket, first, last uint32, out []outcome, res 
 			// counts as failed. A retry creates what is missing.
 			res.addErr(errors.Unwrap(err))
 			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.ENOBUFS) {
-				c.drain(sock)
+				drain(sock)
 			}
 			return exists
 		}
@@ -303,7 +303,7 @@ func (c *Committer) acks(sock *nlSocket, first, last uint32, out []outcome, res 
 
 // drain empties the socket after a lost ack so late acks do not count
 // against the next chunk; their sequence numbers are out of its range too.
-func (c *Committer) drain(sock *nlSocket) {
+func drain(sock *nlSocket) {
 	_ = sock.setRecvTimeout(10 * time.Millisecond)
 	for {
 		if _, err := sock.recv(); err != nil && !errors.Is(err, unix.ENOBUFS) {
@@ -319,7 +319,7 @@ func (c *Committer) resolve(sock *nlSocket, f *CachedFlow, seq *uint32, timeout 
 	r := &f.Record
 	m := msgBuilder{}
 	appendGet(&m, r, *seq)
-	e, code, err := c.request(sock, m.b, *seq, true)
+	e, code, err := request(sock, m.b, *seq, true)
 	switch {
 	case err != nil:
 		res.addErr(err)
@@ -341,7 +341,7 @@ func (c *Committer) resolve(sock *nlSocket, f *CachedFlow, seq *uint32, timeout 
 	*seq++
 	m.b = m.b[:0]
 	appendDelete(&m, r, *seq)
-	if _, code, err := c.request(sock, m.b, *seq, false); err != nil || (code != 0 && code != unix.ENOENT) {
+	if _, code, err := request(sock, m.b, *seq, false); err != nil || (code != 0 && code != unix.ENOENT) {
 		if err == nil {
 			err = code
 		}
@@ -351,7 +351,7 @@ func (c *Committer) resolve(sock *nlSocket, f *CachedFlow, seq *uint32, timeout 
 	*seq++
 	m.b = m.b[:0]
 	appendCreate(&m, r, *seq, timeout)
-	switch _, code, err := c.request(sock, m.b, *seq, false); {
+	switch _, code, err := request(sock, m.b, *seq, false); {
 	case err != nil:
 		res.addErr(err)
 		return outFailed
@@ -378,7 +378,7 @@ func sameBinding(e *ctEntry, r *Record) bool {
 
 // request sends one request and reads its answer: the entry, for a get
 // (entry set), and the errno of the ack or error.
-func (c *Committer) request(sock *nlSocket, b []byte, seq uint32, entry bool) (ctEntry, unix.Errno, error) {
+func request(sock *nlSocket, b []byte, seq uint32, entry bool) (ctEntry, unix.Errno, error) {
 	if err := sock.send(b); err != nil {
 		return ctEntry{}, 0, err
 	}
@@ -386,7 +386,7 @@ func (c *Committer) request(sock *nlSocket, b []byte, seq uint32, entry bool) (c
 		msgs, err := sock.recv()
 		if err != nil {
 			if errors.Is(err, unix.EAGAIN) {
-				c.drain(sock)
+				drain(sock)
 			}
 			return ctEntry{}, 0, fmt.Errorf("conntrack answer: %w", err)
 		}

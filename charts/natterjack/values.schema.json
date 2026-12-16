@@ -304,6 +304,10 @@
           "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|\u00b5s|ms|s|m|h))+$",
           "not": {"pattern": "^(0+(\\.0+)?(ns|us|\u00b5s|ms|s|m|h))+$"}
         },
+        "synRetryAfter": {
+          "type": "string",
+          "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|\u00b5s|ms|s|m|h))+$"
+        },
         "gatewayLink": {
           "type": "string",
           "pattern": "^169\\.254\\.[0-9]{1,3}\\.[0-9]{1,3}/30$"

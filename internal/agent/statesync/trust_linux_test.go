@@ -309,7 +309,7 @@ func TestCreateICMPQueries(t *testing.T) {
 			seq++
 			var m msgBuilder
 			appendCreate(&m, &r, seq, 30)
-			_, code, err := (&Committer{}).request(sock, m.b, seq, false)
+			_, code, err := request(sock, m.b, seq, false)
 			must(t, err)
 			if code != 0 {
 				t.Fatalf("family %d type %d: %v", fam, typ, code)

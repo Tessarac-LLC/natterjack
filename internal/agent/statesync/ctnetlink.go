@@ -68,6 +68,7 @@ const (
 	ctaNATSrc     = 6
 	ctaTimeout    = 7
 	ctaMark       = 8
+	ctaID         = 12
 
 	ctaTupleIP    = 1
 	ctaTupleProto = 2
@@ -139,8 +140,13 @@ type ctEntry struct {
 	status      uint32
 	timeout     uint32
 	mark        uint32
-	tcp         TCPInfo
-	hasTCP      bool
+	// id is the entry's CTA_ID, unique among the namespace's live
+	// entries: a delete that names it removes that entry and no later one
+	// with the same tuple.
+	id     uint32
+	hasID  bool
+	tcp    TCPInfo
+	hasTCP bool
 }
 
 // attrs walks a run of netlink attributes. It never reads past b.
@@ -264,6 +270,9 @@ func parseEntry(b []byte) (ctEntry, error) {
 			e.timeout, err = be32(v)
 		case ctaMark:
 			e.mark, err = be32(v)
+		case ctaID:
+			e.id, err = be32(v)
+			e.hasID = true
 		case ctaProtoinfo:
 			err = attrs(v, func(typ uint16, v []byte) error {
 				if typ != ctaProtoinfoTCP {
@@ -463,6 +472,16 @@ func appendGet(m *msgBuilder, r *Record, seq uint32) {
 func appendDelete(m *msgBuilder, r *Record, seq uint32) {
 	at := m.header(nfnlSubsysCTNetlink<<8|ctMsgDelete, nlmFRequest|nlmFAck, seq, family(r))
 	tuples(m, r, false)
+	m.finish(at)
+}
+
+// appendDeleteID appends a request deleting the entry with r's original
+// tuple only if it is still the entry with that id: the kernel answers
+// ENOENT when the tuple now belongs to another.
+func appendDeleteID(m *msgBuilder, r *Record, id, seq uint32) {
+	at := m.header(nfnlSubsysCTNetlink<<8|ctMsgDelete, nlmFRequest|nlmFAck, seq, family(r))
+	tuples(m, r, false)
+	m.be32(ctaID, id)
 	m.finish(at)
 }
 

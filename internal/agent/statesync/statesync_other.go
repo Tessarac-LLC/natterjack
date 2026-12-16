@@ -74,3 +74,23 @@ func NewCommitter(netns.NsHandle, *Cache, logr.Logger) *Committer { return &Comm
 func (*Committer) Commit(netip.Addr, Policy) (CommitResult, error) {
 	return CommitResult{}, errLinuxOnly
 }
+
+// SynRetryConfig configures a SynRetry; off Linux there is none.
+type SynRetryConfig struct {
+	NS         netns.NsHandle
+	Log        logr.Logger
+	After      time.Duration
+	MaxWaiting int
+}
+
+// SynRetry is unavailable off Linux.
+type SynRetry struct{}
+
+// NewSynRetry returns a SynRetry that fails.
+func NewSynRetry(SynRetryConfig) *SynRetry { return &SynRetry{} }
+
+// SetEgress does nothing off Linux.
+func (*SynRetry) SetEgress([]netip.Addr) {}
+
+// Run fails off Linux.
+func (*SynRetry) Run(context.Context) error { return errLinuxOnly }
