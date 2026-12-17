@@ -55,22 +55,45 @@ type Prober struct {
 	dial    ProbeDialer
 	dst     netip.AddrPort
 	changed chan struct{}
+	// neverAnswered is how long a gateway that has not answered once since
+	// its probing began goes unanswered before it is down: one coming up
+	// (its slot attaching, its data path not yet applied) does not answer
+	// yet, and calling it down then had the controller take its egress
+	// address the moment it served. One that answered is down after its
+	// threshold, as before.
+	neverAnswered time.Duration
 
 	mu      sync.Mutex
 	targets map[netip.Addr]*prober
 }
 
 type prober struct {
-	target ProbeTarget
-	cancel context.CancelFunc
-	done   chan struct{}
-	down   atomic.Bool
+	target   ProbeTarget
+	cancel   context.CancelFunc
+	done     chan struct{}
+	down     atomic.Bool
+	answered bool // it has answered since probing began (read by run only)
 }
+
+// DefaultNeverAnswered is how long a gateway that has never answered a
+// node's probes goes unanswered before that node calls it down: longer than
+// a slot takes to come up on EKS (10 to 30 s).
+const DefaultNeverAnswered = 60 * time.Second
 
 // NewProber probes dst, the gateway namespace's probe address, through each
 // gateway's mark.
 func NewProber(dial ProbeDialer, dst netip.AddrPort) *Prober {
-	return &Prober{dial: dial, dst: dst, changed: make(chan struct{}, 1), targets: map[netip.Addr]*prober{}}
+	return &Prober{dial: dial, dst: dst, changed: make(chan struct{}, 1), targets: map[netip.Addr]*prober{}, neverAnswered: DefaultNeverAnswered}
+}
+
+// WithNeverAnswered sets how long a gateway that has never answered goes
+// unanswered before it is down (DefaultNeverAnswered by default), and
+// returns p. Call it before the first Update.
+func (p *Prober) WithNeverAnswered(d time.Duration) *Prober {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.neverAnswered = d
+	return p
 }
 
 // Changed receives a value whenever a gateway goes down or comes back.
@@ -99,7 +122,8 @@ func (p *Prober) Probed() int {
 // Update probes exactly want. A gateway whose mark changes starts again as
 // up, since its path changed; one whose only change is how often it is
 // probed keeps its verdict; a new gateway starts as up, since the cluster
-// already says it is ready.
+// already says it is ready, and is down only once it answered and then
+// stopped, or never answered for neverAnswered.
 func (p *Prober) Update(want map[netip.Addr]ProbeTarget) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -119,10 +143,10 @@ func (p *Prober) Update(want map[netip.Addr]ProbeTarget) {
 			continue
 		}
 		ctx, cancel := context.WithCancel(context.Background())
-		t := &prober{target: w, cancel: cancel, done: make(chan struct{})}
+		t := &prober{target: w, cancel: cancel, done: make(chan struct{}), answered: kept[ip]}
 		t.down.Store(kept[ip])
 		p.targets[ip] = t
-		go p.run(ctx, t)
+		go p.run(ctx, t, p.neverAnswered)
 	}
 }
 
@@ -141,7 +165,7 @@ func (p *Prober) notify() {
 	}
 }
 
-func (p *Prober) run(ctx context.Context, t *prober) {
+func (p *Prober) run(ctx context.Context, t *prober, neverAnswered time.Duration) {
 	defer close(t.done)
 	var (
 		conn   net.Conn
@@ -156,15 +180,16 @@ func (p *Prober) run(ctx context.Context, t *prober) {
 	}()
 	tick := time.NewTicker(t.target.Interval)
 	defer tick.Stop()
+	start := time.Now()
 	for {
 		// The previous probe had one interval to come back.
 		if sent > 0 {
 			if acked.Load() >= sent {
-				misses = 0
+				misses, t.answered = 0, true
 				if t.down.CompareAndSwap(true, false) {
 					p.notify()
 				}
-			} else if misses++; misses >= t.target.Threshold && t.down.CompareAndSwap(false, true) {
+			} else if misses++; misses >= t.target.Threshold && (t.answered || time.Since(start) >= neverAnswered) && t.down.CompareAndSwap(false, true) {
 				p.notify()
 			}
 		}

@@ -254,10 +254,11 @@ func TestGatewayLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	// No tunnel here: every probe goes unanswered, so the gateway is soon
-	// down from this node, at the pool's probe settings.
+	// down from this node, at the pool's probe settings (it never answered,
+	// and the wait for a gateway coming up is off).
 	prober := agent.NewProber(func(context.Context, uint32, netip.AddrPort) (net.Conn, error) {
 		return nil, errors.New("no tunnel in this test")
-	}, netip.MustParseAddrPort("169.254.73.2:6086"))
+	}, netip.MustParseAddrPort("169.254.73.2:6086")).WithNeverAnswered(0)
 	tests := make(selfTests)
 	dp := &fakeDataplane{status: dataplane.Status{Serving: true}}
 	a := &Agent{
