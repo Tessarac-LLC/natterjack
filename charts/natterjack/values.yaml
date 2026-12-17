@@ -179,9 +179,9 @@ agent:
   # node.
   stateSyncPort: 6087
   # -- How long a gateway whose egress address is on a stand-in waits for
-  # the stand-in to sync it that address's connections before it takes the
-  # address back anyway (those connections then end). Peers resync every
-  # minute. It cannot be 0: a gateway never waits for ever.
+  # the stand-in to sync it its connections before it stands by anyway
+  # (without them, so it cannot carry them on if the stand-in dies). Peers
+  # resync every minute. It cannot be 0: a gateway never waits for ever.
   stateSyncWait: 3m
   # -- How long the steered connections of a gateway of a pool with
   # `stateSync: Enabled`, lost without warning, wait for another gateway to
@@ -252,6 +252,11 @@ agent:
     url: https://checkip.amazonaws.com
     # -- How often a gateway tests its slot.
     interval: 30s
+    # -- TCP address in the VPC that a gateway holding no egress address (a
+    # standby, with state sync) connects to through its slot before it stands
+    # by: it has no public address for the URL to see. The Amazon DNS server
+    # by default.
+    standbyAddress: 169.254.169.253:53
   # -- How often the data path is re-applied when nothing changes.
   resync: 30s
   # -- Log level: debug, info or error.

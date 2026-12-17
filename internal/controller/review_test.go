@@ -254,23 +254,27 @@ func TestReviewReconcilerRemembersItsMoves(t *testing.T) {
 	}
 }
 
-// C5: only the agent serving a slot says its gateway waits for its address
-// (EgressAway); another node's agent naming the slot is ignored.
-func TestReviewEgressAwayOnlyFromTheSlotsOwnAgent(t *testing.T) {
+// C5: only the agent serving a slot says its gateway stands by; another
+// node's agent naming the slot makes it neither a standby nor a taker.
+func TestReviewStandbyOnlyFromTheSlotsOwnAgent(t *testing.T) {
 	slots, nodes := egressCluster()
 	slots[0].Instance, slots[0].SecondaryIPs = "i-w5", nil
 	slots[1].SecondaryIPs = []string{"10.0.1.201", "10.0.1.202"}
 	byName(nodes, "gw1").Agent = &Agent{Pod: "agent-gw1", Ready: true, Reported: true, Probed: 4}
+	byName(nodes, "gw2").Ready = false                                                // the holder dies
 	byName(nodes, "w5").Agent.Gateway = &v1.Gateway{Pool: "default", SlotID: "eni-1"} // still waiting for flows
-	byName(nodes, "w6").Agent.EgressAway = "eni-1"                                    // stale or forged
+	byName(nodes, "w6").Agent.Standby = "eni-1"                                       // stale or forged
 	p := runEgress(syncSpec, slots, nodes...)
 	if len(p.EgressMoves) != 0 {
-		t.Fatalf("moves %v; another node's EgressAway brought eni-1's address home", egressMovesOf(p))
+		t.Fatalf("moves %v; another node's word made eni-1 a taker", egressMovesOf(p))
 	}
-	byName(nodes, "w5").Agent.EgressAway, byName(nodes, "w5").Agent.SlotHeld = "eni-1", "eni-1"
+	if st := state(t, p, "default", "eni-1"); st.State == v1.SlotStandby {
+		t.Fatalf("eni-1 %+v; another node's word made it a standby", st)
+	}
+	byName(nodes, "w5").Agent.Standby, byName(nodes, "w5").Agent.SlotHeld = "eni-1", "eni-1"
 	p = runEgress(syncSpec, slots, nodes...)
-	if got := egressMovesOf(p); !slices.Equal(got, []string{"10.0.1.201 eni-2->eni-1"}) {
-		t.Fatalf("moves %v; its own agent's EgressAway brings it home", got)
+	if got := egressMovesOf(p); !slices.Equal(got, []string{"10.0.1.201 eni-2->eni-1", "10.0.1.202 eni-2->eni-1"}) {
+		t.Fatalf("moves %v; its own agent's word makes it the taker", got)
 	}
 }
 

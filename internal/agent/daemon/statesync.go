@@ -87,11 +87,11 @@ type Syncer struct {
 	// PeerAddr is where a peer listens: its address and Port by default.
 	PeerAddr func(node string, peer agent.SyncPeer) string
 	// Wait bounds how long a gateway waits for the peer holding its own
-	// egress address to resync to it before saying it is ready for the
-	// address anyway (ReadyFor): a holder whose sync is broken must not
-	// keep the slot from coming home for ever. The flows the holder carries
-	// for the address then end. Zero or less is DefaultStateSyncWait:
-	// waiting for ever is not offered.
+	// egress address to resync to it before standing by anyway (ReadyFor):
+	// a holder whose sync is broken must not keep the slot from standing by
+	// for ever. The flows that holder carries are then not this gateway's
+	// to take over. Zero or less is DefaultStateSyncWait: waiting for ever
+	// is not offered.
 	Wait time.Duration
 
 	key   *ecdsa.PrivateKey
@@ -400,7 +400,7 @@ func (s *Syncer) ReadyFor(egress netip.Addr) bool {
 	r.mu.Unlock()
 	if first {
 		stateSyncWaitsExpired.Inc()
-		s.Log.Info("stopped waiting for the peer holding this gateway's egress address to sync its flows; the flows it carries for the address end when it comes home",
+		s.Log.Info("stopped waiting for the peer holding this gateway's egress address to sync its flows; standing by without them",
 			"egress", egress.String(), "holder", holder, "waited", wait.String())
 	}
 	return true

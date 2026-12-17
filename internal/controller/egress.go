@@ -24,7 +24,6 @@ import (
 	"maps"
 	"slices"
 	"strings"
-	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -65,8 +64,9 @@ type EgressAssociation struct {
 // AnnotationMovedRoutes is set on an EgressPool with stateSync in Direct
 // mode. It remembers the routes the controller moved off a dead gateway's slot with
 // its egress address: "<table> <destination>" to the slot they belong to.
-// They go home with the address once that slot serves again, so the flows
-// the stand-in carried for it go on through it.
+// Each goes on following that slot's address wherever it goes, so the
+// flows its holder carries for it go on through it, and goes back to that
+// slot if it ever holds its address again.
 const AnnotationMovedRoutes = v1.Group + "/moved-routes"
 
 // routeKey names a route in AnnotationMovedRoutes.
@@ -105,11 +105,11 @@ type egressPlan struct {
 	to map[string]string
 	// taker is the slot that takes a dead holder's addresses and routes.
 	taker map[string]string
-	// home holds the slots whose own address comes home this pass, and
-	// settling those holding their own address whose gateway, on a live
-	// node, waits for its self-tests: it carries the address's flows, so
-	// its routes and target address stay.
-	home, settling map[string]bool
+	// settling holds the slots holding egress addresses whose gateway, on a
+	// live node, is not ready (a standby that took addresses over, testing
+	// its slot with them; a gateway whose self-test fails): it carries the
+	// addresses' flows, so their routes and target addresses stay.
+	settling map[string]bool
 	// holds reports, by slot, the egress addresses its gateway says its
 	// data path holds: a taken-over address only once its flows were
 	// committed. Routes and target addresses follow an address only then.
@@ -157,16 +157,18 @@ func (e egressPlan) held(slot string, ips ...string) bool {
 // carries them on with the same public address and port. In Direct mode
 // the dead holder's routes go to that slot too, and are remembered; in
 // GatewayLoadBalancer mode the target addresses follow (planLoadBalancers).
-// An address comes home once its own slot's gateway serves again, or
-// waits for it with its data path up (EgressAway), and the routes moved off
-// that slot with it come home in the same pass.
+// A taken-over address stays where it went: moving it again costs its flows
+// a second outage, while EC2 delivers its traffic to the old interface, or
+// to neither, for seconds (measured on EKS: 2 to 5 s, once about 20 s). The
+// dead gateway's slot, back on a node, stands by holding no address, and
+// is the first taker of the next gateway of its subnet that dies.
 //
 // Wherever an address ends up, its Elastic IP is associated with it there.
 // The address moves run before the agents are told, and the associations
 // after: the order the prototype measured (test/gwlb-proto/RESULTS.md,
 // sections 5 and 6).
 func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
-	out := egressPlan{to: map[string]string{}, taker: map[string]string{}, home: map[string]bool{}, settling: map[string]bool{}, holds: map[string]map[string]bool{}, egressOf: map[string]string{}, gaveUp: map[string]string{}}
+	out := egressPlan{to: map[string]string{}, taker: map[string]string{}, settling: map[string]bool{}, holds: map[string]map[string]bool{}, egressOf: map[string]string{}, gaveUp: map[string]string{}}
 	for _, s := range in.Slots {
 		n := byInstance[s.Instance]
 		if s.Instance == "" || n == nil || n.Agent == nil || n.Agent.Gateway == nil || n.Agent.Gateway.SlotID != s.ID {
@@ -187,21 +189,6 @@ func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
 	for _, w := range p.Agents {
 		if !w.DrainStarted.IsZero() {
 			draining[w.Gateway.SlotID] = true
-		}
-	}
-	// waiting holds the slots whose gateway reports its own address away:
-	// only the agent of the node the slot is attached to, assigned that
-	// slot, speaks for it. Another node's agent naming it (a stale or
-	// forged report) would bring the address home before the slot's own
-	// gateway has the flows.
-	waiting := map[string]bool{}
-	for _, s := range in.Slots {
-		if s.Instance == "" {
-			continue
-		}
-		n := byInstance[s.Instance]
-		if n != nil && n.Ready && n.Agent != nil && n.Agent.EgressAway == s.ID && n.Agent.Gateway != nil && n.Agent.Gateway.SlotID == s.ID {
-			waiting[s.ID] = true
 		}
 	}
 	// An egress address or Elastic IP tagged on more than one slot cannot
@@ -257,16 +244,22 @@ func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
 			_, ok := l.serving(s)
 			return ok && !draining[s.ID]
 		}
-		// standing: live, or up and waiting for its own address.
-		standing := func(s cloud.Slot) bool {
-			if live(s) {
-				return true
-			}
-			if !waiting[s.ID] || s.Instance == "" {
+		// standby reports whether s's gateway stands by, a taker as good as
+		// a live one: on a ready node no agent sees down, its agent running
+		// and saying so of s, carrying its untracked group where it can (a
+		// taken-over TCP connection's replies are not dropped by EC2's
+		// connection tracking).
+		standby := func(s cloud.Slot) bool {
+			if s.Instance == "" || draining[s.ID] || l.status[s.ID].State != v1.SlotStandby {
 				return false
 			}
 			n := byInstance[s.Instance]
-			return n != nil && n.Ready && l.down[n.Name] == "" && n.Agent != nil && n.Agent.Ready && l.status[s.ID].State == v1.SlotAttaching
+			if n == nil || !n.Ready || l.down[n.Name] != "" || n.Agent == nil || !n.Agent.Ready || n.Agent.Standby != s.ID ||
+				n.Agent.Gateway == nil || n.Agent.Gateway.SlotID != s.ID {
+				return false
+			}
+			_, failed := in.UntrackedFailed[s.ID]
+			return s.Untracked || s.UntrackedGroup == "" || len(s.ForeignGroups) > 0 || failed
 		}
 		// dead reports why the slot's gateway is gone without warning: it
 		// is attached to an instance with no node, or a node that is not
@@ -285,27 +278,6 @@ func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
 				return l.down[n.Name], true
 			}
 			return "", false
-		}
-		// awaitUntracked reports whether slot s's address, standing on
-		// holder h, waits for s to carry its untracked group while its
-		// gateway holds it (planUntracked) before coming home. It does not
-		// wait where the group cannot come: none in its VPC, groups not
-		// the cluster's on the slot, or an addition that failed (a policy
-		// without the permission, the interface's group limit), which a
-		// Warning reports; nor on a stand-in that died, whose flows are
-		// gone.
-		awaitUntracked := func(s, h cloud.Slot) bool {
-			if s.UntrackedGroup == "" || len(s.ForeignGroups) > 0 {
-				return false
-			}
-			if _, failed := in.UntrackedFailed[s.ID]; failed {
-				return false
-			}
-			if _, gone := dead(h); gone {
-				return false
-			}
-			held, _ := slotHeld(s, l, byInstance)
-			return !s.Untracked || !held
 		}
 		held := map[string]int{}
 		var missing []string
@@ -339,17 +311,23 @@ func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
 			owned = append(owned, s)
 		}
 		// takerGone reports whether slot t, which holds addresses it took
-		// over, can no longer say it holds them: it stopped serving, failed
-		// its safety checks, or its agent is gone past the restart grace.
-		// An agent restarting within the grace, or whose container is not
-		// ready for a moment, may still: the takeover timeout bounds that.
+		// over, can no longer say it holds them: it failed its safety
+		// checks, its node is gone, not ready or seen down, it drains, or
+		// its agent is gone past the restart grace or serves another slot.
+		// A taker still testing its slot with the addresses (a standby that
+		// took them over), an agent restarting within the grace, or whose
+		// container is not ready for a moment, may still: the takeover
+		// timeout bounds that.
 		takerGone := func(t string) bool {
 			s, ok := byID[t]
-			if !ok || !live(s) || !s.Usable() {
+			if !ok || !s.Usable() || s.Instance == "" || draining[t] {
 				return true
 			}
 			n := byInstance[s.Instance]
-			if n == nil {
+			if n == nil || !n.Ready || l.down[n.Name] != "" {
+				return true
+			}
+			if n.Agent != nil && n.Agent.Gateway != nil && n.Agent.Gateway.SlotID != t {
 				return true
 			}
 			if n.Agent == nil {
@@ -357,16 +335,17 @@ func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
 			}
 			return false
 		}
-		// pick is the live slot of subnet holding the fewest addresses, ties
-		// to the lowest ID, other than not.
+		// pick is the live or standing-by slot of subnet holding the fewest
+		// addresses, ties to the lowest ID, other than not: a standby holds
+		// none, so it is first.
 		pick := func(subnet, not string) string {
 			best := ""
 			for _, s := range slots {
-				// A taker must be live, pass its safety checks (as a route
-				// target must) and have its agent running: one restarting
-				// cannot say it holds the address, and the routes would
-				// wait on it.
-				if s.SubnetID != subnet || s.ID == not || !live(s) || !s.Usable() {
+				// A taker must be live or stand by, pass its safety checks
+				// (as a route target must) and have its agent running: one
+				// restarting cannot say it holds the address, and the
+				// routes would wait on it.
+				if s.SubnetID != subnet || s.ID == not || !live(s) && !standby(s) || !s.Usable() {
 					continue
 				}
 				if n := byInstance[s.Instance]; n == nil || n.Agent == nil || !n.Agent.Ready {
@@ -379,6 +358,10 @@ func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
 			return best
 		}
 		final := map[string]string{} // egress address -> slot holding it after this pass
+		publicOf := map[string]string{}
+		for _, s := range owned {
+			publicOf[s.EgressIP] = s.PublicIP
+		}
 		for _, s := range owned {
 			ip, from := s.EgressIP, holder[s.EgressIP]
 			to, reason := from, ""
@@ -393,21 +376,6 @@ func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
 				if from != s.ID {
 					to, reason = s.ID, "back on its own slot (stateSync is off)"
 				}
-			case from != s.ID && standing(s) && awaitUntracked(s, h):
-				// Not until the slot carries its untracked group: EC2 tracks
-				// connections per interface, so the address arriving on an
-				// interface that is still tracked would have it drop the
-				// replies of every TCP connection the stand-in carried, until
-				// each one's next retransmission after the group comes on. It
-				// comes on in this pass's last step, as the gateway holds the
-				// slot; the address follows the pass after (within a
-				// second). awaitUntracked bounds the wait.
-				if p.RequeueAfter == 0 || p.RequeueAfter > time.Second {
-					p.RequeueAfter = time.Second
-				}
-			case from != s.ID && standing(s):
-				to, reason = s.ID, "back on its own slot, whose gateway is up again"
-				out.home[s.ID] = true
 			case draining[from]:
 				// Drained on purpose: the address moves with its slot.
 			default:
@@ -456,18 +424,6 @@ func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
 					out.gaveUp[s.ID] = "slot " + to + ", which took its egress address, no longer serves"
 				case !since.IsZero() && in.Now.Sub(since) >= timeout:
 					out.gaveUp[s.ID] = "slot " + to + " did not say it holds its egress address within " + timeout.String() + "; its connections end"
-				}
-			}
-			if sync && to == s.ID && from == s.ID && !live(s) && s.Instance != "" {
-				// Pending: self-testing; EgressAway: not yet told the address
-				// is home; holding it: its flows are committed there, and a
-				// self-test that fails before it reports ready (on EKS, the
-				// first after its Elastic IP came home timed out) does not
-				// send its routes, just home with it, to the stand-in for
-				// good. Agents that see it down move them.
-				if n := byInstance[s.Instance]; n != nil && n.Ready && l.down[n.Name] == "" && n.Agent != nil &&
-					(n.Agent.Gateway != nil && n.Agent.Gateway.SlotID == s.ID && (n.Agent.Pending || out.held(s.ID, ip)) || n.Agent.EgressAway == s.ID) {
-					out.settling[s.ID] = true
 				}
 			}
 			if p.egressAt == nil {
@@ -536,23 +492,58 @@ func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
 			if refused[w.Gateway.SlotID] && final[w.Gateway.EgressIP] != w.Gateway.SlotID {
 				w.Gateway.EgressIP = ""
 			}
+			// A gateway translates new flows to its own address while its
+			// slot holds it, else to the first it holds (v1.SNATAddress):
+			// its self-test must see that address's Elastic IP.
+			if snat := v1.SNATAddress(w.Gateway); snat != "" && snat != w.Gateway.EgressIP && publicOf[snat] != "" {
+				w.Gateway.PublicIP = publicOf[snat]
+			}
 			p.Agents[pod] = w
+		}
+		// Settling: a slot holding addresses whose gateway, on a live node
+		// and still assigned the slot, is not ready, and is settling its
+		// self-tests or says it holds them, keeps their routes and target
+		// addresses (planRoutes, planLoadBalancers). A standby that
+		// took addresses over tests its slot with them first, and EC2 may
+		// take seconds to deliver their traffic to it; moving the routes or
+		// targets on would strand the flows it committed.
+		for _, s := range slots {
+			if s.Instance == "" || live(s) {
+				continue
+			}
+			n := byInstance[s.Instance]
+			if n == nil || !n.Ready || l.down[n.Name] != "" || n.Agent == nil || n.Agent.Gateway == nil || n.Agent.Gateway.SlotID != s.ID {
+				continue
+			}
+			// Pending: its self-test settling, its claim maybe not in yet;
+			// else it must say it holds an address of its own.
+			for ip, slot := range final {
+				if slot == s.ID && (n.Agent.Pending || out.held(s.ID, ip)) {
+					out.settling[s.ID] = true
+				}
+			}
 		}
 		for i, st := range p.Pools[pool.Name] {
 			s, ok := byID[st.ID]
-			if !ok || s.EgressIP == "" || final[s.EgressIP] == "" || final[s.EgressIP] == s.ID || st.State != v1.SlotAttaching {
+			if !ok || s.EgressIP == "" || final[s.EgressIP] == "" || final[s.EgressIP] == s.ID {
 				continue
 			}
-			p.Pools[pool.Name][i].Reason = joinReason("its egress address "+s.EgressIP+" is on slot "+final[s.EgressIP]+", which carries its flows; it comes home once this slot's gateway is up", st.Reason)
+			switch st.State {
+			case v1.SlotStandby:
+				p.Pools[pool.Name][i].Reason = joinReason("its egress address "+s.EgressIP+" is on slot "+final[s.EgressIP]+", which took it over and carries its flows; this slot takes over the next gateway of its subnet that dies", st.Reason)
+			case v1.SlotAttaching:
+				p.Pools[pool.Name][i].Reason = joinReason("its egress address "+s.EgressIP+" is on slot "+final[s.EgressIP]+", which took it over and carries its flows; this slot stands by once its gateway is up", st.Reason)
+			}
 		}
 	}
 	return out
 }
 
 // planMovedRoutes keeps, for each Direct pool with stateSync, the routes
-// moved off a dead slot with its egress address, and plans their return
-// once the address comes home. It runs after planRoutes has planned this
-// pass's moves.
+// moved off a dead slot with its egress address, by the slot they belong
+// to, so each goes on following that slot's address, and plans their
+// return once that slot holds it again. It runs after planRoutes has
+// planned this pass's moves.
 func planMovedRoutes(in Input, p *Plan, e egressPlan) {
 	poolOf := map[string]string{}
 	for pool, ss := range p.Pools {
@@ -591,10 +582,14 @@ func planMovedRoutes(in Input, p *Plan, e egressPlan) {
 		// Routes moved this pass with a dead holder's addresses belong to
 		// the slot they belonged to before, or to the holder.
 		for _, m := range p.Routes {
-			if to, ok := e.follows(m.From); poolOf[m.From] != pool.Name || !ok || to != m.To || m.To == "" {
+			k := routeKey(m.Table, m.Destination)
+			owner := m.From
+			if o, ok := moved[k]; ok && o != "" {
+				owner = o
+			}
+			if to, ok := e.follows(owner); poolOf[m.From] != pool.Name || !ok || to != m.To || m.To == "" {
 				continue
 			}
-			k := routeKey(m.Table, m.Destination)
 			if _, ok := moved[k]; !ok {
 				moved[k] = m.From
 				if p.routeAdds[pool.Name] == nil {
@@ -603,7 +598,9 @@ func planMovedRoutes(in Input, p *Plan, e egressPlan) {
 				p.routeAdds[pool.Name][k] = m.From
 			}
 		}
-		// Routes whose slot comes home go with it.
+		// A route goes back to the slot it belongs to once that slot holds
+		// its own egress address again, with the flows: when, standing by,
+		// it took it back over from a holder that died.
 		var back []RouteMove
 		for k, owner := range moved {
 			cur, ok := at[k]
@@ -614,7 +611,7 @@ func planMovedRoutes(in Input, p *Plan, e egressPlan) {
 				delete(moved, k) // home, or its slot is gone
 			case homeHeld(e, owner) && zoneOf[owner] == routeHome(home[k], zoneOf[cur]):
 				table, dest, _ := strings.Cut(k, " ")
-				back = append(back, RouteMove{Table: table, Destination: dest, From: cur, To: owner, Reason: "back with its slot's egress address, whose gateway is up again"})
+				back = append(back, RouteMove{Table: table, Destination: dest, From: cur, To: owner, Reason: "back with its slot's egress address"})
 				if p.routeReturns[pool.Name] == nil {
 					p.routeReturns[pool.Name] = map[string]string{}
 				}
@@ -628,9 +625,8 @@ func planMovedRoutes(in Input, p *Plan, e egressPlan) {
 	}
 }
 
-// homeHeld reports whether slot's own egress address is home and its
-// gateway holds it, with the flows its stand-in synced: its routes may come
-// home.
+// homeHeld reports whether slot's own egress address is on it and its
+// gateway holds it, with the flows synced to it: its routes may go back.
 func homeHeld(e egressPlan, slot string) bool {
 	to, ok := e.follows(slot)
 	return ok && to == slot && e.held(slot, e.egressOf[slot])

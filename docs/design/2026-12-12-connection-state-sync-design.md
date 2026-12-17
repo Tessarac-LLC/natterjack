@@ -246,7 +246,8 @@ they rest on:
   the pool (`natterjack.io/moved-routes`) and moves them home with the
   address. Behind a load balancer, a slot's target address goes wherever
   its egress address goes.
-- **Coming home without a deadlock.** A slot re-attached to a new node has
+- **Coming home without a deadlock** (replaced 2026-12-17: the address
+  stays and the slot stands by, section 4). A slot re-attached to a new node has
   no public address of its own while its egress address is on the
   stand-in, so its gateway cannot pass a self-test. Its agent reports
   `StateSyncPending` until the stand-in has resynced to it (so its cache
@@ -1029,3 +1030,89 @@ same way.
   node.
 - EKS (`hack/eks-statesync.sh`): the same steered flows beside the routed
   ones.
+
+## 4. A taken-over address stays; the dead gateway's slot stands by (2026-12-17)
+
+### Why
+
+Until now, once a dead gateway's slot served again on another node, the
+controller moved its egress address back to it (section 2, "Coming home
+without a deadlock"). That move is a second outage for every connection
+the stand-in carried, and the v1.2.10 release run measured how long one
+can be: a steered UDP flow lost 18.4 s, 36 s after the failure, behind a
+Gateway Load Balancer. Over 87 earlier EKS jobs the move home put steered
+UDP over 5 s in 5 of 28 terminate cases (Gateway Load Balancer 3 of 12,
+NAT64 2 of 9, Bottlerocket 0 of 7), every one 36 to 50 s after the
+failure, never at the takeover.
+
+The time is EC2's. Captured on both gateways on a dev EKS cluster (5 of 5
+runs): after the address moved, the home gateway's self-test SYNs left its
+slot and went unanswered for 2.8 to 5.1 s, while EC2 went on delivering the
+address's replies to the stand-in's interface for 2.0 to 3.8 s, some of
+the home gateway's SYN-ACKs among them. In the 18.4 s run the home failed
+nine self-tests in a row and the load balancer marked its target
+`unhealthy/Target.Timeout` while its agent answered the health check; the
+agent's handover wait (20 s, now removed) then sent the steered flows to
+it unready. No order of moves avoids it: an address is on one interface at
+a time, and moving it costs its connections that time.
+
+### Design
+
+- **The address stays.** The controller moves an address only off a
+  gateway that died (or with its interface, drained). A dead gateway's slot
+  back on a node stands by: its gateway holds no address, waits for the
+  resync of its own address's holder (`StateSyncPending`, bounded by
+  `stateSyncWait`), connects through its slot to an address in the VPC
+  (`--standby-test-addr`, the Amazon DNS server by default: it has no
+  public address for the self-test), and reports `Standby` (not ready). The
+  controller shows the slot as `Standby` and counts it in the zone's
+  `standbyGateways`, which make the zone redundant.
+- **The standby is the first taker.** A taker is a live or standing-by
+  slot of the subnet, the one holding the fewest addresses; a standby
+  holds none. It must carry its untracked group where it can (the reason
+  the move home waited for it applies to any taker). While it tests its
+  slot with the addresses it took (the first self-test can fail while EC2
+  moves them), it is not a taker that stopped serving: it keeps them and
+  their routes and target addresses (settling, now any slot holding
+  addresses whose gateway on a live node is not ready and is settling or
+  says it holds them), bounded by the takeover timeout until it says it
+  holds them.
+- **Translation.** A gateway whose own address is elsewhere translates new
+  connections to the lowest address it holds (`v1.SNATAddress`), and the
+  controller writes that address's Elastic IP into its assignment for its
+  self-test. Source nodes know such a gateway by that address for its
+  steered connections, and tell it apart from another at its node address
+  by its own (`Follow.Own`).
+- **Routes.** In `Direct` mode a dead slot's routes each follow the
+  address of the slot they belong to (`natterjack.io/moved-routes`), not
+  the dead slot's own address: a standby that took addresses over holds
+  others' routes, and its own address is elsewhere. A route goes back to
+  its slot when that slot takes its own address back over.
+- **No handover wait.** Source nodes follow an address to the gateway that
+  holds it at once, ready or not: the controller no longer moves an
+  address off a live gateway, so there is no previous holder still
+  carrying the flows.
+
+### Cost
+
+A standby carries nothing, so a zone's load sits on fewer gateways after a
+failure until the next one. Spreading it back is an outage per address
+moved; the controller does not do it.
+
+### Tests
+
+- Unit: the controller places nothing back on a standby, picks it first,
+  waits for its untracked group, keeps the routes and targets of a
+  settling standby, writes the Elastic IP of the address it translates
+  to, and moves each route after its owner's address; a standby counts as
+  redundancy; the agent stands by on its standby test, then self-tests
+  the address it took; source nodes follow a standby holder by its
+  lowest address, through its death and its return at the same node
+  address.
+- Kind (`STATE_SYNC=true`, Direct and Gateway Load Balancer): the dead
+  slot stands by, the stand-in dies too, the standby takes both slots'
+  addresses, Elastic IPs and route or target addresses, with its first
+  self-test failing on purpose, and the flows, routed and steered, keep
+  one public address and port through both failures.
+- EKS (`hack/eks-statesync.sh`): each case's slot stands by; the next
+  case's stand-in is that standby.

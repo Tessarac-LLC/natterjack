@@ -18,13 +18,15 @@
 #      longest gap between answers is measured and bounded: the UDP one,
 #      the path's, by MAX_GAP_MS, the TCP one by what TCP's retransmission
 #      backoff makes of the UDP one (survived);
-#   3. the dead slot's egress address moves to the zone's other slot, its
-#      Elastic IP is re-associated there, and its route (Direct) or target
-#      address (load balancer) follows: each timed from the failure;
-#   4. the slot comes home on another node with its egress address, Elastic
-#      IP and route or target address, while the flows still run, and they
-#      go on through the return; gateways recorded committing the address's
-#      flows twice (the takeover and the coming home);
+#   3. every egress address on the dead slot moves to the zone's other slot,
+#      its Elastic IP is re-associated there, and its route (Direct) or
+#      target address (load balancer) follows: each timed from the failure;
+#   4. the dead slot comes back on another node and stands by, holding
+#      nothing: the addresses, Elastic IPs and route or target address stay
+#      where they went, and the flows go on through them to their end; a
+#      gateway recorded committing the address's flows. The next case's
+#      gateway is the slot holding the addresses, and its stand-in that
+#      standby, which then takes them over;
 #   5. the control: with stateSync Disabled the same flows, routed and
 #      steered, break on the same failure, so the checks above can fail.
 # Failures (STATESYNC_CASES, comma-separated, in this order):
@@ -39,7 +41,7 @@
 # stream client, in an image built on the test image), which logs a partial
 # record every 5s and its final one. Timings, the flows' records, the EC2
 # timeline of the move (and the move itself, sampled as fast as EC2
-# answers), the stand-in's and home gateway's connection tracking for the
+# answers), the stand-in's connection tracking for the
 # flows, events and the natterjack_* takeover metrics go to
 # $OUT/statesync.txt and files beside it; a failure dumps diagnostics to
 # $OUT/statesync-diag-*/, the flow pods' state, records and processes and
@@ -50,8 +52,9 @@
 # whole run (seconds). Destroy the cluster afterwards (hack/eks-e2e-sweep.sh
 # first, if a run stopped part-way).
 # STREAM_SECONDS (at least 240) is how long each case's flows last: once the
-# slot is home they must still run, and there they were 105 to 165 s old on
-# EKS (26 cases), so 300 leaves over two minutes for a slower move.
+# slot stands by again they must still run, and a slot came back on another
+# node 105 to 165 s into them on EKS (26 cases), so 300 leaves over two
+# minutes for a slower move.
 # CONTROL_SECONDS (at least 90): the control's flows must run past the
 # gateway's death and the route's move, 47 to 72 s and some 5 s more into
 # them on EKS, so 120 leaves over half a minute. The usage below shows the
@@ -95,9 +98,9 @@ whole CONTROL_SECONDS "$control_secs"
 [[ -z "$max_gap_ms" ]] || whole MAX_GAP_MS "$max_gap_ms"
 whole MAX_STEERED_GAP_MS "$steered_gap_ms"
 whole RUN_BUDGET "$budget"
-# The flows must outlast a failure, a move and a coming home.
+# The flows must outlast a failure, a move and the slot standing by again.
 ((stream_secs >= 240)) || {
-	echo "STREAM_SECONDS must be at least 240: the flows must outlast the slot's coming home" >&2
+	echo "STREAM_SECONDS must be at least 240: the flows must outlast the slot standing by again" >&2
 	exit 2
 }
 ((control_secs >= 90)) || {
@@ -292,6 +295,19 @@ all_egress_home() {
 	local s
 	for s in $(slot_ids); do egress_home "$s" || return 1; done
 }
+# egress_placed SLOT: EC2 shows SLOT's egress address on a slot of the pool,
+# with its Elastic IP associated with it there: its own slot, or the one
+# that took it over.
+egress_placed() {
+	local eg pub h
+	eg="$(sfield "$1" egress_ip)" pub="$(sfield "$1" public_ip)"
+	h="$(holder "$eg")"
+	grep -qxF "$h" <<<"$(slot_ids)" && eip_is "$pub" "$h" "$eg"
+}
+all_egress_placed() {
+	local s
+	for s in $(slot_ids); do egress_placed "$s" || return 1; done
+}
 # untracked ENI: the ENI carries this cluster's untracked group (tagged
 # natterjack.io/untracked=true), which admits all traffic, of every
 # protocol, from 0.0.0.0/0 (and ::/0 or not) and nothing else, and lets all
@@ -362,10 +378,13 @@ label_gateways() {
 slot() { kubectl get egresspool default -o jsonpath="{.status.slots[?(@.id==\"$1\")].$2}"; }
 active() { kubectl get egresspool default -o jsonpath='{range .status.slots[?(@.state=="Active")]}{.id}{"\n"}{end}' | grep -c .; }
 all_active() { (($(active) == $(slot_ids | grep -c .))); }
-gateways() { kubectl get egresspool default -o jsonpath='{range .status.slots[?(@.state=="Active")]}{.node}{"\n"}{end}'; }
+# up: the slots serving or standing by; their nodes are the gateways.
+up() { kubectl get egresspool default -o jsonpath='{range .status.slots[*]}{.state} {.node}{"\n"}{end}' | awk '$1 == "Active" || $1 == "Standby" {print $2}'; }
+all_up() { (($(up | grep -c .) == $(slot_ids | grep -c .))); }
+gateways() { up; }
 eligible_in() { kubectl get nodes -l "topology.kubernetes.io/zone=$1,$role=gateway" -o jsonpath='{.items[*].metadata.name}'; }
 # has_spare ZONE: an eligible, ready node of ZONE that is no gateway, for a
-# dead gateway's slot to come home to.
+# dead gateway's slot to come back to.
 has_spare() {
 	local n
 	for n in $(eligible_in "$1"); do
@@ -377,9 +396,11 @@ has_spare() {
 agent_pod() {
 	kubectl -n "$ns" get pods -l app.kubernetes.io/component=agent --field-selector spec.nodeName="$1" -o jsonpath='{.items[0].metadata.name}'
 }
+# gw_ready NODE: its gateway passes its self-tests, or, holding no egress
+# address, its standby test.
 gw_ready() {
 	[[ "$(kubectl -n "$ns" get pods -l app.kubernetes.io/component=agent --field-selector spec.nodeName="$1" \
-		-o jsonpath='{.items[0].status.conditions[?(@.type=="natterjack.io/gateway-ready")].status}')" == True ]]
+		-o jsonpath='{.items[0].status.conditions[?(@.type=="natterjack.io/gateway-ready")].status}{.items[0].status.conditions[?(@.type=="natterjack.io/gateway-ready")].reason}')" =~ ^(True|FalseStandby) ]]
 }
 # Metrics, read from a host-network pod on the source node with a token
 # allowed /metrics. agent_metric NODE NAME: the agent's samples of NAME.
@@ -922,13 +943,14 @@ took_over() {
 	((n >= $2)) || fail "gateways recorded committing $1's flows $n times since $3, not $2: $evs"
 	grep -E "egress address $1:" <<<"$evs" | sed 's|^|   |' | tee -a "$results"
 }
-# timeline SLOT FILE: as often as its calls allow (a few seconds), where EC2 has SLOT's egress
-# address, its Elastic IP and its route or target address, and the pool's
-# view of SLOT, until killed.
+# timeline SLOT OWNER FILE: as often as its calls allow (a few seconds),
+# where EC2 has OWNER's egress address, its Elastic IP and its route or
+# target address, and the pool's view of SLOT (the one holding them when
+# the case starts), until killed.
 timeline() {
 	set +e
-	local s="$1" f="$2" eg pub at state
-	eg="$(sfield "$s" egress_ip)" pub="$(sfield "$s" public_ip)"
+	local s="$1" o="$2" f="$3" eg pub at state
+	eg="$(sfield "$o" egress_ip)" pub="$(sfield "$o" public_ip)"
 	while :; do
 		# The pool's view first, EC2's untracked group after it: the
 		# controller takes the group off before it detaches the slot and
@@ -937,7 +959,7 @@ timeline() {
 		at="$(date -u +%H:%M:%S)"
 		state="$(kubectl get egresspool default -o jsonpath="{.status.slots[?(@.id==\"$s\")].state}@{.status.slots[?(@.id==\"$s\")].node}" 2>/dev/null)"
 		printf '%s egress-on=%s eip-on=%s path-on=%s target-health=%s untracked=%s slot=%s\n' "$at" \
-			"$(holder "$eg" 2>/dev/null)" "$(eip_on "$pub" 2>/dev/null | tr ' ' /)" "$(path_on "$s" 2>/dev/null)" "$(target_health "$s" 2>/dev/null)" "$(untracked "$s" && echo yes || echo no)" \
+			"$(holder "$eg" 2>/dev/null)" "$(eip_on "$pub" 2>/dev/null | tr ' ' /)" "$(path_on "$o" 2>/dev/null)" "$(target_health "$o" 2>/dev/null)" "$(untracked "$s" && echo yes || echo no)" \
 			"$state" >>"$f"
 		sleep 1
 	done
@@ -945,18 +967,21 @@ timeline() {
 
 # run_case CASE: one gateway failure, as described at the top.
 run_case() {
-	local c="$1" synced=true secs="$stream_secs" first_tcp victim_pub victim taker victim_node taker_node victim_instance eg start since tl wd mv n leader leader_node held home_node
+	local c="$1" synced=true secs="$stream_secs" first_tcp victim_pub owner victim taker victim_node taker_node victim_instance eg start since tl wd mv n leader leader_node held standby_node
 	[[ "$c" == control ]] && synced=false secs="$control_secs"
 	case_name="$c" tcp_pod="" udp_pod="" steered_tcp_pod="" steered_udp_pod="" diag_nodes=()
 	step "case $c: preconditions"
-	eventually 1500 "every slot active" all_active
-	eventually 300 "every slot holds its egress address with its Elastic IP (EC2)" all_egress_home
-	eventually 900 "$z has a spare node for a slot to come home to" has_spare "$z"
-	for n in $(gateways); do eventually 120 "$n passes its self-tests" gw_ready "$n"; done
+	eventually 1500 "every slot serving or standing by" all_up
+	eventually 300 "every slot's egress address on a slot of the pool with its Elastic IP (EC2)" all_egress_placed
+	eventually 900 "$z has a spare node for a dead gateway's slot to come back to" has_spare "$z"
+	for n in $(gateways); do eventually 120 "$n passes its self-tests or stands by" gw_ready "$n"; done
 	if $synced; then
 		for n in $(gateways); do eventually 120 "$n syncs" sync_running "$n"; done
 	else
 		kubectl patch egresspool default --type merge -p '{"spec":{"stateSync":"Disabled"}}' >/dev/null || fail "could not turn stateSync off"
+		# Without state sync every address goes back to its own slot.
+		eventually 300 "every slot active with its own egress address and Elastic IP (EC2)" all_egress_home
+		eventually 300 "every slot active" all_active
 		for n in $(gateways); do eventually 120 "$n stops syncing" sync_stopped "$n"; done
 		eventually 120 "no slot carries the untracked group once the pool stops syncing (EC2)" none_untracked
 		record "$c: no slot carries the untracked group with stateSync Disabled (EC2)"
@@ -967,8 +992,8 @@ run_case() {
 	# Each flow runs $secs from its own start, and a flow that needs tries
 	# to leave through its slot eats into the others' time: if too little
 	# is left for the flows to outlast the death (the control's must still
-	# run when its gateway dies; a synced case's must outlast coming home),
-	# start them all again.
+	# run when its gateway dies; a synced case's must outlast its slot
+	# standing by again), start them all again.
 	local need=45 attempt flows_start
 	$synced && need=100
 	for attempt in 1 2 3; do
@@ -977,8 +1002,13 @@ run_case() {
 	# shellcheck disable=SC2034 # each *_pod is read by name (flows_done)
 	first_tcp="$flow_first" tcp_pod="$flow_pod"
 	victim_pub="${first_tcp%:*}"
-	victim="$(slot_of_ip "$victim_pub")"
-	[[ "$(sfield "$victim" availability_zone)" == "$z" ]] || fail "the flow left from $victim_pub, a slot outside $z"
+	# The slot whose address it is, and the slot holding that address now
+	# (the gateway the flows leave through): the same, unless a gateway
+	# took it over in an earlier case.
+	owner="$(slot_of_ip "$victim_pub")"
+	[[ "$(sfield "$owner" availability_zone)" == "$z" ]] || fail "the flow left from $victim_pub, a slot outside $z"
+	victim="$(holder "$(sfield "$owner" egress_ip)")"
+	grep -qxF "$victim" <<<"$(zone_slots "$z")" || fail "$victim_pub's address is on $victim, not a slot of $z"
 	start_flow udp "$secs" "$victim_pub"
 	udp_pod="$flow_pod"
 	start_flow tcp "$secs" "$victim_pub" steered
@@ -992,9 +1022,9 @@ run_case() {
 	[[ -n "$victim_node" && -n "$taker_node" ]] || fail "$victim or $taker is on no node"
 	victim_instance="$(node_instance "$victim_node")"
 	diag_nodes=("$taker_node")
-	eg="$(sfield "$victim" egress_ip)"
-	path_is "$victim" "$victim" || fail "the flows leave from $victim_pub, but $victim's route or target address is on $(path_on "$victim")"
-	record "$c: TCP from $first_tcp and UDP from $(first_source "$udp_pod"), routed, and steered TCP from $(first_source "$steered_tcp_pod") and UDP from $flow_first, through $victim (egress $eg) on $victim_node ($victim_instance); its stand-in is $taker on $taker_node"
+	eg="$(sfield "$owner" egress_ip)"
+	path_is "$owner" "$victim" || fail "the flows leave from $victim_pub, on $victim, but $owner's route or target address is on $(path_on "$owner")"
+	record "$c: TCP from $first_tcp and UDP from $(first_source "$udp_pod"), routed, and steered TCP from $(first_source "$steered_tcp_pod") and UDP from $flow_first, through $victim (egress $eg, $owner's; $victim is $(slot "$victim" state)) on $victim_node ($victim_instance); its stand-in is $taker on $taker_node ($(slot "$taker" state))"
 	leader="$(kubectl -n "$ns" get lease natterjack-controller -o jsonpath='{.spec.holderIdentity}' 2>/dev/null || true)"
 	leader_node="$(kubectl -n "$ns" get pod "${leader%%_*}" -o jsonpath='{.spec.nodeName}' 2>/dev/null || true)"
 	record "$c: controller leader ${leader%%_*} on ${leader_node:-?}$([[ "$leader_node" == "$victim_node" ]] && echo ", which dies with the gateway")"
@@ -1008,12 +1038,11 @@ run_case() {
 	done
 	snapshot "$c, before"
 	if $synced; then
-		# From before the death to well past the coming home: the packets at
-		# the source, the stand-in, every node the slot may come home to,
-		# and outside, and the steered TCP client's socket. Started now, as
-		# the coming home can be 30 s after the death and starting these
-		# takes about 20 s; a node that joins later is captured once the
-		# slot is assigned to it.
+		# From before the death to well past the slot standing by again: the
+		# packets at the source, the stand-in, every node the slot may come
+		# back to, and outside, and the steered TCP client's socket. Started
+		# now, as starting these takes about 20 s; a node that joins later
+		# is captured once the slot is assigned to it.
 		local pn
 		for pn in "$src_a" "$taker_node" $(eligible_in "$z"); do
 			[[ "$pn" == "$victim_node" || " ${path_pods[*]} " == *" $pn="* ]] && continue
@@ -1026,11 +1055,16 @@ run_case() {
 	# The timeline goes straight to $OUT, so a failure keeps it as it was.
 	tl="$OUT/statesync-timeline-$c.txt"
 	: >"$tl"
-	timeline "$victim" "$tl" &
+	timeline "$victim" "$owner" "$tl" &
 	wd=$!
 	bg+=("$wd")
 	sleep 5
 
+	# The snapshot and the captures take their time after the flows' start
+	# was judged above: a flow that ended before the death would pass the
+	# control, or fail a synced case, for the wrong reason.
+	(($(date +%s) - flows_start <= secs - need)) ||
+		fail "$c: $(($(date +%s) - flows_start))s of the flows' ${secs}s passed before the death, which leaves under the ${need}s they need: raise $($synced && echo STREAM_SECONDS || echo CONTROL_SECONDS)"
 	step "case $c: $victim_node dies"
 	since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 	start=$(date +%s)
@@ -1053,8 +1087,8 @@ run_case() {
 	mv=$!
 	bg+=("$mv")
 	# Where the slot is attached and what groups it carries, sampled
-	# together, until it is home: the controller must never attach it
-	# carrying the untracked group.
+	# together, until it stands by again: the controller must never attach
+	# it carrying the untracked group.
 	aw_file="$OUT/statesync-attach-$c.txt"
 	: >"$aw_file"
 	attach_watch "$victim" "$aw_file" &
@@ -1071,8 +1105,8 @@ run_case() {
 		record "$c: AWS-EVIDENCE eip-after-move: as $eg reached $taker, EC2 reported $victim_pub on $(eip_on "$victim_pub")"
 		eventually 120 "$victim_pub is associated with $eg on $taker (EC2)" eip_is "$victim_pub" "$taker" "$eg"
 		record "$c: $victim_pub associated with $eg on $taker after $(t)"
-		eventually 120 "$victim's $($lb && echo "target address" || echo route) follows to $taker" path_is "$victim" "$taker"
-		record "$c: $($lb && echo "target address $(sfield "$victim" target_ip)" || echo "route $dest") on $taker after $(t)"
+		eventually 120 "$owner's $($lb && echo "target address" || echo route) follows to $taker" path_is "$owner" "$taker"
+		record "$c: $($lb && echo "target address $(sfield "$owner" target_ip)" || echo "route $dest") on $taker after $(t)"
 		held="$(kubectl -n "$ns" get pod "$(agent_pod "$taker_node")" \
 			-o jsonpath='{.status.conditions[?(@.type=="natterjack.io/egress-held")].status} {.status.conditions[?(@.type=="natterjack.io/egress-held")].message}' 2>/dev/null || true)"
 		record "$c: $taker_node's egress-held condition: ${held:-none}"
@@ -1093,11 +1127,14 @@ run_case() {
 		record "$c: capturing on $(slot "$victim" node) too, from $(t)"
 	fi
 	if $synced; then
-		home() { egress_home "$victim" && [[ "$(slot "$victim" state)" == Active ]] && path_is "$victim" "$victim"; }
-		eventually 900 "$victim serves again with its egress address, Elastic IP and $($lb && echo "target address" || echo route) home" home
-		home_node="$(slot "$victim" node)"
-		diag_nodes+=("$home_node")
-		eventually 120 "$victim carries the untracked group again, held on $home_node (EC2)" untracked "$victim"
+		# The slot stands by on its new node: nothing comes back to it.
+		standing_by() { [[ "$(slot "$victim" state)" == Standby ]]; }
+		eventually 900 "$victim stands by on its new node" standing_by
+		holder_is "$eg" "$taker" || fail "$c: $eg left $taker as $victim came back to stand by"
+		path_is "$owner" "$taker" || fail "$c: $owner's $($lb && echo "target address" || echo route) left $taker as $victim came back to stand by"
+		standby_node="$(slot "$victim" node)"
+		diag_nodes+=("$standby_node")
+		eventually 120 "$victim carries the untracked group again, held on $standby_node (EC2)" untracked "$victim"
 		# Off once the death is known, and never on again while the slot is
 		# on no instance or its dead one. Judged from the attachment samples
 		# alone: each reads the slot's attachment and its groups in one EC2
@@ -1108,13 +1145,13 @@ run_case() {
 		# shows only while the slot is still on its dead instance, until the
 		# first sample without it, within untracked_off_s; from then on, no
 		# sample on no instance, or on the dead one (unless the slot comes
-		# home to it), shows it. Its new instance is judged below.
+		# back to it), shows it. Its new instance is judged below.
 		kill "$aw" 2>/dev/null || true
-		local ugs died off off_line bad home_instance untracked_off_s=30
+		local ugs died off off_line bad standby_instance untracked_off_s=30
 		ugs="$(untracked_ids | paste -sd'|' -)"
 		[[ -n "$ugs" ]] || fail "$c: found none of the cluster's untracked groups (EC2)"
 		died="$(date -u -d "@$start" +%H:%M:%S 2>/dev/null || date -u -r "$start" +%H:%M:%S)"
-		home_instance="$(node_instance "$home_node")"
+		standby_instance="$(node_instance "$standby_node")"
 		# The samples are in order, and more than one can share a second: the
 		# first sample without the group is found by its line, and "again"
 		# means a later line, not a later second.
@@ -1124,7 +1161,7 @@ run_case() {
 			fail "$c: $victim's untracked group came off at $off, more than ${untracked_off_s}s after its node died at $died (see $aw_file)"
 		bad="$(awk -v d="$died" -v ugs="$ugs" '$1 >= d && $3 == "none" && $4 ~ ugs' "$aw_file")"
 		[[ -z "$bad" ]] || fail "$c: $victim carried the untracked group on no instance after its node died: $bad (see $aw_file)"
-		bad="$(awk -v o="$off_line" -v dead="$victim_instance" -v home="$home_instance" -v ugs="$ugs" 'NR > o && $3 == dead && dead != home && $4 ~ ugs' "$aw_file")"
+		bad="$(awk -v o="$off_line" -v dead="$victim_instance" -v back="$standby_instance" -v ugs="$ugs" 'NR > o && $3 == dead && dead != back && $4 ~ ugs' "$aw_file")"
 		[[ -z "$bad" ]] || fail "$c: $victim carried the untracked group again on its dead instance: $bad (see $aw_file)"
 		record "$c: $victim's untracked group off by the sample at $off (died $died), and not on again on no instance or its dead one"
 		# Attached to its new node without the group: the first sample on
@@ -1139,13 +1176,11 @@ run_case() {
 		[[ -z "$bad" ]] || fail "$c: $victim carried the untracked group while attaching: $bad (see $aw_file)"
 		on_new="$(awk -v dead="$victim_instance" '$3 != "none" && $3 != dead' "$aw_file" | grep -E "($ugs)" | head -n 1 || true)"
 		record "$c: $victim attached to its new instance at ${first_new%% *} without the untracked group; the group on at ${on_new%% *} (samples in statesync-attach-$c.txt)"
-		record "$c: $victim home on $home_node, with $eg, $victim_pub and its $($lb && echo "target address" || echo route), after $(t)"
-		gw_conntrack "$home_node" >"$OUT/statesync-conntrack-$c-home.txt" 2>&1 || true
-		record "$c: the home gateway's connection tracking in statesync-conntrack-$c-home.txt; flows so far:"
+		record "$c: $victim stands by on $standby_node after $(t); $eg, $victim_pub and $owner's $($lb && echo "target address" || echo route) stay on $taker"
 		progress | tee -a "$results"
-		! flows_done || fail "$c: the flows ended before $victim came home: raise STREAM_SECONDS (now $secs)"
+		! flows_done || fail "$c: the flows ended before $victim stood by again: raise STREAM_SECONDS (now $secs)"
 		if $lb; then
-			eventually 300 "$(sfield "$victim" target_ip) healthy again" target_healthy "$(sfield "$victim" target_ip)"
+			eventually 300 "$(sfield "$owner" target_ip) healthy on $taker" target_healthy "$(sfield "$owner" target_ip)"
 		fi
 		eventually $((secs + 120)) "the flows finish" flows_done
 		kill "$wd" 2>/dev/null || true
@@ -1153,7 +1188,7 @@ run_case() {
 		mkdir -p "$OUT/statesync-path-$c"
 		path_fetch "$OUT/statesync-path-$c"
 		survived "$c" "$victim_pub" "$secs"
-		took_over "$eg" 2 "$since"
+		took_over "$eg" 1 "$since"
 		# The order EC2 and the controller moved things in: the fast samples
 		# (statesync-move-*) against the controller's own events.
 		record "$c: first sample with $eg on $taker: $(grep -m 1 "egress-on=$taker " "$OUT/statesync-move-$c.txt" || echo none)"
@@ -1162,8 +1197,7 @@ run_case() {
 				and ((.series.lastObservedTime // .lastTimestamp // .eventTime // .metadata.creationTimestamp // "") >= $since))
 			| "   \(.eventTime // .lastTimestamp // .metadata.creationTimestamp) \(.reason): \(.message)"' | tee -a "$results" || true
 		if ! $lb; then
-			[[ -z "$(kubectl get egresspool default -o jsonpath='{.metadata.annotations.natterjack\.io/moved-routes}')" ]] ||
-				fail "$c: the pool still remembers moved routes once they are home"
+			record "$c: the pool remembers moved routes: $(kubectl get egresspool default -o jsonpath='{.metadata.annotations.natterjack\.io/moved-routes}')"
 		fi
 	else
 		eventually $((secs + 120)) "the flows finish" flows_done
@@ -1189,7 +1223,7 @@ run_case() {
 	if ! $synced; then
 		kubectl patch egresspool default --type merge -p '{"spec":{"stateSync":"Enabled"}}' >/dev/null || fail "could not turn stateSync on again"
 	fi
-	eventually 900 "every slot active again" all_active
+	eventually 900 "every slot serving or standing by again" all_up
 	eventually 120 "every held slot carries the untracked group again (EC2)" all_untracked
 }
 

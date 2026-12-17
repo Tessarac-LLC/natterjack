@@ -35,16 +35,6 @@ import (
 // (about 40 seconds).
 const DefaultFollowWait = 60 * time.Second
 
-// DefaultHandoverWait bounds how long the steered flows of a lost gateway
-// stay with the gateway that carried them (its stand-in) while its egress
-// address moves to a gateway that is not serving yet (one coming home,
-// whose agent has committed the synced flows and claims the address but
-// has yet to pass its self-tests): measured on EKS, a home took about 5 s
-// to serve after its claim, and blackholed what was sent to it meanwhile,
-// while the stand-in still forwarded and translated the flows it tracks.
-// It never exceeds the follow wait.
-const DefaultHandoverWait = 20 * time.Second
-
 // DefaultGhostMax and DefaultGhostMaxAge bound the ghosts a source node
 // keeps (Follow): at most a quarter of the default mark mask's 255 marks,
 // and for at most a day, however long their flows live. A connection
@@ -81,8 +71,14 @@ type Follow struct {
 	// serving another slot or pool is another gateway, whose flows its mark
 	// carries from then on.
 	Slot string `json:"slot"`
-	// Egress is the address the gateway's new flows leave from.
+	// Egress is the address the gateway's new flows leave from
+	// (v1.SNATAddress): its own, or the first it holds of those it took
+	// over while its own was elsewhere.
 	Egress netip.Addr `json:"egress"`
+	// Own is the slot's own egress address, which tells the gateway apart
+	// from another at the same node address; when unset (a record from
+	// before it), Egress does.
+	Own netip.Addr `json:"own,omitzero"`
 	// Peers is set when the gateway had state sync peers: without one, no
 	// gateway can take its address over.
 	Peers bool `json:"peers,omitempty"`
@@ -95,10 +91,6 @@ type Follow struct {
 	// Holder is the node address of the gateway holding Egress for an
 	// armed gateway, while one does.
 	Holder netip.Addr `json:"holder,omitzero"`
-	// Handover is when Holder was first kept only because the address was
-	// moving to a gateway not serving yet (or to none yet): it stays the
-	// holder for at most the handover wait from then. Zero otherwise.
-	Handover time.Time `json:"handover,omitzero"`
 	// Lost is when the gateway was armed: ghosts are let go oldest first.
 	Lost time.Time `json:"lost,omitzero"`
 	// Expire ends the wait at the next pass, decided after this pass's
@@ -177,7 +169,11 @@ func follow(in followIn) followOut {
 		e, own := serving(a, gi, in)
 		// A slot not recorded (none is from a build before Slot) is not
 		// known to differ.
-		other := known && gi.ok && (gi.pool != f.Pool || f.Slot != "" && gi.g.SlotID != f.Slot || gi.egressInfo() && gi.g.EgressIP != f.Egress.String())
+		was := f.Own
+		if !was.IsValid() {
+			was = f.Egress
+		}
+		other := known && gi.ok && (gi.pool != f.Pool || f.Slot != "" && gi.g.SlotID != f.Slot || gi.egressInfo() && gi.g.EgressIP != was.String())
 		switch {
 		case f.Armed && other:
 			// Another gateway at the node address (reused for a new node,
@@ -186,12 +182,12 @@ func follow(in followIn) followOut {
 			delete(out.follows, a)
 			out.expired = append(out.expired, a)
 			if e {
-				out.follows[a] = Follow{Pool: gi.pool, Slot: gi.g.SlotID, Egress: own, Peers: gi.g.StateSync != nil && len(gi.g.StateSync.Peers) > 0}
+				out.follows[a] = Follow{Pool: gi.pool, Slot: gi.g.SlotID, Egress: own, Own: ownAddr(gi.g), Peers: gi.g.StateSync != nil && len(gi.g.StateSync.Peers) > 0}
 			}
 		case f.Armed:
 			// Lost: what it served is what its flows follow.
 		case own.IsValid() && e:
-			out.follows[a] = Follow{Pool: gi.pool, Slot: gi.g.SlotID, Egress: own, Peers: gi.g.StateSync != nil && len(gi.g.StateSync.Peers) > 0}
+			out.follows[a] = Follow{Pool: gi.pool, Slot: gi.g.SlotID, Egress: own, Own: ownAddr(gi.g), Peers: gi.g.StateSync != nil && len(gi.g.StateSync.Peers) > 0}
 		case known && (other || gi.pod.Annotations[v1.AnnotationDrainStarted] != ""):
 			// Drained on purpose, or another slot now: its flows go as
 			// without state sync. (A hold's stand-in, which says nothing
@@ -245,31 +241,15 @@ func follow(in followIn) followOut {
 			}
 			return true
 		}
-		h, ok, kept := holder(a, f, in)
+		h, ok := holder(a, f, in)
 		switch {
 		case ok && h == a:
 			// The gateway holds its address again: disarmed.
-			f = Follow{Pool: f.Pool, Slot: f.Slot, Egress: f.Egress, Peers: f.Peers}
-		case ok && kept:
-			// The address is moving to a gateway not serving yet: its
-			// flows stay with the one that carries them, for at most the
-			// handover wait, the next pass due when it ends.
-			if f.Handover.IsZero() {
-				f.Handover = in.now
-			}
-			f.Holder, f.Since = h, time.Time{}
-			if left := f.Handover.Add(handoverWait(in)).Sub(in.now); out.next == 0 || left < out.next {
-				out.next = left
-			}
+			f = Follow{Pool: f.Pool, Slot: f.Slot, Egress: f.Egress, Own: f.Own, Peers: f.Peers}
 		case ok:
-			f.Holder, f.Since, f.Handover = h, time.Time{}, time.Time{}
+			f.Holder, f.Since = h, time.Time{}
 		default:
-			// A handover that ran out with no holder left: the wait counts
-			// from when the handover began, never longer than without it.
-			if f.Since.IsZero() && !f.Handover.IsZero() {
-				f.Since = f.Handover
-			}
-			f.Holder, f.Handover = netip.Addr{}, time.Time{}
+			f.Holder = netip.Addr{}
 			if !waits() {
 				delete(out.follows, a)
 				out.expired = append(out.expired, a)
@@ -302,13 +282,15 @@ func follow(in followIn) followOut {
 	return out
 }
 
-// serving reports whether the gateway serves its own egress address for a
-// pool with state sync, and that address.
+// serving reports whether the gateway serves for a pool with state sync,
+// and the egress address its new flows leave from (v1.SNATAddress): its
+// own while its slot holds it, else the first it holds of those it took
+// over. A gateway holding none (standing by) serves no flows.
 func serving(a netip.Addr, gi gatewayInfo, in followIn) (bool, netip.Addr) {
-	if !gi.ok || !in.sync[gi.pool] || gi.g.EgressIP == "" || !slices.Contains(gi.g.EgressIPs, gi.g.EgressIP) {
+	if !gi.ok || !in.sync[gi.pool] {
 		return false, netip.Addr{}
 	}
-	own, err := netip.ParseAddr(gi.g.EgressIP)
+	own, err := netip.ParseAddr(v1.SNATAddress(gi.g))
 	if err != nil || !own.Is4() {
 		return false, netip.Addr{}
 	}
@@ -317,54 +299,45 @@ func serving(a netip.Addr, gi gatewayInfo, in followIn) (bool, netip.Addr) {
 	return ready, own
 }
 
+// ownAddr is the slot's own egress address in g, invalid if none.
+func ownAddr(g v1.Gateway) netip.Addr {
+	a, err := netip.ParseAddr(g.EgressIP)
+	if err != nil {
+		return netip.Addr{}
+	}
+	return a
+}
+
 // holder finds the gateway holding f.Egress for armed gateway a: the
 // gateway itself when it holds it again, else one of its pool this node
 // does not see down and has a tunnel to, that the controller assigned the
-// address and that says it holds it, under that same assignment. The
-// controller names an address in an assignment only once the cloud has
-// moved it there (a move that fails is taken back out of the assignment in
-// the same pass), and moves it away only by writing another assignment,
-// whose hash a claim made of the old one does not carry: so a claim never
-// outlives the address. The holder of the last pass keeps its place
-// while its word lags, and while the address moves to a gateway not
-// serving yet (kept, below).
-func holder(a netip.Addr, f Follow, in followIn) (h netip.Addr, ok, kept bool) {
+// address and that says it holds it, under that same assignment, one that
+// serves first. The controller names an address in an assignment only once
+// the cloud has moved it there (a move that fails is taken back out of the
+// assignment in the same pass), and moves it away only by writing another
+// assignment, whose hash a claim made of the old one does not carry: so a
+// claim never outlives the address. It moves an address only off a gateway
+// that died, so a new holder may still be self-testing: it has committed
+// the flows, and the cloud delivers their replies to it, not to the last.
+// The holder of the last pass keeps its place while its word lags.
+func holder(a netip.Addr, f Follow, in followIn) (h netip.Addr, ok bool) {
 	usable := func(h netip.Addr, gi gatewayInfo) bool {
 		return gi.pool == f.Pool && !in.s.Down[h] && in.usable(h)
 	}
-	ready := func(h netip.Addr) bool {
-		gi := in.gateways[h]
-		return v1.GatewayReady(gi.pod, gi.g.SlotID)
-	}
-	prev, prevOK := in.gateways[f.Holder]
-	prevOK = prevOK && f.Holder.IsValid() && f.Holder != a && usable(f.Holder, prev)
-	// The holder of the last pass stays one while the address moves to a
-	// gateway that is not serving yet, or to none yet, for at most the
-	// handover wait: a home claims the address once it has committed the
-	// synced flows, and serves them only once its self-tests pass, while
-	// the holder of the last pass forwards and translates the flows it
-	// tracks until the cloud stops delivering their replies to it. A new
-	// holder is still taken only on its own claim, under the controller's
-	// assignment; the last one is kept only while that one does not serve,
-	// and only while it serves itself, undrained.
-	keep := prevOK && ready(f.Holder) && prev.pod.Annotations[v1.AnnotationDrainStarted] == "" && !in.stopping[f.Holder] &&
-		(f.Handover.IsZero() || in.now.Before(f.Handover.Add(handoverWait(in))))
 	var found, serving []netip.Addr
 	for h, gi := range in.gateways {
 		if h != a && usable(h, gi) && gi.holds(f.Egress) {
 			found = append(found, h)
-			if ready(h) {
+			if v1.GatewayReady(gi.pod, gi.g.SlotID) {
 				serving = append(serving, h)
 			}
 		}
 	}
 	switch {
 	case len(serving) > 0:
-		return slices.MinFunc(serving, netip.Addr.Compare), true, false
-	case len(found) > 0 && keep && !slices.Contains(found, f.Holder):
-		return f.Holder, true, true
+		return slices.MinFunc(serving, netip.Addr.Compare), true
 	case len(found) > 0:
-		return slices.MinFunc(found, netip.Addr.Compare), true, false
+		return slices.MinFunc(found, netip.Addr.Compare), true
 	}
 	// The holder of the last pass stays one while the controller still
 	// names the address in its assignment, or its pod says nothing of
@@ -372,29 +345,17 @@ func holder(a netip.Addr, f Follow, in followIn) (h netip.Addr, ok, kept bool) {
 	// its agent applies a rewritten assignment (each rewrite changes the
 	// hash its claim must carry: a few per takeover, as peers and target
 	// addresses change) or restarts (a hold's copy carries no claim).
-	if prevOK && (!prev.egressInfo() || slices.Contains(prev.g.EgressIPs, f.Egress.String())) {
-		return f.Holder, true, false
+	prev, prevOK := in.gateways[f.Holder]
+	if prevOK && f.Holder.IsValid() && f.Holder != a && usable(f.Holder, prev) && (!prev.egressInfo() || slices.Contains(prev.g.EgressIPs, f.Egress.String())) {
+		return f.Holder, true
 	}
 	// The gateway itself, only when no other holds the address: a lost
 	// gateway still answering its probes keeps its claim, under an
 	// assignment this node may not yet have seen the controller clear.
 	if gi, present := in.gateways[a]; present && usable(a, gi) && gi.holds(f.Egress) {
-		if keep && !ready(a) {
-			return f.Holder, true, true
-		}
-		return a, true, false
+		return a, true
 	}
-	if keep {
-		return f.Holder, true, true
-	}
-	return netip.Addr{}, false, false
-}
-
-// handoverWait is how long the holder of the last pass is kept while the
-// address moves to a gateway not serving yet: DefaultHandoverWait, never
-// longer than the follow wait.
-func handoverWait(in followIn) time.Duration {
-	return min(DefaultHandoverWait, in.wait)
+	return netip.Addr{}, false
 }
 
 // takenOver reports whether a is lost to another gateway of its pool that
@@ -406,8 +367,7 @@ func handoverWait(in followIn) time.Duration {
 // by a hold's copy, whose claim is stripped (its agent stopped). A gateway
 // that holds it, or that the controller still names with a claim of its
 // own, is live: another's claim is then the stale word of the previous
-// holder, whose agent has yet to see its assignment rewritten as the
-// address comes home.
+// holder, whose agent has yet to see its assignment rewritten.
 func takenOver(a netip.Addr, f Follow, in followIn) bool {
 	if !f.Peers {
 		return false

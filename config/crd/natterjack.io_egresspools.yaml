@@ -368,6 +368,7 @@ spec:
                       - Pending
                       - Attaching
                       - Active
+                      - Standby
                       - Draining
                       - Spare
                       - Quarantined
@@ -397,6 +398,13 @@ spec:
                       type: integer
                     slots:
                       description: Slots discovered in the zone.
+                      format: int32
+                      type: integer
+                    standbyGateways:
+                      description: |-
+                        StandbyGateways standing by in the zone (slot state Standby): they
+                        carry no traffic and take over a gateway that dies, so they count
+                        towards the zone's redundancy.
                       format: int32
                       type: integer
                     zone:

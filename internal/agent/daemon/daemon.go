@@ -79,6 +79,10 @@ type Dataplane interface {
 // SelfTester checks that traffic dialed through dial leaves from want.
 type SelfTester func(ctx context.Context, dial agent.Dialer, url string, want netip.Addr) error
 
+// StandbyTester tests a slot that holds no egress address: it connects to
+// addr, in the VPC, through dial.
+type StandbyTester func(ctx context.Context, dial agent.Dialer, addr string) error
+
 // Defaults when an EgressPool leaves probing unset.
 const (
 	defaultProbeInterval  = 100 * time.Millisecond
@@ -95,10 +99,10 @@ const (
 	selfTestSettleEvery = time.Second
 	// selfTestSettled is how long a slot must have been in the gateway
 	// namespace for its attachment to count as settled. A slot already that
-	// old when its self-tests start, as when its egress address comes home
-	// from a stand-in, serves after one pass. Until then it is tested every
+	// old when its self-tests start, as when a standby takes a dead
+	// gateway's addresses over, serves after one pass, tested every
 	// selfTestQuickEvery, each attempt within selfTestQuickTimeout, because
-	// nothing answers for its egress address while it waits.
+	// EC2 takes seconds to deliver a moved address's traffic.
 	selfTestSettled      = selfTestSettle * selfTestSettleEvery
 	selfTestQuickEvery   = 200 * time.Millisecond
 	selfTestQuickTimeout = 2 * time.Second
@@ -128,6 +132,11 @@ type Agent struct {
 	SelfTestURL      string
 	SelfTestInterval time.Duration
 	SelfTest         SelfTester
+	// StandbyTestAddr is a TCP address in the VPC a gateway that holds no
+	// egress address connects to through its slot (the standby test), and
+	// StandbyTest that test.
+	StandbyTestAddr string
+	StandbyTest     StandbyTester
 	// Resync re-asserts the kernel state when nothing changes.
 	Resync time.Duration
 	Log    logr.Logger
@@ -437,8 +446,6 @@ func (a *Agent) follow(d *agent.Desired) {
 			a.Log.Info("steered flows of a lost gateway wait for its egress address", "gateway", ip, "egress", f.Egress)
 		case f.Armed && f.Holder.IsValid() && f.Holder != old.Holder:
 			a.Log.Info("steered flows of a lost gateway follow its egress address", "gateway", ip, "egress", f.Egress, "to", f.Holder)
-		case f.Armed && !f.Handover.IsZero() && old.Handover.IsZero():
-			a.Log.Info("steered flows of a lost gateway stay with its holder while its egress address moves to a gateway not serving yet", "gateway", ip, "egress", f.Egress, "holder", f.Holder)
 		case f.Armed && !f.Holder.IsValid() && old.Holder.IsValid():
 			a.Log.Info("steered flows of a lost gateway wait: no gateway holds its egress address now", "gateway", ip, "egress", f.Egress, "was", old.Holder)
 		case !f.Armed && old.Armed:
@@ -825,9 +832,9 @@ func (a *Agent) serve(role *agent.GatewayRole, st dataplane.Status) {
 	case a.servingSlot != role.SlotID:
 		a.servingSlot, a.servingSince = role.SlotID, time.Now()
 	}
-	// A slot whose egress address is on another slot has no public address
-	// of its own to test.
-	if st.Serving && !role.EgressAway() {
+	// A slot that holds no egress address has no public address to test:
+	// its gateway stands by once the standby test reaches the VPC.
+	if st.Serving {
 		a.startSelfTest(role)
 	} else {
 		a.stopSelfTest()
@@ -857,18 +864,21 @@ func (a *Agent) gatewayCondition(role *agent.GatewayRole, st dataplane.Status) (
 	if !st.Serving {
 		return corev1.ConditionFalse, "NotServing", st.Reason
 	}
-	if role.EgressAway() {
-		// The data path is up. Once this gateway holds the stand-in's flows
-		// of the address, the controller brings the address home.
-		if a.StateSync != nil && role.StateSync != nil && !a.StateSync.ReadyFor(role.Egress) {
-			return corev1.ConditionFalse, v1.ReasonStateSyncPending, "waiting for the flows of egress address " + role.Egress.String() + " from the gateway holding it"
-		}
-		return corev1.ConditionFalse, v1.ReasonEgressAway, v1.EgressAwayMessage(role.SlotID)
+	if role.Standby() && a.StateSync != nil && role.StateSync != nil && !a.StateSync.ReadyFor(role.Egress) {
+		// The data path is up; it stands by once it has the flows of its
+		// own address from the gateway holding it.
+		return corev1.ConditionFalse, v1.ReasonStateSyncPending, "waiting for the flows of egress address " + role.Egress.String() + " from the gateway holding it"
 	}
 	a.mu.Lock()
 	passed, failures, err, need := a.test.passed, a.test.failures, a.test.err, a.test.need
 	a.mu.Unlock()
 	switch {
+	case role.Standby() && (failures >= selfTestFailures || (!passed && err != nil)):
+		return corev1.ConditionFalse, "StandbyTestFailed", err.Error()
+	case role.Standby() && !passed:
+		return corev1.ConditionFalse, "StandbyTestPending", "waiting for the slot to reach " + a.StandbyTestAddr
+	case role.Standby():
+		return corev1.ConditionFalse, v1.ReasonStandby, v1.StandbyMessage(role.SlotID)
 	case failures >= selfTestFailures || (!passed && err != nil):
 		return corev1.ConditionFalse, "SelfTestFailed", err.Error()
 	case !passed:
@@ -926,6 +936,10 @@ func (a *Agent) setCondition(ctx context.Context, self *corev1.Pod, typ corev1.P
 // its public IP changes. Called with a.mu held.
 func (a *Agent) startSelfTest(role *agent.GatewayRole) {
 	key := role.SlotID + "/" + role.Public.String() + "/" + role.NAT64.String() + "/" + role.SNATTo().String()
+	standby := role.Standby()
+	if standby {
+		key = role.SlotID + "/standby/" + a.StandbyTestAddr
+	}
 	if a.test.key == key {
 		return
 	}
@@ -937,7 +951,32 @@ func (a *Agent) startSelfTest(role *agent.GatewayRole) {
 		need = 1
 	}
 	a.test = selfTest{key: key, cancel: cancel, done: make(chan struct{}), need: need, quick: quick}
-	go a.selfTestLoop(ctx, key, role.Public, role.NAT64, a.test.done)
+	public, nat64 := role.Public, role.NAT64
+	test := func(ctx context.Context, timeout time.Duration) error {
+		tctx, cancel := context.WithTimeout(ctx, timeout)
+		err := a.SelfTest(tctx, a.Dataplane.DialGateway, a.SelfTestURL, public)
+		cancel()
+		if err == nil && nat64.IsValid() {
+			// A gateway of a translating pool serves only when NAT64 works
+			// too: the same check, over IPv6 through the translator, with a
+			// deadline of its own.
+			tctx, cancel = context.WithTimeout(ctx, timeout)
+			if err = a.SelfTest(tctx, agent.NAT64Dialer(a.Dataplane.DialGateway, nat64), a.SelfTestURL, public); err != nil {
+				err = fmt.Errorf("NAT64: %w", err)
+			}
+			cancel()
+		}
+		return err
+	}
+	if standby {
+		addr := a.StandbyTestAddr
+		test = func(ctx context.Context, timeout time.Duration) error {
+			tctx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			return a.StandbyTest(tctx, a.Dataplane.DialGateway, addr)
+		}
+	}
+	go a.selfTestLoop(ctx, key, test, a.test.done)
 }
 
 // stopSelfTest is called with a.mu held.
@@ -953,7 +992,7 @@ func (a *Agent) stopSelfTest() {
 	a.mu.Lock()
 }
 
-func (a *Agent) selfTestLoop(ctx context.Context, key string, public netip.Addr, nat64 netip.Prefix, done chan struct{}) {
+func (a *Agent) selfTestLoop(ctx context.Context, key string, test func(context.Context, time.Duration) error, done chan struct{}) {
 	defer close(done)
 	a.mu.Lock()
 	quick := a.test.key == key && a.test.quick
@@ -963,19 +1002,7 @@ func (a *Agent) selfTestLoop(ctx context.Context, key string, public netip.Addr,
 		if quick {
 			timeout = selfTestQuickTimeout
 		}
-		tctx, cancel := context.WithTimeout(ctx, timeout)
-		err := a.SelfTest(tctx, a.Dataplane.DialGateway, a.SelfTestURL, public)
-		cancel()
-		if err == nil && nat64.IsValid() {
-			// A gateway of a translating pool serves only when NAT64 works
-			// too: the same check, over IPv6 through the translator, with a
-			// deadline of its own.
-			tctx, cancel = context.WithTimeout(ctx, timeout)
-			if err = a.SelfTest(tctx, agent.NAT64Dialer(a.Dataplane.DialGateway, nat64), a.SelfTestURL, public); err != nil {
-				err = fmt.Errorf("NAT64: %w", err)
-			}
-			cancel()
-		}
+		err := test(ctx, timeout)
 		if ctx.Err() != nil {
 			return
 		}

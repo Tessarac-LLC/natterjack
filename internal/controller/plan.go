@@ -86,10 +86,10 @@ type Agent struct {
 	// SlotHeld is the slot whose interface the agent says its gateway
 	// namespace holds (ConditionSlotHeld), or "".
 	SlotHeld string
-	// EgressAway is the slot whose gateway this agent runs with its data
-	// path up while the slot's egress address is on another slot
-	// (ReasonEgressAway), or "".
-	EgressAway string
+	// Standby is the slot whose gateway this agent runs standing by: its
+	// data path up, holding no egress address, its own on the slot that
+	// took it over (ReasonStandby), or "".
+	Standby string
 	// Pending reports whether the agent has yet to say whether it serves:
 	// no gateway condition yet, or waiting for its self-tests to settle.
 	Pending bool
@@ -532,9 +532,12 @@ func (pp *planner) run(slots []cloud.Slot, owners map[string][]string) []v1.Slot
 			capacity[zone]++
 			pp.serve(s, node)
 			reason := strings.Join(pp.problems(s, owners), "; ")
-			if node.Agent.GatewayReady && node.Agent.Gateway != nil && node.Agent.Gateway.SlotID == s.ID || resuming(node, s.ID) {
+			switch {
+			case node.Agent.GatewayReady && node.Agent.Gateway != nil && node.Agent.Gateway.SlotID == s.ID || resuming(node, s.ID):
 				set(s, v1.SlotActive, node.Name, reason)
-			} else {
+			case node.Agent.Standby == s.ID && node.Agent.Gateway != nil && node.Agent.Gateway.SlotID == s.ID:
+				set(s, v1.SlotStandby, node.Name, reason)
+			default:
 				set(s, v1.SlotAttaching, node.Name, joinReason("waiting for the gateway to report ready", reason))
 			}
 		}

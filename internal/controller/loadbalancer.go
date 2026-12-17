@@ -76,7 +76,7 @@ type TargetChange struct {
 //
 // With stateSync, a slot's target address goes wherever its egress address
 // goes (planEgress), so the flows the load balancer sends to it meet the
-// state cached for them, and comes home with it.
+// state cached for them.
 func planLoadBalancers(in Input, p *Plan, byInstance map[string]*Node, e egressPlan) {
 	l := newLiveness(in, p, byInstance)
 	draining := map[string]bool{}
@@ -257,7 +257,7 @@ func planLoadBalancers(in Input, p *Plan, byInstance map[string]*Node, e egressP
 				p.TargetMoves = append(p.TargetMoves, TargetMove{Pool: pool.Name, IP: ip, From: from, To: to, Reason: reason, GaveUp: gaveUp})
 			}
 			final[ip] = to
-			want := live(byID[to]) || follows && (e.home[to] || pending)
+			want := live(byID[to]) || follows && pending
 			if !known {
 				continue
 			}
@@ -268,9 +268,9 @@ func planLoadBalancers(in Input, p *Plan, byInstance map[string]*Node, e egressP
 			// gateway does not is left to finish.
 			health, listed := state.Registered[ip]
 			inService := listed && cloud.TargetInService(health)
-			// A target that came home with its egress address stays
-			// registered while its gateway, holding the flows, passes its
-			// self-tests; a new one is not registered before it serves.
+			// A target that followed its egress address stays registered
+			// while the gateway holding them, with the flows, tests its slot
+			// (settling); a new one is not registered before it serves.
 			if follows && e.settling[to] && inService {
 				want = true
 			}

@@ -61,6 +61,27 @@ func TestStatusHealthy(t *testing.T) {
 	}
 }
 
+// A zone with one gateway holding every address and one standing by is
+// redundant: the standby takes over the gateway if it dies.
+func TestStatusStandbyIsRedundancy(t *testing.T) {
+	st := Status(1, []v1.SlotStatus{
+		{ID: "eni-1", Zone: "a", PublicIP: "203.0.113.1", State: v1.SlotStandby},
+		{ID: "eni-2", Zone: "a", PublicIP: "203.0.113.2", State: v1.SlotActive},
+	}, []string{"a"}, nil, nil)
+	if c := cond(t, st, v1.ConditionDegraded); c.Status != metav1.ConditionFalse {
+		t.Fatalf("degraded %+v", c)
+	}
+	if c := cond(t, st, v1.ConditionReady); c.Status != metav1.ConditionTrue || c.Message != "1 gateways ready" {
+		t.Fatalf("ready %+v", c)
+	}
+	if !slices.Equal(st.Zones, []v1.ZoneStatus{{Zone: "a", Slots: 2, ReadyGateways: 1, StandbyGateways: 1}}) {
+		t.Fatalf("zones %+v", st.Zones)
+	}
+	if !slices.Equal(st.PublicIPs, []string{"203.0.113.1", "203.0.113.2"}) {
+		t.Fatalf("public IPs %v: a standby's address is still the pool's", st.PublicIPs)
+	}
+}
+
 func TestStatusProblems(t *testing.T) {
 	st := Status(1, []v1.SlotStatus{
 		{ID: "eni-1", Zone: "a", PublicIP: "203.0.113.1", State: v1.SlotActive},

@@ -317,7 +317,7 @@ type Probe struct {
 }
 
 // SlotState is the controller's view of one slot.
-// +kubebuilder:validation:Enum=Pending;Attaching;Active;Draining;Spare;Quarantined;Unschedulable;Foreign
+// +kubebuilder:validation:Enum=Pending;Attaching;Active;Standby;Draining;Spare;Quarantined;Unschedulable;Foreign
 type SlotState string
 
 const (
@@ -327,6 +327,11 @@ const (
 	SlotAttaching SlotState = "Attaching"
 	// SlotActive is attached and its gateway is ready.
 	SlotActive SlotState = "Active"
+	// SlotStandby is attached with its gateway's data path up, in a pool
+	// with state sync, while its own egress address stays on the slot that
+	// took it over when its gateway died: it carries no traffic and takes
+	// over the addresses of the next gateway of its subnet that dies.
+	SlotStandby SlotState = "Standby"
 	// SlotDraining is being moved off a node in a planned disruption.
 	SlotDraining SlotState = "Draining"
 	// SlotSpare is healthy and held back by maxGatewaysPerZone.
@@ -372,6 +377,10 @@ type ZoneStatus struct {
 	Slots int32 `json:"slots"`
 	// ReadyGateways serving traffic in the zone.
 	ReadyGateways int32 `json:"readyGateways"`
+	// StandbyGateways standing by in the zone (slot state Standby): they
+	// carry no traffic and take over a gateway that dies, so they count
+	// towards the zone's redundancy.
+	StandbyGateways int32 `json:"standbyGateways,omitempty"`
 }
 
 // Condition types on EgressPool.

@@ -108,6 +108,7 @@ so both see the same configuration.
 - --conntrack-icmp-timeout={{ .Values.agent.conntrack.icmpTimeout }}
 - --self-test-url={{ .Values.agent.selfTest.url }}
 - --self-test-interval={{ .Values.agent.selfTest.interval }}
+- --standby-test-addr={{ .Values.agent.selfTest.standbyAddress }}
 - --resync={{ .Values.agent.resync }}
 - --metrics-bind-address=:{{ .Values.agent.ports.metrics }}
 - --health-probe-bind-address=:{{ .Values.agent.ports.health }}

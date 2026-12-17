@@ -18,6 +18,7 @@ package controller
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -138,7 +139,9 @@ func (l liveness) serving(s cloud.Slot) (string, bool) {
 // planRoutes moves routes off slots whose gateway is not serving (see the
 // comment above liveness). With stateSync, a dead slot's routes homed in
 // its zone go where its egress addresses go (planEgress), so its flows meet
-// their cached state.
+// their cached state: each where the egress address of the slot it belongs
+// to goes, the dead slot's own or, for a route moved to it with another
+// slot's address (AnnotationMovedRoutes), that slot's.
 func planRoutes(in Input, p *Plan, byInstance map[string]*Node, e egressPlan) {
 	type live struct {
 		slot cloud.Slot
@@ -146,6 +149,10 @@ func planRoutes(in Input, p *Plan, byInstance map[string]*Node, e egressPlan) {
 	}
 	l := newLiveness(in, p, byInstance)
 	serving, poolOf := l.serving, l.poolOf
+	ownerOf := map[string]string{} // "<table> <destination>" -> the slot it belongs to
+	for _, pool := range in.Pools {
+		maps.Copy(ownerOf, pool.MovedRoutes)
+	}
 	var candidates []live
 	for _, s := range in.Slots {
 		if _, ok := serving(s); ok && s.Usable() {
@@ -173,10 +180,10 @@ func planRoutes(in Input, p *Plan, byInstance map[string]*Node, e egressPlan) {
 	}
 	for _, s := range in.Slots {
 		why, ok := serving(s)
-		// With state sync, a slot whose egress address just came home keeps
-		// its routes while its gateway passes its self-tests: it carries
-		// that address's flows.
-		ok = ok || e.settling[s.ID] || e.home[s.ID]
+		// With state sync, a slot holding egress addresses keeps their
+		// routes while its gateway, on a live node, is not ready (a standby
+		// that took them over, testing its slot): it carries their flows.
+		ok = ok || e.settling[s.ID]
 		for _, r := range s.Routes {
 			// A route's home is the zone of the subnets its table serves;
 			// without one, the zone of the slot it was first pointed at.
@@ -199,18 +206,23 @@ func planRoutes(in Input, p *Plan, byInstance map[string]*Node, e egressPlan) {
 				}
 				reason = "back to a serving slot in its zone, " + home
 			default:
-				if t, moved := e.to[s.ID]; moved && t != s.ID && home == s.Zone {
-					// Its egress address went to t: the route follows once
-					// t's gateway holds it, with the dead gateway's flows
-					// committed, and waits where it is until then.
-					_, ok := e.follows(s.ID)
-					gaveUp := e.gaveUp[s.ID]
+				owner := s.ID
+				if o, ok := ownerOf[routeKey(r.Table, r.Destination)]; ok && o != "" {
+					owner = o
+				}
+				if t, moved := e.to[owner]; moved && t != s.ID && home == s.Zone {
+					// Its slot's egress address went to t: the route
+					// follows once t's gateway holds it, with the dead
+					// gateway's flows committed, and waits where it is
+					// until then.
+					_, ok := e.follows(owner)
+					gaveUp := e.gaveUp[owner]
 					switch {
 					case !ok && gaveUp == "":
 						if p.FollowWaiting == nil {
 							p.FollowWaiting = map[string]bool{}
 						}
-						p.FollowWaiting[s.ID] = true
+						p.FollowWaiting[owner] = true
 						if p.RequeueAfter == 0 || p.RequeueAfter > time.Second {
 							p.RequeueAfter = time.Second
 						}
@@ -223,13 +235,15 @@ func planRoutes(in Input, p *Plan, byInstance map[string]*Node, e egressPlan) {
 						if p.FollowWaiting == nil {
 							p.FollowWaiting = map[string]bool{}
 						}
-						p.FollowWaiting[s.ID] = true
+						p.FollowWaiting[owner] = true
 						reason = joinReason(why, "no longer waiting for the taker of its egress address: "+gaveUp)
 						giveUp = true
 					default:
-						for i := range candidates {
-							if candidates[i].slot.ID == t {
-								to = &candidates[i].slot
+						// The taker, serving or settling: a standby that took
+						// the address over may still be testing its slot.
+						for i := range in.Slots {
+							if in.Slots[i].ID == t && (e.settling[t] || slices.ContainsFunc(candidates, func(c live) bool { return c.slot.ID == t })) {
+								to = &in.Slots[i]
 							}
 						}
 					}

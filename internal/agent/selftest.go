@@ -105,3 +105,18 @@ func SelfTest(ctx context.Context, dial Dialer, url string, want netip.Addr) err
 	}
 	return nil
 }
+
+// StandbyTest opens a TCP connection to addr, an address in the VPC, through
+// dial, which leaves through the slot from its private address: a gateway
+// that holds no egress address has no public address to test, so it proves
+// only that the slot interface carries its traffic in the VPC.
+func StandbyTest(ctx context.Context, dial Dialer, addr string) error {
+	c, err := dial(ctx, "tcp4", addr)
+	if err != nil {
+		return fmt.Errorf("standby test: connect to %s through the slot: %w", addr, err)
+	}
+	if err := c.Close(); err != nil {
+		return fmt.Errorf("standby test: close the connection to %s: %w", addr, err)
+	}
+	return nil
+}
