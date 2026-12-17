@@ -98,8 +98,9 @@ func TestGatewayTranslatesToItsEgressAddress(t *testing.T) {
 	// is there, not on the primary.
 	must(t, agent.SelfTest(t.Context(), dp.DialGateway, "http://"+internet+"/", netip.MustParseAddr(own)))
 
-	// Its own address moved away: back to the slot's address, and the
-	// addresses it no longer holds leave the interface.
+	// Its own address taken over elsewhere, one it took over still here:
+	// new flows leave from that one, and the addresses it no longer holds
+	// leave the interface.
 	g.Held = []netip.Addr{netip.MustParseAddr(taken)}
 	_, err = dp.Apply(want)
 	must(t, err)
@@ -107,8 +108,20 @@ func TestGatewayTranslatesToItsEgressAddress(t *testing.T) {
 		t.Fatalf("%s addresses %v, want %v", EgressLink, got, w)
 	}
 	inNS(t, p, func() error { fromPod = echo(t, seen); return nil })
-	if fromPod != slotIP {
-		t.Fatalf("pod traffic reached the internet from %q, want the slot's %s while its egress address is away\n%s", fromPod, slotIP, nftDump())
+	if fromPod != taken {
+		t.Fatalf("pod traffic reached the internet from %q, want %s, the address it holds, while its own is away\n%s", fromPod, taken, nftDump())
 	}
-	must(t, agent.SelfTest(t.Context(), dp.DialGateway, "http://"+internet+"/", netip.MustParseAddr(slotIP)))
+	must(t, agent.SelfTest(t.Context(), dp.DialGateway, "http://"+internet+"/", netip.MustParseAddr(taken)))
+
+	// Holding none, it stands by: what leaves goes from the slot's address.
+	g.Held = nil
+	_, err = dp.Apply(want)
+	must(t, err)
+	if got, w := addrs(), []string{slotIP + "/24"}; !slices.Equal(got, w) {
+		t.Fatalf("%s addresses %v, want %v", EgressLink, got, w)
+	}
+	inNS(t, p, func() error { fromPod = echo(t, seen); return nil })
+	if fromPod != slotIP {
+		t.Fatalf("pod traffic reached the internet from %q, want the slot's %s while it holds no egress address\n%s", fromPod, slotIP, nftDump())
+	}
 }

@@ -148,7 +148,7 @@ table ip quiet {
 
 	c, err := nftables.New()
 	must(t, err)
-	owns := func(t int) bool { return t >= 7700 && t <= 7972 }
+	owns := func(r *netlink.Rule) bool { return r.Table >= 7700 && r.Table <= 7972 }
 	found, restored, err := markConflicts(c, 0x00ff0000, owns)
 	must(t, err)
 	if restored != 0x80 {
@@ -202,7 +202,7 @@ func TestRulesAhead(t *testing.T) {
 		rule(7702, 7717, func(r *netlink.Rule) { r.Mark = 0x10000 }),
 		rule(32766, unix.RT_TABLE_MAIN, nil),
 	}
-	owns := func(t int) bool { return t >= 7700 && t <= 7972 }
+	owns := func(r *netlink.Rule) bool { return r.Table >= 7700 && r.Table <= 7972 }
 	var got []string
 	for _, r := range rulesAhead(rules, 7700, 0x80, owns) {
 		got = append(got, describeRule(&r))

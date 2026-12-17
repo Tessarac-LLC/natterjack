@@ -20,6 +20,7 @@ import (
 	"encoding/base64"
 	"hash/fnv"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -108,10 +109,13 @@ type Gateway struct {
 	// rather than to PrivateIP. Empty for a slot without one.
 	EgressIP string `json:"egressIP,omitempty"`
 	// EgressIPs are the egress addresses on the slot interface now: the
-	// slot's own while it is home, and any the controller moved here from a
-	// slot of the pool whose gateway died, whose flows this gateway carries
-	// on. A gateway whose own EgressIP is not among them is waiting for it
-	// to come home, and serves nothing meanwhile.
+	// slot's own unless a gateway of the pool took it over when this slot's
+	// gateway died, and any the controller moved here from a slot of the
+	// pool whose gateway died, whose flows this gateway carries on. With
+	// state sync a taken-over address stays where it went: a gateway whose
+	// own EgressIP is elsewhere and that holds none stands by (ReasonStandby);
+	// one that holds others translates new flows to the first of them
+	// (SNATAddress).
 	EgressIPs []string `json:"egressIPs,omitempty"`
 	// StateSync is set when the pool syncs connection state (spec.stateSync
 	// Enabled): the gateways this one exchanges flows with.
@@ -236,21 +240,39 @@ type GatewayLoadBalancer struct {
 	HealthCheckPort int32 `json:"healthCheckPort"`
 }
 
-// ReasonEgressAway is the gateway-ready reason of a gateway whose slot's
-// egress address is on another slot, which carries its flows: its data path
-// is applied, and the controller brings the address home to it.
-const ReasonEgressAway = "EgressAway"
+// ReasonStandby is the gateway-ready reason of a gateway whose slot holds
+// no egress address, its own being on the slot that took it over when this
+// slot's gateway died: its data path is applied, it has the flows of its
+// peers, and it reaches the VPC through the slot. It carries no traffic,
+// and takes over the addresses of the next gateway of its subnet that dies.
+const ReasonStandby = "Standby"
 
 // ReasonStateSyncPending is the gateway-ready reason of a gateway whose
-// slot's egress address is away, while it waits for the flows of that
-// address from the gateway holding it: it reports EgressAway once it has
-// them, so they survive the address coming home.
+// slot holds no egress address while it waits for the flows of its own
+// address from the gateway holding it; it stands by once it has them.
 const ReasonStateSyncPending = "StateSyncPending"
 
-// EgressAwayMessage is the message of a ReasonEgressAway condition; it
-// names the slot, as GatewayReadyMessage does.
-func EgressAwayMessage(slotID string) string {
-	return "waiting for the egress address of slot " + slotID
+// StandbyMessage is the message of a ReasonStandby condition; it names the
+// slot, as GatewayReadyMessage does.
+func StandbyMessage(slotID string) string { return "standing by on slot " + slotID }
+
+// SNATAddress is the address a gateway translates new flows to, from its
+// assignment: its own egress address while its slot holds it, else the
+// first egress address its slot holds, else "" (its private address).
+func SNATAddress(g Gateway) string {
+	if g.EgressIP != "" && slices.Contains(g.EgressIPs, g.EgressIP) {
+		return g.EgressIP
+	}
+	var first netip.Addr
+	for _, raw := range g.EgressIPs {
+		if a, err := netip.ParseAddr(raw); err == nil && (!first.IsValid() || a.Less(first)) {
+			first = a
+		}
+	}
+	if !first.IsValid() {
+		return ""
+	}
+	return first.String()
 }
 
 // GatewayReadyMessage is the message of a true ConditionGatewayReady. It

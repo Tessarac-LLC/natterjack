@@ -57,7 +57,7 @@ var (
 	})
 	stateSyncWaitsExpired = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "natterjack_agent_statesync_waits_expired_total",
-		Help: "Times this gateway stopped waiting for the peer holding its own egress address to resync to it (the state sync wait passed) and said it is ready for the address anyway: the flows that peer carried for the address end when it comes home.",
+		Help: "Times this gateway stopped waiting for the peer holding its own egress address to resync to it (the state sync wait passed) and stood by anyway, without the flows that peer did not send.",
 	})
 	steeredFollowing = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "natterjack_agent_steered_followed_gateways",

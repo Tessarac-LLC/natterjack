@@ -67,8 +67,8 @@ func (d *Dataplane) applyGWLB(nh *netlink.Handle, slot netlink.Link, lb *agent.L
 	// No one to take traffic from: nothing attached, and no health check
 	// that would say otherwise. No target address is different: the
 	// gateway serves with the programs attached and nothing to answer, so
-	// that the controller can give it one (its own comes home only to a
-	// gateway that serves).
+	// that the controller can give it one (a standby gets target addresses
+	// only when it takes a dead gateway's over).
 	if len(lb.Sources) == 0 {
 		if err := d.removeGWLB(nh, slot); err != nil {
 			return err

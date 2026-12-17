@@ -103,9 +103,10 @@ case "$send_next" in true | false) ;; *)
 	;;
 esac
 # STREAM_SECONDS: how long a state sync run's flows last. They must outlast
-# the gateway's death, its slot's move and its coming home: about 60 s
-# after they start on kind (measured), so 120 leaves as much again.
-stream_secs="${STREAM_SECONDS:-120}"
+# the gateway's death, its slot's move to stand by and the stand-in's
+# death: about 60 s and then 20 s more after they start on kind, so 180
+# leaves as much again.
+stream_secs="${STREAM_SECONDS:-180}"
 if [[ ! "$stream_secs" =~ ^[0-9]+$ ]] || ((stream_secs < 90)); then
 	echo "STREAM_SECONDS must be a whole number from 90, not '$stream_secs'" >&2
 	exit 2
@@ -1177,8 +1178,9 @@ uninstall() {
 # zone a's gateways, its flows spread over both, and every reply came back
 # through the load balancer as it accepts them; when a gateway dies without
 # warning, its target address moves to the other gateway of the zone and
-# new flows keep working within seconds; and the address comes home once
-# its slot serves again.
+# new flows keep working within seconds; without state sync the address
+# comes home once its slot serves again, and with it the slot stands by
+# and takes both slots' addresses over when the other gateway dies too.
 # shellcheck disable=SC2329 # its checks run through eventually
 lb_checks() {
 	step "gateway load balancer"
@@ -1223,8 +1225,8 @@ lb_checks() {
 			probe_slots vpc-subnet-a
 		fi
 	fi
-	# With state sync the flows run until eni-a1 is home again, on another
-	# node, so that coming home is proven with them open too.
+	# With state sync the flows run until both of zone a's gateways have
+	# died in turn, so that both takeovers are proven with them open.
 	local secs=90
 	if synced; then
 		secs=$stream_secs
@@ -1267,33 +1269,55 @@ lb_checks() {
 	home() { [[ "$(holder 10.250.1.20)" == eni-a1 ]] && slot_is eni-a1 Active; }
 	if synced; then
 		# The slot comes back on another node of zone a, whose gateway gets
-		# the flows from eni-a2, then its egress and target addresses, while
-		# the flows still run.
+		# the flows from eni-a2 and stands by: its egress and target
+		# addresses stay on eni-a2, which carries the flows.
 		elsewhere() { [[ -n "$(slot eni-a1 node)" && "$(slot eni-a1 node)" != "$gw" ]]; }
 		eventually 180 "eni-a1 moves to another node" elsewhere
-		home() { [[ "$(holder 10.250.1.20)" == eni-a1 && "$(holder 10.250.1.30)" == eni-a1 && "$(associated eipalloc-eni-a1)" == eni-a1 ]] && slot_is eni-a1 Active; }
-		eventually 180 "eni-a1 serves again and its target and egress addresses come home" home
-		streams_done && fail "the flows ended before eni-a1 came home: lengthen them"
-		steered_done && fail "the steered flows ended before eni-a1 came home: lengthen them: $(steered_state)"
+		eventually 180 "eni-a1 stands by on $(slot eni-a1 node)" slot_is eni-a1 Standby
+		[[ "$(holder 10.250.1.20)" == eni-a2 && "$(holder 10.250.1.30)" == eni-a2 ]] ||
+			fail "eni-a1's target or egress address left eni-a2 for its standby slot"
+		# The dead nodes stay down until the flows end (state_sync_checks).
+		# Then eni-a2's gateway dies too: the standby takes both slots'
+		# egress and target addresses over, with their flows.
+		streams_done && fail "the flows ended before eni-a2 died: lengthen them"
+		local gw3
+		gw3="$(slot eni-a1 node)"
+		start=$(date +%s)
+		die "$gw2"
+		both() {
+			local ip
+			for ip in 10.250.1.20 10.250.1.21 10.250.1.30 10.250.1.32; do
+				[[ "$(holder "$ip")" == eni-a1 ]] || return 1
+			done
+			[[ "$(associated eipalloc-eni-a1)" == eni-a1 && "$(associated eipalloc-eni-a2)" == eni-a1 ]]
+		}
+		eventually 60 "eni-a1 takes both slots' egress and target addresses and Elastic IPs over" both
+		eventually 120 "eni-a1 serves with them" slot_is eni-a1 Active
+		eventually 60 "both target addresses healthy on eni-a1" healthy 10.250.1.20 10.250.1.21
+		echo "eni-a2's node died; both slots' addresses were on eni-a1 after $(($(date +%s) - start))s"
+		streams_done && fail "the flows ended before eni-a1 took over: lengthen them"
+		steered_done && fail "the steered flows ended before eni-a1 took over: lengthen them: $(steered_state)"
 		eventually $((secs + 60)) "the long flows finish" streams_done
 		streams_survived 198.51.100.11 "$secs"
 		eventually 240 "the steered flows finish" steered_done
 		steered_survived 198.51.100.11 $((secs + 180))
 		took_over 10.250.1.30 2
-		no_invalid "$gw2" "$(slot eni-a1 node)"
+		no_invalid "$gw3"
 		if [[ "$slot_sg" == untracked ]]; then
-			eventually 30 "eni-a1 carries the untracked group again, held on its new node" untracked_on eni-a1
+			eventually 30 "eni-a2's untracked group comes off once its node is dead" tracked_on eni-a2
 			no_untracked_moves
 		fi
-		docker start "$gw" >/dev/null
+		docker start "$gw" "$gw2" >/dev/null
+		eventually 180 "eni-a2 stands by again" slot_is eni-a2 Standby
+		echo "eni-a1 serves on $gw3 with both slots' addresses; eni-a2 stands by on $(slot eni-a2 node)"
 	else
 		eventually $((secs + 60)) "the long flows finish" streams_done
 		streams_broke "$secs"
 		docker start "$gw" >/dev/null
 		eventually 300 "eni-a1 serves again and its target address comes home" home
+		eventually 60 "eni-a1's target address healthy again" healthy 10.250.1.20
+		echo "eni-a1 serves on $(slot eni-a1 node) with its target address again"
 	fi
-	eventually 60 "eni-a1's target address healthy again" healthy 10.250.1.20
-	echo "eni-a1 serves on $(slot eni-a1 node) with its target address again"
 }
 
 # state_sync_checks proves state sync in Direct mode: zone a's two gateways
@@ -1301,8 +1325,10 @@ lb_checks() {
 # behind eni-a1's route (IPv4, or NAT64 on an IPv6 cluster) keep their
 # public address and port and go on when eni-a1's gateway dies without
 # warning, because eni-a1's egress address, its Elastic IP and the route
-# move to eni-a2, whose gateway commits the flows it synced first; and the
-# address, the Elastic IP and the route come home once eni-a1 serves again.
+# move to eni-a2, whose gateway commits the flows it synced first; eni-a1's
+# slot comes back on another node and stands by, holding nothing; and when
+# eni-a2's gateway dies too, the standby takes both addresses, their
+# Elastic IPs and the route, and the flows go on through it.
 # shellcheck disable=SC2329 # its checks run through eventually
 state_sync_checks() {
 	step "state sync"
@@ -1332,9 +1358,9 @@ state_sync_checks() {
 		done
 		probe_slots "$inst"
 	fi
-	# The flows run until the slot is home again, on another node. Two of
-	# them are steered, from a pod on zone a's third node, where the slot
-	# comes back.
+	# The flows run until both gateways have died in turn. Two of them are
+	# steered, from a pod on zone a's third node, where the slot comes back
+	# to stand by.
 	src="$(zone_a_spare "$gw" "$gw2")"
 	[[ -n "$src" ]] || fail "zone a has no worker besides its gateways $gw and $gw2 for the steered flows"
 	start_steered "$src" "${public[$x]}" $((stream_secs + 180))
@@ -1358,36 +1384,56 @@ state_sync_checks() {
 	eventually 30 "new routed flows leave through $y" routed_from "${public[$y]}"
 
 	# Kubernetes notices the dead node and the slot moves to another node
-	# of zone a, whose gateway gets the stand-in's flows (StateSyncPending),
-	# then waits for the egress address with its data path up (EgressAway),
-	# gets it, commits those flows and serves; the route comes home with it.
-	# The flows run throughout.
+	# of zone a, whose gateway gets the stand-in's flows (StateSyncPending)
+	# and stands by: its egress address, Elastic IP and route stay on the
+	# stand-in, which carries the flows. The flows run throughout.
 	elsewhere() { [[ -n "$(slot "$x" node)" && "$(slot "$x" node)" != "$gw" ]]; }
 	eventually 180 "$x moves to another node" elsewhere
-	# Its new gateway's first self-test once its address and Elastic IP
-	# are home fails, as one did on EKS: the gateway holds its address with
-	# the stand-in's flows, and the route home with it stays.
+	eventually 180 "$x stands by on $(slot "$x" node)" slot_is "$x" Standby
+	holder_is "${egress[$x]}" "$y" || fail "$x's egress address left $y for its standby slot"
+	route_on "$y" || fail "the route left $y for $x's standby slot"
+	echo "$x stands by on $(slot "$x" node), its egress address, Elastic IP and route still on $y, $(($(date +%s) - start))s after its node died"
+	# The dead nodes stay down until the flows end: a slot coming back on
+	# one would take a lost gateway's node address, and a source node lets
+	# the steered flows of a gateway whose address another takes go.
+
+	# Then the stand-in dies too: the standby takes both addresses over,
+	# with the flows of both, and the route goes with them. Its first
+	# self-test with them fails, as one did on EKS while an address moved:
+	# it holds the addresses with the flows, so the route stays with it.
+	streams_done && fail "the flows ended before $y died: lengthen them"
+	local gw3
+	gw3="$(slot "$x" node)"
 	fail_self_tests "${public[$x]}" 1
-	home() { [[ "$(holder "${egress[$x]}")" == "$x" && "$(associated "eipalloc-$x")" == "$x" ]] && slot_is "$x" Active && route_on "$x"; }
-	eventually 180 "$x serves again, with its egress address, Elastic IP and route" home
-	echo "$x's gateway self-tests failed on purpose on its way home: $((1 - $(self_test_faults_left "${public[$x]}"))) of 1"
-	streams_done && fail "the flows ended before $x came home: lengthen them"
-	steered_done && fail "the steered flows ended before $x came home: lengthen them: $(steered_state)"
+	start=$(date +%s)
+	echo "$gw2 dies (DEATH=$death)"
+	die "$gw2"
+	eventually 60 "$x takes its own egress address back over from $y" holder_is "${egress[$x]}" "$x"
+	eventually 60 "and $y's" holder_is "${egress[$y]}" "$x"
+	eventually 30 "their Elastic IPs follow" associated_is "eipalloc-$x" "$x"
+	eventually 30 "$y's Elastic IP follows" associated_is "eipalloc-$y" "$x"
+	eventually 30 "the route goes with them" route_on "$x"
+	eventually 120 "$x serves with both addresses" slot_is "$x" Active
+	echo "$gw2 died; both egress addresses, their Elastic IPs and the route were on $x after $(($(date +%s) - start))s"
+	echo "$x's gateway self-tests failed on purpose as it took over: $((1 - $(self_test_faults_left "${public[$x]}"))) of 1"
+	eventually 30 "new routed flows leave through $x" routed_from "${public[$x]}"
+	streams_done && fail "the flows ended before $x took over: lengthen them"
+	steered_done && fail "the steered flows ended before $x took over: lengthen them: $(steered_state)"
 	eventually $((stream_secs + 60)) "the long flows finish" streams_done
 	streams_survived "${public[$x]}" "$stream_secs"
 	eventually 240 "the steered flows finish" steered_done
 	steered_survived "${public[$x]}" $((stream_secs + 180))
 	took_over "${egress[$x]}" 2
-	no_invalid "$gw2" "$(slot "$x" node)"
+	no_invalid "$gw3"
 	if [[ "$slot_sg" == untracked ]]; then
-		eventually 30 "$x carries the untracked group again, held on its new node" untracked_on "$x"
+		eventually 30 "$y's untracked group comes off once its node is dead" tracked_on "$y"
 		no_untracked_moves
 	fi
-	docker start "$gw" >/dev/null
-	eventually 60 "the instance leaves from $x's Elastic IP again" routed_from "${public[$x]}"
+	docker start "$gw" "$gw2" >/dev/null
 	[[ -z "$(kubectl get egresspool default -o jsonpath='{.metadata.annotations.natterjack\.io/moved-routes}')" ]] ||
-		fail "the pool still remembers moved routes once they are home"
-	echo "$x serves on $(slot "$x" node) with its egress address, Elastic IP and route home"
+		fail "the pool still remembers the route once it is back with its own slot's address"
+	eventually 180 "$y stands by again" slot_is "$y" Standby
+	echo "$x serves on $gw3 with both egress addresses and the route; $y stands by on $(slot "$y" node)"
 }
 
 if lb; then

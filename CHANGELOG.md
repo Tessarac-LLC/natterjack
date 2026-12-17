@@ -9,10 +9,44 @@ but not published is listed under the release that shipped its changes.
 The release workflow publishes a version only if this file has an entry for
 it, and puts that entry at the top of the GitHub release notes.
 
-## [1.2.10] - 2026-12-17
+## [1.2.11] - 2026-12-17
+
+v1.2.10 was tagged but not published: its release EKS run lost one flow for
+18.4 s when a dead gateway's egress address moved back to its slot, the
+second outage the change below removes.
+
+### Changed
+
+- With `stateSync: Enabled`, a dead gateway's egress address now stays on
+  the gateway that took it over, and the dead gateway's slot, back on
+  another node, stands by instead of taking its address back. Each move of
+  an address to another interface costs its connections an outage while
+  EC2 delivers the address's traffic to the old interface, or to neither:
+  2 to 5 s on EKS, once about 20 s. Moving the address back cost every
+  failure a second such outage, after the first; a failure now costs one.
+  A standby slot holds no address, carries no traffic, and shows as the
+  new slot state `Standby` (and in the zone status's new
+  `standbyGateways`, which counts towards the zone's redundancy). Its
+  gateway stands by once it has its peers' connections and reaches the
+  VPC through its slot (new chart value `agent.selfTest.standbyAddress`,
+  the Amazon DNS server `169.254.169.253:53` by default), and it is the
+  first to take over the next gateway of its subnet that dies. A gateway
+  holding other slots' addresses but not its own translates new
+  connections to the lowest of them. The agent's `EgressAway` readiness
+  reason is replaced by `Standby`.
 
 ### Fixed
 
+- On a node that holds a slot, the replies to its own pods' steered
+  connections that another gateway carries now reach the pods. Every
+  packet out of the tunnel went into the node's gateway namespace, these
+  replies included: a pod on a standby's node, or on a gateway's node whose
+  connection another gateway took, lost its connection's replies.
+- A gateway coming up is no longer seen down by the agents' probes, which
+  it does not answer yet: they call a gateway that never answered them
+  down only after 60 seconds without an answer (one that answered, at its
+  threshold as before). The controller took the egress address of a
+  gateway that agents still listed down the moment it began to serve.
 - A new connection through a slot that just moved to another node no longer
   times out (the known issue in 1.2.9). The EKS drain runs' VPC flow logs
   showed the cause outside Natterjack: the gateway sent the connection's SYN
@@ -282,7 +316,7 @@ The first release.
 - End-to-end suites on kind (kindnet, Cilium, Calico, Istio, Linkerd) and on
   EKS with no NAT gateway.
 
-[1.2.10]: https://github.com/Tessarac-LLC/natterjack/compare/v1.2.9...v1.2.10
+[1.2.11]: https://github.com/Tessarac-LLC/natterjack/compare/v1.2.9...v1.2.11
 [1.2.9]: https://github.com/Tessarac-LLC/natterjack/compare/v1.2.6...v1.2.9
 [1.2.6]: https://github.com/Tessarac-LLC/natterjack/compare/v1.2.3...v1.2.6
 [1.2.3]: https://github.com/Tessarac-LLC/natterjack/compare/v1.2.2...v1.2.3

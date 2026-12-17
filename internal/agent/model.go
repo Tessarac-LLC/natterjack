@@ -138,8 +138,8 @@ type GatewayRole struct {
 	// Address.
 	Egress netip.Addr
 	// Held are the egress addresses on the slot interface, sorted: Egress
-	// while it is home, and any moved here from a slot whose gateway died,
-	// whose flows this gateway carries on.
+	// unless another gateway took it over, and any moved here from a slot
+	// whose gateway died, whose flows this gateway carries on.
 	Held []netip.Addr
 	// Routed are the only sources a route table may send through the slot,
 	// IPv4 and (for NAT64) IPv6. Traffic arriving on the slot from anywhere
@@ -185,15 +185,28 @@ type SyncPeer struct {
 }
 
 // EgressAway reports whether the slot has an egress address that is on
-// another slot now: the gateway then has no public address of its own.
+// another slot now: the one that took it over when this slot's gateway died.
 func (g *GatewayRole) EgressAway() bool {
 	return g.Egress.IsValid() && !slices.Contains(g.Held, g.Egress)
 }
 
-// SNATTo is the address new flows leaving the slot are translated to.
+// Standby reports whether the gateway stands by: its own egress address is
+// on another slot and its slot holds none, so it has no public address and
+// carries no traffic until it takes over a dead gateway's addresses.
+func (g *GatewayRole) Standby() bool {
+	return g.EgressAway() && len(g.Held) == 0
+}
+
+// SNATTo is the address new flows leaving the slot are translated to: the
+// slot's own egress address while it holds it, else the first it holds (one
+// it took over while its own was elsewhere), else its private address
+// (v1.SNATAddress says the same of the assignment).
 func (g *GatewayRole) SNATTo() netip.Addr {
 	if g.Egress.IsValid() && !g.EgressAway() {
 		return g.Egress
+	}
+	if len(g.Held) > 0 {
+		return g.Held[0]
 	}
 	return g.Address.Addr()
 }

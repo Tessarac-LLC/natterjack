@@ -233,6 +233,7 @@ which every such route can fail over.
 | `Pending` | Valid, not yet on a node | `detaching from an instance whose node is gone`; `detaching from instance …` (the cloud has not finished a detach; reported as `DetachFailed` after 2 minutes); `moving off node …, which is not ready`, `…, which has no agent`, `…, which already serves slot …`; `moved off node …: <why>` |
 | `Attaching` | Attached; the gateway has not yet passed its self-test | `waiting for the gateway to report ready`; `the agent on node … is restarting; the slot moves if it is not back in 45s` |
 | `Active` | Serving | Empty; with `safetyChecks: Warn`, the checks it fails |
+| `Standby` | Up, holding no egress address (state sync) | `its egress address … is on slot …, which took it over and carries its flows; this slot takes over the next gateway of its subnet that dies` |
 | `Draining` | Leaving its node; established flows continue | `node … is cordoned; moving in 12s`, or any leaving reason above |
 | `Spare` | Healthy, held back | `zone … already has maxGatewaysPerZone gateways` |
 | `Quarantined` | Failed a safety check | See [SlotsQuarantined](#slotsquarantined) |
@@ -240,7 +241,11 @@ which every such route can fail over.
 | `Foreign` | Attached outside the cluster | See [ForeignSlots](#foreignslots) |
 
 A slot stuck in `Attaching` waits for its gateway's self-test; read the
-`natterjack.io/gateway-ready` condition of that node's agent pod.
+`natterjack.io/gateway-ready` condition of that node's agent pod. With
+state sync, a gateway that holds no egress address reports
+`StateSyncPending` until its peers have synced it their connections, then
+`StandbyTestPending` or `StandbyTestFailed` until it reaches
+`agent.selfTest.standbyAddress` through its slot, then `Standby`.
 
 ## Events
 

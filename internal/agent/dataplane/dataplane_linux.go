@@ -593,12 +593,28 @@ func (d *Dataplane) applyRoutes(want *agent.Desired, tun tunnels, serving bool) 
 		if want.Gateway.WireGuard {
 			in = []string{WireGuardLink}
 		}
+		for _, iif := range in {
+			// Replies to this node's own steered flows come back through the
+			// tunnel too, from the gateway that carries them: a standby's
+			// pods' flows, or this gateway's pods' flows another gateway
+			// took. The host's prerouting hook gives each the mark of its
+			// flow's gateway (hostRuleset); the main table routes them to
+			// their pods. New flows from other nodes carry no mark and go
+			// on into the namespace.
+			for m := range want.Gateways {
+				reply := netlink.NewRule()
+				reply.Priority, reply.IifName, reply.Family, reply.Table, reply.Mark = d.cfg.RulePriority, iif, unix.AF_INET, unix.RT_TABLE_MAIN, m
+				mask := d.cfg.MarkMask
+				reply.Mask = &mask
+				rules = append(rules, *reply)
+			}
+		}
 		for _, iif := range append(in, VethHost) {
 			rule := netlink.NewRule()
-			rule.Priority, rule.IifName, rule.Family = d.cfg.RulePriority, iif, unix.AF_INET
+			rule.Priority, rule.IifName, rule.Family = d.cfg.RulePriority+1, iif, unix.AF_INET
 			rule.Table = d.tgw()
 			if iif == VethHost {
-				rule.Priority, rule.Table = d.cfg.RulePriority+1, d.tret()
+				rule.Table = d.tret()
 			}
 			rules = append(rules, *rule)
 		}
@@ -661,7 +677,26 @@ func ruleKey(r *netlink.Rule) string {
 	if r.Mask != nil {
 		mask = *r.Mask
 	}
-	return fmt.Sprintf("%d/%d/%x/%x/%s", r.Priority, r.Table, r.Mark, mask, r.IifName)
+	return fmt.Sprintf("%d/%d/%x/%x/%s/%d", r.Priority, r.Table, r.Mark, mask, r.IifName, r.SuppressPrefixlen)
+}
+
+// ownsRuleTable reports whether r routes to a table the agent owns, or is
+// one of the agent's own rules to the main table (ownsRule): the mark
+// checks (checkMarks) leave both out.
+func (d *Dataplane) ownsRuleTable(r *netlink.Rule) bool { return d.ownsTable(r.Table) || d.ownsRule(r) }
+
+// ownsRule reports whether r is one of the agent's rules: in its priority
+// range, to a table it owns, or a lookup of the main table for tunnel
+// replies by their gateway's mark (applyRoutes).
+func (d *Dataplane) ownsRule(r *netlink.Rule) bool {
+	if r.Priority < d.cfg.RulePriority || r.Priority > d.cfg.RulePriority+2 {
+		return false
+	}
+	if d.ownsTable(r.Table) {
+		return true
+	}
+	return r.Table == unix.RT_TABLE_MAIN && r.Priority == d.cfg.RulePriority && r.Mask != nil && *r.Mask == d.cfg.MarkMask &&
+		slices.Contains([]string{TunnelLink, NextTunnelLink, WireGuardLink}, r.IifName)
 }
 
 func (d *Dataplane) syncRules(family int, want []netlink.Rule) error {
@@ -672,7 +707,7 @@ func (d *Dataplane) syncRules(family int, want []netlink.Rule) error {
 	present := map[string]bool{}
 	for i := range have {
 		r := &have[i]
-		if r.Priority < d.cfg.RulePriority || r.Priority > d.cfg.RulePriority+2 || !d.ownsTable(r.Table) {
+		if !d.ownsRule(r) {
 			continue
 		}
 		k := ruleKey(r)

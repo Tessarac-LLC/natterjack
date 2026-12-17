@@ -678,3 +678,37 @@ func nodePID(node string) (int, error) {
 	}
 	return best, nil
 }
+
+// vpcDNS is the Amazon DNS server's address every VPC answers on, where a
+// standby gateway's agent connects through its slot (its standby test).
+const vpcDNS = "169.254.169.253"
+
+// serveVPCDNS answers TCP on vpcDNS:53, in the world's namespace, which a
+// slot reaches through its subnet's router: a standby test needs only the
+// connection.
+func (w *World) serveVPCDNS(ctx context.Context) error {
+	lo, err := netlink.LinkByName("lo")
+	if err != nil {
+		return fmt.Errorf("VPC DNS: %w", err)
+	}
+	if err := netlink.AddrReplace(lo, &netlink.Addr{IPNet: &net.IPNet{IP: net.ParseIP(vpcDNS).To4(), Mask: net.CIDRMask(32, 32)}}); err != nil {
+		return fmt.Errorf("VPC DNS address: %w", err)
+	}
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", vpcDNS+":53")
+	if err != nil {
+		return fmt.Errorf("VPC DNS: %w", err)
+	}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				if !errors.Is(err, net.ErrClosed) {
+					log.Printf("VPC DNS: %v", err)
+				}
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	return nil
+}

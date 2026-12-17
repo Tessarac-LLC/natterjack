@@ -760,9 +760,15 @@ func TestGatewayRoleEgressAddresses(t *testing.T) {
 	if r.Egress != netip.MustParseAddr("10.0.9.30") || len(r.Held) != 2 || r.Held[0] != r.Egress || r.EgressAway() || r.SNATTo() != r.Egress {
 		t.Fatalf("role %+v", r)
 	}
-	g.EgressIPs = []string{"10.0.9.31"}
-	if r, err = role(g); err != nil || !r.EgressAway() || r.SNATTo() != netip.MustParseAddr("10.0.9.20") {
+	// Its own address taken over: it translates to the first it holds.
+	g.EgressIPs = []string{"10.0.9.32", "10.0.9.31"}
+	if r, err = role(g); err != nil || !r.EgressAway() || r.Standby() || r.SNATTo() != netip.MustParseAddr("10.0.9.31") {
 		t.Fatalf("away: %+v %v", r, err)
+	}
+	// Holding none, it stands by, and would translate to its private address.
+	g.EgressIPs = nil
+	if r, err = role(g); err != nil || !r.EgressAway() || !r.Standby() || r.SNATTo() != netip.MustParseAddr("10.0.9.20") {
+		t.Fatalf("standby: %+v %v", r, err)
 	}
 	if r, err = role(base); err != nil || r.Egress.IsValid() || r.EgressAway() || r.SNATTo() != netip.MustParseAddr("10.0.9.20") {
 		t.Fatalf("without an egress address: %+v %v", r, err)

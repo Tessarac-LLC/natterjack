@@ -50,8 +50,11 @@ func Status(generation int64, slots []v1.SlotStatus, nodeZones []string, untagge
 	for _, s := range slots {
 		z := zone(s.Zone)
 		z.Slots++
-		if s.State == v1.SlotActive {
+		switch s.State {
+		case v1.SlotActive:
 			z.ReadyGateways++
+		case v1.SlotStandby:
+			z.StandbyGateways++
 		}
 		byState[s.State] = append(byState[s.State], s.ID)
 		// Foreign slots are not this pool's to use, so their address is not
@@ -69,10 +72,10 @@ func Status(generation int64, slots []v1.SlotStatus, nodeZones []string, untagge
 	ready := 0
 	for _, z := range st.Zones {
 		ready += int(z.ReadyGateways)
-		switch z.ReadyGateways {
-		case 0:
+		switch {
+		case z.ReadyGateways == 0:
 			noGateway = append(noGateway, z.Zone)
-		case 1:
+		case z.ReadyGateways+z.StandbyGateways == 1:
 			noRedundancy = append(noRedundancy, z.Zone)
 		}
 	}
@@ -101,7 +104,7 @@ func Status(generation int64, slots []v1.SlotStatus, nodeZones []string, untagge
 	if len(degraded) > 0 {
 		cond(v1.ConditionDegraded, true, "ZoneRedundancy", strings.Join(degraded, "; "))
 	} else {
-		cond(v1.ConditionDegraded, false, "Redundant", "every zone has at least two ready gateways")
+		cond(v1.ConditionDegraded, false, "Redundant", "every zone has at least two ready or standing-by gateways")
 	}
 
 	if len(noGateway) > 0 && ready > 0 {

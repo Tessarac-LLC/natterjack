@@ -892,8 +892,8 @@ func agentOf(p *corev1.Pod) *Agent {
 			a.Ready = c.Status == corev1.ConditionTrue
 		case v1.ConditionGatewayReady:
 			a.Pending = c.Reason == v1.ReasonSelfTestPending
-			if c.Reason == v1.ReasonEgressAway {
-				a.EgressAway, _ = strings.CutPrefix(c.Message, v1.EgressAwayMessage(""))
+			if c.Reason == v1.ReasonStandby {
+				a.Standby, _ = strings.CutPrefix(c.Message, v1.StandbyMessage(""))
 			}
 			if slot, ok := strings.CutPrefix(c.Message, v1.GatewayReadyMessage("")); ok && c.Status == corev1.ConditionTrue {
 				a.Serves = slot

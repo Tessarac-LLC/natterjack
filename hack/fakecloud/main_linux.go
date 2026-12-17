@@ -122,6 +122,9 @@ func run(configPath, listen, out string, detachDelay time.Duration) error {
 	if _, err := world.serveNAT64Gateway(ctx); err != nil {
 		return err
 	}
+	if err := world.serveVPCDNS(ctx); err != nil {
+		return err
+	}
 	if err := world.serveGWLB(ctx, fake, filepath.Join(out, "gwlb-stats.json")); err != nil {
 		return err
 	}

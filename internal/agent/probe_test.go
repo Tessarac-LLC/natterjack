@@ -58,7 +58,8 @@ func TestProberDetectsAndRecovers(t *testing.T) {
 	dial := func(ctx context.Context, mark uint32, _ netip.AddrPort) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "udp4", byMark[mark].String())
 	}
-	p := NewProber(dial, netip.MustParseAddrPort("169.254.73.2:6086"))
+	// A silent gateway is down at its threshold here.
+	p := NewProber(dial, netip.MustParseAddrPort("169.254.73.2:6086")).WithNeverAnswered(0)
 	defer p.Stop()
 	a, b := netip.MustParseAddr("10.0.1.10"), netip.MustParseAddr("10.0.1.11")
 	p.Update(map[netip.Addr]ProbeTarget{
@@ -88,12 +89,43 @@ func TestProberDetectsAndRecovers(t *testing.T) {
 
 // Probing a down gateway at another rate keeps it down; probing it by
 // another path starts it again as up.
+// A gateway coming up does not answer yet: it is not down until it has
+// gone unanswered for neverAnswered, or has answered once and then stopped.
+func TestProberWaitsForAGatewayComingUp(t *testing.T) {
+	gw, addr := responder(t)
+	dial := func(ctx context.Context, _ uint32, _ netip.AddrPort) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "udp4", addr.String())
+	}
+	p := NewProber(dial, netip.MustParseAddrPort("169.254.73.2:6086")).WithNeverAnswered(400 * time.Millisecond)
+	defer p.Stop()
+	a := netip.MustParseAddr("10.0.1.10")
+	p.Update(map[netip.Addr]ProbeTarget{a: {Mark: 1, Interval: 10 * time.Millisecond, Threshold: 3}})
+	time.Sleep(200 * time.Millisecond)
+	if p.Down()[a] {
+		t.Fatal("a gateway that never answered was down before neverAnswered")
+	}
+	// It comes up, then stops: down at its threshold.
+	gw.SetServing(true)
+	time.Sleep(50 * time.Millisecond)
+	gw.SetServing(false)
+	start := time.Now()
+	waitFor(t, "the gateway that answered and stopped to be down", func() bool { return p.Down()[a] })
+	if d := time.Since(start); d >= 300*time.Millisecond {
+		t.Fatalf("down after %v; want its threshold, about 40 ms", d)
+	}
+
+	// Another that never answers is down once neverAnswered has passed.
+	b := netip.MustParseAddr("10.0.1.11")
+	p.Update(map[netip.Addr]ProbeTarget{a: {Mark: 1, Interval: 10 * time.Millisecond, Threshold: 3}, b: {Mark: 2, Interval: 10 * time.Millisecond, Threshold: 3}})
+	waitFor(t, "the gateway that never answered to be down", func() bool { return p.Down()[b] })
+}
+
 func TestProberKeepsAVerdictAcrossARateChange(t *testing.T) {
 	_, deadAddr := responder(t) // never serving
 	dial := func(ctx context.Context, _ uint32, _ netip.AddrPort) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "udp4", deadAddr.String())
 	}
-	p := NewProber(dial, netip.MustParseAddrPort("169.254.73.2:6086"))
+	p := NewProber(dial, netip.MustParseAddrPort("169.254.73.2:6086")).WithNeverAnswered(0)
 	defer p.Stop()
 	g := netip.MustParseAddr("10.0.1.11")
 	p.Update(map[netip.Addr]ProbeTarget{g: {Mark: 1, Interval: 10 * time.Millisecond, Threshold: 2}})

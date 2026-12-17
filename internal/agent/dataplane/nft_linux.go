@@ -621,6 +621,16 @@ func hostRuleset(c *nftables.Conn, d *agent.Desired, mask uint32, cfg Config, ga
 		r.rule(pre, ifIs(true, link, true), ctOriginal(), addrIn(true, nodes, false), verdict(expr.VerdictDrop))
 	}
 	r.rule(pre, ifWireGuard(true), ctOriginal(), verdict(expr.VerdictDrop))
+	// On a serving gateway every packet out of the tunnel goes into its
+	// namespace but the replies to this node's own steered flows, which
+	// another gateway carries: each gets its flow's gateway mark, which a
+	// policy rule ahead of the namespace's sends by the main table to the
+	// pod (applyRoutes).
+	if gatewayTunnel != "" {
+		for _, link := range gatewayLinks(cfg, gatewayTunnel) {
+			r.rule(pre, ifIs(true, link, true), ctReply(), markLookup(markMap, mask))
+		}
+	}
 	r.rule(pre, jump("steer"))
 
 	// A gateway of an encrypted pool also takes WireGuard on the next port,

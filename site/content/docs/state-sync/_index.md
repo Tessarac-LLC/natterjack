@@ -110,9 +110,9 @@ lost batch.
 **Takeover.** When a gateway dies without warning (agents on two nodes
 agree it is down, as for route failover, or its node is not ready), the
 controller moves every
-egress address it held to one live gateway of the same pool in the same
-subnet, the one holding the fewest, and associates each Elastic IP with its
-address there. Before the stand-in takes an address, it writes that
+egress address it held to one live or standing-by gateway of the same pool
+in the same subnet, the one holding the fewest (a standby, which holds
+none, first), and associates each Elastic IP with its address there. Before the stand-in takes an address, it writes that
 address's connections into its own connection tracking, with their
 translations, so each connection's next packet finds its public address
 and port; once it says it holds the address
@@ -151,7 +151,8 @@ each mode and case:
 
 Every gap began 3 to 7 s after the failure, at the takeover, but one: the
 6.9 s TCP gap behind the load balancer began 37.6 s after the termination,
-while the slot was coming home on its new node; that connection's
+while the slot was coming home on its new node (the build measured moved
+the address back; none does now, see Standing by); that connection's
 longest gap at the takeover was 5.3 s. In every case every TCP message was answered
 (5,999 of 5,999), the connection was never reset, and each flow kept one
 public source address and port at the receiver from start to end; the
@@ -159,29 +160,41 @@ UDP flows had 5,893 to 5,971 of their 5,999 or 6,000 datagrams answered.
 With `stateSync: Disabled` (the control), the same termination broke the TCP
 connection and gave the UDP flow a new public source in every run.
 
-**Coming home.** When the dead gateway's slot serves again on another node,
-its egress address comes home: its new gateway waits until the stand-in has
-synced it every connection of that address (`StateSyncPending`), then
-reports, with its data path up, that it waits for the address
-(`EgressAway`). The address moves only once the slot carries its
-untracked security group again (the pass after its gateway holds it,
-about a second): on an interface EC2 still tracks, the replies of every
-TCP connection the stand-in carried would be dropped until that
-connection's next retransmission after the group came on. It does not
-wait where the group cannot come (none in the VPC, a group not tagged
-for the cluster on the slot, or an addition that failed, which a
-Warning reports), nor on a stand-in that died. The gateway
-commits those connections and takes the address, and
-keeps it, with the routes or target address that came with it, while it
-passes its self-tests. Its target address comes with it; in `Direct`
-mode the routes the controller moved off the slot (remembered on the
-pool, in `natterjack.io/moved-routes`) come home with it in the same pass.
-Only the agent serving that slot speaks for it.
-The wait is bounded: after `agent.stateSyncWait` (3 minutes; it cannot
-be 0, so a gateway never waits for ever) without the stand-in's resync,
-the gateway takes the address back anyway, and the connections the
-stand-in carried for it end
-(`natterjack_agent_statesync_waits_expired_total`).
+**Standing by.** A taken-over address stays where it went. Moving it
+again would cost its connections a second outage: after an address moves
+to another interface, EC2 delivers its traffic to the old interface, or
+to neither, for a while (measured on EKS: 2 to 5 seconds, once about 20).
+When the dead gateway's slot serves again on another node, its new
+gateway holds no egress address. It waits until the stand-in has synced
+it every connection of its slot's address (`StateSyncPending`), then
+connects through its slot to an address in the VPC
+(`agent.selfTest.standbyAddress`, the Amazon DNS server at
+`169.254.169.253:53` by default; it has no public address for the
+self-test to see), and stands by: its slot shows as `Standby` in the
+pool's status, its gateway is not ready and carries no traffic, and its
+agent reports `Standby`. Only the agent serving that slot speaks for it.
+A standby is the first taker of the next gateway of its subnet that dies:
+it holds none of the addresses, and it has every peer's connections. It
+takes over only once its slot carries its untracked security group (the
+pass after its gateway holds it, about a second): on an interface EC2
+still tracks, the replies of every TCP connection it takes over would be
+dropped until that connection's next retransmission after the group came
+on. It does not wait where the group cannot come (none in the VPC, a
+group not tagged for the cluster on the slot, or an addition that
+failed, which a Warning reports). A gateway that holds addresses other
+than its own translates new connections to the lowest of them, and its
+self-test expects that address's Elastic IP. A gateway that took
+addresses over keeps them, with their routes or target addresses, while
+it passes its self-tests (the first can fail while EC2 moves the
+addresses). In `Direct` mode the pool remembers, in
+`natterjack.io/moved-routes`, which slot each moved route belongs to, so
+each goes on following that slot's address, and goes back to that slot
+if it takes its address back over. A standby counts towards its zone's
+redundancy (`standbyGateways` in the pool's zone status). The wait for
+the resync is bounded: after `agent.stateSyncWait` (3 minutes; it cannot
+be 0, so a gateway never waits for ever) the gateway stands by anyway
+(`natterjack_agent_statesync_waits_expired_total`), without the
+connections of the stand-in that did not resync.
 
 **Steered connections.** A connection that an agent steers (from a pod
 or node a policy selects) carries, in its node's connection tracking, the
@@ -194,11 +207,13 @@ connections go to the other gateways at once. As soon as another gateway
 holds the dead one's address (the controller moved it there and assigned
 it, and its agent says it holds it, the connections committed), the source
 node sends the dead gateway's connections there, over the same tunnel it
-uses for that gateway's own; when the address comes home, they follow it
-home the same way. The source node trusts only what the controller writes
+uses for that gateway's own; when that gateway dies too, they follow the
+address to the next the same way. A gateway that holds addresses other
+than its own is known by the lowest of them, which its new connections
+leave from. The source node trusts only what the controller writes
 (the pool and the address in each gateway's assignment) and each
-gateway's word about its own data path, under that assignment. Meanwhile, and between the stand-in and the home gateway,
-their packets are dropped (TCP sends them again; a host-network sender
+gateway's word about its own data path, under that assignment. Until a
+gateway holds the address, their packets are dropped (TCP sends them again; a host-network sender
 gets an error), never sent out of the node's own routes, and the dead
 gateway's mark takes no new connection. After `agent.steeredTakeoverWait`
 (60 seconds; it cannot be 0) with no gateway holding the address, they
@@ -213,14 +228,16 @@ connection let go early ends
 
 **Bounded takeover.** A dead slot's routes or target address wait for the
 stand-in to say it holds the address at most `controller.takeoverTimeout`
-(30 seconds; it normally takes a few), and not at all once the stand-in
-stops serving or fails its safety checks (an agent restarting within its
-60-second grace is waited for): then they move as they would without
-state sync, retried every pass until they have, and the dead gateway's
+(30 seconds; it normally takes a few), and not at all once the stand-in's
+node is gone, not ready or seen down, or the stand-in drains, fails its
+safety checks or its agent is gone past its 60-second grace: then they
+move as they would without state sync, retried every pass until they have, and the dead gateway's
 connections end (`natterjack_takeover_waits_expired_total`, a Warning
-`RouteMoved` or `TargetMoved` event). A gateway coming home waits for the
-resync of a stand-in whose node is not ready, or that agents see down, as
-for any other (at most `agent.stateSyncWait`): it may still be up and
+`RouteMoved` or `TargetMoved` event). A stand-in testing its slot with the
+addresses it took (a standby, whose first self-test can fail while EC2
+moves them) is waited for within the same timeout. A gateway standing by waits for
+the resync of a stand-in whose node is not ready, or that agents see down,
+as for any other (at most `agent.stateSyncWait`): it may still be up and
 send it. A stand-in whose node is gone is no longer a peer, so there is
 nothing to wait for.
 
@@ -296,8 +313,8 @@ zone takes the node meanwhile. A slot stuck that way shows as that
 status, the Warnings, and
 `natterjack_untracked_group_changes_total{result="failed"}` rising; the
 chart ships no alerting rules, so alert on that counter yourself. A stand-in
-already carries it, as it is held; a slot coming home gets it once its
-new gateway holds it, before its egress address comes back.
+already carries it, as it is held; a slot back on a new node gets it once
+its new gateway holds it, before it stands by and can take an address over.
 `natterjack_untracked_group_changes_total` counts the changes.
 
 **When the controller cannot take it off in time.** All of the above
@@ -468,13 +485,13 @@ expires or the controller stops granting it the address.
   while this node still reaches it (its kubelet lost, say), ends those
   connections as without state sync. A gateway drained on purpose is not
   followed either.
-- **Connections opened on a stand-in.** In `Direct` mode, while a stand-in
-  carries a dead slot's routes it translates new connections to its own
-  address; when the routes go home with the slot's address, those
-  connections end (the connections from before the failure go on).
+- **Two takeovers at once.** A standby that takes over while EC2 is still
+  moving the addresses (the first self-test fails) holds them through its
+  self-tests; one whose path to the internet is broken keeps them, as any
+  gateway keeps its own, until agents see it down or its node goes.
 - **When the sync cannot run** on a gateway (no certificate yet, its port
   taken: `natterjack_agent_statesync_running` is 0), it still takes over
-  and comes home, so traffic keeps flowing; the flows it carries end, as
+  and stands by, so traffic keeps flowing; the flows it carries end, as
   without state sync.
 - **A gateway drained on purpose** keeps its addresses for the drain window
   and moves with its slot, as before: its connections finish or end with
@@ -512,7 +529,8 @@ expires or the controller stops granting it the address.
 
 | Signal | Meaning |
 | --- | --- |
-| Event `EgressMoved`, `ElasticIPAssociated` on the pool | A dead gateway's egress address and Elastic IP moved to a stand-in, or came home. |
+| Event `EgressMoved`, `ElasticIPAssociated` on the pool | A dead gateway's egress address and Elastic IP moved to a stand-in. |
+| Slot state `Standby`, `standbyGateways` in the zone status | A dead gateway's slot back on a node, holding no address, ready to take over. |
 | Event `StateSyncTakeover` on the stand-in's agent pod | How many connections it created, found already there, replaced, refused or lost to a conflict or failure. A warning when any conflicted or failed. |
 | `natterjack_agent_statesync_running` | 1 while a gateway syncs. 0 otherwise: on a node that serves no slot, on a gateway whose pool does not sync, and on a gateway that should and cannot (its log says why: no certificate yet, the port taken). Alert on 0 only where a pool with `stateSync: Enabled` has a gateway. |
 | `natterjack_agent_statesync_cached_flows` | Peers' connections held for a takeover. |
@@ -522,7 +540,7 @@ expires or the controller stops granting it the address.
 | `natterjack_agent_steered_followed_gateways` | On a source node, dead gateways whose steered connections wait for their address (`state="waiting"`) or follow it (`state="following"`); `ghost="true"` for those whose agent pod is gone. |
 | `natterjack_agent_steered_ghosts_evicted_total` | On a source node, dead gateways whose packet marks it let go while steered connections still carried them (`reason`: `mask-full`, `cap`, `age`); those connections ended. `mask-full` says to widen `agent.markMask`. |
 | `natterjack_agent_steered_waits_expired_total` | On a source node, dead gateways whose steered connections stopped waiting for their address and ended. |
-| `natterjack_agent_statesync_waits_expired_total` | A gateway coming home stopped waiting for its stand-in's resync; the stand-in's connections of the address ended. |
+| `natterjack_agent_statesync_waits_expired_total` | A gateway standing by stopped waiting for its stand-in's resync; it stands by without the connections it did not get. |
 | Event `StateSyncCARotating`, `StateSyncCARotated` on the CA Secret | A new CA was made and goes to every gateway; ten minutes after every gateway has it, it signs. |
 | `natterjack_statesync_ca_rotation_pending_seconds`, Warning `StateSyncCARotationStalled` | A new CA has waited an hour or more to sign: passes keep failing to give every gateway its bundle. 0 when none is pending, no pool syncs, or the CA could not be read that pass (the controller's log says why). |
 | Condition `EgressAddressMissing` | Slots whose connections cannot survive their gateway's death, and why. |
