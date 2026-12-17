@@ -27,7 +27,7 @@ func (d *Dataplane) checkMarks(c *nftables.Conn) error {
 	if time.Since(d.marksChecked) < markScanEvery {
 		return d.marksErr
 	}
-	found, restored, err := markConflicts(c, d.cfg.MarkMask, d.ownsTable)
+	found, restored, err := markConflicts(c, d.cfg.MarkMask, d.ownsRuleTable)
 	if err != nil {
 		return err
 	}
@@ -35,7 +35,7 @@ func (d *Dataplane) checkMarks(c *nftables.Conn) error {
 	if err != nil {
 		return fmt.Errorf("list policy routing rules: %w", err)
 	}
-	ahead := rulesAhead(rules, d.cfg.RulePriority, restored, d.ownsTable)
+	ahead := rulesAhead(rules, d.cfg.RulePriority, restored, d.ownsRuleTable)
 	d.marksChecked, d.marksErr = time.Now(), nil
 	var errs []error
 	if len(found) > 0 {
@@ -69,10 +69,10 @@ func (d *Dataplane) checkMarks(c *nftables.Conn) error {
 // component handles, and rules that only match a destination never match
 // steered traffic, which is bound for the internet. The lookup of the local
 // table is left out too.
-func rulesAhead(rules []netlink.Rule, prio int, restored uint32, ownsTable func(int) bool) []netlink.Rule {
+func rulesAhead(rules []netlink.Rule, prio int, restored uint32, owns func(*netlink.Rule) bool) []netlink.Rule {
 	var ahead []netlink.Rule
 	for _, r := range rules {
-		if r.Priority >= prio || ownsTable(r.Table) || r.Table == unix.RT_TABLE_LOCAL {
+		if r.Priority >= prio || owns(&r) || r.Table == unix.RT_TABLE_LOCAL {
 			continue
 		}
 		bits := r.Mark
@@ -127,7 +127,7 @@ const (
 // tables, which never see the packets the agent steers. It also returns the
 // packet mark bits that a rule outside the agent's table sets from the
 // connection mark, which every packet of a connection then carries.
-func markConflicts(c *nftables.Conn, mask uint32, ownsTable func(int) bool) ([]markConflict, uint32, error) {
+func markConflicts(c *nftables.Conn, mask uint32, owns func(*netlink.Rule) bool) ([]markConflict, uint32, error) {
 	chains, err := c.ListChains()
 	if err != nil {
 		return nil, 0, fmt.Errorf("list nftables chains: %w", err)
@@ -213,7 +213,7 @@ func markConflicts(c *nftables.Conn, mask uint32, ownsTable func(int) bool) ([]m
 		return nil, 0, fmt.Errorf("list policy routing rules: %w", err)
 	}
 	for _, r := range rules {
-		if ownsTable(r.Table) || r.Mark == 0 && r.Mask == nil {
+		if owns(&r) || r.Mark == 0 && r.Mask == nil {
 			continue
 		}
 		bits := ^uint32(0)

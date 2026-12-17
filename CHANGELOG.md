@@ -37,6 +37,16 @@ second outage the change below removes.
 
 ### Fixed
 
+- On a node that holds a slot, the replies to its own pods' steered
+  connections that another gateway carries now reach the pods. Every
+  packet out of the tunnel went into the node's gateway namespace, these
+  replies included: a pod on a standby's node, or on a gateway's node whose
+  connection another gateway took, lost its connection's replies.
+- A gateway coming up is no longer seen down by the agents' probes, which
+  it does not answer yet: they call a gateway that never answered them
+  down only after 60 seconds without an answer (one that answered, at its
+  threshold as before). The controller took the egress address of a
+  gateway that agents still listed down the moment it began to serve.
 - A new connection through a slot that just moved to another node no longer
   times out (the known issue in 1.2.9). The EKS drain runs' VPC flow logs
   showed the cause outside Natterjack: the gateway sent the connection's SYN

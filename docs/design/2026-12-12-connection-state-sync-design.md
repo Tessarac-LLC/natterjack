@@ -1093,6 +1093,27 @@ a time, and moving it costs its connections that time.
   address off a live gateway, so there is no previous holder still
   carrying the flows.
 
+- **Replies through the tunnel.** A node holding a slot sent every packet
+  out of the tunnel into its gateway namespace (an `ip rule` by incoming
+  device), the replies to its own pods' steered flows that another gateway
+  carries included. Before, that lasted only while a slot came home; a
+  standby's node steers its pods to other gateways for good, and the kind
+  run lost a steered flow's replies from the moment its node took the slot
+  (5.3 s and 8.9 s, ended only by its own takeover). Each such reply now
+  takes its flow's gateway mark from its connection's mark in the host's
+  prerouting hook, and a rule per mark, ahead of the namespace's, sends it
+  by the main table to its pod. New flows from other nodes carry no mark.
+  (A lookup of the main table without its default route was tried first
+  and dropped: kind's nodes, like any with a VPN or peering route, route
+  some internet destinations specifically, and steered flows to them
+  skipped the namespace and were dropped.)
+- **Gateways coming up.** Agents called a gateway down after their
+  threshold of unanswered probes even before it had ever answered (its
+  slot still attaching), and the controller took its address the moment it
+  served: the kind run's first gateway stood by from install. A gateway
+  that never answered a node is now down only after 60 s without an
+  answer.
+
 ### Cost
 
 A standby carries nothing, so a zone's load sits on fewer gateways after a

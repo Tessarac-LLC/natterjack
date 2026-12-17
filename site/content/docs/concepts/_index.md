@@ -78,6 +78,8 @@ spec:
 | `safetyChecks` | `Enforce` | `Enforce` quarantines a slot that fails a safety check. `Warn` uses it and reports the failure. A slot attached outside the cluster is never used. |
 | `stateSync` | `Disabled` | `Enabled` keeps a dead gateway's established connections alive through another gateway of its zone, with the same public address and port. Needs slots with egress addresses: see [State sync](../state-sync/). |
 
+A gateway that has not answered a node's probes once since that node began probing it (one coming up: its slot attaching, its data path not yet applied) is treated as down only after 60 seconds without an answer.
+
 ### Slot states
 
 The pool's status lists every slot it found, with its zone, public address,
@@ -89,6 +91,7 @@ language.
 | `Pending` | Discovered and valid, not yet assigned to a node. |
 | `Attaching` | Being attached; waiting for its gateway to report ready. |
 | `Active` | Attached, and its gateway passed its self-test. |
+| `Standby` | With `stateSync: Enabled`: attached with its gateway up, holding no egress address (its own stayed on the slot that took it over when its gateway died). Carries no traffic; takes over the next gateway of its subnet that dies. |
 | `Draining` | Being moved off a node that is going away on purpose. |
 | `Spare` | Healthy and held back by `maxGatewaysPerZone`. Replaces a failed slot first. |
 | `Quarantined` | Failed a safety check; never used until fixed. |
