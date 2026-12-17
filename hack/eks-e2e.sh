@@ -714,7 +714,10 @@ watch_flows() {
 echo $$ >/tmp/flows.pid
 end=$((SECONDS + $1))
 while ((SECONDS < end)); do
+	# outside's body ends in a newline: drop it, or the time lands on a
+	# line of its own and the record is no longer whole.
 	a=$(curl -gfsS --max-time "$3" -w ' %{time_total}' "http://$2/" 2>/dev/null) || a="FAIL curl=$?"
+	a="${a//$'\n'/}"
 	[[ "$a" == " "* ]] && a="EMPTY$a"
 	echo "$((${EPOCHREALTIME/./} / 1000)) $a"
 	sleep 0.2
