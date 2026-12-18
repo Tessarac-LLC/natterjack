@@ -30,7 +30,10 @@ func TestNodeOnlyPorts(t *testing.T) {
 	cfg := DefaultConfig()
 	got := nodeOnlyPorts(cfg, cfg.NextWireGuardPort)
 	want := []protoPort{
-		{unix.IPPROTO_UDP, 6081}, {unix.IPPROTO_UDP, 6181}, {unix.IPPROTO_UDP, 51871}, {unix.IPPROTO_UDP, 51881},
+		{unix.IPPROTO_UDP, 6081},
+		{unix.IPPROTO_UDP, 6181},
+		{unix.IPPROTO_UDP, 51871},
+		{unix.IPPROTO_UDP, 51881},
 		{unix.IPPROTO_TCP, 6087},
 	}
 	if !slices.Equal(got, want) {

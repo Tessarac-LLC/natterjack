@@ -913,7 +913,7 @@ func TestTunnel(t *testing.T) {
 		}
 		// The state sync port, as a gateway of a pool with stateSync has it
 		// open on its node address: only nodes themselves may reach it.
-		syncLn, err := net.Listen("tcp4", netip.AddrPortFrom(node, cfg.StateSyncPort).String())
+		syncLn, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", netip.AddrPortFrom(node, cfg.StateSyncPort).String())
 		must(t, err)
 		t.Cleanup(func() { _ = syncLn.Close() })
 		syncConns := make(chan string, 8)
@@ -1240,7 +1240,10 @@ func masqueradedWorkload(t *testing.T, cfg Config, gateway, source netip.Addr) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("nft: %v: %s", err, out)
 	}
-	t.Cleanup(func() { _ = exec.Command("nft", "delete", "table", "ip", "workload").Run() })
+	// t.Context is done by cleanup time.
+	t.Cleanup(func() {
+		_ = exec.CommandContext(context.Background(), "nft", "delete", "table", "ip", "workload").Run()
+	})
 	inNS(t, w, func() error {
 		eth, err := netlink.LinkByName("eth0")
 		if err != nil {
@@ -1272,7 +1275,7 @@ func masqueradedWorkload(t *testing.T, cfg Config, gateway, source netip.Addr) {
 		}
 		// With a TTL, unlike a node's own tunnel routes: the node forwards
 		// this pod's packets, and would drop them at a TTL of 0.
-		if out, err := exec.Command("ip", "route", "add", internet+"/32", "src", source.String(), "dev", "evil0",
+		if out, err := exec.CommandContext(t.Context(), "ip", "route", "add", internet+"/32", "src", source.String(), "dev", "evil0",
 			"encap", "ip", "id", strconv.Itoa(VNI), "dst", gateway.String(), "ttl", "64").CombinedOutput(); err != nil {
 			return fmt.Errorf("ip route: %w: %s", err, out)
 		}
