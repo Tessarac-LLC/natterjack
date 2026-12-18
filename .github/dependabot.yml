@@ -35,3 +35,14 @@ updates:
         patterns: ["*"]
     commit-message:
       prefix: chore
+  - package-ecosystem: terraform
+    directories: ["/deploy/terraform/aws", "/test/eks", "/test/gwlb-proto"]
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7 # let a new release age a week before it is proposed
+    groups:
+      terraform:
+        patterns: ["*"]
+    commit-message:
+      prefix: chore
