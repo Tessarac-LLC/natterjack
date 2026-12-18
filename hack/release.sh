@@ -23,10 +23,11 @@ mkdir -p "$OUT"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-base_repo="$(sed -n 's/^defaultBaseImage: *//p' "$root/.ko.yaml")"
-base_repo="${base_repo%:*}"
-base_digest="$(crane digest "$base_repo:latest")"
-export KO_DEFAULTBASEIMAGE="$base_repo@$base_digest" VERSION GOWORK=off
+# The base pinned in .ko.yaml, which the pull request's image scan built
+# on too, once its signature checks.
+"$root/hack/base-image.sh" verify
+KO_DEFAULTBASEIMAGE="$("$root/hack/base-image.sh" ref)"
+export KO_DEFAULTBASEIMAGE VERSION GOWORK=off
 echo "base image $KO_DEFAULTBASEIMAGE"
 
 # component=repository:main package. The CLI image runs the chart's doctor test.

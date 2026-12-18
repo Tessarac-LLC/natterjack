@@ -256,7 +256,11 @@ token allowed to read them, checked with `TokenReview` and
 
 Every change to `main` needs a reviewed pull request with all checks passing.
 Release tags can be made only by maintainers and never moved. Images are built
-with `ko` on a base pinned by digest, signed with Sigstore, and
+with `ko` on a base pinned by digest in the repository (Chainguard's
+`static`), so a new base is reviewed like any change and the images a pull
+request scans are built on the base the release publishes. Every build
+checks the base's signature against Chainguard's release workflow first.
+Images are signed with Sigstore, and
 published with an SPDX SBOM and SLSA build provenance; the chart is signed and
 pins every image by digest. [Verify a release](verify/) before installing it.
 

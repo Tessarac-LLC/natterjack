@@ -30,7 +30,12 @@ fail() {
 	exit 1
 }
 
-export KO_DOCKER_REPO=ko.local GOWORK=off VERSION=v0.0.0-scan
+# VERSION, when set (the release's own tag), is built into the binaries as
+# the release builds it.
+export KO_DOCKER_REPO=ko.local GOWORK=off VERSION="${VERSION:-v0.0.0-scan}"
+# The base the release builds on, pinned in .ko.yaml: its signature first.
+step "base image"
+"$root/hack/base-image.sh" verify
 images=()
 for p in "${platforms[@]}"; do
 	arch="${p#linux/}"
