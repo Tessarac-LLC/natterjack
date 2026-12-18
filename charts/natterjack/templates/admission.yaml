@@ -8,7 +8,13 @@
 # same). The labels and annotations carry what the controller tells the
 # agent (its assignment, its state sync certificate); a finalizer would keep
 # the pod from being deleted. No agent may write any of them: it writes
-# only conditions.
+# only conditions, and only natterjack.io/ ones. Every other status field
+# (phase, addresses, container statuses) is the kubelet's, and stays as it
+# was: a pod's addresses steer the agent metrics Service's endpoints, and
+# its phase what other controllers make of it. CEL cannot walk a typed
+# object's fields, so they are named, every field of PodStatus in the
+# Kubernetes API this chart is built against; test/admission fails when
+# that API gains one this list does not name.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -41,6 +47,35 @@ spec:
         (has(object.metadata.ownerReferences) ? object.metadata.ownerReferences : []) == (has(oldObject.metadata.ownerReferences) ? oldObject.metadata.ownerReferences : [])
       message: an agent may not change its pod's labels, annotations, finalizers or owner references
       reason: Forbidden
+    - expression: >-
+        object.?status.?observedGeneration == oldObject.?status.?observedGeneration &&
+        object.?status.?phase == oldObject.?status.?phase &&
+        object.?status.?message == oldObject.?status.?message &&
+        object.?status.?reason == oldObject.?status.?reason &&
+        object.?status.?nominatedNodeName == oldObject.?status.?nominatedNodeName &&
+        object.?status.?hostIP == oldObject.?status.?hostIP &&
+        object.?status.?hostIPs == oldObject.?status.?hostIPs &&
+        object.?status.?podIP == oldObject.?status.?podIP &&
+        object.?status.?podIPs == oldObject.?status.?podIPs &&
+        object.?status.?startTime == oldObject.?status.?startTime &&
+        object.?status.?initContainerStatuses == oldObject.?status.?initContainerStatuses &&
+        object.?status.?containerStatuses == oldObject.?status.?containerStatuses &&
+        object.?status.?qosClass == oldObject.?status.?qosClass &&
+        object.?status.?ephemeralContainerStatuses == oldObject.?status.?ephemeralContainerStatuses &&
+        object.?status.?resize == oldObject.?status.?resize &&
+        object.?status.?resourceClaimStatuses == oldObject.?status.?resourceClaimStatuses &&
+        object.?status.?extendedResourceClaimStatus == oldObject.?status.?extendedResourceClaimStatus &&
+        object.?status.?allocatedResources == oldObject.?status.?allocatedResources &&
+        object.?status.?resources == oldObject.?status.?resources &&
+        object.?status.?nodeAllocatableResourceClaimStatuses == oldObject.?status.?nodeAllocatableResourceClaimStatuses &&
+        object.?status.?volumeHealth == oldObject.?status.?volumeHealth
+      message: an agent may change only its pod's status conditions
+      reason: Forbidden
+    - expression: >-
+        object.?status.?conditions.orValue([]).filter(c, !c.type.startsWith("natterjack.io/")) ==
+        oldObject.?status.?conditions.orValue([]).filter(c, !c.type.startsWith("natterjack.io/"))
+      message: an agent may change only natterjack.io/ conditions
+      reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
@@ -55,7 +90,9 @@ spec:
 {{- if .Values.controller.enabled }}
 ---
 # The controller may only change natterjack.io/ labels and annotations, and
-# only on agent pods.
+# only on agent pods: never their spec, finalizers (which would hold a pod in
+# Terminating) or owner references (which would hand it to the garbage
+# collector).
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -88,9 +125,9 @@ spec:
       message: the controller never creates or deletes pods
       reason: Forbidden
     - expression: >-
-        variables.oldLabels["app.kubernetes.io/name"] == "natterjack-agent" &&
-        variables.oldLabels["app.kubernetes.io/component"] == "agent" &&
-        variables.oldLabels["app.kubernetes.io/instance"] == "{{ .Release.Name }}"
+        variables.oldLabels[?"app.kubernetes.io/name"].orValue("") == "natterjack-agent" &&
+        variables.oldLabels[?"app.kubernetes.io/component"].orValue("") == "agent" &&
+        variables.oldLabels[?"app.kubernetes.io/instance"].orValue("") == "{{ .Release.Name }}"
       message: the controller may only change agent pods
       reason: Forbidden
     - expression: >-
@@ -102,6 +139,11 @@ spec:
       reason: Forbidden
     - expression: object.spec == oldObject.spec
       message: the controller may not change a pod's spec
+      reason: Forbidden
+    - expression: >-
+        object.?metadata.?finalizers.orValue([]) == oldObject.?metadata.?finalizers.orValue([]) &&
+        object.?metadata.?ownerReferences.orValue([]) == oldObject.?metadata.?ownerReferences.orValue([])
+      message: the controller may not change a pod's finalizers or owner references
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1
