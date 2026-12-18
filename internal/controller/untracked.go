@@ -87,6 +87,12 @@ func planUntracked(in Input, p *Plan, byInstance map[string]*Node) {
 		default:
 			want, why = slotHeld(s, l, byInstance)
 		}
+		if s.Untracked && !want {
+			if p.UntrackedUnheld == nil {
+				p.UntrackedUnheld = map[string]int{}
+			}
+			p.UntrackedUnheld[pool]++
+		}
 		if len(s.ForeignGroups) > 0 && pool != "" && (sync[pool] || s.Untracked) {
 			// The controller's policy lets it write a slot's groups only
 			// when every one is the cluster's: any change would fail, every

@@ -237,6 +237,12 @@ type Plan struct {
 	// while its gateway holds it, and take it off otherwise. Removals run
 	// first, before anything else in a pass, additions last.
 	UntrackedChanges []UntrackedChange
+	// UntrackedUnheld counts, by pool, the slots that carry an untracked
+	// security group while no gateway holds them, as this pass found them:
+	// the internet reaches such a slot's address unless the host's own
+	// network stack keeps it out. Removals put it back to 0; a count that
+	// stays up means they keep failing (natterjack_untracked_slots_unheld).
+	UntrackedUnheld map[string]int
 	// MovedRoutes is, by pool, what AnnotationMovedRoutes should hold once
 	// every route move of this pass succeeded: nil or empty clears it.
 	// routeAdds are the routes it starts remembering this pass (moving

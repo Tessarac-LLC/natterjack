@@ -311,8 +311,22 @@ the group is attached anywhere: it stays `Pending` ("waiting for its
 untracked security group … to come off") and the next free slot of its
 zone takes the node meanwhile. A slot stuck that way shows as that
 status, the Warnings, and
-`natterjack_untracked_group_changes_total{result="failed"}` rising; the
-chart ships no alerting rules, so alert on that counter yourself. A stand-in
+`natterjack_untracked_group_changes_total{result="failed"}` rising, and
+`natterjack_untracked_slots_unheld` above 0: the slots, by pool, that carry
+the group while no gateway holds them, which a working controller brings
+back to 0 within a pass. The chart ships no alerting rules, so alert on
+these yourself, for example:
+
+```yaml
+- alert: NatterjackUntrackedSlotUnheld
+  expr: max by (pool) (natterjack_untracked_slots_unheld) > 0
+  for: 1m
+  labels: {severity: critical}
+  annotations:
+    summary: "A state sync slot of pool {{ $labels.pool }} admits all traffic while no gateway holds it"
+```
+
+A stand-in
 already carries it, as it is held; a slot back on a new node gets it once
 its new gateway holds it, before it stands by and can take an address over.
 `natterjack_untracked_group_changes_total` counts the changes.
@@ -330,7 +344,10 @@ whose peers cannot see it down (fewer than two other nodes reporting
 probes, or a single zone) is taken off only when Kubernetes marks it not
 ready, about 40 seconds. In each case the agent's host-namespace guard
 (below) still drops traffic to the slot's MAC once the agent runs; before
-it does, the host's own configuration decides.
+it does, the host's own configuration decides. Only a controller that runs
+again reports it: alert also on the controller being down (no leader, or
+no replica ready), as `natterjack_untracked_slots_unheld` is the
+controller's own gauge and stops while it does.
 
 **Why it is safe.** While the group is on, the slot's interface lives in
 the gateway namespace, which no other process, host-network pod or kubelet

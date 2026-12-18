@@ -696,8 +696,8 @@ func TestUntrackedGroupOnlyWhileHeld(t *testing.T) {
 	}
 	// Steady: every slot held and carrying it, nothing changes.
 	slots, nodes := egressCluster()
-	if got := changes(runEgress(syncSpec, slots, nodes...)); len(got) != 0 {
-		t.Fatalf("changes %v in the steady state", got)
+	if p := runEgress(syncSpec, slots, nodes...); len(changes(p)) != 0 || len(p.UntrackedUnheld) != 0 {
+		t.Fatalf("changes %v, unheld %v in the steady state", changes(p), p.UntrackedUnheld)
 	}
 	// Held, without it yet: added.
 	slots[0].Untracked = false
@@ -722,10 +722,17 @@ func TestUntrackedGroupOnlyWhileHeld(t *testing.T) {
 			if got := changes(p); !slices.Equal(got, []string{"eni-1=off"}) {
 				t.Fatalf("changes %v; want eni-1's group taken off at once", got)
 			}
+			// Counted as exposed until it is off.
+			if got := p.UntrackedUnheld; len(got) != 1 || got["default"] != 1 {
+				t.Fatalf("unheld %v; want 1 slot of pool default", got)
+			}
 			slots[0].Untracked = false
 			p = Compute(Input{Pools: pool(syncSpec), Slots: slots, Nodes: nodes, Now: t0, AgentGrace: time.Minute})
 			if got := changes(p); len(got) != 0 {
 				t.Fatalf("changes %v; a slot not held must not get the group", got)
+			}
+			if len(p.UntrackedUnheld) != 0 {
+				t.Fatalf("unheld %v once the group is off; want none", p.UntrackedUnheld)
 			}
 		})
 	}
@@ -791,6 +798,11 @@ func TestUntrackedGroupOnlyWhileHeld(t *testing.T) {
 		}
 		if m := strings.Join(p.EgressMissing["default"], "; "); !strings.Contains(m, "eni-1: it carries security groups not tagged") {
 			t.Fatalf("%s: missing %q", name, m)
+		}
+		// Not held and its group cannot come off: counted, so the exposure
+		// shows while the condition waits for someone.
+		if want := map[bool]int{true: 1, false: 0}[name == "not held"]; p.UntrackedUnheld["default"] != want {
+			t.Fatalf("%s: unheld %v; want %d for pool default", name, p.UntrackedUnheld, want)
 		}
 	}
 	// A pool without state sync: the same advice when the slot carries the
