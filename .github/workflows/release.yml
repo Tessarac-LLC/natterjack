@@ -248,8 +248,10 @@ jobs:
           cosign verify $controller \\
             --certificate-identity $identity \\
             --certificate-oidc-issuer https://token.actions.githubusercontent.com
-          gh attestation verify oci://$controller --repo $REPO
-          gh attestation verify natterjack_${TAG}_linux_amd64.tar.gz --repo $REPO
+          gh attestation verify oci://$controller --repo $REPO \\
+            --signer-workflow $REPO/.github/workflows/release.yml --source-ref refs/tags/$TAG
+          gh attestation verify natterjack_${TAG}_linux_amd64.tar.gz --repo $REPO \\
+            --signer-workflow $REPO/.github/workflows/release.yml --source-ref refs/tags/$TAG
           \`\`\`
 
           Every file here has a cosign bundle beside it, and
@@ -261,7 +263,7 @@ jobs:
             --certificate-identity $identity \\
             --certificate-oidc-issuer https://token.actions.githubusercontent.com
           gh attestation verify natterjack_${TAG}_linux_amd64.tar.gz --repo $REPO \\
-            --bundle natterjack_${TAG}.intoto.jsonl
+            --bundle natterjack_${TAG}.intoto.jsonl --signer-workflow $REPO/.github/workflows/release.yml --source-ref refs/tags/$TAG
           \`\`\`
           NOTES
           prerelease=()

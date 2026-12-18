@@ -34,7 +34,8 @@ Download the archive for your system from the
 against `SHA256SUMS` and its provenance, and run:
 
 ```sh
-gh attestation verify natterjack_<version>_linux_amd64.tar.gz --repo Tessarac-LLC/natterjack
+gh attestation verify natterjack_<version>_linux_amd64.tar.gz --repo Tessarac-LLC/natterjack \
+  --signer-workflow Tessarac-LLC/natterjack/.github/workflows/release.yml --source-ref refs/tags/<version>
 natterjack doctor
 ```
 
