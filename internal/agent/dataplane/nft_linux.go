@@ -654,6 +654,21 @@ func hostRuleset(c *nftables.Conn, d *agent.Desired, mask uint32, cfg Config, ga
 	// encrypted pool takes nothing over GENEVE. Replies to its own steered
 	// flows pass.
 	fwd := r.base("forward", nftables.ChainTypeFilter, nftables.ChainHookForward, prioFilter-10, nil)
+	// The tunnel, WireGuard and state sync ports of every node take only
+	// what a node itself sends: its tunnel devices and its agent, in the
+	// output hook. A flow this node forwards to them comes from one of its
+	// pods, and a CNI that gives pod traffic to other nodes the node's
+	// address (kindnet, Calico's natOutgoing, the AWS VPC CNI's IPv4
+	// egress in an IPv6 cluster) would otherwise pass it off as the node's:
+	// a pod could then build its own GENEVE tunnel to a gateway, through
+	// the input check below that trusts node addresses, and leave from any
+	// pool's address; or hold a peer's state sync handshake slots. A CNI
+	// that bypasses netfilter for pod traffic (Cilium's eBPF host routing)
+	// skips this hook too: there a WireGuard pool's keys are what a
+	// gateway trusts.
+	for _, p := range nodeOnlyPorts(cfg, wgNext) {
+		r.rule(fwd, ctOriginal(), addrIn(false, nodes, true), l4(p.proto), dport(p.port), verdict(expr.VerdictDrop))
+	}
 	for _, link := range append(cfg.GeneveLinks(), WireGuardLink) {
 		if link == gatewayTunnel || (gatewayTunnel == TunnelLink && link == NextTunnelLink) {
 			r.rule(fwd, ifIs(true, link, true), ctOriginal(), ifIs(false, VethHost, false), verdict(expr.VerdictDrop))
@@ -798,4 +813,30 @@ func gatewayLinks(cfg Config, gatewayTunnel string) []string {
 	default:
 		return []string{gatewayTunnel}
 	}
+}
+
+type protoPort struct {
+	proto byte
+	port  uint16
+}
+
+// nodeOnlyPorts are the ports on node addresses only nodes themselves send
+// to: every tunnel port (both GENEVE ports and both WireGuard ports, those
+// of the move whether or not this node uses them, as its peers may), and
+// the state sync port.
+func nodeOnlyPorts(cfg Config, wgNext uint16) []protoPort {
+	var out []protoPort
+	seen := map[protoPort]bool{}
+	add := func(proto byte, port uint16) {
+		pp := protoPort{proto, port}
+		if port != 0 && !seen[pp] {
+			seen[pp] = true
+			out = append(out, pp)
+		}
+	}
+	for _, p := range []uint16{cfg.TunnelPort, cfg.NextTunnelPort, cfg.WireGuardPort, cfg.NextWireGuardPort, wgNext} {
+		add(unix.IPPROTO_UDP, p)
+	}
+	add(unix.IPPROTO_TCP, cfg.StateSyncPort)
+	return out
 }

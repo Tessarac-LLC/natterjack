@@ -122,6 +122,10 @@ type Config struct {
 	// publishes. WireGuard is moving off 51871, which Cilium's WireGuard
 	// also uses, in the stages the GENEVE port takes (see NextTunnelPort).
 	NextWireGuardPort uint16
+	// StateSyncPort is the TCP port gateways of pools with stateSync take
+	// their peers' connection state on, at their node address; 0 when state
+	// sync is off.
+	StateSyncPort uint16
 	// Link is the /30 between the host and gateway namespaces.
 	Link netip.Prefix
 	// ProbePort is where the gateway answers liveness probes.
@@ -177,7 +181,7 @@ type ConntrackTimeouts struct {
 func DefaultConfig() Config {
 	return Config{
 		MarkMask: 0x00ff0000, TableBase: 7700, RulePriority: 1000, TunnelPort: 6081, NextTunnelPort: 6181, WireGuardPort: 51871, NextWireGuardPort: 51881,
-		Link: netip.MustParsePrefix("169.254.73.0/30"), ProbePort: 6086,
+		Link: netip.MustParsePrefix("169.254.73.0/30"), ProbePort: 6086, StateSyncPort: 6087,
 		StateDir: "/run/natterjack", MSS: 1460, Mode: ModeAuto, BPFDir: "/sys/fs/bpf/natterjack",
 		Xlat6: netip.MustParseAddr("fd6e:6a36:3400::2"), Xlat4: netip.MustParseAddr("192.0.0.2"),
 		NodePrefix6: netip.MustParsePrefix("fd6e:6a36:3400:1::/96"),
