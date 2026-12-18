@@ -488,17 +488,25 @@ func TestControllerChangesOnlyAgentPodLabels(t *testing.T) {
 				change func(*corev1.Pod)
 				want   string
 			}{
-				"add a finalizer": {func(p *corev1.Pod) { p.Finalizers = append(p.Finalizers, "example.test/hold") },
-					"may not change a pod's finalizers or owner references"},
-				"add a natterjack.io/ finalizer": {func(p *corev1.Pod) { p.Finalizers = append(p.Finalizers, "natterjack.io/hold") },
-					"may not change a pod's finalizers or owner references"},
+				"add a finalizer": {
+					func(p *corev1.Pod) { p.Finalizers = append(p.Finalizers, "example.test/hold") },
+					"may not change a pod's finalizers or owner references",
+				},
+				"add a natterjack.io/ finalizer": {
+					func(p *corev1.Pod) { p.Finalizers = append(p.Finalizers, "natterjack.io/hold") },
+					"may not change a pod's finalizers or owner references",
+				},
 				"set an owner reference": {func(p *corev1.Pod) {
 					p.OwnerReferences = []metav1.OwnerReference{{APIVersion: "v1", Kind: "ConfigMap", Name: "x", UID: "00000000-0000-0000-0000-000000000001"}}
 				}, "may not change a pod's finalizers or owner references"},
-				"change its spec": {func(p *corev1.Pod) { p.Spec.ActiveDeadlineSeconds = new(int64(1)) },
-					"may not change a pod's spec"},
-				"add another label": {func(p *corev1.Pod) { p.Labels["owner"] = "x" },
-					"only change natterjack.io/ labels and annotations"},
+				"change its spec": {
+					func(p *corev1.Pod) { p.Spec.ActiveDeadlineSeconds = new(int64(1)) },
+					"may not change a pod's spec",
+				},
+				"add another label": {
+					func(p *corev1.Pod) { p.Labels["owner"] = "x" },
+					"only change natterjack.io/ labels and annotations",
+				},
 			} {
 				err := update(own, c.change)
 				if err == nil || !strings.Contains(err.Error(), c.want) {
