@@ -419,6 +419,11 @@ checks that the answer is the slot's own public IP. Failures:
 - `True`, `PoolFound`: selected traffic leaves through the pool.
 - `False`, `PoolNotFound`: `EgressPool … does not exist; selected traffic
   uses the cluster's default route`. Fix `poolName`, or create the pool.
+- `False`, `NamespaceNotAllowed`: `EgressPool … does not allow EgressPolicies
+  from namespace …`. The pool's `allowedNamespaces` does not select the
+  policy's namespace: label the namespace to match, if it may use the pool,
+  or name another pool. Selected traffic uses the cluster's default route
+  meanwhile.
 
 A policy that is accepted but does not seem to apply usually selects nothing:
 check `podSelector`, `serviceAccountNames` and `namespaceSelector` against the

@@ -17,8 +17,11 @@ limitations under the License.
 package v1alpha1
 
 import (
+	"fmt"
+
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 )
 
 // Labels and tags read by Natterjack. The controller never writes cloud tags.
@@ -252,6 +255,30 @@ type EgressPoolSpec struct {
 	// +optional
 	// +kubebuilder:default=Disabled
 	StateSync StateSync `json:"stateSync,omitempty"`
+
+	// AllowedNamespaces selects the namespaces whose EgressPolicies may send
+	// through this pool, and so leave from its public addresses. Unset, every
+	// namespace's may; an empty selector selects every namespace too. An
+	// EgressPolicy from a namespace it does not select is not Accepted
+	// (reason NamespaceNotAllowed), and its pods leave by the cluster's
+	// default route. ClusterEgressPolicies, which only cluster
+	// administrators create, are not limited by it.
+	// +optional
+	AllowedNamespaces *metav1.LabelSelector `json:"allowedNamespaces,omitempty"`
+}
+
+// AllowsNamespace reports whether an EgressPolicy in a namespace with
+// these labels may send through the pool. A selector that does not parse
+// allows none.
+func (s *EgressPoolSpec) AllowsNamespace(nsLabels map[string]string) (bool, error) {
+	if s.AllowedNamespaces == nil {
+		return true, nil
+	}
+	sel, err := metav1.LabelSelectorAsSelector(s.AllowedNamespaces)
+	if err != nil {
+		return false, fmt.Errorf("allowedNamespaces: %w", err)
+	}
+	return sel.Matches(labels.Set(nsLabels)), nil
 }
 
 // StateSyncEnabled reports whether the pool's gateways sync their flows.

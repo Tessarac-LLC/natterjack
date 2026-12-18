@@ -385,6 +385,69 @@ func TestPolicySelection(t *testing.T) {
 	}
 }
 
+// TestPoolAllowedNamespaces checks that a pool naming the namespaces
+// whose EgressPolicies it takes steers nothing for a policy elsewhere, so
+// one team cannot leave from another's addresses, while a
+// ClusterEgressPolicy and a pool that names none are not limited.
+func TestPoolAllowedNamespaces(t *testing.T) {
+	s := cluster()
+	s.Namespaces = []corev1.Namespace{
+		{ObjectMeta: metav1.ObjectMeta{Name: "payments", Labels: map[string]string{"team": "payments"}}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "intruder"}},
+	}
+	s.Pods = []corev1.Pod{
+		pod("payments", "api", "192.168.0.1", nil),
+		pod("intruder", "x", "192.168.0.2", nil),
+	}
+	policy := func(ns string) v1.EgressPolicy {
+		return v1.EgressPolicy{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "out"}, Spec: v1.EgressPolicySpec{PoolName: "web"}}
+	}
+	s.Policies = []v1.EgressPolicy{policy("payments"), policy("intruder")}
+	s.Pools = []v1.EgressPool{{ObjectMeta: metav1.ObjectMeta{Name: "web"}}}
+	s.ClusterPolicies = []v1.ClusterEgressPolicy{{
+		ObjectMeta: metav1.ObjectMeta{Name: "everyone"},
+		Spec:       v1.ClusterEgressPolicySpec{PoolName: "web", NamespaceSelector: &metav1.LabelSelector{}},
+	}}
+	steered := func(t *testing.T) map[string][]netip.Addr {
+		t.Helper()
+		d, problems := Compute(s, mustMarks(t))
+		if len(problems) != 0 {
+			t.Fatal(problems)
+		}
+		got := map[string][]netip.Addr{}
+		for _, st := range d.Steers {
+			got[st.Name] = st.Sources
+		}
+		return got
+	}
+	// Unset: every namespace's policy steers, as before.
+	if got := steered(t); len(got["ns/intruder/out"]) != 1 || len(got["ns/payments/out"]) != 1 {
+		t.Fatalf("with no allowedNamespaces, steers %v; want both policies", got)
+	}
+	s.Pools[0].Spec.AllowedNamespaces = &metav1.LabelSelector{MatchLabels: map[string]string{"team": "payments"}}
+	got := steered(t)
+	if src := got["ns/payments/out"]; !slices.Equal(src, []netip.Addr{ip("192.168.0.1")}) {
+		t.Errorf("an allowed namespace's policy steers %v; want its pod", src)
+	}
+	if src, ok := got["ns/intruder/out"]; ok {
+		t.Errorf("a namespace the pool does not allow steers %v through it; want no steer", src)
+	}
+	if src := got["cluster/everyone"]; len(src) != 2 {
+		t.Errorf("a ClusterEgressPolicy steers %v; want every pod, not limited by the pool", src)
+	}
+	// A selector that does not parse allows none, and says why.
+	s.Pools[0].Spec.AllowedNamespaces = &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "team", Operator: "Bogus"}}}
+	d, problems := Compute(s, mustMarks(t))
+	for _, st := range d.Steers {
+		if strings.HasPrefix(st.Name, "ns/") {
+			t.Errorf("an unreadable allowedNamespaces let %s steer", st.Name)
+		}
+	}
+	if len(problems) == 0 || !strings.Contains(strings.Join(problems, "; "), "allowedNamespaces") {
+		t.Errorf("problems %v; want the unreadable allowedNamespaces named", problems)
+	}
+}
+
 func gatewayAnnotation(t *testing.T, g v1.Gateway) string {
 	t.Helper()
 	raw, err := json.Marshal(g)
