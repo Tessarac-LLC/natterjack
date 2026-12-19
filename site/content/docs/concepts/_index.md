@@ -164,6 +164,27 @@ VPC and private address ranges are never steered, with or without
 `excludedCIDRs`. A policy's `Accepted` condition is true once its pool exists
 and the policy is in force.
 
+A pool's public addresses are often allow-listed by partners, so a pool can
+say which namespaces' `EgressPolicies` may use it. Unset, every namespace's
+may; set, an `EgressPolicy` elsewhere is not accepted (`NamespaceNotAllowed`)
+and its pods leave by the default route. Set it on every pool once you let
+namespace owners create `EgressPolicies`, or any of them can leave from any
+pool's addresses. `ClusterEgressPolicies` are not limited by it: only cluster
+administrators create them. The namespace's labels are the boundary, so
+whoever may label a namespace may let it use the pool; Kubernetes' built-in
+`admin` and `edit` roles cannot change a namespace's labels.
+
+```yaml
+apiVersion: natterjack.io/v1alpha1
+kind: EgressPool
+metadata:
+  name: payments
+spec:
+  allowedNamespaces:
+    matchLabels:
+      natterjack.io/pool-payments: "true"
+```
+
 ## How a packet leaves
 
 1. A selected pod opens a connection to an internet address.

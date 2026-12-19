@@ -9,6 +9,45 @@ but not published is listed under the release that shipped its changes.
 The release workflow publishes a version only if this file has an entry for
 it, and puts that entry at the top of the GitHub release notes.
 
+## [1.2.12] - 2026-12-18
+
+Fixes from a security assessment of v1.2.11.
+
+### Added
+
+- `EgressPool` `spec.allowedNamespaces`, a namespace label selector: only
+  `EgressPolicies` in the namespaces it selects may send through the pool,
+  and so leave from its public addresses. Unset, every namespace's may, as
+  before. A policy elsewhere is not accepted (reason
+  `NamespaceNotAllowed`) and its pods leave by the default route.
+  `ClusterEgressPolicies` are not limited. The controller now reads
+  namespaces.
+- Metric `natterjack_untracked_slots_unheld`: state sync slots, by pool,
+  that carry the untracked security group while no gateway holds them, so
+  an alert can fire while the controller cannot take it off. The state
+  sync page gives an example alert.
+
+### Fixed
+
+- A pod could pass its own packets off as its node's on a CNI that gives
+  pod traffic to other nodes the node's address (kindnet, Calico's
+  `natOutgoing`): it could build its own GENEVE tunnel to a gateway and
+  leave from any pool's address, or open a gateway's state sync port and
+  hold its node's handshake slots. Every node now drops forwarded flows to
+  a node address on the tunnel, WireGuard and state sync ports. A CNI that
+  skips netfilter for pod traffic skips this too; use `tunnel: WireGuard`
+  there.
+- The chart's admission policies: the controller may no longer change an
+  agent pod's finalizers or owner references, and an agent may change only
+  its own pod's `natterjack.io/` conditions, not its addresses, phase or
+  other status.
+- The release builds its images on a base pinned by digest in
+  `.ko.yaml`, whose signature it checks first, and its image scan builds on
+  the same base, instead of resolving `:latest` when it publishes.
+- The verification commands (`gh attestation verify`) pin the release
+  workflow and tag, and the security page states what each IAM grant and
+  the CA Secret reach.
+
 ## [1.2.11] - 2026-12-17
 
 v1.2.10 was tagged but not published: its release EKS run lost one flow for
@@ -316,6 +355,7 @@ The first release.
 - End-to-end suites on kind (kindnet, Cilium, Calico, Istio, Linkerd) and on
   EKS with no NAT gateway.
 
+[1.2.12]: https://github.com/Tessarac-LLC/natterjack/compare/v1.2.11...v1.2.12
 [1.2.11]: https://github.com/Tessarac-LLC/natterjack/compare/v1.2.9...v1.2.11
 [1.2.9]: https://github.com/Tessarac-LLC/natterjack/compare/v1.2.6...v1.2.9
 [1.2.6]: https://github.com/Tessarac-LLC/natterjack/compare/v1.2.3...v1.2.6

@@ -408,9 +408,27 @@ func steers(s *Snapshot, problems []string) ([]Steer, []string) {
 		pods = append(pods, p)
 	}
 
+	pools := map[string]*v1.EgressPool{}
+	for i := range s.Pools {
+		pools[s.Pools[i].Name] = &s.Pools[i]
+	}
+
 	var out []Steer
 	for i := range s.Policies {
 		pol := &s.Policies[i]
+		// A pool may name the namespaces whose policies it takes: one from
+		// any other steers nothing, and its pods leave by the default
+		// route, as the controller's Accepted condition says. A pool not
+		// here (deleted, or not yet seen) has no gateways to steer to.
+		if pool, ok := pools[pol.Spec.PoolName]; ok {
+			allowed, err := pool.Spec.AllowsNamespace(nsLabels[pol.Namespace])
+			if err != nil {
+				problems = append(problems, fmt.Sprintf("EgressPool %s: %v", pool.Name, err))
+			}
+			if !allowed {
+				continue
+			}
+		}
 		sel, err := selector(pol.Spec.PodSelector, true)
 		if err != nil {
 			problems = append(problems, fmt.Sprintf("EgressPolicy %s/%s: %v", pol.Namespace, pol.Name, err))

@@ -13,13 +13,17 @@ Each claim below names where it is enforced.
 
 | Part | Runs as | Cloud access | Kubernetes access |
 | --- | --- | --- | --- |
-| Controller | Non-root (UID 65532), every capability dropped, read-only root filesystem, `RuntimeDefault` seccomp | Its own IAM role, through EKS Pod Identity or IRSA | Reads nodes, pools, policies and the pods in its namespace; writes pool and policy status; updates only Natterjack labels and annotations on agent pods; evicts only its own replicas |
+| Controller | Non-root (UID 65532), every capability dropped, read-only root filesystem, `RuntimeDefault` seccomp | Its own IAM role, through EKS Pod Identity or IRSA | Reads nodes, namespaces, pools, policies and the pods in its namespace; writes pool and policy status; updates only Natterjack labels and annotations on agent pods; evicts only its own replicas; creates Secrets in its namespace, and reads and updates one, the state sync CA |
 | Agent, one per node | Root with host networking, **not privileged**: four capabilities (below), every other one dropped, `RuntimeDefault` seccomp, no privilege escalation, read-only root filesystem | None | Reads nodes, pods, namespaces, pools and policies; patches only its own pod's status |
 | Agent's init container, `prepare` | Privileged, for the moment it runs at pod start: it makes the two host mounts below and exits. Read-only root filesystem | None | None |
 | `natterjack doctor` | Non-root, during `helm test` only | None | Lists what it checks, through a Role that exists only for the test |
 
-No part reads Secrets or ConfigMaps, and no part holds a credential another
-part could use.
+No part reads ConfigMaps, and only the controller touches a Secret: the
+state sync CA, which it creates in its own namespace the first time a pool
+turns state sync on (RBAC cannot narrow `create` to one name, so it may
+create any Secret there) and then reads and rotates by name. The CA signs
+only the agents' state sync certificates. No part holds a credential
+another part could use.
 
 ## The agent's privileges
 
@@ -76,11 +80,14 @@ The [Terraform module](../install/) gives the controller one IAM policy:
   members of this cluster (`aws:eks:cluster-name`, or
   `kubernetes.io/cluster/<name>` set to `owned` or `shared`);
 - `ReplaceRoute` only in route tables tagged `natterjack.io/routes=<this
-  cluster>` (for their default route) or `natterjack.io/routes-nat64=<this
-  cluster>` (for their NAT64 route), which the Terraform module tags when
-  `repoint_routes` is on.
-  The controller uses it to point a route that targets one of its slots at
-  another of the pool's slots, when the first one's gateway stops serving.
+  cluster>` or `natterjack.io/routes-nat64=<this cluster>`, which the
+  Terraform module tags when `repoint_routes` is on.
+  The controller uses it to point a table's default route (or its NAT64
+  route) that targets one of its slots at another of the pool's slots, when
+  the first one's gateway stops serving. IAM offers no condition on a
+  route's destination or target, so the grant itself covers every route in
+  a tagged table, to any target: keep the tag on tables whose routes the
+  controller may own.
 
 In route mode `gatewayLoadBalancer` (the default is `direct`), the role gets a
 second policy:
@@ -101,8 +108,27 @@ a slot, or give a slot new addresses there. Keep other workloads out of the
 slot subnets. In this mode the module tags no route table, so the
 `ReplaceRoute` statements above match nothing.
 
+With [state sync](../state-sync/) on (`state_sync`), the role gets a third
+policy:
+
+- `DescribeAddresses` on every resource;
+- `AssignPrivateIpAddresses` and `AssociateAddress` only on network
+  interfaces tagged `natterjack.io/egress=true` and
+  `natterjack.io/cluster=<this cluster>`, and `AssociateAddress` only with
+  Elastic IPs tagged `natterjack.io/cluster=<this cluster>`. The controller
+  uses them to move a dead gateway's egress address, and its Elastic IP, to
+  the gateway that takes its flows over;
+- `ModifyNetworkInterfaceAttribute` only on those network interfaces, and
+  only with security groups tagged `natterjack.io/cluster=<this cluster>`.
+  The controller uses it to put a slot's untracked security group on and
+  off. IAM ties the action to the interface, not to the attribute changed,
+  so the grant also covers a slot's other attributes, such as its
+  source/destination check (which the controller quarantines a slot for)
+  and its description.
+
 Apart from that, it cannot create, delete or retag anything, cannot create or
-delete routes, and cannot touch Elastic IPs or security groups. Its role trusts only the controller's
+delete routes, and touches Elastic IPs and security groups only as above,
+with state sync on. Its role trusts only the controller's
 ServiceAccount, through Pod Identity or through the cluster's OIDC provider
 with `sub` and `aud` conditions, with sessions of at most an hour.
 
@@ -111,14 +137,17 @@ with `sub` and `aud` conditions, with sessions of at most an hour.
 Two `ValidatingAdmissionPolicies` ship with the chart, both with
 `failurePolicy: Fail`:
 
-- **An agent may change only its own pod's status.** The policy compares the
-  pod named in the request with the `authentication.kubernetes.io/pod-name`
-  claim of the agent's bound ServiceAccount token. A taken-over agent cannot
-  mark another node's gateway ready, or publish an IPv4 address for another
-  node on an IPv6 cluster.
+- **An agent may change only its own pod's status, and only its
+  `natterjack.io/` conditions.** The policy compares the pod named in the
+  request with the `authentication.kubernetes.io/pod-name` claim of the
+  agent's bound ServiceAccount token. A taken-over agent cannot mark another
+  node's gateway ready, or publish an IPv4 address for another node on an
+  IPv6 cluster; nor change its own pod's labels, annotations, finalizers,
+  addresses, phase or other conditions, which are the controller's and the
+  kubelet's.
 - **The controller may only update agent pods**, may change only
   `natterjack.io/` labels and annotations on them, and may never change a
-  pod's spec, create a pod or delete one.
+  pod's spec, finalizers or owner references, create a pod or delete one.
 - **The controller may evict only its own replicas,** in its own namespace.
   It moves a replica off a gateway node, so that one node's death cannot take
   both a gateway and the controller leader that would repoint its routes. The
@@ -180,7 +209,13 @@ token allowed to read them, checked with `TokenReview` and
   forged, and is dropped before translation.
 - **Tunnel packets come only from cluster nodes.** Each node drops GENEVE and
   WireGuard packets from any other address, and forwards a tunnel's new flows
-  only into its own gateway namespace.
+  only into its own gateway namespace. A pod cannot pass its own packets off
+  as its node's: every node drops what it forwards (its pods' traffic) to a
+  node address on the tunnel ports and the state sync port, before a CNI
+  that gives pod traffic its node's address (kindnet, Calico's
+  `natOutgoing`) can. A CNI that skips netfilter for pod traffic (Cilium
+  with eBPF host routing) skips that drop too; on such a cluster, give
+  pools `tunnel: WireGuard`, whose gateways take only their peers' keys.
 - **Cluster, VPC and private ranges are never steered**, whatever a policy
   says, so a policy cannot send internal traffic to the internet. The same
   holds through NAT64: a NAT64 address that embeds one of those IPv4 ranges
@@ -211,16 +246,21 @@ token allowed to read them, checked with `TokenReview` and
 | They hold | They can | They cannot |
 | --- | --- | --- |
 | A pod selected by a policy | Send traffic from the pool's public addresses, as the policy allows | Choose another gateway, public address or pool for its flows |
-| A pod not selected | Nothing more than before Natterjack | Have its traffic steered |
+| A pod not selected | Nothing more than before Natterjack (with GENEVE pools on a CNI that skips netfilter, see the tunnel above) | Have its traffic steered |
+| The right to create `EgressPolicies` in a namespace | Send that namespace's pods through any pool whose `allowedNamespaces` selects it (every pool that leaves it unset) | Use a pool whose `allowedNamespaces` does not select the namespace |
 | An agent | Rewrite its node's network and disturb flows through that node's gateway; read pod and node objects. `SYS_ADMIN` is broad: treat a taken-over agent as close to root on its node | Load kernel modules, use host devices, escape seccomp, move a slot, change another node's status, or read cloud credentials |
 | Root on a node | Everything root on that node can, the agent's powers included | Move a slot, change another node's status, or read cloud credentials |
-| The controller | Detach and attach this cluster's slots between this cluster's nodes, which can disrupt egress | Reach any other ENI or instance, create anything in the cloud, or change pod specs |
+| The controller | Detach and attach this cluster's slots between this cluster's nodes, which can disrupt egress; repoint any route in the route tables tagged for it; with state sync, move this cluster's Elastic IPs between its slots and change its slots' security groups and attributes | Attach, detach or modify any other ENI or instance, create anything in the cloud, or change pod specs |
 
 ## Supply chain
 
 Every change to `main` needs a reviewed pull request with all checks passing.
 Release tags can be made only by maintainers and never moved. Images are built
-with `ko` on a base pinned by digest, signed with Sigstore, and
+with `ko` on a base pinned by digest in the repository (Chainguard's
+`static`), so a new base is reviewed like any change and the images a pull
+request scans are built on the base the release publishes. Every build
+checks the base's signature against Chainguard's release workflow first.
+Images are signed with Sigstore, and
 published with an SPDX SBOM and SLSA build provenance; the chart is signed and
 pins every image by digest. [Verify a release](verify/) before installing it.
 

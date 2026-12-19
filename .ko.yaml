@@ -1,6 +1,9 @@
 # Images are built by ko: a static Go binary on a minimal base with CA
 # certificates and nothing else. VERSION names the release in the binary.
-defaultBaseImage: cgr.dev/chainguard/static:latest
+# The base is cgr.dev/chainguard/static:latest, pinned by digest so a
+# change is reviewed and what is scanned is what ships; hack/base-image.sh
+# verifies its signature and bumps it.
+defaultBaseImage: cgr.dev/chainguard/static@sha256:9616212efb30553fb3426d2ce6dc82ff0c0199b209052683a76401331b654b80
 defaultPlatforms:
   - linux/amd64
   - linux/arm64

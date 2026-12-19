@@ -65,6 +65,10 @@ var (
 		Name: "natterjack_untracked_group_changes_total",
 		Help: "Untracked security groups added to state sync slots whose gateway holds them (on), taken off slots it does not (off), and changes that failed (failed), by pool.",
 	}, []string{"pool", "result"})
+	untrackedUnheld = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "natterjack_untracked_slots_unheld",
+		Help: "State sync slots carrying the untracked security group (all traffic from anywhere) while no gateway holds them, by pool, as the last pass found them: the controller takes the group off at once, so anything but 0 for more than a pass or two means it cannot (see natterjack_untracked_group_changes_total{result=\"failed\"}), and the slot's address is open to the internet unless its host keeps it out. Pool is empty for a slot no pool claims.",
+	}, []string{"pool"})
 	egressAssociations = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "natterjack_egress_associations_total",
 		Help: "Elastic IPs associated with their slot's egress address where it is, by pool.",
@@ -84,7 +88,7 @@ var (
 )
 
 func init() {
-	metrics.Registry.MustRegister(slotsGauge, gatewaysReady, strayGauge, slotMoves, routeMoves, targetMoves, egressMoves, egressAssociations, takeoverWaitsExpired, caRotationPending, untrackedChanges, cloudErrors, controllerEvictions, controllersOnGateways)
+	metrics.Registry.MustRegister(slotsGauge, gatewaysReady, strayGauge, slotMoves, routeMoves, targetMoves, egressMoves, egressAssociations, takeoverWaitsExpired, caRotationPending, untrackedChanges, untrackedUnheld, cloudErrors, controllerEvictions, controllersOnGateways)
 }
 
 // record publishes the plan's slot table as gauges.
@@ -101,4 +105,8 @@ func record(plan Plan, strays []cloud.Stray) {
 		}
 	}
 	strayGauge.Set(float64(len(plan.Unmatched) + len(strays)))
+	untrackedUnheld.Reset()
+	for pool, n := range plan.UntrackedUnheld {
+		untrackedUnheld.WithLabelValues(pool).Set(float64(n))
+	}
 }

@@ -148,6 +148,7 @@ func run() error {
 	cfg.MarkMask, cfg.TableBase, cfg.RulePriority, cfg.StateDir = uint32(mask), *tableBase, *rulePriority, *stateDir
 	cfg.TunnelPort, cfg.WireGuardPort, cfg.ProbePort, cfg.MSS = uint16(*tunnelPort), uint16(*wgPort), uint16(*probePort), uint16(*mss)
 	cfg.NextTunnelPort, cfg.NextWireGuardPort = uint16(*nextTunnelPort), uint16(*nextWGPort)
+	cfg.StateSyncPort = uint16(*syncPort)
 	cfg.SendNextTunnelPort = *sendNextTunnelPort
 	cfg.Mode, cfg.BPFDir, cfg.TunnelMTU = dataplane.Mode(*mode), *bpfDir, *tunnelMTU
 	cfg.SysctlDir, cfg.HostMounts = *sysctlDir, *hostMounts

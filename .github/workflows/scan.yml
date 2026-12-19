@@ -77,6 +77,8 @@ jobs:
           go-version-file: go.mod
           cache: false
       # Both architectures the release ships, built as the release builds
-      # them: Trivy for vulnerabilities and secrets, ClamAV for malware.
+      # them, on the base .ko.yaml pins (its signature checked): Trivy for
+      # vulnerabilities and secrets, ClamAV for malware.
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Build and scan the release images
         run: make image-scan

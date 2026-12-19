@@ -96,6 +96,9 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
+      # The suites build and push a release with hack/release.sh, which
+      # checks the pinned base image's signature first.
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
         with:
           terraform_version: 1.17.3

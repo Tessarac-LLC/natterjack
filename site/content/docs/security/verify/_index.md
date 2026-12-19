@@ -26,12 +26,15 @@ for image in natterjack-controller natterjack-agent natterjack; do
   cosign verify "ghcr.io/tessarac-llc/$image:$TAG" \
     --certificate-identity "https://github.com/Tessarac-LLC/natterjack/.github/workflows/release.yml@refs/tags/$TAG" \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com
-  gh attestation verify "oci://ghcr.io/tessarac-llc/$image:$TAG" --repo Tessarac-LLC/natterjack
+  gh attestation verify "oci://ghcr.io/tessarac-llc/$image:$TAG" --repo Tessarac-LLC/natterjack \
+    --signer-workflow Tessarac-LLC/natterjack/.github/workflows/release.yml --source-ref "refs/tags/$TAG"
 done
 ```
 
 `cosign verify` proves the signature; `gh attestation verify` proves the
-image was built by that workflow from that repository. Each image also
+image was built from that repository by the release workflow, from that
+tag. Without `--signer-workflow` it would accept an attestation from any
+workflow in the repository. Each image also
 carries an SPDX SBOM:
 
 ```sh
@@ -44,7 +47,8 @@ cosign download sbom "ghcr.io/tessarac-llc/natterjack-agent:$TAG"
 cosign verify "ghcr.io/tessarac-llc/charts/natterjack:${TAG#v}" \
   --certificate-identity "https://github.com/Tessarac-LLC/natterjack/.github/workflows/release.yml@refs/tags/$TAG" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
-gh attestation verify "oci://ghcr.io/tessarac-llc/charts/natterjack:${TAG#v}" --repo Tessarac-LLC/natterjack
+gh attestation verify "oci://ghcr.io/tessarac-llc/charts/natterjack:${TAG#v}" --repo Tessarac-LLC/natterjack \
+  --signer-workflow Tessarac-LLC/natterjack/.github/workflows/release.yml --source-ref "refs/tags/$TAG"
 ```
 
 The chart pins every image by digest, so a verified chart installs only
@@ -57,7 +61,8 @@ download the archive for your system and `SHA256SUMS`, then:
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS
-gh attestation verify "natterjack_${TAG}_linux_amd64.tar.gz" --repo Tessarac-LLC/natterjack
+gh attestation verify "natterjack_${TAG}_linux_amd64.tar.gz" --repo Tessarac-LLC/natterjack \
+  --signer-workflow Tessarac-LLC/natterjack/.github/workflows/release.yml --source-ref "refs/tags/$TAG"
 ```
 
 On macOS use `shasum -a 256 --ignore-missing -c SHA256SUMS`.

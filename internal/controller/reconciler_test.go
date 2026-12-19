@@ -1375,6 +1375,39 @@ func TestPolicyAcceptance(t *testing.T) {
 	}
 	check(metav1.ConditionTrue, "PoolFound")
 
+	// The pool allows only labeled namespaces: the policy's is not, until
+	// it is labeled, and a namespace change maps to its policies.
+	p.Spec.AllowedNamespaces = &metav1.LabelSelector{MatchLabels: map[string]string{"egress-pool/accept": "yes"}}
+	if err := k8s.Update(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	check(metav1.ConditionFalse, "NamespaceNotAllowed")
+	nsObj := &corev1.Namespace{}
+	if err := k8s.Get(ctx, client.ObjectKey{Name: ns}, nsObj); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.inNamespace(ctx, nsObj); !slices.ContainsFunc(got, func(q reconcile.Request) bool { return q.NamespacedName == req }) {
+		t.Fatalf("a namespace change did not map to its policy: %v", got)
+	}
+	if nsObj.Labels == nil {
+		nsObj.Labels = map[string]string{}
+	}
+	nsObj.Labels["egress-pool/accept"] = "yes"
+	if err := k8s.Update(ctx, nsObj); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		delete(nsObj.Labels, "egress-pool/accept")
+		_ = k8s.Update(ctx, nsObj)
+	})
+	check(metav1.ConditionTrue, "PoolFound")
+	// A selector that does not parse allows no namespace.
+	p.Spec.AllowedNamespaces = &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "egress-pool/accept", Operator: "Exists", Values: []string{"no"}}}}
+	if err := k8s.Update(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	check(metav1.ConditionFalse, "NamespaceNotAllowed")
+
 	cp := &v1.ClusterEgressPolicy{ObjectMeta: metav1.ObjectMeta{Name: "nodes"}, Spec: v1.ClusterEgressPolicySpec{PoolName: "accept", NodeTraffic: true}}
 	if err := k8s.Create(ctx, cp); err != nil {
 		t.Fatal(err)
@@ -1387,7 +1420,7 @@ func TestPolicyAcceptance(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !meta.IsStatusConditionTrue(cp.Status.Conditions, v1.ConditionAccepted) {
-		t.Fatalf("cluster policy %+v", cp.Status)
+		t.Fatalf("cluster policy %+v; want Accepted, as a pool's allowedNamespaces does not limit cluster policies", cp.Status)
 	}
 }
 

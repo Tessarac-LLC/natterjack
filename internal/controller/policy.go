@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -32,8 +33,9 @@ import (
 )
 
 // PolicyReconciler reports whether each EgressPolicy and ClusterEgressPolicy
-// names an existing pool. Agents enforce policies; this tells users whether
-// theirs is in force.
+// names an existing pool, and, for an EgressPolicy, one that allows its
+// namespace. Agents enforce policies; this tells users whether theirs is in
+// force.
 type PolicyReconciler struct {
 	Client client.Client
 }
@@ -43,6 +45,7 @@ type PolicyReconciler struct {
 func (r *PolicyReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	err := ctrl.NewControllerManagedBy(mgr).Named("egresspolicy").For(&v1.EgressPolicy{}).
 		Watches(&v1.EgressPool{}, handler.EnqueueRequestsFromMapFunc(r.namespacedFor)).
+		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.inNamespace)).
 		Complete(reconcile.Func(r.reconcileNamespaced))
 	if err != nil {
 		return fmt.Errorf("set up egresspolicy controller: %w", err)
@@ -66,6 +69,20 @@ func (r *PolicyReconciler) namespacedFor(ctx context.Context, pool client.Object
 		if list.Items[i].Spec.PoolName == pool.GetName() {
 			out = append(out, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&list.Items[i])})
 		}
+	}
+	return out
+}
+
+// inNamespace is every EgressPolicy in ns: a pool's allowedNamespaces
+// may now select it, or no longer.
+func (r *PolicyReconciler) inNamespace(ctx context.Context, ns client.Object) []reconcile.Request {
+	var list v1.EgressPolicyList
+	if err := r.Client.List(ctx, &list, client.InNamespace(ns.GetName())); err != nil {
+		return nil
+	}
+	out := make([]reconcile.Request, 0, len(list.Items))
+	for i := range list.Items {
+		out = append(out, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&list.Items[i])})
 	}
 	return out
 }
@@ -100,11 +117,32 @@ func (r *PolicyReconciler) reconcileCluster(ctx context.Context, req reconcile.R
 	return reconcile.Result{}, r.accept(ctx, &p, p.Spec.PoolName, &p.Status)
 }
 
-// accept sets the Accepted condition. st must be obj's status.
+// accept sets the Accepted condition. st must be obj's status. A
+// namespaced policy (obj.GetNamespace() not empty) must also be in a
+// namespace its pool's allowedNamespaces selects; the agents steer
+// nothing for one that is not.
 func (r *PolicyReconciler) accept(ctx context.Context, obj client.Object, pool string, st *v1.PolicyStatus) error {
 	c := metav1.Condition{Type: v1.ConditionAccepted, ObservedGeneration: obj.GetGeneration()}
-	err := r.Client.Get(ctx, types.NamespacedName{Name: pool}, &v1.EgressPool{})
+	var p v1.EgressPool
+	err := r.Client.Get(ctx, types.NamespacedName{Name: pool}, &p)
+	allowed, why := true, ""
+	if err == nil && obj.GetNamespace() != "" && p.Spec.AllowedNamespaces != nil {
+		var ns corev1.Namespace
+		// A namespace being deleted with its policies has no labels to
+		// select; its policies go with it.
+		if err := r.Client.Get(ctx, types.NamespacedName{Name: obj.GetNamespace()}, &ns); client.IgnoreNotFound(err) != nil {
+			return fmt.Errorf("get namespace %s: %w", obj.GetNamespace(), err)
+		}
+		var serr error
+		if allowed, serr = p.Spec.AllowsNamespace(ns.Labels); serr != nil {
+			why = fmt.Sprintf("EgressPool %s has an allowedNamespaces selector that does not parse (%v), so it takes no namespace's EgressPolicy; selected traffic uses the cluster's default route", pool, serr)
+		} else if !allowed {
+			why = fmt.Sprintf("EgressPool %s does not allow EgressPolicies from namespace %s (its allowedNamespaces does not select it); selected traffic uses the cluster's default route", pool, obj.GetNamespace())
+		}
+	}
 	switch {
+	case err == nil && !allowed:
+		c.Status, c.Reason, c.Message = metav1.ConditionFalse, "NamespaceNotAllowed", why
 	case err == nil:
 		c.Status, c.Reason, c.Message = metav1.ConditionTrue, "PoolFound", fmt.Sprintf("traffic selected by this policy leaves through EgressPool %s", pool)
 	case client.IgnoreNotFound(err) == nil:

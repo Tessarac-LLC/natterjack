@@ -2,7 +2,8 @@
 {{- $name := printf "%s-controller" (include "natterjack.fullname" .) }}
 {{- $labels := include "natterjack.componentLabels" (dict "root" . "component" "controller") }}
 # Cluster-wide reads the controller needs: nodes to pick gateways, pools to
-# assign slots, policies to report their status.
+# assign slots, policies to report their status, and namespaces' labels to
+# check an EgressPolicy against its pool's allowedNamespaces.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -11,7 +12,7 @@ metadata:
     {{- $labels | nindent 4 }}
 rules:
   - apiGroups: [""]
-    resources: [nodes]
+    resources: [nodes, namespaces]
     verbs: [get, list, watch]
   - apiGroups: [natterjack.io]
     resources: [egresspools, egresspolicies, clusteregresspolicies]

@@ -911,6 +911,22 @@ func TestTunnel(t *testing.T) {
 				t.Fatalf("%s peers may send from %v; want only the source node's addresses %v", WireGuardLink, got, wantPeers)
 			}
 		}
+		// The state sync port, as a gateway of a pool with stateSync has it
+		// open on its node address: only nodes themselves may reach it.
+		syncLn, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", netip.AddrPortFrom(node, cfg.StateSyncPort).String())
+		must(t, err)
+		t.Cleanup(func() { _ = syncLn.Close() })
+		syncConns := make(chan string, 8)
+		go func() {
+			for {
+				c, err := syncLn.Accept()
+				if err != nil {
+					return
+				}
+				syncConns <- c.RemoteAddr().String()
+				_ = c.Close()
+			}
+		}()
 		signal("gateway-ready")
 		if encrypted {
 			// Into the source node's WireGuard device, to an address local
@@ -947,6 +963,11 @@ func TestTunnel(t *testing.T) {
 			t.Fatalf("tunneled IPv6 reached a pod on the gateway's node: %s", got)
 		}
 		await("outsider-done")
+		select {
+		case from := <-syncConns:
+			t.Errorf("a pod behind a node reached the gateway's state sync port as %s", from)
+		default:
+		}
 		// The source node sent a NAT64 packet with an inner source that is
 		// no node's NAT64 address: dropped as it came out of the tunnel, so
 		// no flow from it was ever confirmed here.
@@ -963,6 +984,9 @@ func TestTunnel(t *testing.T) {
 			case got := <-seen:
 				if strings.HasSuffix(got, " outsider") || strings.HasSuffix(got, " outsider6") {
 					t.Fatalf("a packet from outside the cluster left through the slot: %s", got)
+				}
+				if strings.HasSuffix(got, " masqueraded") {
+					t.Fatalf("a pod behind a node that gives it the node's address tunneled its own packet out through the slot: %s", got)
 				}
 				continue
 			default:
@@ -1005,6 +1029,10 @@ func TestTunnel(t *testing.T) {
 		if fromPod != slotIP {
 			t.Errorf("pod traffic left from %q, want %s", fromPod, slotIP)
 		}
+		// A workload behind this node whose traffic to other nodes the CNI
+		// gives the node's address: it may neither tunnel to the gateway
+		// itself nor reach the gateway's state sync port.
+		masqueradedWorkload(t, cfg, gateway, source)
 		if !probeOnce(t, cfg, firstMark) {
 			t.Errorf("the gateway did not answer a probe through the tunnel\n%s", nftDump())
 		}
@@ -1182,6 +1210,91 @@ func TestTunnel(t *testing.T) {
 	default:
 		t.Fatalf("unknown role %q", role)
 	}
+}
+
+// masqueradedWorkload plays a pod on this node whose traffic to other
+// nodes the CNI translates to the node's address, as kindnet does: it
+// builds its own GENEVE tunnel to the gateway, with this node's address
+// inside, and tries the gateway's state sync port. The gateway reports
+// what got through (payload "masqueraded", and its state sync listener).
+func masqueradedWorkload(t *testing.T, cfg Config, gateway, source netip.Addr) {
+	t.Helper()
+	const hostSide, podSide = "10.245.0.1", "10.245.0.5"
+	w := newNS(t)
+	must(t, netlink.LinkAdd(&netlink.Veth{
+		LinkAttrs: netlink.LinkAttrs{Name: "vwl"}, PeerName: "eth0", PeerNamespace: netlink.NsFd(w),
+	}))
+	t.Cleanup(func() {
+		if l, err := netlink.LinkByName("vwl"); err == nil {
+			_ = netlink.LinkDel(l)
+		}
+	})
+	host, err := netlink.LinkByName("vwl")
+	must(t, err)
+	must(t, netlink.AddrAdd(host, ipnet(hostSide+"/24")))
+	must(t, netlink.LinkSetUp(host))
+	// The CNI's translation, for this pod alone, so the node's own traffic
+	// in the rest of the test is unchanged.
+	cmd := exec.CommandContext(t.Context(), "nft", "-f", "-")
+	cmd.Stdin = strings.NewReader("table ip workload {\n\tchain postrouting {\n\t\ttype nat hook postrouting priority srcnat; policy accept;\n\t\tip saddr " + podSide + " masquerade\n\t}\n}\n")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("nft: %v: %s", err, out)
+	}
+	// t.Context is done by cleanup time.
+	t.Cleanup(func() {
+		_ = exec.CommandContext(context.Background(), "nft", "delete", "table", "ip", "workload").Run()
+	})
+	inNS(t, w, func() error {
+		eth, err := netlink.LinkByName("eth0")
+		if err != nil {
+			return err
+		}
+		if err := netlink.AddrAdd(eth, ipnet(podSide+"/24")); err != nil {
+			return err
+		}
+		if err := netlink.LinkSetUp(eth); err != nil {
+			return err
+		}
+		if err := netlink.RouteAdd(&netlink.Route{LinkIndex: eth.Attrs().Index, Dst: defaultDst(), Gw: net.ParseIP(hostSide)}); err != nil {
+			return err
+		}
+		if err := netlink.LinkAdd(&netlink.Geneve{LinkAttrs: netlink.LinkAttrs{Name: "evil0"}, FlowBased: true, InnerProtoInherit: true, Dport: cfg.TunnelPort}); err != nil {
+			return err
+		}
+		evil, err := netlink.LinkByName("evil0")
+		if err != nil {
+			return err
+		}
+		if err := netlink.LinkSetUp(evil); err != nil {
+			return err
+		}
+		// The node's own address inside the tunnel, as a node's tunneled
+		// flows carry it.
+		if err := netlink.AddrAdd(evil, ipnet(source.String()+"/32")); err != nil {
+			return err
+		}
+		// With a TTL, unlike a node's own tunnel routes: the node forwards
+		// this pod's packets, and would drop them at a TTL of 0.
+		if out, err := exec.CommandContext(t.Context(), "ip", "route", "add", internet+"/32", "src", source.String(), "dev", "evil0",
+			"encap", "ip", "id", strconv.Itoa(VNI), "dst", gateway.String(), "ttl", "64").CombinedOutput(); err != nil {
+			return fmt.Errorf("ip route: %w: %s", err, out)
+		}
+		for range 3 {
+			c, err := net.DialUDP("udp4", &net.UDPAddr{IP: net.IP(source.AsSlice())}, &net.UDPAddr{IP: net.ParseIP(internet), Port: echoPort})
+			if err != nil {
+				return err
+			}
+			_, _ = c.Write([]byte("masqueraded"))
+			_ = c.Close()
+			time.Sleep(100 * time.Millisecond)
+		}
+		d := net.Dialer{Timeout: 2 * time.Second, LocalAddr: &net.TCPAddr{IP: net.ParseIP(podSide)}}
+		if c, err := d.DialContext(t.Context(), "tcp4", netip.AddrPortFrom(gateway, cfg.StateSyncPort).String()); err == nil {
+			_ = c.Close()
+			t.Errorf("a pod behind this node reached the gateway's state sync port")
+		}
+		return nil
+	})
 }
 
 // cniMasquerade translates, as kindnet does and as the AWS VPC CNI does for

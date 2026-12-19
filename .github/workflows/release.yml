@@ -54,9 +54,14 @@ jobs:
           cache: false
       - name: Tests and chart checks
         run: make test chart-lint
-      # The images this release publishes, built here first: no fixed HIGH
-      # or CRITICAL vulnerability, no secret, no malware signature.
+      # The images this release publishes, built here first, on the base
+      # .ko.yaml pins (its signature checked) and with the release's version:
+      # no fixed HIGH or CRITICAL vulnerability, no secret, no malware
+      # signature.
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Image scan
+        env:
+          VERSION: ${{ github.ref_name }}
         run: make image-scan
 
   # The whole suite on a real EKS cluster, then state sync on the same
@@ -248,8 +253,10 @@ jobs:
           cosign verify $controller \\
             --certificate-identity $identity \\
             --certificate-oidc-issuer https://token.actions.githubusercontent.com
-          gh attestation verify oci://$controller --repo $REPO
-          gh attestation verify natterjack_${TAG}_linux_amd64.tar.gz --repo $REPO
+          gh attestation verify oci://$controller --repo $REPO \\
+            --signer-workflow $REPO/.github/workflows/release.yml --source-ref refs/tags/$TAG
+          gh attestation verify natterjack_${TAG}_linux_amd64.tar.gz --repo $REPO \\
+            --signer-workflow $REPO/.github/workflows/release.yml --source-ref refs/tags/$TAG
           \`\`\`
 
           Every file here has a cosign bundle beside it, and
@@ -261,7 +268,7 @@ jobs:
             --certificate-identity $identity \\
             --certificate-oidc-issuer https://token.actions.githubusercontent.com
           gh attestation verify natterjack_${TAG}_linux_amd64.tar.gz --repo $REPO \\
-            --bundle natterjack_${TAG}.intoto.jsonl
+            --bundle natterjack_${TAG}.intoto.jsonl --signer-workflow $REPO/.github/workflows/release.yml --source-ref refs/tags/$TAG
           \`\`\`
           NOTES
           prerelease=()
