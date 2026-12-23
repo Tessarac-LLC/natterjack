@@ -27,8 +27,8 @@ Every IPv4 cluster whose only egress is Natterjack. An IPv6 cluster that
 installs from Quay.io does not depend on Natterjack for its pulls, and can
 do without one.
 
-Every release after v1.2.12 is published twice, with the same digests: on
-GitHub's registry, `ghcr.io/tessarac-llc`, and on Quay.io,
+From v1.2.12 on, every release is published twice, with the same digests:
+on GitHub's registry, `ghcr.io/tessarac-llc`, and on Quay.io,
 `quay.io/tessarac`. Earlier releases are on `ghcr.io` only.
 
 - **IPv4 clusters.** Both registries are on the internet, and an IPv4
@@ -43,8 +43,9 @@ GitHub's registry, `ghcr.io/tessarac-llc`, and on Quay.io,
   touches has an IPv6 address: `quay.io`, which answers the token and
   manifest requests, and the content delivery hosts it redirects image
   layers to (`cdn01.quay.io`, `cdn02.quay.io`, `cdn03.quay.io`). The pull
-  goes out through the cluster's egress-only internet gateway, which
-  carries its native IPv6 traffic, and never through Natterjack. Install
+  goes out over IPv6, through the cluster's egress-only internet gateway,
+  not through Natterjack (the exception, a node that cannot use IPv6, is
+  below). Install
   from Quay.io ([Installing](../install/#on-an-ipv6-cluster)) and a broken
   Natterjack cannot keep a node from pulling the fix.
 
@@ -157,8 +158,7 @@ node role with the AWS managed policy `AmazonEC2ContainerRegistryPullOnly`
 
 ## The sync job
 
-The job copies from `ghcr.io`; `quay.io/tessarac` holds the same digests
-and works as well as the source. The job needs [crane](https://github.com/google/go-containerregistry/blob/main/cmd/crane/README.md),
+The job needs [crane](https://github.com/google/go-containerregistry/blob/main/cmd/crane/README.md),
 [cosign](https://docs.sigstore.dev/cosign/system_config/installation/), the
 [GitHub CLI](https://cli.github.com/) with a token in `GH_TOKEN`, `helm`,
 and the AWS CLI. For each chart version on `ghcr.io` that the mirror lacks,

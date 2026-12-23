@@ -76,6 +76,24 @@ if missing:
     sys.exit(f"values.yaml has no image field for {missing}")
 open(path, "w").writelines(out)
 PY
+# helm writes each file's modification time into the archive, and helm push
+# stamps the chart's OCI manifest with the archive's own
+# (org.opencontainers.image.created). Stamp them all with the commit's time:
+# the same commit then pushes the same chart digest, so a rerun of a release
+# finds its copies already in place rather than a different chart.
+epoch="$(git -C "$root" log -1 --format=%ct)"
+stamp() { # stamp PATH: set PATH, and every file under it, to the commit's time
+	python3 -I -c '
+import os, sys
+root, t = sys.argv[1], int(sys.argv[2])
+for d, _, files in os.walk(root):
+    for f in files:
+        os.utime(os.path.join(d, f), (t, t))
+    os.utime(d, (t, t))
+os.utime(root, (t, t))
+' "$1" "$epoch"
+}
+stamp "$work/natterjack"
 helm package "$work/natterjack" --version "$chart_version" --app-version "$VERSION" -d "$work" >/dev/null
 # Every image reference pins a digest, and there are three images: the agent's
 # appears twice, in its init container and its container.
@@ -85,6 +103,7 @@ images="$(helm template check "$work/natterjack-$chart_version.tgz" --set cluste
 	echo "the packaged chart does not pin all three images by digest: $(tr '\n' ' ' <<<"$images")" >&2
 	exit 1
 }
+stamp "$work/natterjack-$chart_version.tgz"
 push="$(helm push "$work/natterjack-$chart_version.tgz" "oci://$REGISTRY/charts" ${PLAIN_HTTP:+--plain-http} 2>&1)"
 chart_digest="$(sed -n 's/^Digest: *//p' <<<"$push")"
 [[ "$chart_digest" == sha256:* ]] || {
@@ -126,7 +145,8 @@ for dst in ${COPY_TO:-}; do
 		copy "$src" "$repo" "$VERSION"
 		# ko attached the SBOM under the digest's tag; it travels too.
 		sbom="sha256-${digest#sha256:}.sbom"
-		copy "${src%@*}@$(crane digest "${src%@*}:$sbom")" "$repo" "$sbom"
+		sbom_digest="$(crane digest "${src%@*}:$sbom")"
+		copy "${src%@*}@$sbom_digest" "$repo" "$sbom"
 		copied[$dst.$c]="$repo@$digest"
 		echo "$c ${copied[$dst.$c]}"
 	done

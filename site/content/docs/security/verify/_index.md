@@ -7,8 +7,8 @@ description: Check that the chart, images and CLI you install were built from th
 
 Every release is built by the
 [release workflow](https://github.com/Tessarac-LLC/natterjack/blob/main/.github/workflows/release.yml)
-from a protected tag. For releases after v1.2.12 it publishes the images
-and chart to two registries: GitHub's, `ghcr.io/tessarac-llc`, and Quay.io,
+from a protected tag. From v1.2.12 on, it publishes the images and chart to
+two registries: GitHub's, `ghcr.io/tessarac-llc`, and Quay.io,
 `quay.io/tessarac`, which has IPv6 addresses (see
 [Mirroring releases](../../mirror/#who-needs-it)); earlier releases are on
 `ghcr.io` only.
@@ -24,7 +24,7 @@ the registry you install from:
 
 ```sh
 TAG=v1.2.11
-REGISTRY=ghcr.io/tessarac-llc   # or quay.io/tessarac
+REGISTRY=ghcr.io/tessarac-llc   # or quay.io/tessarac, from v1.2.12
 ```
 
 ## Images

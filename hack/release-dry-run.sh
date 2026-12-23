@@ -62,12 +62,16 @@ for c in controller agent cli chart; do
 	ref="$(get "$c")" copy="$(copied "$c")"
 	[[ "$copy" == "$copy_registry/${ref#"$registry/"}" ]] || fail "$c was copied to $copy, not beside $ref"
 	[[ "$(crane digest "$copy")" == "${ref##*@}" ]] || fail "$copy is not the digest released"
-	# Every manifest the index names came along, for both architectures.
-	[[ "$(crane manifest "$copy")" == "$(crane manifest "$ref")" ]] || fail "$copy's manifest differs from $ref"
 done
 for c in controller agent cli; do
 	copy="$(copied "$c")"
-	crane manifest --platform linux/arm64 "$copy" >/dev/null || fail "$copy has no arm64 image"
+	# The index's digest matching proves the index came along, not the
+	# images it names: pull each architecture's from the copy.
+	for arch in amd64 arm64; do
+		[[ "$(crane digest --platform "linux/$arch" "$copy")" == "$(crane digest --platform "linux/$arch" "$(get "$c")")" ]] ||
+			fail "$copy has no linux/$arch image, or another one"
+		crane config --platform "linux/$arch" "$copy" >/dev/null || fail "$copy's linux/$arch config did not come along"
+	done
 	sbom="${copy%@*}:sha256-${copy##*sha256:}.sbom"
 	[[ "$(crane digest "$sbom")" == "$(crane digest "$(get "$c" | sed 's/@.*//'):sha256-${copy##*sha256:}.sbom")" ]] ||
 		fail "$c's SBOM is not at $sbom"
@@ -95,6 +99,21 @@ tar -xzf "$work/out/natterjack_v0.0.0-dryrun.1_$host.tar.gz" -C "$work/cli"
 for f in LICENSE NOTICE; do
 	[[ -f "$work/cli/natterjack_v0.0.0-dryrun.1_$host/$f" ]] || fail "the $host archive has no $f"
 done
+
+echo "== a rerun publishes the same digests"
+# A publish job that fails after the copies (signing, attesting) is rerun:
+# the rerun must push the same images, SBOMs and chart, so it finds them
+# already copied and finishes.
+VERSION=v0.0.0-dryrun.1 REGISTRY="$registry" COPY_TO="$copy_registry" OUT="$work/again-release" PLAIN_HTTP=1 \
+	"$root/hack/release.sh" >"$work/again-release.log" 2>&1 ||
+	fail "a rerun of the same release failed: $(grep -v '^[0-9]\{4\}/' "$work/again-release.log" | tail -3)"
+for k in controller agent cli chart; do
+	[[ "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$work/again-release/release.json" "$k")" == "$(get "$k")" ]] ||
+		fail "a rerun pushed $k under another digest"
+done
+cmp -s <(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["copies"])' "$work/again-release/release.json") \
+	<(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["copies"])' "$release") ||
+	fail "a rerun recorded other copies"
 
 echo "== a rerun never overwrites a release in the copy"
 # Point the copy's controller tag at other bytes, as a registry holding a

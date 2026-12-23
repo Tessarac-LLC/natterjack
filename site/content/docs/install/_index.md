@@ -185,15 +185,15 @@ install from Quay.io instead, as below.
 
 ### On an IPv6 cluster
 
-`ghcr.io` has no IPv6 address, so an IPv6 cluster's nodes reach it through
-NAT64, which Natterjack provides once the NAT gateways are gone. Every
-release after v1.2.12 is also on Quay.io, under the same digests, and
-Quay.io has IPv6 addresses: install from there and the nodes pull Natterjack's images
+`ghcr.io` has no IPv6 address, so an IPv6 cluster's nodes reach it over
+IPv4 or through NAT64, and once the NAT gateways are gone Natterjack
+carries both. From v1.2.12 on, every release is also on Quay.io, under the
+same digests, and Quay.io has IPv6 addresses: install from there and the nodes pull Natterjack's images
 through the egress-only internet gateway, not through Natterjack.
 
 ```sh
 helm install natterjack oci://quay.io/tessarac/charts/natterjack \
-  --version 1.2.11 --namespace natterjack --create-namespace \
+  --version 1.2.12 --namespace natterjack --create-namespace \
   --set controller.image.repository=quay.io/tessarac/natterjack-controller \
   --set agent.image.repository=quay.io/tessarac/natterjack-agent \
   --set doctor.image.repository=quay.io/tessarac/natterjack \
