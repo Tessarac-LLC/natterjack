@@ -97,6 +97,12 @@ zone, at a quiet time:
 
 ## 5. Point the private subnets at the slots
 
+Before you remove the NAT gateways, set up [a mirror of the
+releases](../mirror/) and switch the release to it (`helm upgrade` with the
+same version and the mirror's values file): once they are gone,
+Natterjack's own images reach the cluster only through Natterjack, unless
+they come from ECR.
+
 Once every node's traffic leaves through the slots, a node still needs a way
 out before its agent runs. Remove the NAT gateways and their routes, for
 example with `enable_nat_gateway = false` on the

@@ -177,6 +177,11 @@ your cluster enforces Pod Security on new namespaces, install with
 creates the namespace with the `privileged` label. The chart refuses to
 install into a namespace that enforces a stricter level.
 
+If Natterjack will be the cluster's only egress, install from your own copy
+of the release instead: [Mirroring releases](../mirror/) sets up a job that
+keeps one in ECR and shows the install command. Without it, a fix for a
+broken egress has to come in through that egress.
+
 Every value is described in the
 [Helm values reference](https://github.com/Tessarac-LLC/natterjack/blob/main/charts/natterjack/README.md#values).
 Before installing from a release, you can [verify](../security/verify/) the
@@ -341,19 +346,11 @@ internet:
    Elastic IP associations go through the `ec2` endpoint, and gateways
    sync over the nodes' private addresses. Add `ssm`, `ssmmessages` and
    `ec2messages` to reach nodes with Session Manager.
-2. **Images in the VPC's reach.** Copy the chart and images to ECR in the
-   cluster's account and region, after [verifying](../security/verify/) them
-   on GHCR. A copy keeps each image's digest, which the chart pins:
-
-   ```sh
-   for i in natterjack-controller natterjack-agent natterjack; do
-     crane copy ghcr.io/tessarac-llc/$i:v1.2.11 <account>.dkr.ecr.<region>.amazonaws.com/$i:v1.2.11
-   done
-   crane copy ghcr.io/tessarac-llc/charts/natterjack:1.2.11 <account>.dkr.ecr.<region>.amazonaws.com/charts/natterjack:1.2.11
-   ```
-
-   Install from there, pointing `controller.image.repository`,
-   `agent.image.repository` and `doctor.image.repository` at the copies.
+2. **Images in the VPC's reach.** Mirror the chart and images into ECR in
+   the cluster's account and region, as [Mirroring releases](../mirror/)
+   describes, and install from the mirror. Keep the mirror's sync job
+   running afterwards: it is also how a fixed release reaches the cluster
+   if Natterjack's egress ever fails.
 3. **Then the order above**: the Terraform module (with
    `bootstrap_route_table_ids`), the chart, a pool, a `ClusterEgressPolicy`
    with `nodeTraffic: true`.
