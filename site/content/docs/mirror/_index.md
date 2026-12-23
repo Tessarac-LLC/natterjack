@@ -7,8 +7,8 @@ description: Keep your own copy of every release, so a broken egress never stand
 
 Once Natterjack carries a cluster's egress, it also carries the way to
 repair Natterjack. The chart and images are published on GitHub's
-container registry, `ghcr.io`. A node that pulls them from there goes out
-through Natterjack's gateways. If the gateways stop working, or a release
+container registry, `ghcr.io`, and on Quay.io. A node of an IPv4 cluster
+that pulls them goes out through Natterjack's gateways. If the gateways stop working, or a release
 has a bug that breaks egress, the fixed release sits on the other side of
 the thing that is broken. Without a copy inside your AWS account, the only
 way back is to create a NAT gateway again (see
@@ -23,28 +23,72 @@ Natterjack, and you install and upgrade from that copy.
 
 ## Who needs it
 
-Every cluster whose only egress is Natterjack, IPv4 and IPv6 alike.
+Every IPv4 cluster whose only egress is Natterjack. An IPv6 cluster that
+installs from Quay.io does not depend on Natterjack for its pulls, and can
+do without one.
 
-`ghcr.io` has no IPv6 address (it publishes no `AAAA` record). On an IPv4
-cluster, a pull from it leaves through a gateway. On an IPv6 cluster, the
-pull goes through NAT64, which in a cluster without a NAT gateway is
-Natterjack's (see [IPv6 and NAT64](../nat64/)). The egress-only internet
-gateway that carries an IPv6 cluster's native IPv6 traffic cannot reach
-`ghcr.io`. Either way, the pull depends on Natterjack.
+Every release after v1.2.12 is published twice, with the same digests: on
+GitHub's registry, `ghcr.io/tessarac-llc`, and on Quay.io,
+`quay.io/tessarac`. Earlier releases are on `ghcr.io` only.
+
+- **IPv4 clusters.** Both registries are on the internet, and an IPv4
+  cluster with no NAT gateway reaches the internet only through Natterjack's
+  gateways. Whichever registry it pulls from, the pull depends on
+  Natterjack. Mirror the releases into ECR.
+- **IPv6 clusters pulling from `ghcr.io`.** `ghcr.io` has no IPv6 address (it
+  publishes no `AAAA` record). The pull goes through NAT64, which in a
+  cluster without a NAT gateway is Natterjack's (see
+  [IPv6 and NAT64](../nat64/)). It depends on Natterjack.
+- **IPv6 clusters pulling from `quay.io`.** Every host a pull from Quay.io
+  touches has an IPv6 address: `quay.io`, which answers the token and
+  manifest requests, and the content delivery hosts it redirects image
+  layers to (`cdn01.quay.io`, `cdn02.quay.io`, `cdn03.quay.io`). The pull
+  goes out through the cluster's egress-only internet gateway, which
+  carries its native IPv6 traffic, and never through Natterjack. Install
+  from Quay.io ([Installing](../install/#on-an-ipv6-cluster)) and a broken
+  Natterjack cannot keep a node from pulling the fix.
+
+The image pull runs on the node, in containerd, and EKS gives an IPv6
+cluster's nodes both an IPv4 and an IPv6 address. containerd is a Go
+program, and Go's dialer tries a host that has both kinds of address on
+IPv6 first, when the node has an IPv6 address of its own; it starts an
+IPv4 attempt only if IPv6 has not connected within 300 milliseconds, and
+keeps whichever connects first. A pull from Quay.io leaves over IPv4, and so
+through Natterjack, only when IPv6 is slow or does not work: when the node's
+subnet has no `::/0` route to the egress-only internet gateway, or a
+firewall drops the traffic. While Natterjack is broken its IPv4 path is the
+one that fails, so the pull goes over IPv6.
+
+We measured this on 2026-12-23 from a pod with only an IPv6 address: an
+anonymous pull from Quay.io (token, manifests and an image layer, whose
+digest matched) connected to IPv6 addresses only, while the same pull from
+`ghcr.io` connected through NAT64. Check it from your own cluster:
+
+```sh
+for host in quay.io cdn01.quay.io cdn02.quay.io cdn03.quay.io; do
+  dig +short AAAA "$host" | grep -q : && echo "$host has IPv6" || echo "$host: NO IPv6"
+done
+```
+
+An IPv6 cluster still gains from a mirror: it pins what the cluster runs to
+bytes you hold, keeps working through an outage at Quay.io, and covers
+anything inside the VPC that is not a node pulling an image (see the table
+below). Without one, keep the cluster's subnets routing `::/0` to the
+egress-only internet gateway.
 
 A cluster that keeps a NAT gateway for its bootstrap route does not depend on
-Natterjack to reach `ghcr.io`, but a mirror still protects it from an outage
-at GitHub and pins what it runs to bytes you hold.
+Natterjack to reach either registry, but a mirror still protects it from an
+outage at GitHub or Quay.io and pins what it runs to bytes you hold.
 
 ## What to mirror
 
 | What | Where it is published | Mirror it when |
 | --- | --- | --- |
-| Controller image | `ghcr.io/tessarac-llc/natterjack-controller` | Always |
-| Agent image | `ghcr.io/tessarac-llc/natterjack-agent` | Always |
-| `natterjack` image (`helm test`, [doctor](../doctor/)) | `ghcr.io/tessarac-llc/natterjack` | Always: `natterjack doctor` is how you check a repair |
-| Helm chart | `oci://ghcr.io/tessarac-llc/charts/natterjack` | Always, if anything inside the VPC runs `helm` (a CI runner, an Argo CD or Flux controller). A laptop outside the VPC can still reach `ghcr.io`, but installing from the mirror keeps one source for both |
-| Terraform module, CloudFormation templates, CLI archives | `github.com/Tessarac-LLC/natterjack` | Only if the machine that applies them is inside a VPC whose egress is Natterjack. `github.com` has no IPv6 address either |
+| Controller image | `ghcr.io/tessarac-llc/natterjack-controller`, `quay.io/tessarac/natterjack-controller` | Always |
+| Agent image | `ghcr.io/tessarac-llc/natterjack-agent`, `quay.io/tessarac/natterjack-agent` | Always |
+| `natterjack` image (`helm test`, [doctor](../doctor/)) | `ghcr.io/tessarac-llc/natterjack`, `quay.io/tessarac/natterjack` | Always: `natterjack doctor` is how you check a repair |
+| Helm chart | `oci://ghcr.io/tessarac-llc/charts/natterjack`, `oci://quay.io/tessarac/charts/natterjack` | Always, if anything inside the VPC runs `helm` (a CI runner, an Argo CD or Flux controller). A laptop outside the VPC can still reach either registry, but installing from the mirror keeps one source for both. On an IPv6 cluster, such a controller can pull the chart from Quay.io over IPv6 |
+| Terraform module, CloudFormation templates, CLI archives | `github.com/Tessarac-LLC/natterjack` | Only if the machine that applies them is inside a VPC whose egress is Natterjack. `github.com` has no IPv6 address either, so this holds on IPv6 clusters too |
 
 The chart pins every image by digest, and the copy keeps each digest. A
 chart installed from the mirror therefore runs only the image bytes that
@@ -113,7 +157,8 @@ node role with the AWS managed policy `AmazonEC2ContainerRegistryPullOnly`
 
 ## The sync job
 
-The job needs [crane](https://github.com/google/go-containerregistry/blob/main/cmd/crane/README.md),
+The job copies from `ghcr.io`; `quay.io/tessarac` holds the same digests
+and works as well as the source. The job needs [crane](https://github.com/google/go-containerregistry/blob/main/cmd/crane/README.md),
 [cosign](https://docs.sigstore.dev/cosign/system_config/installation/), the
 [GitHub CLI](https://cli.github.com/) with a token in `GH_TOKEN`, `helm`,
 and the AWS CLI. For each chart version on `ghcr.io` that the mirror lacks,
