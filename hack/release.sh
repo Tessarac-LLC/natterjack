@@ -104,7 +104,8 @@ images="$(helm template check "$work/natterjack-$chart_version.tgz" --set cluste
 	exit 1
 }
 stamp "$work/natterjack-$chart_version.tgz"
-push="$(helm push "$work/natterjack-$chart_version.tgz" "oci://$REGISTRY/charts" ${PLAIN_HTTP:+--plain-http} 2>&1)"
+# The created time is written in the local zone: UTC on every machine.
+push="$(TZ=UTC helm push "$work/natterjack-$chart_version.tgz" "oci://$REGISTRY/charts" ${PLAIN_HTTP:+--plain-http} 2>&1)"
 chart_digest="$(sed -n 's/^Digest: *//p' <<<"$push")"
 [[ "$chart_digest" == sha256:* ]] || {
 	echo "helm push printed no digest: $push" >&2
@@ -124,13 +125,20 @@ declare -A copied
 anon="$work/anonymous"
 mkdir -p "$anon"
 copy() { # copy SOURCE@DIGEST DESTINATION_REPOSITORY TAG
-	local digest="${1##*@}" have
-	if have="$(crane digest "$2:$3" 2>/dev/null)"; then
+	local digest="${1##*@}" have err
+	if have="$(crane digest "$2:$3" 2>"$work/digest.err")"; then
 		[[ "$have" == "$digest" ]] || {
 			echo "$2:$3 is already $have, not $digest" >&2
 			exit 1
 		}
 	else
+		# Only a registry that says the tag is not there gets a copy: any
+		# other failure (a 5xx, a timeout) could be hiding a release.
+		err="$(cat "$work/digest.err")"
+		grep -qE 'MANIFEST_UNKNOWN|NAME_UNKNOWN|status code 404' <<<"$err" || {
+			echo "cannot tell whether $2:$3 exists: $err" >&2
+			exit 1
+		}
 		crane copy "$1" "$2:$3"
 	fi
 	[[ "$(DOCKER_CONFIG="$anon" crane digest "$2@$digest")" == "$digest" ]] || {

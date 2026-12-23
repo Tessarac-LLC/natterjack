@@ -22,6 +22,10 @@ Fixes from a security assessment of v1.2.11.
   `NamespaceNotAllowed`) and its pods leave by the default route.
   `ClusterEgressPolicies` are not limited. The controller now reads
   namespaces.
+- Every release is also published on Quay.io (`quay.io/tessarac`), under
+  the same digests, signed and attested there too. Quay.io has IPv6
+  addresses, so an IPv6 cluster that installs from it pulls Natterjack's
+  images through its egress-only internet gateway, not through Natterjack.
 - Metric `natterjack_untracked_slots_unheld`: state sync slots, by pool,
   that carry the untracked security group while no gateway holds them, so
   an alert can fire while the controller cannot take it off. The state

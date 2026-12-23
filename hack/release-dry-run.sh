@@ -66,7 +66,8 @@ done
 for c in controller agent cli; do
 	copy="$(copied "$c")"
 	# The index's digest matching proves the index came along, not the
-	# images it names: pull each architecture's from the copy.
+	# manifests it names: fetch each architecture's manifest and config
+	# from the copy.
 	for arch in amd64 arm64; do
 		[[ "$(crane digest --platform "linux/$arch" "$copy")" == "$(crane digest --platform "linux/$arch" "$(get "$c")")" ]] ||
 			fail "$copy has no linux/$arch image, or another one"
@@ -114,6 +115,21 @@ done
 cmp -s <(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["copies"])' "$work/again-release/release.json") \
 	<(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["copies"])' "$release") ||
 	fail "a rerun recorded other copies"
+# The chart's created time is UTC, so a push from a machine in another zone
+# gives the same digest.
+[[ "$(crane manifest "$(get chart)" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["annotations"]["org.opencontainers.image.created"])')" == *Z ]] ||
+	fail "the chart's created time is not UTC"
+
+echo "== a copy registry that does not answer stops the release"
+# A registry that fails, rather than saying a tag is not there, may hold a
+# release under that tag: never copy over it blind.
+down="localhost:$((port + 2))/tessarac"
+if VERSION=v0.0.0-dryrun.1 REGISTRY="$registry" COPY_TO="$down" OUT="$work/down" PLAIN_HTTP=1 \
+	"$root/hack/release.sh" >"$work/down.log" 2>&1; then
+	fail "a release copied to $down, which does not answer"
+fi
+grep -q "cannot tell whether $down/natterjack-controller:v0.0.0-dryrun.1 exists" "$work/down.log" ||
+	fail "the release failed for another reason: $(grep -v '^[0-9]\{4\}/' "$work/down.log" | tail -3)"
 
 echo "== a rerun never overwrites a release in the copy"
 # Point the copy's controller tag at other bytes, as a registry holding a
