@@ -1047,7 +1047,7 @@ kubectl -n "$ns" rollout status "ds/$ds" --timeout=300s >/dev/null || fail "agen
 # seccomp filtering, and no way to gain privileges.
 # shellcheck disable=SC2016 # expanded on the node, not here
 agent_caps='for d in /proc/[0-9]*; do
-	cmd="$(tr "\0" " " <"$d/cmdline" 2>/dev/null)" || continue
+	cmd="$(tr "\0" " " 2>/dev/null <"$d/cmdline")" || continue
 	case "$cmd" in *ko-app/agent*--prepare*) ;; */ko-app/agent*) grep -E "^(CapEff|CapBnd|Seccomp|NoNewPrivs):" "$d/status"; exit 0 ;; esac
 done
 exit 1'
