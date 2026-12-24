@@ -705,9 +705,10 @@ func TestUntrackedGroupOnlyWhileHeld(t *testing.T) {
 		t.Fatalf("changes %v; want eni-1's group added", got)
 	}
 	for name, set := range map[string]func(n []Node){
-		"its node not ready":    func(n []Node) { byName(n, "gw1").Ready = false },
-		"agents see it down":    func(n []Node) { sees(n, byName(n, "gw1").Addr, "w5", "w6") },
-		"its agent not running": func(n []Node) { byName(n, "gw1").Agent.Ready = false },
+		// Not ready with a public address of its own: nothing keeps it.
+		"its node not ready, a public address its own": func(n []Node) { byName(n, "gw1").Ready = false },
+		"agents see it down":                           func(n []Node) { sees(n, byName(n, "gw1").Addr, "w5", "w6") },
+		"its agent not running":                        func(n []Node) { byName(n, "gw1").Agent.Ready = false },
 		"its agent restarting": func(n []Node) {
 			g := byName(n, "gw1")
 			g.Agent, g.AgentGone, g.LastServed = nil, t0.Add(-time.Second), "eni-1"
@@ -717,6 +718,7 @@ func TestUntrackedGroupOnlyWhileHeld(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			slots, nodes := egressCluster()
+			slots[0].FixedPublic = true
 			set(nodes)
 			p := Compute(Input{Pools: pool(syncSpec), Slots: slots, Nodes: nodes, Now: t0, AgentGrace: time.Minute})
 			if got := changes(p); !slices.Equal(got, []string{"eni-1=off"}) {
@@ -771,6 +773,7 @@ func TestUntrackedGroupOnlyWhileHeld(t *testing.T) {
 	}
 	slots, nodes = egressCluster()
 	slots[0].UntrackedOn = []string{"sg-other", "sg-untracked"}
+	slots[0].FixedPublic = true
 	byName(nodes, "gw1").Ready = false
 	p = Compute(Input{Pools: pool(syncSpec), Slots: slots, Nodes: nodes, Now: t0, AgentGrace: time.Minute})
 	if len(p.UntrackedChanges) != 1 || !slices.Equal(p.UntrackedChanges[0].Remove, []string{"sg-other", "sg-untracked"}) || p.UntrackedChanges[0].On {
@@ -887,7 +890,9 @@ func TestReconcilerUntrackedGroupFollowsTheHold(t *testing.T) {
 	if !sc.h.cloud.slots["eni-2"].Untracked {
 		t.Fatalf("eni-2, held again since its restart, has no group: ops %v", sc.h.cloud.ops)
 	}
-	// eni-1's node goes not ready: the group comes off, before the detach.
+	// eni-1's node goes not ready: its egress address moves to eni-2, so
+	// nothing public is left on it, and it keeps the group while the cloud
+	// detaches it (deadSlotUnreachable).
 	sc.h.cloud.ops = nil
 	n := &corev1.Node{}
 	if err := k8s.Get(sc.h.ctx, client.ObjectKey{Name: sc.nodeOf["eni-1"]}, n); err != nil {
@@ -898,15 +903,23 @@ func TestReconcilerUntrackedGroupFollowsTheHold(t *testing.T) {
 		t.Fatal(err)
 	}
 	sc.h.reconcile()
-	off, det := slices.Index(sc.h.cloud.ops, "untracked eni-1 off"), slices.Index(sc.h.cloud.ops, "detach eni-1")
-	if off < 0 || det < 0 || off > det {
-		t.Fatalf("ops %v; want eni-1's group off before its detach", sc.h.cloud.ops)
+	if !slices.Contains(sc.h.cloud.ops, "detach eni-1") || slices.Contains(sc.h.cloud.ops, "untracked eni-1 off") {
+		t.Fatalf("ops %v; want eni-1 detached with its group kept on", sc.h.cloud.ops)
+	}
+	// Once the cloud has let it go, the group comes off, before it is
+	// attached anywhere.
+	sc.h.cloud.ops = nil
+	sc.h.reconcile()
+	if sc.h.cloud.slots["eni-1"].Untracked {
+		t.Fatalf("ops %v; eni-1, detached, still carries the group", sc.h.cloud.ops)
 	}
 	if !sc.h.cloud.slots["eni-2"].Untracked {
 		t.Fatal("the still-held eni-2 lost its group")
 	}
-	// Taking it off fails: the detach goes on all the same.
+	// Taking it off fails: the detach goes on all the same. (eni-2 has a
+	// public address no move takes off, so it is not kept.)
 	sc.h.cloud.slots["eni-2"].Instance, sc.h.cloud.slots["eni-2"].InstanceInCluster = "i-"+sc.nodeOf["eni-2"], true
+	sc.h.cloud.slots["eni-2"].FixedPublic = true
 	n2 := &corev1.Node{}
 	if err := k8s.Get(sc.h.ctx, client.ObjectKey{Name: sc.nodeOf["eni-2"]}, n2); err != nil {
 		t.Fatal(err)
@@ -1030,5 +1043,88 @@ func TestReconcilerRemembersAFailedUntrackedAdd(t *testing.T) {
 	}
 	if _, ok := sc.h.r.untrackedFailed["eni-1"]; ok {
 		t.Fatalf("failed additions %v; want eni-1 forgotten once it carries the group", sc.h.r.untrackedFailed)
+	}
+}
+
+// A dead node's slot keeps its untracked group while the cloud detaches
+// it, but only once nothing of it is left for the internet to reach: its
+// egress address moves off this pass, and it has no public address of its
+// own. Taking it off at once cost a taken-over TCP connection 26 to 28
+// seconds on EKS, until the detach finished.
+func TestDeadSlotKeepsUntrackedGroupUntilDetached(t *testing.T) {
+	compute := func(slots []cloud.Slot, nodes []Node) Plan {
+		return Compute(Input{Pools: pool(syncSpec), Slots: slots, Nodes: nodes, Now: t0, AgentGrace: time.Minute})
+	}
+	removes := func(p Plan, slot string) bool {
+		return slices.ContainsFunc(p.UntrackedChanges, func(c UntrackedChange) bool { return c.Slot == slot && !c.On })
+	}
+	moves := func(p Plan, slot string) []string {
+		var ips []string
+		for _, m := range p.EgressMoves {
+			if m.From == slot {
+				ips = append(ips, m.IP)
+			}
+		}
+		return ips
+	}
+
+	// Its node not ready: its egress address moves to a stand-in, it is
+	// detached, and the group stays, uncounted.
+	slots, nodes := egressCluster()
+	byName(nodes, "gw1").Ready = false
+	p := compute(slots, nodes)
+	if len(moves(p, "eni-1")) == 0 {
+		t.Fatalf("moves %+v; want eni-1's egress address moved off", p.EgressMoves)
+	}
+	if !slices.ContainsFunc(p.Detaches, func(d Detach) bool { return d.Slot == "eni-1" }) {
+		t.Fatalf("detaches %+v; want eni-1 detached", p.Detaches)
+	}
+	if removes(p, "eni-1") || p.UntrackedUnheld["default"] != 0 {
+		t.Fatalf("changes %+v, unheld %v; want eni-1's group kept, not counted", p.UntrackedChanges, p.UntrackedUnheld)
+	}
+
+	// The move fails: an address stayed on it, so the group comes off in
+	// the same pass, counted.
+	p.keepUnmoved(map[string]bool{moves(p, "eni-1")[0]: true})
+	if !removes(p, "eni-1") || p.UntrackedUnheld["default"] != 1 {
+		t.Fatalf("changes %+v, unheld %v; want eni-1's group off once its address stayed", p.UntrackedChanges, p.UntrackedUnheld)
+	}
+
+	// Detaching, its addresses already gone: kept.
+	slots, nodes = egressCluster()
+	byName(nodes, "gw1").Ready = false
+	slots[0].Detaching, slots[0].SecondaryIPs = true, nil
+	if p := compute(slots, nodes); removes(p, "eni-1") {
+		t.Fatalf("changes %+v; want the detaching eni-1's group kept", p.UntrackedChanges)
+	}
+
+	// Its instance's node is gone (terminated, the Node deleted): kept.
+	slots, nodes = egressCluster()
+	nodes = slices.DeleteFunc(nodes, func(n Node) bool { return n.Name == "gw1" })
+	slots[0].Detaching, slots[0].SecondaryIPs = true, nil
+	if p := compute(slots, nodes); removes(p, "eni-1") {
+		t.Fatalf("changes %+v; want the group kept on a slot whose node is gone", p.UntrackedChanges)
+	}
+
+	for name, set := range map[string]func(s []cloud.Slot, n []Node){
+		"a public address of its own":   func(s []cloud.Slot, _ []Node) { s[0].FixedPublic = true },
+		"an address that does not move": func(s []cloud.Slot, _ []Node) { s[0].SecondaryIPs = append(s[0].SecondaryIPs, "10.0.0.99") },
+		"its node ready, gateway seen down": func(_ []cloud.Slot, n []Node) {
+			byName(n, "gw1").Ready = true
+			sees(n, byName(n, "gw1").Addr, "w5", "w6")
+		},
+		"detached already": func(s []cloud.Slot, _ []Node) { s[0].Instance, s[0].Detaching, s[0].SecondaryIPs = "", false, nil },
+		"attached to an instance outside the cluster": func(s []cloud.Slot, _ []Node) {
+			s[0].Instance, s[0].InstanceInCluster, s[0].Detaching, s[0].SecondaryIPs = "i-elsewhere", false, true, nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			slots, nodes := egressCluster()
+			byName(nodes, "gw1").Ready = false
+			set(slots, nodes)
+			if p := compute(slots, nodes); !removes(p, "eni-1") {
+				t.Fatalf("changes %+v; want eni-1's group taken off", p.UntrackedChanges)
+			}
+		})
 	}
 }

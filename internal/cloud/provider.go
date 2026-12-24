@@ -124,6 +124,12 @@ type Slot struct {
 	UntrackedOn []string
 	Untracked   bool
 	Groups      []string
+	// FixedPublic reports whether the slot has a public address that no
+	// egress move takes off it: a public IPv4 address on its primary
+	// private address, or any IPv6 address or prefix. A slot without one,
+	// once its secondary addresses have moved away, has no address the
+	// internet can reach.
+	FixedPublic bool
 	// ForeignGroups are the slot's security groups not tagged
 	// natterjack.io/cluster with this cluster's name. The controller may
 	// write a slot's groups only when every one is tagged (its IAM policy),

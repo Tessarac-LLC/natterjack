@@ -9,6 +9,18 @@ but not published is listed under the release that shipped its changes.
 The release workflow publishes a version only if this file has an entry for
 it, and puts that entry at the top of the GitHub release notes.
 
+## [1.2.13] - 2026-12-24
+
+### Fixed
+
+- With state sync, a TCP connection taken over from a gateway that died
+  could stall for 26 to 28 seconds (no data lost): the controller took the
+  untracked security group off the dead slot while EC2 still had it
+  attached, and the connection's packets, leaving the stand-in, reached
+  nothing until the detach finished. A slot leaving a node that is not
+  ready now keeps the group until EC2 has detached it, once its egress
+  address has moved off and it has no public address of its own.
+
 ## [1.2.12] - 2026-12-24
 
 Fixes from a security assessment of v1.2.11.

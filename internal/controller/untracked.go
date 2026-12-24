@@ -64,11 +64,33 @@ func planUntracked(in Input, p *Plan, byInstance map[string]*Node) {
 	for _, d := range p.Detaches {
 		leaving[d.Slot] = true
 	}
+	movingOff := map[string][]string{}
+	for _, m := range p.EgressMoves {
+		if m.From != "" {
+			movingOff[m.From] = append(movingOff[m.From], m.IP)
+		}
+	}
 	for _, s := range in.Slots {
 		if s.UntrackedGroup == "" && !s.Untracked {
 			continue
 		}
 		pool := l.poolOf[s.ID]
+		if s.Untracked && pool != "" && sync[pool] && len(s.ForeignGroups) == 0 && (leaving[s.ID] || s.Detaching) {
+			if ips, ok := deadSlotUnreachable(s, byInstance, movingOff[s.ID]); ok {
+				// Kept until the cloud lets the slot go (see
+				// deadSlotUnreachable); taken off this pass after all if
+				// an address it counts on moving away does not move
+				// (Plan.keepUnmoved).
+				if p.untrackedKept == nil {
+					p.untrackedKept = map[string]keptUntracked{}
+				}
+				p.untrackedKept[s.ID] = keptUntracked{
+					change: UntrackedChange{Pool: pool, Slot: s.ID, Remove: slices.Clone(s.UntrackedOn), Reason: "the slot leaves its node, and an address it was to give up stayed on it"},
+					ips:    ips,
+				}
+				continue
+			}
+		}
 		want, why := false, ""
 		switch {
 		case pool == "":
@@ -128,6 +150,48 @@ func planUntracked(in Input, p *Plan, byInstance map[string]*Node) {
 		}
 		p.UntrackedChanges = append(p.UntrackedChanges, c)
 	}
+}
+
+// keptUntracked is a dead node's slot that keeps its untracked group while
+// the cloud detaches it: change takes it off, and the reconciler applies it
+// after all if any of ips (the secondary addresses this pass moves off the
+// slot) does not move.
+type keptUntracked struct {
+	change UntrackedChange
+	ips    []string
+}
+
+// deadSlotUnreachable reports whether slot s, leaving a node that is not
+// ready (or an instance of the cluster no node stands for), keeps its
+// untracked group until the cloud has let it go, and which of its
+// addresses must move away this pass for that.
+//
+// Taking the group off the moment the node failed, while EC2 still had the
+// interface attached, cost a taken-over TCP connection 26 to 28 seconds on
+// EKS: its packets left the stand-in and none reached the server until the
+// dead slot's detach finished, while the other connections of the same
+// address carried on. The group stays only where no address of the slot is
+// left for the internet to reach: every secondary address moves off this
+// pass, and none it keeps is public (FixedPublic). Its private address then
+// admits, besides the VPC every slot admits, only what the VPC routes to it
+// from elsewhere (a peering, a VPN), and only until the detach the
+// controller forced finishes: seconds, well before a rebooted host could
+// configure the interface.
+func deadSlotUnreachable(s cloud.Slot, byInstance map[string]*Node, movingOff []string) ([]string, bool) {
+	if s.Instance == "" || s.FixedPublic {
+		return nil, false
+	}
+	if n := byInstance[s.Instance]; n != nil && n.Ready {
+		return nil, false
+	} else if n == nil && !s.InstanceInCluster {
+		return nil, false
+	}
+	for _, ip := range s.SecondaryIPs {
+		if !slices.Contains(movingOff, ip) {
+			return nil, false
+		}
+	}
+	return slices.Clone(movingOff), true
 }
 
 // slotHeld reports whether slot s is held by its gateway, or why not.

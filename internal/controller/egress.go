@@ -729,6 +729,20 @@ func (p *Plan) keepUnmoved(failed map[string]bool) {
 	if len(failed) == 0 {
 		return
 	}
+	// A dead node's slot keeps its untracked group only once none of its
+	// addresses is left for the internet to reach: one that stayed on it
+	// takes the group off this pass, as for any slot that is not held.
+	for _, slot := range slices.Sorted(maps.Keys(p.untrackedKept)) {
+		k := p.untrackedKept[slot]
+		if slices.ContainsFunc(k.ips, func(ip string) bool { return failed[ip] }) {
+			p.UntrackedChanges = append(p.UntrackedChanges, k.change)
+			if p.UntrackedUnheld == nil {
+				p.UntrackedUnheld = map[string]int{}
+			}
+			p.UntrackedUnheld[k.change.Pool]++
+			delete(p.untrackedKept, slot)
+		}
+	}
 	from := map[string]string{}
 	reclaim := map[string]EgressMove{}
 	for _, m := range p.EgressMoves {

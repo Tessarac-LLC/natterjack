@@ -176,6 +176,7 @@ func (p *Provider) Slots(ctx context.Context, d cloud.Discovery) ([]cloud.Slot, 
 		if e.Association != nil {
 			s.PublicIP = aws.ToString(e.Association.PublicIp)
 		}
+		s.FixedPublic = s.PublicIP != "" || len(e.Ipv6Addresses) > 0 || len(e.Ipv6Prefixes) > 0
 		s.TargetIP = s.Tags[v1.TagTargetIP]
 		for _, a := range e.PrivateIpAddresses {
 			if !aws.ToBool(a.Primary) && aws.ToString(a.PrivateIpAddress) != "" {

@@ -301,7 +301,22 @@ reach). The controller takes the group off before it detaches a slot, and
 as soon as any of those stops: a node that dies or reboots is seen down
 by its peers' probes within about two seconds, and its agent's container
 is not ready again until the agent runs, so the group is off long before a
-rebooted host could configure the interface. Taking it off is retried
+rebooted host could configure the interface.
+
+One slot keeps it a little longer: a slot leaving a node that is not ready
+(or whose node is gone), once nothing of it is left for the internet to
+reach. Its egress address moves to the stand-in in the same pass, and it
+has no public address of its own (no Elastic IP on its primary address,
+no IPv6 address). It keeps the group until EC2 has detached it, a detach
+the controller forces, then loses it before it is attached anywhere.
+Taking the group off while EC2 still had the dead slot attached stalled a
+taken-over TCP connection on EKS for 26 to 28 seconds: its packets left
+the stand-in and none reached the server until the detach finished. While
+the group stays, the slot's private address admits, besides the VPC that
+every slot admits, only what the VPC routes to it from elsewhere (a
+peering, a VPN), for the seconds the forced detach takes. If its egress
+address cannot be moved off, the group comes off in that same pass, as
+for any slot. Taking it off is retried
 if it fails (a Warning `UntrackedGroupFailed`, and a pass again within
 10 seconds); a failure does not fail the pass, so every other timed step
 (an agent's grace, a drain's deadline, a route waiting for its stand-in)

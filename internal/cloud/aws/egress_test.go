@@ -364,3 +364,26 @@ func TestSeveralUntrackedGroups(t *testing.T) {
 		t.Fatalf("after taking them off: untracked %v, groups %v, %d calls", s.Untracked, s.Groups, len(f.modified))
 	}
 }
+
+// FixedPublic is a public address no egress move takes off the slot: one on
+// its primary address, or any IPv6 address or prefix. An egress slot whose
+// Elastic IP is on its egress address has none.
+func TestSlotFixedPublic(t *testing.T) {
+	f := withEIP(newFake(egressENI("10.0.1.30")), &cloud.Association{Slot: "eni-a", PrivateIP: "10.0.1.30"})
+	if got := slots(t, f)["eni-a"]; got.FixedPublic {
+		t.Fatalf("an egress slot with its Elastic IP on its egress address: FixedPublic, %+v", got)
+	}
+	if got := slots(t, newFake(goodENI("eni-a", "us-east-2a")))["eni-a"]; !got.FixedPublic {
+		t.Fatalf("a slot with a public address on its primary address: not FixedPublic, %+v", got)
+	}
+	e := egressENI("10.0.1.30")
+	e.Ipv6Addresses = []types.NetworkInterfaceIpv6Address{{Ipv6Address: aws.String("2600:1f14::10")}}
+	if got := slots(t, withEIP(newFake(e), nil))["eni-a"]; !got.FixedPublic {
+		t.Fatalf("a slot with an IPv6 address: not FixedPublic, %+v", got)
+	}
+	e = egressENI("10.0.1.30")
+	e.Ipv6Prefixes = []types.Ipv6PrefixSpecification{{Ipv6Prefix: aws.String("2600:1f14::/80")}}
+	if got := slots(t, withEIP(newFake(e), nil))["eni-a"]; !got.FixedPublic {
+		t.Fatalf("a slot with an IPv6 prefix: not FixedPublic, %+v", got)
+	}
+}

@@ -243,6 +243,11 @@ type Plan struct {
 	// network stack keeps it out. Removals put it back to 0; a count that
 	// stays up means they keep failing (natterjack_untracked_slots_unheld).
 	UntrackedUnheld map[string]int
+	// untrackedKept are the dead nodes' slots that keep their untracked
+	// group while the cloud detaches them (deadSlotUnreachable), by slot:
+	// keepUnmoved takes it off after all when an address the slot was to
+	// give up stays on it.
+	untrackedKept map[string]keptUntracked
 	// MovedRoutes is, by pool, what AnnotationMovedRoutes should hold once
 	// every route move of this pass succeeded: nil or empty clears it.
 	// routeAdds are the routes it starts remembering this pass (moving
