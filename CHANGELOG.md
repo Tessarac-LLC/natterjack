@@ -9,7 +9,7 @@ but not published is listed under the release that shipped its changes.
 The release workflow publishes a version only if this file has an entry for
 it, and puts that entry at the top of the GitHub release notes.
 
-## [1.2.12] - 2026-12-18
+## [1.2.12] - 2026-12-24
 
 Fixes from a security assessment of v1.2.11.
 
