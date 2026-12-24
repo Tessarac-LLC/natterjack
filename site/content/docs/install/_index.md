@@ -180,7 +180,30 @@ install into a namespace that enforces a stricter level.
 If Natterjack will be the cluster's only egress, install from your own copy
 of the release instead: [Mirroring releases](../mirror/) sets up a job that
 keeps one in ECR and shows the install command. Without it, a fix for a
-broken egress has to come in through that egress.
+broken egress has to come in through that egress. An IPv6 cluster can
+install from Quay.io instead, as below.
+
+### On an IPv6 cluster
+
+`ghcr.io` has no IPv6 address, so an IPv6 cluster's nodes reach it over
+IPv4 or through NAT64, and once the NAT gateways are gone Natterjack
+carries both. From v1.2.12 on, every release is also on Quay.io, under the
+same digests, and Quay.io has IPv6 addresses: install from there and the nodes pull Natterjack's images
+through the egress-only internet gateway, not through Natterjack.
+
+```sh
+helm install natterjack oci://quay.io/tessarac/charts/natterjack \
+  --version 1.2.12 --namespace natterjack --create-namespace \
+  --set controller.image.repository=quay.io/tessarac/natterjack-controller \
+  --set agent.image.repository=quay.io/tessarac/natterjack-agent \
+  --set doctor.image.repository=quay.io/tessarac/natterjack \
+  --set clusterName=prod-east --set controller.aws.region=us-east-1
+```
+
+The chart keeps its digests, so the nodes pull the same signed bytes as from
+`ghcr.io`. Pass the same three repositories on every upgrade. Why this
+removes the dependency on Natterjack, and what it still leaves to a mirror,
+is in [Mirroring releases](../mirror/#who-needs-it).
 
 Every value is described in the
 [Helm values reference](https://github.com/Tessarac-LLC/natterjack/blob/main/charts/natterjack/README.md#values).

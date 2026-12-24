@@ -1,11 +1,14 @@
 name: release
 
 # A release is a tag vMAJOR.MINOR.PATCH[-PRERELEASE] on a commit of
-# main. It publishes multi-arch images and the chart to GHCR, signs each
-# with cosign (keyless, this workflow's identity), attaches SBOMs and SLSA
-# build provenance, and creates the GitHub release with the CLI archives,
-# which carry provenance too, signs every release file with cosign, and
-# lists the chart on Artifact Hub.
+# main. It publishes multi-arch images and the chart to GHCR and copies them,
+# by digest, to Quay.io, whose registry and blob hosts have IPv6 addresses
+# (GHCR has none), so an IPv6 cluster pulls a release through its
+# egress-only internet gateway instead of NAT64. It signs every copy with
+# cosign (keyless, this workflow's identity), attaches SBOMs and SLSA build
+# provenance in both registries, and creates the GitHub release with the CLI
+# archives, which carry provenance too, signs every release file with
+# cosign, and lists the chart on Artifact Hub.
 on:
   push:
     tags: ["v*.*.*"]
@@ -20,6 +23,11 @@ env:
   GOWORK: "off"
   GOTOOLCHAIN: local
   REGISTRY: ghcr.io/tessarac-llc
+  # hack/release.sh copies the release here. The Quay.io organization's
+  # robot account federates this workflow's OIDC token, for the release
+  # environment only: there is no stored Quay password.
+  COPY_TO: quay.io/tessarac
+  QUAY_ROBOT: tessarac+natterjack_release
 
 jobs:
   verify:
@@ -83,7 +91,7 @@ jobs:
     permissions:
       contents: read
       packages: write # push images and the chart to ghcr.io
-      id-token: write # keyless signing and provenance
+      id-token: write # keyless signing, provenance, and the Quay.io login
       attestations: write # record build provenance attestations
     steps:
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -106,6 +114,25 @@ jobs:
         run: |
           echo "$TOKEN" | crane auth login ghcr.io -u "$ACTOR" --password-stdin
           echo "$TOKEN" | helm registry login ghcr.io -u "$ACTOR" --password-stdin
+      # The robot's federation accepts a token whose subject is this
+      # repository's release environment and whose audience is quay; Quay
+      # answers with a push token that lasts an hour. Every repository must
+      # already exist and be public: a repository Quay creates on first push
+      # is private, and nobody could pull that release.
+      - name: Log in to Quay.io
+        run: |
+          for repo in natterjack-controller natterjack-agent natterjack charts/natterjack; do
+            public="$(curl -fsS "https://quay.io/api/v1/repository/${COPY_TO#quay.io/}/$repo?includeTags=false" | jq -r .is_public)" ||
+              { echo "::error::$COPY_TO/$repo does not exist or is not public"; exit 1; }
+            [[ "$public" == true ]] || { echo "::error::$COPY_TO/$repo is not public"; exit 1; }
+          done
+          oidc="$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=quay" | jq -r .value)"
+          echo "::add-mask::$oidc"
+          token="$(curl -fsS -u "$QUAY_ROBOT:$oidc" https://quay.io/oauth2/federation/robot/token | jq -r .token)"
+          [[ -n "$token" && "$token" != null ]] || { echo "::error::Quay.io returned no token for $QUAY_ROBOT"; exit 1; }
+          echo "::add-mask::$token"
+          echo "$token" | crane auth login quay.io -u "$QUAY_ROBOT" --password-stdin
       - name: Build and push images and chart
         id: release
         env:
@@ -113,13 +140,21 @@ jobs:
         run: |
           OUT=dist ./hack/release.sh
           for k in controller agent cli chart; do
-            echo "$k=$(jq -r ".$k" dist/release.json | sed 's/.*@//')" >>"$GITHUB_OUTPUT"
+            ref="$(jq -r ".$k" dist/release.json)"
+            # The provenance steps attest the copy under the same digest.
+            [[ "$(jq -r --arg d "$COPY_TO" ".copies[\$d].$k" dist/release.json)" == "$COPY_TO/${ref#"$REGISTRY/"}" ]] ||
+              { echo "::error::$k was not copied to $COPY_TO under its digest"; exit 1; }
+            echo "$k=${ref##*@}" >>"$GITHUB_OUTPUT"
           done
           jq . dist/release.json >>"$GITHUB_STEP_SUMMARY"
+      # Each registry holds its own signatures, so either verifies without
+      # the other.
       - name: Sign images and chart
         run: |
-          for k in controller agent cli chart; do
-            cosign sign --yes "$(jq -r ".$k" dist/release.json)"
+          refs="$(jq -r '.controller, .agent, .cli, .chart, (.copies[] | .controller, .agent, .cli, .chart)' dist/release.json)"
+          [[ "$(grep -c . <<<"$refs")" == 8 ]] || { echo "::error::release.json lists $(grep -c . <<<"$refs") references, not 8"; exit 1; }
+          for ref in $refs; do
+            cosign sign --yes "$ref"
           done
       - name: Controller provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -148,6 +183,30 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ env.REGISTRY }}/charts/natterjack
+          subject-digest: ${{ steps.release.outputs.chart }}
+          push-to-registry: true
+      - name: Controller provenance on Quay.io
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.COPY_TO }}/natterjack-controller
+          subject-digest: ${{ steps.release.outputs.controller }}
+          push-to-registry: true
+      - name: Agent provenance on Quay.io
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.COPY_TO }}/natterjack-agent
+          subject-digest: ${{ steps.release.outputs.agent }}
+          push-to-registry: true
+      - name: CLI image provenance on Quay.io
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.COPY_TO }}/natterjack
+          subject-digest: ${{ steps.release.outputs.cli }}
+          push-to-registry: true
+      - name: Chart provenance on Quay.io
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.COPY_TO }}/charts/natterjack
           subject-digest: ${{ steps.release.outputs.chart }}
           push-to-registry: true
       # The release carries its own proof: a cosign bundle next to every file
@@ -215,6 +274,7 @@ jobs:
           controller="$(jq -r .controller dist/release.json)"
           agent="$(jq -r .agent dist/release.json)"
           cli="$(jq -r .cli dist/release.json)"
+          quay="$(jq -r '.copies | keys[0]' dist/release.json)"
           chart_version="$(jq -r .chartVersion dist/release.json)"
           identity="https://github.com/$REPO/.github/workflows/release.yml@refs/tags/$TAG"
           # The changelog entry leads the notes; verify refused a tag without one.
@@ -238,6 +298,19 @@ jobs:
           - \`$controller\`
           - \`$agent\`
           - \`$cli\` (\`natterjack doctor\`, run by \`helm test\`)
+
+          The same images and chart, with the same digests, are on Quay.io,
+          whose registry has IPv6 addresses: an IPv6 cluster pulls them through
+          its egress-only internet gateway rather than through NAT64.
+
+          \`\`\`sh
+          helm install natterjack oci://$quay/charts/natterjack --version $chart_version \\
+            --namespace natterjack --create-namespace \\
+            --set controller.image.repository=$quay/natterjack-controller \\
+            --set agent.image.repository=$quay/natterjack-agent \\
+            --set doctor.image.repository=$quay/natterjack \\
+            --set clusterName=<cluster> --set controller.aws.region=<region>
+          \`\`\`
 
           ## Check the installation
 
