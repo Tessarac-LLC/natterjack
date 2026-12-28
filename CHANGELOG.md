@@ -9,6 +9,23 @@ but not published is listed under the release that shipped its changes.
 The release workflow publishes a version only if this file has an entry for
 it, and puts that entry at the top of the GitHub release notes.
 
+## [1.2.14] - 2026-12-28
+
+A gateway node's own pods keep their flows through other gateways.
+
+### Fixed
+
+- A node that starts serving a slot no longer drops its own pods' flows
+  that another gateway carries over GENEVE, on CNIs whose pod links have
+  no host address (Calico). The kernel checks the source of each such
+  packet with a lookup as if it came out of the tunnel, and the gateway's
+  rule that takes tunnel traffic into its namespace caught that lookup;
+  the loose reverse path filter then dropped the packet, TCP and UDP
+  alike. The gateway's table now hands the node's steered pod addresses
+  back to the main table, so the check finds each pod's own link. A
+  packet out of the tunnel to one of those pods is still dropped.
+  WireGuard pools were not affected.
+
 ## [1.2.13] - 2026-12-28
 
 Open connections survive a short gateway pause, and clients of connections
@@ -407,6 +424,7 @@ The first release.
 - End-to-end suites on kind (kindnet, Cilium, Calico, Istio, Linkerd) and on
   EKS with no NAT gateway.
 
+[1.2.14]: https://github.com/Tessarac-LLC/natterjack/compare/v1.2.13...v1.2.14
 [1.2.13]: https://github.com/Tessarac-LLC/natterjack/compare/v1.2.12...v1.2.13
 [1.2.12]: https://github.com/Tessarac-LLC/natterjack/compare/v1.2.11...v1.2.12
 [1.2.11]: https://github.com/Tessarac-LLC/natterjack/compare/v1.2.9...v1.2.11
