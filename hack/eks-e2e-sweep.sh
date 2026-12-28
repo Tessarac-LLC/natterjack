@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Readies a test/eks run for `terraform destroy` after a run that stopped
 # part-way: deletes the filler interfaces hack/eks-e2e.sh creates outside
-# Terraform, and detaches every slot the controller left attached (Terraform
-# cannot delete an interface in use).
+# Terraform, detaches every slot the controller left attached (Terraform
+# cannot delete an interface in use), and deletes the detached interfaces AWS
+# left in the run's VPCs.
 #
 # Usage: TF_VAR_run_id=… [REGION=us-east-2] hack/eks-e2e-sweep.sh
 set -euo pipefail
@@ -41,3 +42,20 @@ while read -r id att; do
 	[[ -n "$id" ]] || continue
 	detach "$id" "$att"
 done < <(enis "Name=tag:natterjack.io/cluster,Values=$cluster")
+
+# Interfaces AWS made in the run's VPCs and left behind, such as one the VPC
+# CNI attached to a node that was then terminated: nothing tags them with the
+# run, and while one stays the subnet it sits in cannot be deleted. Only
+# detached ones that this account owns are deleted; AWS removes its own
+# (requester-managed) interfaces itself.
+vpcs="$(ec2 describe-vpcs --filters "Name=tag:natterjack.io/e2e,Values=$TF_VAR_run_id" \
+	--query "Vpcs[].VpcId" --output text | tr "\t" ,)"
+if [[ -n "$vpcs" && "$vpcs" != None ]]; then
+	while IFS=$'\t' read -r id desc; do
+		[[ -n "$id" ]] || continue
+		echo "deleting leftover $id ($desc)"
+		ec2 delete-network-interface --network-interface-id "$id" || true
+	done < <(ec2 describe-network-interfaces --filters "Name=vpc-id,Values=$vpcs" \
+		Name=status,Values=available Name=requester-managed,Values=false \
+		--query 'NetworkInterfaces[].[NetworkInterfaceId,Description]' --output text)
+fi
