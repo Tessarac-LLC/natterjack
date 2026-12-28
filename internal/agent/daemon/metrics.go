@@ -75,6 +75,14 @@ var (
 		Name: "natterjack_agent_nftables_refresh_fallbacks_total",
 		Help: "Applies whose nftables tables the kernel would not update in place, so the agent replaced them whole; each may drop a new connection. Above 0, the kernel refuses an in-place update the agent relies on: report it with the kernel version and the agent's log.",
 	}, func() float64 { return float64(dataplane.TableFallbacks()) })
+	resetsRecorded = prometheus.NewCounterFunc(prometheus.CounterOpts{
+		Name: "natterjack_agent_flushed_connections_recorded_total",
+		Help: "TCP connections this node flushed (their gateway failed, or is gone or replaced) and recorded, so that the node answers their next packet with a reset and their clients reconnect at once.",
+	}, func() float64 { return float64(dataplane.ResetsRecorded()) })
+	resetsDropped = prometheus.NewCounterFunc(prometheus.CounterOpts{
+		Name: "natterjack_agent_flushed_connections_unrecorded_total",
+		Help: "TCP connections this node flushed but could not record for a reset (more than 65536 recorded in 15 minutes, or the kernel refused; see the agent's log): their clients wait for their own timeout.",
+	}, func() float64 { return float64(dataplane.ResetsDropped()) })
 	divertedPackets atomic.Uint64
 	divertedTotal   = prometheus.NewCounterFunc(prometheus.CounterOpts{
 		Name: "natterjack_agent_ebpf_diverted_packets_total",
@@ -90,6 +98,7 @@ var (
 func init() {
 	metrics.Registry.MustRegister(gatewaysDown, gatewayServing, problemCount, applyFailures, selfTestFailuresTotal, steeringMode, divertedTotal,
 		stateSyncRunning, stateSyncWaitsExpired, steeredFollowing, steeredWaitsExpired, steeredGhostsEvicted, tableFallbacks,
+		resetsRecorded, resetsDropped,
 		nat64Collector{}, gwlbCollector{})
 }
 

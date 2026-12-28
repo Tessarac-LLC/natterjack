@@ -341,6 +341,20 @@ whole`, replaces the tables whole, and counts it in
 works, but each such apply may drop a new connection. A count above 0 is
 worth a report, with the node's kernel version and that log line.
 
+When it flushes the flows of a gateway that failed, or that is gone or
+replaced, the agent records the TCP connections among them so that the
+node resets each at its next packet (see
+[Failure and repair](../concepts/#failure-and-repair)). It logs `recorded
+flushed TCP connections to reset at their next packet` with the count, and
+counts them in `natterjack_agent_flushed_connections_recorded_total`. A
+node keeps at most 65,536 records, each for 15 minutes. Connections beyond
+that, or any the kernel refused, are logged as `could not record flushed
+TCP connections to reset` and counted in
+`natterjack_agent_flushed_connections_unrecorded_total`: their clients wait
+for their own timeout. The records are the `flushed` set of the agent's
+`ip natterjack` table, and of its `ip6 natterjack` table for NAT64 (`nft
+list set ip natterjack flushed`).
+
 ### natterjack.io/tunnel-ports
 
 `True`, reason `Published`: the message lists the tunnel ports the node

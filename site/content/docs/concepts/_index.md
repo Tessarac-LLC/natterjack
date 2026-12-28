@@ -212,12 +212,28 @@ new connections and retries succeed at once. The flows that were open
 through the gateway keep their route to it for `probe.flushAfterMilliseconds`
 more (5 seconds by default). If the gateway answers again within that time,
 as one whose instance only stalled does, none of them is lost. If it does
-not, the agent flushes them, and their next packets go to a live gateway.
-Those connections cannot go on, because their public source address has
-changed. A gateway whose pod is gone or replaced has its flows flushed at
-once. The `natterjack.io/gateways-down` condition, which the controller's
-route failover below acts on, does not wait for the flush. With
-[state sync](../state-sync/), open connections through a dead gateway
+not, the agent flushes them. A gateway whose pod is gone or replaced has its
+flows flushed at once. The `natterjack.io/gateways-down` condition, which the
+controller's route failover below acts on, does not wait for the flush.
+
+A flushed TCP connection cannot go on, because its public source address
+would change. The server answers its next packet with a reset, but on AWS
+the new gateway's security group drops that reset: its interface never saw
+the connection start. So the node resets these connections itself. It
+records each TCP connection it flushes, and answers that connection's next
+packet from the client with a TCP reset instead of steering it, so the
+client fails at once and can reconnect instead of waiting for its own
+timeout (about 15 minutes on Linux). Only connections the agent flushed are
+reset, and never a new connection's first packet: a connection that reuses
+an address and port after its SYN is answered, or one whose conntrack entry
+was lost some other way, goes on. A record lasts 15 minutes, which covers
+Linux's default retransmission window; a connection that sends nothing for
+longer is not reset and times out as before. A node keeps at most 65,536
+records at a time (some 3 MB of kernel memory); a flush beyond that is
+counted in `natterjack_agent_flushed_connections_unrecorded_total`. UDP and
+ICMP flows are not reset: their next packets go through a live gateway.
+
+With [state sync](../state-sync/), open connections through a dead gateway
 survive instead, steered, route-table
 and load-balanced alike: another gateway of the zone takes over the dead
 gateway's public address and its connections, and source nodes send the

@@ -839,6 +839,11 @@ streams_broke() {
 # final one last.
 start_steered() {
 	local node="$1" pub="$2" secs="$3" p first
+	# An earlier step's namespace, deleted without waiting, must be gone:
+	# nothing can be created in one that is terminating.
+	kubectl wait --for=delete namespace/steer --timeout=180s >/dev/null 2>&1 || true
+	[[ "$(kubectl get namespace steer -o jsonpath='{.status.phase}' 2>/dev/null || true)" != Terminating ]] ||
+		fail "namespace steer is still terminating after 180s"
 	kubectl create namespace steer --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 	kubectl apply -f - >/dev/null <<EOF
 apiVersion: natterjack.io/v1alpha1
@@ -1760,6 +1765,32 @@ step "failover"
 # (200ms x 5) new flows from zone-a take zone-b's gateway; the slot then
 # moves to another zone-a node once Kubernetes marks the dead node not
 # ready, and flows come back to zone-a's Elastic IP.
+#
+# A steered TCP connection through it cannot go on from zone b's address,
+# and the fake VPC drops the server's reset to zone b's slot, which never
+# saw the connection start: the source node resets it itself, at its next
+# packet. A steered UDP flow is steered to zone b and goes on. A steered
+# connection through zone b's gateway, open meanwhile, is untouched.
+start_steered "$pod_a" 198.51.100.11 60
+kubectl -n app exec steered-b -c c -- wget -qO- -T 30 "http://$(at 203.0.113.9)/stream?seconds=120" \
+	>"$work/failover-b.out" 2>"$work/failover-b.err" &
+unrelated=$!
+eventually 30 "steered-b's stream started" test -s "$work/failover-b.out"
+# steered_reset: the TCP connection through the dead gateway was reset
+# within 15 s of its last answer (the probes' second, the flush delay if
+# any, and the client's retransmission backoff), and the UDP flow went on
+# from zone b's address.
+steered_reset() {
+	local tcp udp
+	tcp="$(kubectl -n steer logs stream-tcp | tail -n 1)"
+	jq -e '(.partial | not) and (.err // "" | test("connection reset by peer")) and .errMs - .lastMs <= 15000' <<<"$tcp" >/dev/null ||
+		fail "the steered TCP connection through the dead gateway was not reset within 15 s of its last answer: $tcp; $(steered_state)"
+	udp="$(kubectl -n steer logs stream-udp | tail -n 1)"
+	jq -e '(.partial | not) and (.sources | length) >= 2 and (.sources | map(startswith("198.51.100.21:")) | any) and .lastMs >= 57000' <<<"$udp" >/dev/null ||
+		fail "the steered UDP flow through the dead gateway was not steered to zone b: $udp; $(steered_state)"
+	echo "steered TCP reset $(($(jq -r '.errMs - .lastMs' <<<"$tcp"))) ms after its last answer ($(jq -r .err <<<"$tcp")); steered UDP went on from $(jq -r '.sources | join(" then ")' <<<"$udp")"
+	kubectl delete namespace steer --wait=false >/dev/null
+}
 if ! v6; then
 	# Without state sync, a routed instance's open flows break with their
 	# gateway: their next packets leave from zone b's address.
@@ -1790,6 +1821,16 @@ if ! v6; then
 	eventually 90 "the long flows finish" streams_done
 	streams_broke 60
 fi
+eventually 120 "the steered flows through the dead gateway finish" steered_done
+steered_reset
+before="$(wc -l <"$work/failover-b.out")"
+sleep 3
+kill -0 "$unrelated" 2>/dev/null || fail "steered-b's connection through zone b ended in zone a's failover: $(tail -n 2 "$work/failover-b.out") $(cat "$work/failover-b.err")"
+(($(wc -l <"$work/failover-b.out") > before)) || fail "steered-b's connection through zone b stalled in zone a's failover"
+grep -aqv '^198\.51\.100\.21 ' "$work/failover-b.out" && fail "steered-b's connection changed address in zone a's failover: $(grep -av '^198\.51\.100\.21 ' "$work/failover-b.out" | head -n 1)"
+kill "$unrelated" 2>/dev/null || true
+wait "$unrelated" 2>/dev/null || true
+echo "steered-b's connection through zone b went on through zone a's failover ($(wc -l <"$work/failover-b.out" | tr -d ' ') lines)"
 moved() { [[ "$(slot eni-a1 state)" == Active && "$(slot eni-a1 node)" != "$gw_a" ]]; }
 eventually 240 "eni-a1 moves off the dead node" moved
 eventually 120 "steered-a leaves from the same Elastic IP" from_is steered-a 203.0.113.9 198.51.100.11

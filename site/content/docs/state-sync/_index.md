@@ -217,7 +217,8 @@ gateway holds the address, their packets are dropped (TCP sends them again; a ho
 gets an error), never sent out of the node's own routes, and the dead
 gateway's mark takes no new connection. After `agent.steeredTakeoverWait`
 (60 seconds; it cannot be 0) with no gateway holding the address, they
-are flushed as without state sync, and end
+are flushed as without state sync, and end: their TCP connections are
+reset at their next packet, as without state sync
 (`natterjack_agent_steered_waits_expired_total`). A dead gateway whose
 agent pod is gone keeps its packet mark on each source node until none of
 its connections is left there, for at most `agent.steeredGhostMaxAge`

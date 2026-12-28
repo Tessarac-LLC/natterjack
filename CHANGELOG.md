@@ -11,7 +11,8 @@ it, and puts that entry at the top of the GitHub release notes.
 
 ## [1.2.13] - 2026-12-27
 
-Open connections survive a short gateway pause.
+Open connections survive a short gateway pause, and clients of connections
+through a lost gateway reconnect at once.
 
 ### Added
 
@@ -25,12 +26,36 @@ Open connections survive a short gateway pause.
   state sync gateways that a peer can take over still wait for their egress
   address, and the `natterjack.io/gateways-down` condition, and so the
   controller's route failover, keeps its timing.
+- Metrics `natterjack_agent_flushed_connections_recorded_total` and
+  `natterjack_agent_flushed_connections_unrecorded_total`: TCP connections
+  a node flushed and recorded for a reset, and those it could not record
+  (their clients time out as before).
 
 ### Changed
 
 - On upgrade, every pool takes the 5 second default: a gateway that is
   really dead has its open flows moved 5 seconds later than before. Set
   `flushAfterMilliseconds: 0` for the old behaviour.
+
+### Fixed
+
+- When an agent flushes the flows of a gateway that failed, or is gone or
+  replaced, the TCP connections among them no longer hang until the
+  client's own timeout (about 15 minutes on Linux). Their next packets
+  went out through another gateway, from another public address, and the
+  server's reset was dropped by that gateway's security group. The
+  node now answers each such connection's next packet with a TCP reset
+  itself, so the client fails at once and can reconnect. This covers
+  IPv4 and NAT64, pods and the node itself, and `nftables` and `ebpf`
+  steering. Only connections the agent flushed are reset, never a new
+  connection's first packet, and never a connection that reuses the
+  address and port once its SYN is answered. UDP and ICMP flows go on
+  through the new gateway, as before. The record of a connection lasts 15
+  minutes, and a node keeps at most 65,536 (some 3 MB of kernel memory).
+  An agent restart resets none of the connections open through a live
+  gateway; it records only those of a gateway that went away while the
+  agent was down. With state sync, the connections whose
+  wait for their egress address expires are reset the same way.
 
 ## [1.2.12] - 2026-12-24
 

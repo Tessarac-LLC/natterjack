@@ -351,6 +351,9 @@ func hostRuleset6(c *nftables.Conn, d *agent.Desired, cfg Config, gatewayTunnel 
 		r.rule(mss, ifIs(false, link, true), tcpSyn(), clampToRoute())
 	}
 	r.rule(mss, ifWireGuard(false), tcpSyn(), clampToRoute())
+	if err := r.resetRules(true); err != nil {
+		return err
+	}
 	r.finish()
 	return nil
 }
