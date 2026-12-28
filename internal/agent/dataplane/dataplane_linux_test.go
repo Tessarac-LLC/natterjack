@@ -829,7 +829,15 @@ func TestTunnel(t *testing.T) {
 		var fromTunnel <-chan string
 		inNS(t, pod6(t), func() error {
 			var err error
-			fromTunnel, err = listen6(t, netip.MustParseAddr(pod6IP))
+			fromTunnel, err = listenUDP(t, netip.MustParseAddr(pod6IP))
+			return err
+		})
+		// Nor a steered IPv4 pod, whose address the gateway's table throws
+		// to the main one (applyRoutes).
+		var fromTunnel4 <-chan string
+		inNS(t, pod(t), func() error {
+			var err error
+			fromTunnel4, err = listenUDP(t, netip.MustParseAddr(podIP))
 			return err
 		})
 		dp, err := New(cfg, testr.New(t))
@@ -837,7 +845,8 @@ func TestTunnel(t *testing.T) {
 		t.Cleanup(func() { _ = dp.Teardown() })
 		want := desired64(node)
 		want.Nodes = []netip.Addr{gateway, source}
-		want.Steers, want.Rings = nil, nil
+		want.Steers = []agent.Steer{{Name: "cluster/pod", Pool: poolName, Sources: []netip.Addr{netip.MustParseAddr(podIP)}}}
+		want.Rings = map[string][agent.Buckets]uint32{poolName: ring}
 		want.TunnelPorts = published(source)
 		publish("gateway", dp)
 		if encrypted {
@@ -961,6 +970,9 @@ func TestTunnel(t *testing.T) {
 		}
 		if got, ok := heard(fromTunnel); ok {
 			t.Fatalf("tunneled IPv6 reached a pod on the gateway's node: %s", got)
+		}
+		if got, ok := heard(fromTunnel4); ok {
+			t.Fatalf("tunneled IPv4 reached a steered pod on the gateway's node: %s", got)
 		}
 		await("outsider-done")
 		select {
@@ -1088,11 +1100,19 @@ func TestTunnel(t *testing.T) {
 				tunnelSend(t, self, netip.MustParseAddr(pod6IP), sendLink, gateway, "geneve6-pod")
 			}
 		})
+		// And from this node's address, which the gateway accepts, to a
+		// steered IPv4 pod on the gateway's node.
+		if encrypted {
+			tunnelSend(t, source, netip.MustParseAddr(podIP), dp.wireGuardName(firstMark), netip.Addr{}, "wireguard4-pod")
+			tunnelSend(t, source, netip.MustParseAddr(podIP), TunnelLink, gateway, "geneve4-pod")
+		} else {
+			tunnelSend(t, source, netip.MustParseAddr(podIP), sendLink, gateway, "geneve4-pod")
+		}
 		if encrypted {
 			var got <-chan string
 			local6(t, "vpcv6", self, func() {
 				var err error
-				got, err = listen6(t, self)
+				got, err = listenUDP(t, self)
 				must(t, err)
 				signal("reverse-local-ready")
 				await("reverse-local-sent")
@@ -1114,7 +1134,7 @@ func TestTunnel(t *testing.T) {
 				if err := netlink.AddrAdd(eth, a); err != nil {
 					return err
 				}
-				got, err = listen6(t, self)
+				got, err = listenUDP(t, self)
 				return err
 			})
 			signal("reverse-forward-ready")
@@ -1470,19 +1490,23 @@ func tunnelSend(t *testing.T, src, dst netip.Addr, link string, encap netip.Addr
 	t.Helper()
 	l, err := netlink.LinkByName(link)
 	must(t, err)
-	route := &netlink.Route{Table: 97, Dst: hostPrefix6(dst), LinkIndex: l.Attrs().Index}
+	prefix, family, network := hostPrefix6, unix.AF_INET6, "udp6"
+	if dst.Is4() {
+		prefix, family, network = hostPrefix, unix.AF_INET, "udp4"
+	}
+	route := &netlink.Route{Table: 97, Dst: prefix(dst), LinkIndex: l.Attrs().Index}
 	if encap.IsValid() {
 		route.Encap = &tunnelEncap{ID: VNI, Dst: encap}
 	}
 	must(t, netlink.RouteAdd(route))
 	rule := netlink.NewRule()
-	rule.Src, rule.Table, rule.Priority, rule.Family = hostPrefix6(src), 97, 9, unix.AF_INET6
+	rule.Src, rule.Table, rule.Priority, rule.Family = prefix(src), 97, 9, family
 	must(t, netlink.RuleAdd(rule))
 	defer func() {
 		_ = netlink.RuleDel(rule)
 		_ = netlink.RouteDel(route)
 	}()
-	c, err := net.DialUDP("udp6", &net.UDPAddr{IP: net.IP(src.AsSlice())}, &net.UDPAddr{IP: net.IP(dst.AsSlice()), Port: echoPort})
+	c, err := net.DialUDP(network, &net.UDPAddr{IP: net.IP(src.AsSlice())}, &net.UDPAddr{IP: net.IP(dst.AsSlice()), Port: echoPort})
 	must(t, err)
 	_, _ = c.Write([]byte(payload))
 	_ = c.Close()
@@ -1500,11 +1524,15 @@ func local6(t *testing.T, dev string, addr netip.Addr, fn func()) {
 	fn()
 }
 
-// listen6 reports the source and payload of every datagram to addr on
+// listenUDP reports the source and payload of every datagram to addr on
 // echoPort, in the network namespace it is called in.
-func listen6(t *testing.T, addr netip.Addr) (<-chan string, error) {
+func listenUDP(t *testing.T, addr netip.Addr) (<-chan string, error) {
 	t.Helper()
-	c, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IP(addr.AsSlice()), Port: echoPort})
+	network := "udp6"
+	if addr.Is4() {
+		network = "udp4"
+	}
+	c, err := net.ListenUDP(network, &net.UDPAddr{IP: net.IP(addr.AsSlice()), Port: echoPort})
 	if err != nil {
 		return nil, err
 	}

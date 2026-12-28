@@ -574,6 +574,18 @@ func (d *Dataplane) applyRoutes(want *agent.Desired, tun tunnels, serving bool) 
 	}
 	if serving {
 		routes[d.tgw()] = []netlink.Route{{Table: d.tgw(), Dst: defaultDst(), LinkIndex: veth, Gw: gwAddr}}
+		// This node's own steered pods are never in the namespace: the
+		// kernel checks the source of a packet one of them sends into the
+		// tunnel (its flows another gateway carries) by a lookup as if from
+		// the tunnel device, which the rule below takes to this table. The
+		// namespace there, not the pod's link, and the loose reverse path
+		// filter drops the packet when that link has no address (Calico's).
+		// Thrown, the lookup goes on to the main table and the pod. A packet
+		// out of the tunnel to one of them goes there too, and the forward
+		// hook drops it (hostRuleset).
+		for _, src := range steeredSources(want) {
+			routes[d.tgw()] = append(routes[d.tgw()], netlink.Route{Table: d.tgw(), Dst: hostPrefix(src), Type: unix.RTN_THROW})
+		}
 		in := d.cfg.GeneveLinks()
 		for _, n := range want.Nodes {
 			if n == want.NodeIP {
@@ -630,6 +642,17 @@ func (d *Dataplane) applyRoutes(want *agent.Desired, tun tunnels, serving bool) 
 		return err
 	}
 	return d.syncRules(netlink.FAMILY_V4, rules)
+}
+
+// steeredSources are the IPv4 addresses of this node's steered pods, each
+// once.
+func steeredSources(want *agent.Desired) []netip.Addr {
+	var out []netip.Addr
+	for _, st := range want.Steers {
+		out = append(out, st.Sources...)
+	}
+	slices.SortFunc(out, func(a, b netip.Addr) int { return a.Compare(b) })
+	return slices.Compact(out)
 }
 
 func defaultDst() *net.IPNet { return &net.IPNet{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)} }

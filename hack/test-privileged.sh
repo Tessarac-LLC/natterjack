@@ -53,7 +53,7 @@ run() { # name, ip, env..., -- test args; TEST picks the test binary
 docker network create --subnet "$subnet" "$net" >/dev/null
 
 echo "--- one node"
-run "$net-gateway" "" -- -test.run 'TestSingleNodeGateway|TestApplyKeepsTables|TestTableRefresh|TestApplyTablesFallback|TestSlotGuardDropsTrafficForSlots|TestGatewayTranslatesToItsEgressAddress|TestGatewayFlowsRewrittenElsewhereAreFlushed|TestPreparedGatewayNamespace|TestStaleFlowsAreFlushed|TestFollowedMarks|TestFailedFlushIsRetried|TestMarkUse|TestMarkUseJumps|TestOwnRulesStayInTheMask|TestMarkConflicts|TestRulesAhead|TestFlushedConnectionsAreReset$|TestConnectionsOfAReplacedGatewayAreReset|TestConnectionThatConntrackLostIsNotReset|TestFlushedConnectionsAtScale|TestResetRecordsMemory|TestResetRecordsFillAPartlyFullSet|TestResetTupleKey|TestRecordingFilter'
+run "$net-gateway" "" -- -test.run 'TestSingleNodeGateway|TestApplyKeepsTables|TestTableRefresh|TestApplyTablesFallback|TestSlotGuardDropsTrafficForSlots|TestGatewayTranslatesToItsEgressAddress|TestGatewayFlowsRewrittenElsewhereAreFlushed|TestPreparedGatewayNamespace|TestStaleFlowsAreFlushed|TestFollowedMarks|TestFailedFlushIsRetried|TestMarkUse|TestMarkUseJumps|TestOwnRulesStayInTheMask|TestMarkConflicts|TestRulesAhead|TestFlushedConnectionsAreReset$|TestConnectionsOfAReplacedGatewayAreReset|TestConnectionThatConntrackLostIsNotReset|TestFlushedConnectionsAtScale|TestResetRecordsMemory|TestResetRecordsFillAPartlyFullSet|TestResetTupleKey|TestRecordingFilter|TestOwnFlowsThroughAnotherGatewayWhileServing'
 docker rm "$net-gateway" >/dev/null
 
 echo "--- NAT64"
