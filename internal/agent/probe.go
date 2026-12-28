@@ -68,11 +68,22 @@ type Prober struct {
 }
 
 type prober struct {
-	target   ProbeTarget
-	cancel   context.CancelFunc
-	done     chan struct{}
-	down     atomic.Bool
+	target ProbeTarget
+	cancel context.CancelFunc
+	done   chan struct{}
+	down   atomic.Bool
+	// since is when down was last set, with the clock's monotonic reading,
+	// so a step of the wall clock does not move it: how long the gateway
+	// has been down decides when its flows are flushed.
+	since    atomic.Pointer[time.Time]
 	answered bool // it has answered since probing began (read by run only)
+}
+
+// setDown marks an up gateway down from now, and reports whether it did.
+// The time is stored first, so whoever sees it down sees when.
+func (t *prober) setDown(now time.Time) bool {
+	t.since.Store(&now)
+	return t.down.CompareAndSwap(false, true)
 }
 
 // DefaultNeverAnswered is how long a gateway that has never answered a
@@ -112,6 +123,20 @@ func (p *Prober) Down() map[netip.Addr]bool {
 	return out
 }
 
+// DownSince returns when each gateway that stopped answering was first seen
+// down: for as long as it stays down, the same time.
+func (p *Prober) DownSince() map[netip.Addr]time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := map[netip.Addr]time.Time{}
+	for ip, t := range p.targets {
+		if t.down.Load() {
+			out[ip] = *t.since.Load()
+		}
+	}
+	return out
+}
+
 // Probed is how many gateways are being probed.
 func (p *Prober) Probed() int {
 	p.mu.Lock()
@@ -127,13 +152,14 @@ func (p *Prober) Probed() int {
 func (p *Prober) Update(want map[netip.Addr]ProbeTarget) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	kept := map[netip.Addr]bool{}
+	kept := map[netip.Addr]*time.Time{}
 	for ip, t := range p.targets {
 		if w, ok := want[ip]; !ok || w != t.target {
 			t.stop()
 			// Read once the prober has stopped, so a late answer counts.
+			// A gateway kept down keeps when it went down.
 			if ok && w.Mark == t.target.Mark && t.down.Load() {
-				kept[ip] = true
+				kept[ip] = t.since.Load()
 			}
 			delete(p.targets, ip)
 		}
@@ -143,8 +169,10 @@ func (p *Prober) Update(want map[netip.Addr]ProbeTarget) {
 			continue
 		}
 		ctx, cancel := context.WithCancel(context.Background())
-		t := &prober{target: w, cancel: cancel, done: make(chan struct{}), answered: kept[ip]}
-		t.down.Store(kept[ip])
+		since, down := kept[ip]
+		t := &prober{target: w, cancel: cancel, done: make(chan struct{}), answered: down}
+		t.down.Store(down)
+		t.since.Store(since)
 		p.targets[ip] = t
 		go p.run(ctx, t, p.neverAnswered)
 	}
@@ -189,7 +217,7 @@ func (p *Prober) run(ctx context.Context, t *prober, neverAnswered time.Duration
 				if t.down.CompareAndSwap(true, false) {
 					p.notify()
 				}
-			} else if misses++; misses >= t.target.Threshold && (t.answered || time.Since(start) >= neverAnswered) && t.down.CompareAndSwap(false, true) {
+			} else if misses++; misses >= t.target.Threshold && (t.answered || time.Since(start) >= neverAnswered) && !t.down.Load() && t.setDown(time.Now()) {
 				p.notify()
 			}
 		}

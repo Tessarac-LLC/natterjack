@@ -998,14 +998,13 @@ done
 # whose other platforms the Docker host never pulled.
 printf 'FROM %s\n' "$alpine" | docker build -q --provenance=false --platform="$platform" -t natterjack-e2e/alpine:test - >/dev/null
 kind load docker-image --name "$cluster" natterjack-e2e/alpine:test
-if synced; then
-	# The stream client in a pod of its own, for steered flows.
-	mkdir -p "$work/stream-image"
-	cp "$work/fakecloud" "$work/stream-image/fakecloud"
-	printf 'FROM %s\nCOPY fakecloud /fakecloud\n' "$alpine" |
-		docker build -q --provenance=false --platform="$platform" -t natterjack-e2e/stream:test -f - "$work/stream-image" >/dev/null
-	kind load docker-image --name "$cluster" natterjack-e2e/stream:test
-fi
+# The stream client in a pod of its own, for steered flows: state sync,
+# a short pause, and failover.
+mkdir -p "$work/stream-image"
+cp "$work/fakecloud" "$work/stream-image/fakecloud"
+printf 'FROM %s\nCOPY fakecloud /fakecloud\n' "$alpine" |
+	docker build -q --provenance=false --platform="$platform" -t natterjack-e2e/stream:test -f - "$work/stream-image" >/dev/null
+kind load docker-image --name "$cluster" natterjack-e2e/stream:test
 
 step "install"
 helm install "$release" "$root/charts/natterjack" -n "$ns" --create-namespace \
@@ -1721,6 +1720,40 @@ for ((round = 1; round <= loops; round++)); do
 	in_restart=""
 	echo "every agent restarted; slots stayed put through $checks checks, and both connections lived on ($(lines steered-a) and $(lines steered-b) lines)"
 done
+
+step "short pause"
+# The zone-a gateway stalls for 2.5 s, longer than the probes' window
+# (200ms x 5) and shorter than the pool's flush delay (5 s by default): a
+# node in zone a stops sending it new flows, but the flows it steered there
+# keep their route, and go on through it, from the same public address,
+# once it answers again. The stall drops every tunnel packet the gateway's
+# node receives, probes and flows alike, ahead of conntrack: a paused
+# container would not do, since the gateway answers probes and forwards in
+# its kernel.
+# down_seen NODE: the agent on NODE published a gateway as down.
+down_seen() {
+	[[ -n "$(kubectl -n "$ns" get pods -l app.kubernetes.io/component=agent --field-selector spec.nodeName="$1" \
+		-o jsonpath='{.items[0].status.conditions[?(@.type=="natterjack.io/gateways-down")].message}')" ]]
+}
+down_seen "$pod_a" && fail "the agent on $pod_a sees a gateway down before the pause"
+start_steered "$pod_a" 198.51.100.11 25
+sleep 3
+docker exec -i "$gw_a" nft -f - <<'NFT'
+table inet njpause {
+	chain in {
+		type filter hook prerouting priority -400; policy accept;
+		udp dport { 6081, 6181, 51871, 51881 } drop
+	}
+}
+NFT
+sleep 2.5
+docker exec "$gw_a" nft delete table inet njpause
+# The agent publishes a gateway it saw down for 10 s after it is back.
+eventually 8 "the agent on $pod_a saw $gw_a down in the pause" down_seen "$pod_a"
+eventually 60 "the steered flows finish" steered_done
+steered_survived 198.51.100.11 25
+eventually 60 "the zone-a gateway serves again after the pause" gw_ready "$gw_a"
+echo "a 2.5 s pause of the zone-a gateway, seen down by the source node, ended none of its open flows"
 
 step "failover"
 # The zone-a gateway node dies without warning. Within the probes' window

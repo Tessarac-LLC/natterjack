@@ -61,6 +61,7 @@ spec:
   probe:
     intervalMilliseconds: 100
     failureThreshold: 3
+    flushAfterMilliseconds: 5000
   drainSeconds: 60
   safetyChecks: Enforce                 # or Warn, for break-glass use only
 ```
@@ -74,6 +75,7 @@ spec:
 | `tunnel` | `Geneve` | Encapsulation from source nodes to gateways. `WireGuard` encrypts it. |
 | `probe.intervalMilliseconds` | `100` | Time between probes from each node to each gateway in its own zone (20 to 10000). A gateway in another zone is probed at most once a second while the node's flows stay in its zone. |
 | `probe.failureThreshold` | `3` | Missed probes before a gateway is treated as down (1 to 100); 2 at most for a gateway in another zone whose probes were slowed to once a second. |
+| `probe.flushAfterMilliseconds` | `5000` | How much longer a down gateway must stay down before each node flushes the open flows it steered there (0 to 60000). New flows leave it at `failureThreshold` regardless. 0 flushes at the threshold. See [Failure and repair](#failure-and-repair). |
 | `drainSeconds` | `60` | How long established flows keep a gateway that is being removed on purpose (0 to 3600). |
 | `safetyChecks` | `Enforce` | `Enforce` quarantines a slot that fails a safety check. `Warn` uses it and reports the failure. A slot attached outside the cluster is never used. |
 | `stateSync` | `Disabled` | `Enabled` keeps a dead gateway's established connections alive through another gateway of its zone, with the same public address and port. Needs slots with egress addresses: see [State sync](../state-sync/). |
@@ -204,12 +206,19 @@ through a user-space process.
 
 Every agent probes every gateway it may use, every 100 ms by default, over
 the same tunnel path traffic takes. After three missed probes (about 300 ms),
-the agent removes the gateway from its hash and flushes the flows that used
-it. Those flows' next packets go to another live gateway in the zone, or to
-another zone when the zone has none left. Connections that were open through
-the lost gateway are reset by the remote end, because their public source
-address has changed. New connections and retries succeed at once. With
-[state sync](../state-sync/), they survive instead, steered, route-table
+the agent removes the gateway from its hash: new flows go to another live
+gateway in the zone, or to another zone when the zone has none left, and
+new connections and retries succeed at once. The flows that were open
+through the gateway keep their route to it for `probe.flushAfterMilliseconds`
+more (5 seconds by default). If the gateway answers again within that time,
+as one whose instance only stalled does, none of them is lost. If it does
+not, the agent flushes them, and their next packets go to a live gateway.
+Those connections cannot go on, because their public source address has
+changed. A gateway whose pod is gone or replaced has its flows flushed at
+once. The `natterjack.io/gateways-down` condition, which the controller's
+route failover below acts on, does not wait for the flush. With
+[state sync](../state-sync/), open connections through a dead gateway
+survive instead, steered, route-table
 and load-balanced alike: another gateway of the zone takes over the dead
 gateway's public address and its connections, and source nodes send the
 dead gateway's steered connections after the address rather than flushing

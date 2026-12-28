@@ -325,6 +325,10 @@ func (a *Agent) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.R
 	if d.FollowNext > 0 && (requeue == 0 || d.FollowNext < requeue) {
 		requeue = d.FollowNext
 	}
+	// Nothing else wakes the agent when a down gateway's flush delay ends.
+	if d.FlushNext > 0 && (requeue == 0 || d.FlushNext < requeue) {
+		requeue = d.FlushNext
+	}
 	a.report(problems)
 	problemCount.Set(float64(len(problems)))
 	gatewaysDown.Set(float64(len(s.Down)))
@@ -609,7 +613,13 @@ func (a *Agent) Close() {
 }
 
 func (a *Agent) snapshot(ctx context.Context) (*agent.Snapshot, []v1.EgressPool, error) {
-	s := &agent.Snapshot{Excluded: a.Excluded, Down: a.Prober.Down(), Node: &corev1.Node{}}
+	// One read of the prober, so every gateway down has its time down.
+	since := a.Prober.DownSince()
+	down := make(map[netip.Addr]bool, len(since))
+	for ip := range since {
+		down[ip] = true
+	}
+	s := &agent.Snapshot{Excluded: a.Excluded, Down: down, DownSince: since, Node: &corev1.Node{}}
 	if err := a.Client.Get(ctx, client.ObjectKey{Name: a.Node}, s.Node); err != nil {
 		return nil, nil, fmt.Errorf("read node %s: %w", a.Node, err)
 	}

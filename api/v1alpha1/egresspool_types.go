@@ -18,6 +18,7 @@ package v1alpha1
 
 import (
 	"fmt"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -341,6 +342,32 @@ type Probe struct {
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=100
 	FailureThreshold int32 `json:"failureThreshold,omitempty"`
+
+	// FlushAfterMilliseconds is how long a gateway stays down, after
+	// failureThreshold missed probes, before each node flushes the open
+	// flows it steered there. New flows leave the gateway at the threshold
+	// whatever this is; open ones keep their route to it meanwhile, so a
+	// pause shorter than this (a stalled instance, a lost burst of probes)
+	// ends none of them. 0 flushes them at the threshold. A gateway whose
+	// pod is gone or replaced has its flows flushed at once, and the flows
+	// of a state sync gateway that a peer can take over wait for its egress
+	// address instead.
+	// +optional
+	// +kubebuilder:default=5000
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=60000
+	FlushAfterMilliseconds *int32 `json:"flushAfterMilliseconds,omitempty"`
+}
+
+// DefaultFlushAfter is Probe.FlushAfterMilliseconds when unset.
+const DefaultFlushAfter = 5 * time.Second
+
+// FlushAfter is how long a gateway stays down before nodes flush its flows.
+func (p Probe) FlushAfter() time.Duration {
+	if p.FlushAfterMilliseconds == nil {
+		return DefaultFlushAfter
+	}
+	return time.Duration(max(*p.FlushAfterMilliseconds, 0)) * time.Millisecond
 }
 
 // SlotState is the controller's view of one slot.

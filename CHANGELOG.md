@@ -9,6 +9,29 @@ but not published is listed under the release that shipped its changes.
 The release workflow publishes a version only if this file has an entry for
 it, and puts that entry at the top of the GitHub release notes.
 
+## [1.2.13] - 2026-12-27
+
+Open connections survive a short gateway pause.
+
+### Added
+
+- `EgressPool` `spec.probe.flushAfterMilliseconds` (default 5000, 0 to
+  60000). New flows still leave a gateway after `failureThreshold` missed
+  probes, but the open flows a node steered there are flushed only once the
+  gateway has stayed down this much longer. Until then they keep their
+  route to it, so a pause shorter than this (a stalled instance, a lost
+  burst of probes) ends none of them. 0 flushes them at the threshold, as
+  before. A gateway whose pod is gone or replaced is still flushed at once,
+  state sync gateways that a peer can take over still wait for their egress
+  address, and the `natterjack.io/gateways-down` condition, and so the
+  controller's route failover, keeps its timing.
+
+### Changed
+
+- On upgrade, every pool takes the 5 second default: a gateway that is
+  really dead has its open flows moved 5 seconds later than before. Set
+  `flushAfterMilliseconds: 0` for the old behaviour.
+
 ## [1.2.12] - 2026-12-24
 
 Fixes from a security assessment of v1.2.11.
@@ -359,6 +382,7 @@ The first release.
 - End-to-end suites on kind (kindnet, Cilium, Calico, Istio, Linkerd) and on
   EKS with no NAT gateway.
 
+[1.2.13]: https://github.com/Tessarac-LLC/natterjack/compare/v1.2.12...v1.2.13
 [1.2.12]: https://github.com/Tessarac-LLC/natterjack/compare/v1.2.11...v1.2.12
 [1.2.11]: https://github.com/Tessarac-LLC/natterjack/compare/v1.2.9...v1.2.11
 [1.2.9]: https://github.com/Tessarac-LLC/natterjack/compare/v1.2.6...v1.2.9

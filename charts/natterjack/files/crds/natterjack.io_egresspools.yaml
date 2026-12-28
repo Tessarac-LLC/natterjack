@@ -243,6 +243,22 @@ spec:
                     maximum: 100
                     minimum: 1
                     type: integer
+                  flushAfterMilliseconds:
+                    default: 5000
+                    description: |-
+                      FlushAfterMilliseconds is how long a gateway stays down, after
+                      failureThreshold missed probes, before each node flushes the open
+                      flows it steered there. New flows leave the gateway at the threshold
+                      whatever this is; open ones keep their route to it meanwhile, so a
+                      pause shorter than this (a stalled instance, a lost burst of probes)
+                      ends none of them. 0 flushes them at the threshold. A gateway whose
+                      pod is gone or replaced has its flows flushed at once, and the flows
+                      of a state sync gateway that a peer can take over wait for its egress
+                      address instead.
+                    format: int32
+                    maximum: 60000
+                    minimum: 0
+                    type: integer
                   intervalMilliseconds:
                     default: 100
                     description: |-

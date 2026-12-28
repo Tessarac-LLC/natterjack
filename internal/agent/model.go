@@ -68,9 +68,14 @@ type Desired struct {
 	// only when the peer has published it; to a peer not listed, it sends to
 	// the tunnel port every release receives on.
 	TunnelPorts map[netip.Addr][]uint16
-	// Failed are the marks of gateways this node's probes see as down. Flows
-	// pinned to them are flushed, so their next packet picks a live gateway.
+	// Failed are the marks of gateways this node's probes have seen down
+	// for their pool's flush delay (v1.Probe.FlushAfter). Flows pinned to
+	// them are flushed, so their next packet picks a live gateway. A
+	// gateway down for less takes no new flows, and keeps its open ones.
 	Failed []uint32
+	// FlushNext is how long until the next down gateway's flush delay
+	// ends, or 0.
+	FlushNext time.Duration
 	// Gateway is set when this node serves a slot.
 	Gateway *GatewayRole
 	// NAT64 holds the NAT64 prefix of every pool that translates IPv6 to
