@@ -99,6 +99,10 @@ func TestEgressPoolValidation(t *testing.T) {
 		{name: "unknown tunnel", obj: pool(v1.EgressPoolSpec{Tunnel: "IPIP"}), wantErr: "spec.tunnel"},
 		{name: "zero max gateways", obj: pool(v1.EgressPoolSpec{MaxGatewaysPerZone: ptr.To[int32](0)}), wantErr: "maxGatewaysPerZone must be at least 1"},
 		{name: "probe too fast", obj: pool(v1.EgressPoolSpec{Probe: v1.Probe{IntervalMilliseconds: 5}}), wantErr: "spec.probe.intervalMilliseconds"},
+		{name: "flush at the threshold", obj: pool(v1.EgressPoolSpec{Probe: v1.Probe{FlushAfterMilliseconds: ptr.To[int32](0)}})},
+		{name: "flush after a minute", obj: pool(v1.EgressPoolSpec{Probe: v1.Probe{FlushAfterMilliseconds: ptr.To[int32](60000)}})},
+		{name: "flush delay negative", obj: pool(v1.EgressPoolSpec{Probe: v1.Probe{FlushAfterMilliseconds: ptr.To[int32](-1)}}), wantErr: "spec.probe.flushAfterMilliseconds"},
+		{name: "flush delay too long", obj: pool(v1.EgressPoolSpec{Probe: v1.Probe{FlushAfterMilliseconds: ptr.To[int32](60001)}}), wantErr: "spec.probe.flushAfterMilliseconds"},
 		{name: "warn mode", obj: pool(v1.EgressPoolSpec{SafetyChecks: v1.SafetyChecksWarn})},
 		{name: "unknown safety mode", obj: pool(v1.EgressPoolSpec{SafetyChecks: "Off"}), wantErr: "spec.safetyChecks"},
 		{name: "drain too long", obj: pool(v1.EgressPoolSpec{DrainSeconds: 3601}), wantErr: "spec.drainSeconds"},
@@ -137,6 +141,7 @@ func TestEgressPoolDefaults(t *testing.T) {
 	}
 	if p.Spec.Tunnel != v1.TunnelGeneve || p.Spec.DrainSeconds != 60 ||
 		p.Spec.Probe.IntervalMilliseconds != 100 || p.Spec.Probe.FailureThreshold != 3 ||
+		p.Spec.Probe.FlushAfterMilliseconds == nil || *p.Spec.Probe.FlushAfterMilliseconds != 5000 || p.Spec.Probe.FlushAfter() != v1.DefaultFlushAfter ||
 		p.Spec.SafetyChecks != v1.SafetyChecksEnforce || p.Spec.RouteMode != v1.RouteModeDirect || p.Spec.StateSync != v1.StateSyncDisabled || p.Spec.StateSyncEnabled() {
 		t.Fatalf("defaults not applied: %+v", p.Spec)
 	}

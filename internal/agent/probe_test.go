@@ -21,6 +21,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -179,5 +180,48 @@ func (r *echoer) run() {
 			continue
 		}
 		_, _ = r.conn.WriteTo(b[:n], from)
+	}
+}
+
+// When a gateway went down decides when its flows are flushed: the time
+// holds while it stays down, across a change of probe rate, and starts
+// again only once it was back up.
+func TestProberDownSince(t *testing.T) {
+	r, addr := responder(t)
+	dial := func(ctx context.Context, _ uint32, _ netip.AddrPort) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "udp4", addr.String())
+	}
+	p := NewProber(dial, netip.MustParseAddrPort("169.254.73.2:6086")).WithNeverAnswered(0)
+	defer p.Stop()
+	g := netip.MustParseAddr("10.0.1.11")
+	before := time.Now()
+	p.Update(map[netip.Addr]ProbeTarget{g: {Mark: 1, Interval: 10 * time.Millisecond, Threshold: 2}})
+	waitFor(t, "the gateway to be down", func() bool { return p.Down()[g] })
+	since := p.DownSince()[g]
+	if since.Before(before) || since.After(time.Now()) {
+		t.Fatalf("down since %v, not within the test", since)
+	}
+	// With the monotonic clock's reading: a step of the wall clock does not
+	// move when the flush comes.
+	if !strings.Contains(since.String(), "m=") {
+		t.Fatalf("down since %v has no monotonic reading", since)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := p.DownSince()[g]; !got.Equal(since) {
+		t.Fatalf("down since moved from %v to %v while the gateway stayed down", since, got)
+	}
+	p.Update(map[netip.Addr]ProbeTarget{g: {Mark: 1, Interval: 20 * time.Millisecond, Threshold: 2}})
+	if got := p.DownSince()[g]; !got.Equal(since) {
+		t.Fatalf("down since %v after a rate change, want %v", got, since)
+	}
+	r.SetServing(true)
+	waitFor(t, "the gateway to come back", func() bool { return !p.Down()[g] })
+	if _, ok := p.DownSince()[g]; ok {
+		t.Fatal("a gateway back up still has a time down")
+	}
+	r.SetServing(false)
+	waitFor(t, "the gateway to be down again", func() bool { return p.Down()[g] })
+	if again := p.DownSince()[g]; !again.After(since) {
+		t.Fatalf("down again since %v, not after the first time %v", again, since)
 	}
 }

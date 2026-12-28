@@ -72,6 +72,9 @@ type Snapshot struct {
 	Excluded []netip.Prefix
 	// Down are gateways this node's probes see as down.
 	Down map[netip.Addr]bool
+	// DownSince is when each gateway in Down went down. The flows of one
+	// whose time is unknown are flushed at once.
+	DownSince map[netip.Addr]time.Time
 	// Pools, for the controller's view of each slot and their NAT64
 	// settings.
 	Pools []v1.EgressPool
@@ -277,6 +280,12 @@ func Compute(s *Snapshot, marks *Marks) (Desired, []string) {
 			}
 		}
 	}
+	poolOf := map[netip.Addr]string{}
+	for pool, gws := range byPool {
+		for _, g := range gws {
+			poolOf[g.ip] = pool
+		}
+	}
 	gateways, full := marks.Assign(all)
 	// Live gateways, holders among them, always win over ghosts: while one
 	// has no mark and ghosts hold marks, the oldest ghost is let go (its
@@ -320,10 +329,20 @@ func Compute(s *Snapshot, marks *Marks) (Desired, []string) {
 			}
 			d.WireGuard[m] = k
 		}
-		// Flushed: a gateway seen down whose flows do not wait, and one
-		// whose wait ended this pass.
-		if f := fo.follows[ip]; s.Down[ip] && !f.Armed || slices.Contains(fo.expired, ip) && !f.Armed {
+		// Flushed: a gateway down for its pool's flush delay whose flows do
+		// not wait, and one whose wait ended this pass.
+		f := fo.follows[ip]
+		switch {
+		case f.Armed:
+		case slices.Contains(fo.expired, ip):
 			d.Failed = append(d.Failed, m)
+		case s.Down[ip]:
+			left := flushLeft(s, poolOf[ip], ip, now)
+			if left <= 0 {
+				d.Failed = append(d.Failed, m)
+			} else if d.FlushNext == 0 || left < d.FlushNext {
+				d.FlushNext = left
+			}
 		}
 	}
 	slices.Sort(d.Failed)
@@ -392,6 +411,25 @@ func Compute(s *Snapshot, marks *Marks) (Desired, []string) {
 
 	d.Steers, problems = steers(s, problems)
 	return d, problems
+}
+
+// flushLeft is how long until the flows of gateway ip, of pool, which this
+// node's probes see as down, are flushed: its pool's flush delay
+// (v1.Probe.FlushAfter) from when it went down. Until then they keep their
+// route to it, so a short pause ends none of them, while new flows already
+// leave it. The flows of a gateway whose time down is unknown go at once.
+func flushLeft(s *Snapshot, pool string, ip netip.Addr, now time.Time) time.Duration {
+	since, ok := s.DownSince[ip]
+	if !ok || since.IsZero() {
+		return 0
+	}
+	after := v1.DefaultFlushAfter
+	for i := range s.Pools {
+		if s.Pools[i].Name == pool {
+			after = s.Pools[i].Spec.Probe.FlushAfter()
+		}
+	}
+	return since.Add(after).Sub(now)
 }
 
 func steers(s *Snapshot, problems []string) ([]Steer, []string) {

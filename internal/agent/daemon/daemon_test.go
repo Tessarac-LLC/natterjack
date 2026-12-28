@@ -38,6 +38,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -239,7 +240,7 @@ func (s selfTests) run(ctx context.Context, _ agent.Dialer, _ string, _ netip.Ad
 func TestGatewayLifecycle(t *testing.T) {
 	node(t, "src-1", "10.0.1.50")
 	node(t, "gw-1", "10.0.1.10")
-	create(t, &v1.EgressPool{ObjectMeta: metav1.ObjectMeta{Name: "web"}, Spec: v1.EgressPoolSpec{Probe: v1.Probe{IntervalMilliseconds: 40, FailureThreshold: 5}}})
+	create(t, &v1.EgressPool{ObjectMeta: metav1.ObjectMeta{Name: "web"}, Spec: v1.EgressPoolSpec{Probe: v1.Probe{IntervalMilliseconds: 40, FailureThreshold: 5, FlushAfterMilliseconds: ptr.To[int32](1000)}}})
 	gw := v1.Gateway{Pool: "web", SlotID: "eni-1", MAC: "02:00:00:00:00:01", PrivateIP: "10.0.9.20", SubnetCIDR: "10.0.9.0/24", PublicIP: "203.0.113.9", Tunnel: v1.TunnelGeneve}
 	self := agentPod(t, "gw-1", &gw)
 	// A pod outside the agent selector cannot pose as a gateway.
@@ -349,6 +350,10 @@ func TestGatewayLifecycle(t *testing.T) {
 	want(corev1.ConditionTrue, "Serving", "")
 
 	// Probes through the (absent) tunnel fail, at the pool's settings.
+	// They failed since the start: probe afresh, so the gateway goes down
+	// now.
+	prober.Stop()
+	reconcileOnce()
 	deadline := time.Now().Add(2 * time.Second)
 	for !prober.Down()[netip.MustParseAddr("10.0.1.10")] {
 		if time.Now().After(deadline) {
@@ -356,9 +361,22 @@ func TestGatewayLifecycle(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	// Its flows keep their route for the pool's flush delay, and the
+	// agent comes back by itself when the delay ends, to flush them.
+	res, err := a.Reconcile(t.Context(), reconcile.Request{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := dp.last(); len(d.Failed) != 0 {
+		t.Fatalf("failed marks %v right after the gateway went down; its flows wait for the flush delay", d.Failed)
+	}
+	if res.RequeueAfter <= 0 || res.RequeueAfter > time.Second {
+		t.Fatalf("requeue after %v; want the rest of the 1s flush delay", res.RequeueAfter)
+	}
+	time.Sleep(res.RequeueAfter)
 	reconcileOnce()
 	if d := dp.last(); len(d.Failed) != 1 {
-		t.Fatalf("failed marks %v; flows pinned to a down gateway must be flushed", d.Failed)
+		t.Fatalf("failed marks %v; flows pinned to a gateway down for its flush delay must be flushed", d.Failed)
 	}
 
 	// Draining: not ready for new flows.
