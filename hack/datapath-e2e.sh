@@ -1779,14 +1779,17 @@ eventually 30 "steered-b's stream started" test -s "$work/failover-b.out"
 # steered_reset: the TCP connection through the dead gateway was reset
 # within 15 s of its last answer (the probes' second, the flush delay if
 # any, and the client's retransmission backoff), and the UDP flow went on
-# from zone b's address.
+# from zone b's address once flushed.
 steered_reset() {
 	local tcp udp
 	tcp="$(kubectl -n steer logs stream-tcp | tail -n 1)"
 	jq -e '(.partial | not) and (.err // "" | test("connection reset by peer")) and .errMs - .lastMs <= 15000' <<<"$tcp" >/dev/null ||
 		fail "the steered TCP connection through the dead gateway was not reset within 15 s of its last answer: $tcp; $(steered_state)"
 	udp="$(kubectl -n steer logs stream-udp | tail -n 1)"
-	jq -e '(.partial | not) and (.sources | length) >= 2 and (.sources | map(startswith("198.51.100.21:")) | any) and .lastMs >= 57000' <<<"$udp" >/dev/null ||
+	# Answered from zone b for 10 s after the flush. Not to its end: the
+	# dead slot comes back on another zone-a node within the stream, which
+	# may be the stream's own node.
+	jq -e '(.partial | not) and (.sources | map(startswith("198.51.100.21:")) | any) and .lastMs >= .maxGapAtMs + .maxGapMs + 10000' <<<"$udp" >/dev/null ||
 		fail "the steered UDP flow through the dead gateway was not steered to zone b: $udp; $(steered_state)"
 	echo "steered TCP reset $(($(jq -r '.errMs - .lastMs' <<<"$tcp"))) ms after its last answer ($(jq -r .err <<<"$tcp")); steered UDP went on from $(jq -r '.sources | join(" then ")' <<<"$udp")"
 	kubectl delete namespace steer --wait=false >/dev/null

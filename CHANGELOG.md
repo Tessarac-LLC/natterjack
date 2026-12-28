@@ -9,7 +9,7 @@ but not published is listed under the release that shipped its changes.
 The release workflow publishes a version only if this file has an entry for
 it, and puts that entry at the top of the GitHub release notes.
 
-## [1.2.13] - 2026-12-27
+## [1.2.13] - 2026-12-28
 
 Open connections survive a short gateway pause, and clients of connections
 through a lost gateway reconnect at once.
