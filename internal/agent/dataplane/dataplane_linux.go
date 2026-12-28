@@ -822,7 +822,8 @@ func (f anyMark) MatchConntrackFlow(flow *netlink.ConntrackFlow) bool { return f
 
 // flushStale removes conntrack entries pinned to a gateway that is gone or
 // newly down, so the next packet of each flow is steered afresh instead of
-// leaving through the node's own route or into a dead tunnel. An armed
+// leaving through the node's own route or into a dead tunnel; a TCP
+// connection's is answered with a reset instead (recordResets). An armed
 // mark (agent.Follow) keeps its flows. A flush that fails is an error, and
 // nothing is recorded as done: the next apply flushes the same marks again
 // (and the agent keeps what it decided of lost gateways only once an apply
@@ -853,7 +854,16 @@ func (d *Dataplane) flushStale(want *agent.Desired) error {
 			families = append(families, unix.AF_INET6)
 		}
 		for _, f := range families {
-			n, err := deleteFlows(netlink.ConntrackTable, f, markFilter{mask: d.cfg.MarkMask, marks: stale})
+			// The TCP connections flushed are reset at their next packet
+			// (recordResets); IPv6 ones are NAT64, whose table exists only
+			// while a pool translates. Recorded once deleted: a packet in
+			// between, steered afresh and still unanswered, is reset at
+			// the next.
+			var tcp []resetTuple
+			n, err := deleteFlows(netlink.ConntrackTable, f, recordingFilter{filter: markFilter{mask: d.cfg.MarkMask, marks: stale}, tcp: &tcp})
+			if f == unix.AF_INET || nat64(want) {
+				d.recordResets(f, tcp)
+			}
 			if err != nil {
 				return fmt.Errorf("flush the flows of stale or failed gateways (family %d): %w", f, err)
 			}

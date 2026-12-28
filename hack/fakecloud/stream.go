@@ -97,6 +97,8 @@ type StreamResult struct {
 	// it still ends on time.
 	WriteStalls int    `json:"writeStalls,omitempty"`
 	Err         string `json:"err,omitempty"`
+	// ErrMs is when Err happened, from the start.
+	ErrMs int64 `json:"errMs,omitempty"`
 	// Partial marks a progress record, written while the flow runs; AtMs
 	// is when it was taken, from the start. The last record has neither.
 	Partial bool  `json:"partial,omitempty"`
@@ -222,7 +224,7 @@ func streamFlow(proto, target string, duration, every time.Duration, opts stream
 		mu.Lock()
 		defer mu.Unlock()
 		if res.Err == "" && ctx.Err() == nil {
-			res.Err = err.Error()
+			res.Err, res.ErrMs = err.Error(), time.Since(start).Milliseconds()
 		}
 	}
 	readDone := make(chan struct{})

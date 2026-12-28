@@ -208,7 +208,7 @@ func TestFailedFlushIsRetried(t *testing.T) {
 	var asked []map[uint32]bool
 	fail := true
 	deleteFlows = func(_ netlink.ConntrackTableType, _ netlink.InetFamily, filters ...netlink.CustomConntrackFilter) (uint, error) {
-		asked = append(asked, filters[0].(markFilter).marks)
+		asked = append(asked, filters[0].(recordingFilter).filter.(markFilter).marks)
 		if fail {
 			return 0, fmt.Errorf("netlink: interrupted")
 		}

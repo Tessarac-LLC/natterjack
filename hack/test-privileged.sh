@@ -4,6 +4,8 @@
 #   1. One node: a gateway serving its own pods and itself, over IPv4 and
 #      NAT64, and the NAT64 translator alone with its performance against
 #      IPv4 NAT.
+#      The TCP connections a flush ends are reset at their next packet,
+#      over IPv4 and NAT64, and nothing else is.
 #   2. The eBPF fast path, with a CNI that bypasses netfilter emulated.
 #   3. A Gateway Load Balancer in front of the gateway: a fake one, in its own
 #      namespace, wraps a client's IPv4 and NAT64 flows in GENEVE with AWS's
@@ -51,11 +53,11 @@ run() { # name, ip, env..., -- test args; TEST picks the test binary
 docker network create --subnet "$subnet" "$net" >/dev/null
 
 echo "--- one node"
-run "$net-gateway" "" -- -test.run 'TestSingleNodeGateway|TestApplyKeepsTables|TestTableRefresh|TestApplyTablesFallback|TestSlotGuardDropsTrafficForSlots|TestGatewayTranslatesToItsEgressAddress|TestGatewayFlowsRewrittenElsewhereAreFlushed|TestPreparedGatewayNamespace|TestStaleFlowsAreFlushed|TestFollowedMarks|TestFailedFlushIsRetried|TestMarkUse|TestMarkUseJumps|TestOwnRulesStayInTheMask|TestMarkConflicts|TestRulesAhead'
+run "$net-gateway" "" -- -test.run 'TestSingleNodeGateway|TestApplyKeepsTables|TestTableRefresh|TestApplyTablesFallback|TestSlotGuardDropsTrafficForSlots|TestGatewayTranslatesToItsEgressAddress|TestGatewayFlowsRewrittenElsewhereAreFlushed|TestPreparedGatewayNamespace|TestStaleFlowsAreFlushed|TestFollowedMarks|TestFailedFlushIsRetried|TestMarkUse|TestMarkUseJumps|TestOwnRulesStayInTheMask|TestMarkConflicts|TestRulesAhead|TestFlushedConnectionsAreReset$|TestConnectionsOfAReplacedGatewayAreReset|TestConnectionThatConntrackLostIsNotReset|TestFlushedConnectionsAtScale|TestResetRecordsMemory|TestResetRecordsFillAPartlyFullSet|TestResetTupleKey|TestRecordingFilter'
 docker rm "$net-gateway" >/dev/null
 
 echo "--- NAT64"
-run "$net-gateway" "" -- -test.run 'TestSingleNodeNAT64|TestApplyKeepsTablesNAT64|TestNAT64Translator|TestTranslatorEdges|TestNAT64Performance|TestGatewayConntrackTimeouts'
+run "$net-gateway" "" -- -test.run 'TestSingleNodeNAT64|TestApplyKeepsTablesNAT64|TestNAT64Translator|TestTranslatorEdges|TestNAT64Performance|TestGatewayConntrackTimeouts|TestFlushedConnectionsAreResetNAT64|TestAgentRestartResetsNothing'
 docker rm "$net-gateway" >/dev/null
 
 echo "--- Gateway Load Balancer"
@@ -63,7 +65,7 @@ run "$net-gateway" "" -- -test.run 'TestGWLBPrograms|TestGatewayLoadBalancer|Tes
 docker rm "$net-gateway" >/dev/null
 
 echo "--- eBPF fast path"
-run "$net-gateway" "" -- -test.run 'TestSteerPrograms|TestEBPFFastPath|TestEBPFFastPathNAT64|TestRemoveEBPFReadOnly'
+run "$net-gateway" "" -- -test.run 'TestSteerPrograms|TestEBPFFastPath|TestEBPFFastPathNAT64|TestRemoveEBPFReadOnly|TestFlushedConnectionsAreResetEBPF'
 docker rm "$net-gateway" >/dev/null
 
 echo "--- state sync"

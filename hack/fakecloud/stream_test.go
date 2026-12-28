@@ -76,6 +76,10 @@ func TestStream(t *testing.T) {
 	if res.Err == "" {
 		t.Fatalf("a closed stream reported no error: %+v", res)
 	}
+	// When: the server closed it after 100ms.
+	if res.ErrMs < 100 || res.ErrMs > 450 {
+		t.Fatalf("the error is dated %dms into the stream, want soon after 100ms: %+v", res.ErrMs, res)
+	}
 }
 
 // pipeDial dials one end of an in-memory connection whose other end the
