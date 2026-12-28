@@ -23,7 +23,7 @@ The release notes list each image by digest. Set the tag you install, and
 the registry you install from:
 
 ```sh
-TAG=v1.2.11
+TAG=v1.2.13
 REGISTRY=ghcr.io/tessarac-llc   # or quay.io/tessarac, from v1.2.12
 ```
 

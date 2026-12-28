@@ -250,7 +250,7 @@ served different bytes would fail the pull instead of running them.
 
 ```sh
 helm install natterjack oci://<account>.dkr.ecr.<region>.amazonaws.com/charts/natterjack \
-  --version 1.2.11 --namespace natterjack --create-namespace \
+  --version 1.2.13 --namespace natterjack --create-namespace \
   --values mirror.yaml \
   --set clusterName=prod-east --set controller.aws.region=us-east-1
 ```

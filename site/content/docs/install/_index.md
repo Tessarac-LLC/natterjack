@@ -41,7 +41,7 @@ creates, for one cluster:
 
 ```hcl
 module "natterjack" {
-  source = "github.com/Tessarac-LLC/natterjack//deploy/terraform/aws?ref=v1.2.11"
+  source = "github.com/Tessarac-LLC/natterjack//deploy/terraform/aws?ref=v1.2.13"
 
   cluster_name            = "prod-east"
   slot_subnets            = zipmap(module.vpc.azs, module.vpc.public_subnets)
@@ -157,7 +157,7 @@ much, is in [Sizing](../sizing/).
 
 ```sh
 helm install natterjack oci://ghcr.io/tessarac-llc/charts/natterjack \
-  --version 1.2.11 --namespace natterjack --create-namespace \
+  --version 1.2.13 --namespace natterjack --create-namespace \
   --set clusterName=prod-east --set controller.aws.region=us-east-1
 ```
 
@@ -193,7 +193,7 @@ through the egress-only internet gateway, not through Natterjack.
 
 ```sh
 helm install natterjack oci://quay.io/tessarac/charts/natterjack \
-  --version 1.2.12 --namespace natterjack --create-namespace \
+  --version 1.2.13 --namespace natterjack --create-namespace \
   --set controller.image.repository=quay.io/tessarac/natterjack-controller \
   --set agent.image.repository=quay.io/tessarac/natterjack-agent \
   --set doctor.image.repository=quay.io/tessarac/natterjack \
