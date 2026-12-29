@@ -146,6 +146,15 @@ terraform {
 }
 EOF
 	terraform -chdir=test/eks init -input=false -reconfigure >/dev/null
+	# The run has finished and only one reaper runs at a time, so a lock on
+	# its state is one a destroy left when it died (its credentials expired,
+	# say): release it, or every attempt below fails on it.
+	local lock
+	if lock="$(aws s3 cp --region "$STATE_REGION" "s3://$STATE_BUCKET/runs/$id.tfstate.tflock" - 2>/dev/null |
+		jq -r '.ID // empty')" && [[ -n "$lock" ]]; then
+		echo "releasing the lock $lock that a destroy of $id left"
+		terraform -chdir=test/eks force-unlock -force "$lock" || return 1
+	fi
 	local attempt vpc
 	for attempt in 1 2 3; do
 		./hack/eks-e2e-sweep.sh
