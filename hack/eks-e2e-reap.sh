@@ -42,6 +42,86 @@ left_behind() { # run id, region → ids still tagged with the run, space-separa
 	tr -s '[:space:]' ' ' <<<"$out" | xargs
 }
 
+only_vpcs_left() { # → the VPC ids in the state, if VPCs are all it holds
+	terraform -chdir=test/eks state pull | jq -r '
+		[.resources[]? | select(.mode == "managed")] as $m
+		| if ($m | length) > 0 and ($m | all(.type == "aws_vpc"))
+		  then $m[].instances[].attributes.id else empty end'
+}
+
+clear_vpc() { # vpc id, region: list, then delete, what is left in it
+	local vpc="$1" r="$2" in="Name=vpc-id,Values=$1" id
+	local -a ec2=(aws ec2 --region "$r")
+	echo "left in $vpc:"
+	"${ec2[@]}" describe-network-interfaces --filters "$in" --output text \
+		--query 'NetworkInterfaces[].[NetworkInterfaceId,Status,InterfaceType,RequesterManaged,Description]' || true
+	"${ec2[@]}" describe-instances --filters "$in" --output text \
+		--query 'Reservations[].Instances[].[InstanceId,State.Name]' || true
+	aws elbv2 --region "$r" describe-load-balancers --output text \
+		--query "LoadBalancers[?VpcId=='$vpc'].[LoadBalancerArn]" || true
+	"${ec2[@]}" describe-vpc-endpoints --filters "$in" --output text \
+		--query 'VpcEndpoints[].[VpcEndpointId,ServiceName]' || true
+	"${ec2[@]}" describe-security-groups --filters "$in" --output text \
+		--query "SecurityGroups[?GroupName!='default'].[GroupId,GroupName]" || true
+	"${ec2[@]}" describe-route-tables --filters "$in" --output text \
+		--query 'RouteTables[?!(Associations[?Main])].[RouteTableId]' || true
+	"${ec2[@]}" describe-internet-gateways --filters "Name=attachment.vpc-id,Values=$vpc" --output text \
+		--query 'InternetGateways[].[InternetGatewayId]' || true
+	"${ec2[@]}" describe-egress-only-internet-gateways --output text \
+		--query "EgressOnlyInternetGateways[?Attachments[?VpcId=='$vpc']].[EgressOnlyInternetGatewayId]" || true
+	"${ec2[@]}" describe-subnets --filters "$in" --output text --query 'Subnets[].[SubnetId]' || true
+
+	for id in $("${ec2[@]}" describe-vpc-endpoints --filters "$in" --query 'VpcEndpoints[].VpcEndpointId' --output text); do
+		echo "deleting endpoint $id"
+		"${ec2[@]}" delete-vpc-endpoints --vpc-endpoint-ids "$id" >/dev/null || true
+	done
+	for id in $("${ec2[@]}" describe-network-interfaces --filters "$in" Name=status,Values=available \
+		Name=requester-managed,Values=false --query 'NetworkInterfaces[].NetworkInterfaceId' --output text); do
+		echo "deleting interface $id"
+		"${ec2[@]}" delete-network-interface --network-interface-id "$id" || true
+	done
+	# Rules can name other groups, which then cannot go: empty every group first.
+	local groups
+	groups="$("${ec2[@]}" describe-security-groups --filters "$in" \
+		--query "SecurityGroups[?GroupName!='default'].GroupId" --output text)"
+	local -a rules
+	local way
+	for id in $groups; do
+		for way in ingress egress; do
+			read -r -a rules < <("${ec2[@]}" describe-security-group-rules --filters "Name=group-id,Values=$id" \
+				--query "SecurityGroupRules[?IsEgress==\`$([[ $way == egress ]] && echo true || echo false)\`].SecurityGroupRuleId" \
+				--output text)
+			((${#rules[@]})) || continue
+			"${ec2[@]}" "revoke-security-group-$way" --group-id "$id" \
+				--security-group-rule-ids "${rules[@]}" >/dev/null || true
+		done
+	done
+	for id in $groups; do
+		echo "deleting security group $id"
+		"${ec2[@]}" delete-security-group --group-id "$id" || true
+	done
+	for id in $("${ec2[@]}" describe-route-tables --filters "$in" \
+		--query 'RouteTables[?!(Associations[?Main])].RouteTableId' --output text); do
+		echo "deleting route table $id"
+		"${ec2[@]}" delete-route-table --route-table-id "$id" || true
+	done
+	for id in $("${ec2[@]}" describe-internet-gateways --filters "Name=attachment.vpc-id,Values=$vpc" \
+		--query 'InternetGateways[].InternetGatewayId' --output text); do
+		echo "deleting internet gateway $id"
+		"${ec2[@]}" detach-internet-gateway --internet-gateway-id "$id" --vpc-id "$vpc" || true
+		"${ec2[@]}" delete-internet-gateway --internet-gateway-id "$id" || true
+	done
+	for id in $("${ec2[@]}" describe-egress-only-internet-gateways \
+		--query "EgressOnlyInternetGateways[?Attachments[?VpcId=='$vpc']].EgressOnlyInternetGatewayId" --output text); do
+		echo "deleting egress-only internet gateway $id"
+		"${ec2[@]}" delete-egress-only-internet-gateway --egress-only-internet-gateway-id "$id" >/dev/null || true
+	done
+	for id in $("${ec2[@]}" describe-subnets --filters "$in" --query 'Subnets[].SubnetId' --output text); do
+		echo "deleting subnet $id"
+		"${ec2[@]}" delete-subnet --subnet-id "$id" || true
+	done
+}
+
 reap() { # run id
 	local id="$1" region
 	region="$(region_of "$id")"
@@ -66,12 +146,17 @@ terraform {
 }
 EOF
 	terraform -chdir=test/eks init -input=false -reconfigure >/dev/null
-	local attempt
+	local attempt vpc
 	for attempt in 1 2 3; do
 		./hack/eks-e2e-sweep.sh
 		terraform -chdir=test/eks destroy -input=false -auto-approve && break
 		echo "destroy attempt $attempt for $id failed; sweeping and retrying" >&2
 		[[ $attempt == 3 ]] && return 1
+		# Once Terraform has destroyed all it made but the VPC, whatever is
+		# left in the VPC was made by something else and holds it up.
+		for vpc in $(only_vpcs_left); do
+			clear_vpc "$vpc" "$region"
+		done
 		sleep 60
 	done
 

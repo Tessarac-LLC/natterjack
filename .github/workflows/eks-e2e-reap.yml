@@ -31,7 +31,9 @@ concurrency:
 jobs:
   reap:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    # Inside the four hours its AWS credentials last. A VPC something else
+    # holds up costs about 20 minutes a destroy attempt.
+    timeout-minutes: 230
     environment: eks-e2e
     permissions:
       contents: read
@@ -52,6 +54,7 @@ jobs:
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           role-session-name: natterjack-eks-e2e-reap-${{ github.run_id }}
+          role-duration-seconds: 14400
           aws-region: ${{ vars.AWS_REGION }}
       - name: Destroy what finished runs left
         env:
