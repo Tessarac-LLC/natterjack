@@ -19,8 +19,9 @@ Each image carries a `latest` tag for the newest stable release.
   `quay.io/tessarac`, carry a `latest` tag naming the newest stable
   release, never a pre-release. The release workflow moves it once the
   release's images are copied and signed in both registries; a backport
-  leaves it where it is, and it never moves back to an older release. The
-  chart still pins every image by digest.
+  leaves it where it is, and it never moves back to an older release: if
+  the release it names stops checking out, the workflow fails and leaves it
+  alone. The chart still pins every image by digest.
 
 ## [1.2.14] - 2026-12-28
 

@@ -213,7 +213,6 @@ $(KO):
 	mv $(BIN)/ko $@
 
 .PHONY: release-dry-run
-.PHONY: latest-tag-test
 .PHONY: image-scan
 image-scan: chart-tools ## Build the release images locally and scan them: Trivy for vulnerabilities and secrets, ClamAV for malware (needs Docker)
 	PATH="$(CHART_PATH)" ./hack/image-scan.sh $(PLATFORMS)
@@ -221,6 +220,7 @@ image-scan: chart-tools ## Build the release images locally and scan them: Trivy
 release-dry-run: chart-tools ## Build and push a release to a throwaway local registry and check it
 	PATH="$(CHART_PATH)" ./hack/release-dry-run.sh
 
+.PHONY: latest-tag-test
 latest-tag-test: chart-tools ## Check hack/latest-tag.sh moves latest only to the newest complete stable release (needs cosign)
 	PATH="$(CHART_PATH)" ./hack/latest-tag-test.sh
 

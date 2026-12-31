@@ -30,10 +30,11 @@ export COSIGN_PASSWORD=""
 (cd "$work" && cosign generate-key-pair --output-key-prefix release >/dev/null 2>&1 &&
 	cosign generate-key-pair --output-key-prefix other >/dev/null 2>&1)
 
-# A proxy in front of a registry: it answers 503 to the blobs listed in
-# $work/block (a registry outage, as cosign sees one), and while
-# $work/slow exists it holds every read of a latest tag for 3 seconds (a
-# slow run, for the race between two releases).
+# A proxy in front of a registry: it answers 503 to any request whose path
+# holds a string listed in $work/block (a registry outage); while $work/slow
+# exists it holds every read of a latest tag for 3 seconds, and while
+# $work/holdput exists it holds a write of natterjack:latest for 8 seconds,
+# touching $work/held first (slow runs, for the races between two releases).
 cat >"$work/proxy.py" <<'PY'
 import http.server, os, sys, time, urllib.error, urllib.request
 port, upstream, work = int(sys.argv[1]), sys.argv[2], sys.argv[3]
@@ -45,8 +46,11 @@ class Proxy(http.server.BaseHTTPRequestHandler):
     def handle_one(self):
         if "/manifests/latest" in self.path and self.command in ("GET", "HEAD") and os.path.exists(work + "/slow"):
             time.sleep(3)
+        if self.path.endswith("/natterjack/manifests/latest") and self.command == "PUT" and os.path.exists(work + "/holdput"):
+            open(work + "/held", "w").close()
+            time.sleep(8)
         blocked = open(work + "/block").read().split() if os.path.exists(work + "/block") else []
-        if "/blobs/" in self.path and any(b in self.path for b in blocked):
+        if any(b in self.path for b in blocked):
             self.send_response(503)
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -314,7 +318,85 @@ run B v1.17.0 || fail "run B: $(tail -3 "$work/B.log")"
 rm "$work/slow"
 wait "$a" || fail "run A: $(tail -3 "$work/A.log")"
 latest_is v1.17.0 "two releases at once"
-grep -q "moved since this run read it; starting over" "$work/A.log" || fail "run A did not start over: $(cat "$work/A.log")"
+grep -q "moved since this run read it; checking again from scratch" "$work/A.log" || fail "run A did not start over: $(cat "$work/A.log")"
+
+echo "== a 503 on reading latest stops the run"
+echo "natterjack-agent/manifests/latest" >"$work/block"
+if prun latest-503 v1.9.1; then fail "the run succeeded with latest unreadable"; fi
+grep -q "cannot read $proxied_copy/natterjack-agent:latest" "$work/latest-503.log" ||
+	fail "the run failed for another reason: $(tail -3 "$work/latest-503.log")"
+rm "$work/block"
+latest_is v1.17.0 "latest unreadable"
+
+echo "== a 503 on a release tag while reading the floor stops the run"
+echo "natterjack-agent/manifests/v1.16.0" >"$work/block"
+if VERSION=v1.9.1 REGISTRY="$proxied_registry" COPY_TO="$copy_registry" SIGNING_KEY="$work/release.pub" PLAIN_HTTP=1 \
+	"$root/hack/latest-tag.sh" >"$work/floor-503.log" 2>&1; then
+	fail "the run succeeded with a release tag unreadable"
+fi
+grep -q "cannot read $proxied_registry/natterjack-agent:v1.16.0" "$work/floor-503.log" ||
+	fail "the run failed for another reason: $(tail -3 "$work/floor-503.log")"
+rm "$work/block"
+latest_is v1.17.0 "a release tag unreadable"
+
+echo "== an image ahead of the others is never sent back"
+# A run that dies after its first write leaves the controller's latest on
+# v1.18.0 and the others on v1.17.0. With v1.18.0's signatures unreadable,
+# the next run must fail, not move the controller back.
+publish v1.18.0
+for reg in "$registry" "$copy_registry"; do
+	crane tag "$reg/natterjack-controller@$(crane digest "$registry/natterjack-controller:v1.18.0")" latest >/dev/null 2>&1
+done
+block_signatures v1.18.0
+if prun ahead v1.9.1; then fail "a run succeeded with an image ahead and its release unreadable"; fi
+grep -q "v1.18.0, which latest names, no longer checks as complete" "$work/ahead.log" ||
+	fail "the run failed for another reason: $(tail -3 "$work/ahead.log")"
+rm "$work/block"
+for reg in "$registry" "$copy_registry"; do
+	[[ "$(crane digest "$reg/natterjack-controller:latest")" == "$(crane digest "$registry/natterjack-controller:v1.18.0")" ]] ||
+		fail "$reg/natterjack-controller:latest moved back from v1.18.0"
+done
+run ahead-over v1.9.1 || fail "after the outage: $(tail -3 "$work/ahead-over.log")"
+latest_is v1.18.0 "the others brought up to the controller"
+
+echo "== a latest that names no release stops the run"
+echo stray >"$work/stray"
+tar -cf "$work/stray.tar" -C "$work" stray
+crane append -f "$work/stray.tar" -t "$copy_registry/natterjack:latest" >/dev/null 2>&1
+if run stray v1.9.1; then fail "the run succeeded with a latest that names no release"; fi
+grep -q "$copy_registry/natterjack:latest is sha256:[0-9a-f]*, which no release tag" "$work/stray.log" ||
+	fail "the run failed for another reason: $(tail -3 "$work/stray.log")"
+crane tag "$copy_registry/natterjack@$(crane digest "$registry/natterjack:v1.18.0")" latest >/dev/null 2>&1
+latest_is v1.18.0 "the stray latest put back by hand"
+
+echo "== a write that lands after another run finished is put right"
+# Run B plans the older v1.19.0 while v1.20.0 is not yet copied; its write
+# of the copy's natterjack:latest is held until run A has moved every latest
+# to v1.20.0. B's write then lands on top; B's check after its writes must
+# find it and put it right.
+publish v1.19.0
+publish v1.20.0 "$registry"
+: >"$work/holdput"
+rm -f "$work/held"
+VERSION=v1.19.0 REGISTRY="$registry" COPY_TO="$proxied_copy" SIGNING_KEY="$work/release.pub" PLAIN_HTTP=1 \
+	"$root/hack/latest-tag.sh" >"$work/late-B.log" 2>&1 &
+b=$!
+for _ in $(seq 300); do
+	[[ -e "$work/held" ]] && break
+	sleep 0.1
+done
+[[ -e "$work/held" ]] || fail "run B never wrote the copy's natterjack:latest: $(cat "$work/late-B.log")"
+rm "$work/holdput"
+for repo in "${repos[@]}"; do
+	d="$(crane digest "$registry/$repo:v1.20.0")"
+	crane copy "$registry/$repo@$d" "$copy_registry/$repo:v1.20.0" >/dev/null 2>&1
+	sign "$copy_registry/$repo@$d"
+done
+run late-A v1.20.0 || fail "run A: $(tail -3 "$work/late-A.log")"
+wait "$b" || fail "run B: $(tail -3 "$work/late-B.log")"
+latest_is v1.20.0 "a late write from an older run"
+grep -q "moved latest to v1.19.0; checking again from scratch" "$work/late-B.log" ||
+	fail "run B did not check again after its writes: $(cat "$work/late-B.log")"
 
 echo "== a copy registry that does not answer stops the run"
 down="localhost:$((port + 2))/tessarac"
@@ -340,6 +422,6 @@ for env in "VERSION=v1.9.1 SIGNER=x SIGNING_KEY=$work/release.pub" "VERSION=v1.9
 		fail "accepted: $env"
 	fi
 done
-latest_is v1.17.0 "after the refused runs"
+latest_is v1.20.0 "after the refused runs"
 
 echo "PASS"

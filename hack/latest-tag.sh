@@ -3,25 +3,27 @@
 # and in each registry of COPY_TO, at the newest release that is complete:
 # the highest vMAJOR.MINOR.PATCH (never a pre-release) whose three images
 # carry that version in every registry under the same digest, each copy
-# signed by the release workflow for that tag. All three images move
-# together, so latest never mixes releases.
+# signed by the release workflow for that tag. All three images move to the
+# same release.
 #
 # It reconciles rather than promotes its own release: a backport (v1.2.9
-# after v1.3.0) leaves latest alone, a release whose publish has not signed
-# yet is passed over for the newest one that has, and any run leaves latest
-# where the newest complete release says it belongs. Version tags are never
-# moved; only latest is.
+# after v1.3.0) or a pre-release leaves latest alone, and a newer release
+# whose publish has not copied and signed its images yet is passed over.
+# Version tags are never moved; only latest is.
 #
-# latest never moves below the release it names now. cosign reports a
-# signature it could not fetch (a registry answering 503) as "no signatures
-# found", and a copy tag deleted in one registry looks like a release not yet
-# copied: either may pass a newer release over, but can only hold latest,
-# never send it back. A registry error on a tag or on latest stops the run.
-# The release latest names failing its own check stops the run too, as does
-# a stable VERSION, the release this run publishes, that is not complete by
-# now. Each latest is read again just before it moves, and a run that finds
-# another run moved it starts over, so two releases published at once do not
-# leave latest on the older one.
+# latest never moves below a release it names now, in any image or registry
+# (the floor). cosign reports a signature it could not fetch (a registry
+# answering 503) as "no signatures found", and a copy tag deleted in one
+# registry looks like a release not yet copied: either can pass a newer
+# release over, but can only hold latest, never send it back. The run fails,
+# leaving latest as it is, when: a registry gives any error but "not there";
+# a latest names no release tag; the floor's release no longer checks as
+# complete; or VERSION, a stable release this run publishes, is not complete
+# by now. Two runs may move latest at once: each re-reads a latest just
+# before moving it and starts over if another run moved it, and after its
+# writes checks everything again from scratch, so the last run to finish
+# either finds every latest on the newest complete release or fixes it, and
+# fails rather than give up silently after five attempts.
 #
 # Usage: VERSION=v1.2.3 REGISTRY=ghcr.io/tessarac-llc COPY_TO=quay.io/tessarac \
 #   SIGNER=https://github.com/OWNER/REPO/.github/workflows/release.yml@refs/tags/ hack/latest-tag.sh
@@ -144,29 +146,32 @@ latest_of() {
 # complete() requires the other images to carry the same version.
 list="$(versions "$REGISTRY/${repos[0]}")"
 
-# The floor: the release latest names now. latest never moves below it, so a
-# check that fails for any reason (an outage that cosign reports as "no
-# signatures", a copy tag deleted in one registry) can hold latest but never
-# send it back to an older release. With the images' latest on different
-# releases (one moved by hand), the lowest is the floor, so the others are
-# put right. A latest that names no release tag sets no floor.
-declare -A before
+# The floor: the highest release any latest names now, in any image or
+# registry. latest never moves below it. Each image's release tags are read
+# once into a map from digest to version; any registry error ends the run.
+declare -A before version_of
 floor=""
 for repo in "${repos[@]}"; do
+	for v in $list; do
+		if tagged="$(crane digest "$REGISTRY/$repo:$v" 2>"$work/tag-digest.err")"; then
+			version_of[$repo@$tagged]="$v"
+		elif ! grep -qE 'MANIFEST_UNKNOWN|NAME_UNKNOWN|status code 404' "$work/tag-digest.err"; then
+			echo "cannot read $REGISTRY/$repo:$v: $(cat "$work/tag-digest.err")" >&2
+			exit 2
+		fi
+	done
 	for reg in "${registries[@]}"; do
 		before[$reg/$repo]="$(latest_of "$reg/$repo")"
-	done
-	digest="${before[$REGISTRY/$repo]}"
-	[[ -n "$digest" ]] || continue
-	for v in $list; do
-		# An assignment, so a registry error ends the run rather than
-		# reading as "not this release" and lowering the floor.
-		tagged="$(crane digest "$REGISTRY/$repo:$v")"
-		[[ "$tagged" == "$digest" ]] || continue
-		if [[ -z "$floor" ]] || below "$v" "$floor"; then
+		digest="${before[$reg/$repo]}"
+		[[ -n "$digest" ]] || continue
+		v="${version_of[$repo@$digest]:-}"
+		[[ -n "$v" ]] || {
+			echo "$reg/$repo:latest is $digest, which no release tag in $REGISTRY names: set it to a release by hand" >&2
+			exit 1
+		}
+		if [[ -z "$floor" ]] || below "$floor" "$v"; then
 			floor="$v"
 		fi
-		break
 	done
 done
 [[ -n "$floor" ]] && echo "latest names $floor now"
@@ -208,22 +213,26 @@ if [[ -n "${DRY_RUN:-}" ]]; then
 	exit 0
 fi
 
+# again ATTEMPT_REASON: run this script again from scratch, at most five
+# times in all.
+again() {
+	local attempt="${LATEST_TAG_ATTEMPT:-1}"
+	((attempt < 5)) || {
+		echo "latest keeps moving under this run; giving up after $attempt attempts" >&2
+		exit 1
+	}
+	echo "$1; checking again from scratch"
+	rm -rf "$work"
+	LATEST_TAG_ATTEMPT=$((attempt + 1)) exec "$0"
+}
+
 # Each latest is read again just before it moves: if another run moved it
-# since this one read it, this run's plan may be stale, so it starts over
-# (at most three times) from what the registries hold now.
+# since this one read it, this run's plan may be stale, so it starts over.
+wrote=""
 while read -r repo digest; do
 	for reg in "${registries[@]}"; do
 		now="$(latest_of "$reg/$repo")"
-		if [[ "$now" != "${before[$reg/$repo]}" ]]; then
-			attempt="${LATEST_TAG_ATTEMPT:-1}"
-			((attempt < 3)) || {
-				echo "$reg/$repo:latest keeps moving under this run; giving up after $attempt attempts" >&2
-				exit 1
-			}
-			echo "$reg/$repo:latest moved since this run read it; starting over"
-			rm -rf "$work"
-			LATEST_TAG_ATTEMPT=$((attempt + 1)) exec "$0"
-		fi
+		[[ "$now" == "${before[$reg/$repo]}" ]] || again "$reg/$repo:latest moved since this run read it"
 		if [[ "$now" == "$digest" ]]; then
 			echo "$reg/$repo:latest already $digest"
 		else
@@ -232,6 +241,7 @@ while read -r repo digest; do
 				exit 1
 			}
 			echo "$reg/$repo:latest -> $digest ($target)"
+			wrote=1
 		fi
 		[[ "$(DOCKER_CONFIG="$anon" crane digest "$reg/$repo:latest")" == "$digest" ]] || {
 			echo "$reg/$repo:latest does not pull anonymously as $digest" >&2
@@ -239,3 +249,8 @@ while read -r repo digest; do
 		}
 	done
 done <"$work/plan"
+# Another run may have written between this run's last read and its write.
+# Every run that writes checks again after its writes, so the last one to
+# finish sees every write.
+[[ -z "$wrote" ]] || again "moved latest to $target"
+echo "every latest is on $target"

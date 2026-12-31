@@ -157,16 +157,21 @@ jobs:
         run: make latest-tag-test
       # The local test signs with a key; this checks the identity the release
       # step verifies against, read-only, on the releases already published,
-      # and that a wrong identity finds no release.
+      # and that a wrong identity is refused. The identity is the upstream
+      # repository's, which signed them, wherever this runs (a fork too).
       - name: latest's signer identity against the published releases
         env:
-          SIGNER: ${{ github.server_url }}/${{ github.repository }}/.github/workflows/release.yml@refs/tags/
+          SIGNER: https://github.com/Tessarac-LLC/natterjack/.github/workflows/release.yml@refs/tags/
         run: |
           export PATH="$PWD/bin/chart-tools:$PATH" DOCKER_CONFIG="$RUNNER_TEMP/anonymous" REGISTRY=ghcr.io/tessarac-llc COPY_TO=quay.io/tessarac
           mkdir -p "$DOCKER_CONFIG"
           out="$(DRY_RUN=1 VERSION=v1.2.14 ./hack/latest-tag.sh)"
           echo "$out"
           grep -qE '^latest is v[0-9]+\.[0-9]+\.[0-9]+$' <<<"$out" || { echo "::error::no release checked as complete"; exit 1; }
-          if DRY_RUN=1 VERSION=v1.2.14 SIGNER="${SIGNER/natterjack/not-natterjack}" ./hack/latest-tag.sh >/dev/null 2>&1; then
-            echo "::error::a wrong signer identity was accepted"; exit 1
+          rc=0
+          DRY_RUN=1 VERSION=v1.2.14 SIGNER="${SIGNER/natterjack/not-natterjack}" ./hack/latest-tag.sh >wrong.log 2>&1 || rc=$?
+          if [[ $rc != 1 ]] || ! grep -qE "is not signed by the v[0-9]+\.[0-9]+\.[0-9]+ release" wrong.log; then
+            cat wrong.log
+            echo "::error::a wrong signer identity was not refused for that reason (exit $rc)"
+            exit 1
           fi
