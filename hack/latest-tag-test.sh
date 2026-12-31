@@ -37,7 +37,8 @@ export COSIGN_PASSWORD=""
 # $work/held first, and every blob read (the signature checks) for as long
 # as $work/slowcheck exists, touching $work/checking first; right after
 # forwarding a write of natterjack:latest it writes $work/flip.body (of type
-# $work/flip.type) over it, once (another run's write landing just after).
+# $work/flip.type) over it, once, before answering (another run's write
+# landing just after).
 # A hold gives up after 120 seconds.
 cat >"$work/proxy.py" <<'PY'
 import http.server, os, sys, time, urllib.error, urllib.request
@@ -72,6 +73,13 @@ class Proxy(http.server.BaseHTTPRequestHandler):
         except urllib.error.HTTPError as e:
             r = e
         data = r.read()
+        # The other run's write lands before this one is answered, so the
+        # run that wrote can only read the other run's tag afterwards.
+        if self.path.endswith("/natterjack/manifests/latest") and self.command == "PUT" and os.path.exists(work + "/flip.body"):
+            body, kind = open(work + "/flip.body", "rb").read(), open(work + "/flip.type").read().strip()
+            os.remove(work + "/flip.body")
+            urllib.request.urlopen(urllib.request.Request(upstream + self.path, data=body, method="PUT",
+                                                          headers={"Content-Type": kind}))
         self.send_response(r.code)
         for k, v in r.headers.items():
             if k.lower() not in ("transfer-encoding", "content-length", "connection"):
@@ -80,11 +88,6 @@ class Proxy(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(data)
-        if self.path.endswith("/natterjack/manifests/latest") and self.command == "PUT" and os.path.exists(work + "/flip.body"):
-            body, kind = open(work + "/flip.body", "rb").read(), open(work + "/flip.type").read().strip()
-            os.remove(work + "/flip.body")
-            urllib.request.urlopen(urllib.request.Request(upstream + self.path, data=body, method="PUT",
-                                                          headers={"Content-Type": kind}))
     do_GET = do_HEAD = do_PUT = do_POST = do_PATCH = do_DELETE = handle_one
     def log_message(self, *a):
         pass
