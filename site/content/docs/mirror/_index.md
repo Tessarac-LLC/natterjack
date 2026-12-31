@@ -31,8 +31,8 @@ From v1.2.12 on, every release is published twice, with the same digests:
 on GitHub's registry, `ghcr.io/tessarac-llc`, and on Quay.io,
 `quay.io/tessarac`. Earlier releases are on `ghcr.io` only. From the first
 release after v1.2.14, each image's `latest` tag in both registries names
-the newest stable release (never a pre-release) once its images are copied
-and signed in both. It moves with each release, so pin a version or a
+the newest stable release (never a pre-release) once its images are copied,
+signed and attested in both. It moves with each release, so pin a version or a
 digest in anything you run, as the chart does.
 
 - **IPv4 clusters.** Both registries are on the internet, and an IPv4

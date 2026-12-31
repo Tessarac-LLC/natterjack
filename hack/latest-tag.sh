@@ -3,12 +3,13 @@
 # and in each registry of COPY_TO, at the newest release that is complete:
 # the highest vMAJOR.MINOR.PATCH (never a pre-release) whose three images
 # carry that version in every registry under the same digest, each copy
-# signed by the release workflow for that tag. All three images move to the
-# same release.
+# signed by the release workflow for that tag and carrying its SLSA build
+# provenance. All three images move to the same release.
 #
 # It reconciles rather than promotes its own release: a backport (v1.2.9
 # after v1.3.0) or a pre-release leaves latest alone, and a newer release
-# whose publish has not copied and signed its images yet is passed over.
+# whose publish has not copied, signed and attested its images is passed
+# over.
 # Version tags are never moved; only latest is.
 #
 # latest never moves below a release it names now, in any image or registry
@@ -17,9 +18,11 @@
 # registry looks like a release not yet copied: either can pass a newer
 # release over, but can only hold latest, never send it back. The run fails,
 # leaving latest as it is, when: a registry gives any error but "not there";
-# a latest names no release tag; the floor's release no longer checks as
-# complete; or VERSION, a stable release this run publishes, is not complete
-# by now. Two runs may move latest at once: each re-reads a latest just
+# a latest names no release tag (unless VERSION is complete and the newest
+# release, which then replaces it); the floor's release no longer checks as
+# complete and no newer release does; or VERSION, a stable release this run
+# publishes, is not complete by now. Two runs may move latest at once: each
+# re-reads a latest just
 # before moving it and starts over if another run moved it, and after its
 # writes checks everything again from scratch, so the last run to finish
 # either finds every latest on the newest complete release or fixes it, and
@@ -86,8 +89,28 @@ signed() {
 	exit 2
 }
 
+# attested REF VERSION: REF carries SLSA build provenance from the release
+# workflow for VERSION. Returns 1 when it has none and exits 2 when cosign
+# could not tell.
+attested() {
+	local how
+	if [[ -n "${SIGNING_KEY:-}" ]]; then
+		how=(--key "$SIGNING_KEY" --insecure-ignore-tlog=true)
+	else
+		how=(--certificate-identity "$SIGNER$2" --certificate-oidc-issuer https://token.actions.githubusercontent.com)
+	fi
+	cosign verify-attestation --type https://slsa.dev/provenance/v1 --new-bundle-format "${how[@]}" "${insecure[@]}" "$1" \
+		>/dev/null 2>"$work/verify.err" && return 0
+	# Absent, as far as cosign can tell. A fetch error can read the same way
+	# (see signed()); the floor keeps that from moving latest back.
+	grep -qE 'no matching attestations|no attestations found|none of the attestations matched the predicate type' \
+		"$work/verify.err" && return 1
+	echo "cannot tell whether $1 carries provenance: $(tail -1 "$work/verify.err")" >&2
+	exit 2
+}
+
 # complete VERSION: prints each repository's digest when every image carries
-# VERSION in every registry under one digest, signed there. Returns 1 for an
+# VERSION in every registry under one digest, signed and attested there. Returns 1 for an
 # incomplete release and exits 2 when a registry gives no answer.
 complete() {
 	local v="$1" repo reg digest have err
@@ -102,7 +125,7 @@ complete() {
 					echo "cannot tell whether $reg/$repo:$v exists: $err" >&2
 					exit 2
 				}
-				echo "$v: $reg/$repo has no $v yet" >&2
+				echo "$v: $reg/$repo has no $v tag" >&2
 				return 1
 			fi
 			: "${digest:=$have}"
@@ -112,6 +135,10 @@ complete() {
 			}
 			if ! signed "$reg/$repo@$digest" "$v"; then
 				echo "$v: $reg/$repo@$digest is not signed by the $v release: $(tail -1 "$work/verify.err")" >&2
+				return 1
+			fi
+			if ! attested "$reg/$repo@$digest" "$v"; then
+				echo "$v: $reg/$repo@$digest has no build provenance from the $v release: $(tail -1 "$work/verify.err")" >&2
 				return 1
 			fi
 		done
@@ -165,10 +192,19 @@ for repo in "${repos[@]}"; do
 		digest="${before[$reg/$repo]}"
 		[[ -n "$digest" ]] || continue
 		v="${version_of[$repo@$digest]:-}"
-		[[ -n "$v" ]] || {
-			echo "$reg/$repo:latest is $digest, which no release tag in $REGISTRY names: set it to a release by hand" >&2
+		if [[ -z "$v" ]]; then
+			# Not a release (set by hand, or its release's tags were deleted).
+			# Only the newest release, once checked complete, may replace it:
+			# that cannot be a move back.
+			if [[ "$VERSION" != *-* && "$VERSION" == "${list%%$'\n'*}" ]]; then
+				echo "$reg/$repo:latest is $digest, which no release tag names; $VERSION, the newest release, replaces it if complete"
+				continue
+			fi
+			echo "$reg/$repo:latest is $digest, which no release tag in $REGISTRY names." >&2
+			echo "The next newest release will replace it, or point it at a release by hand:" >&2
+			echo "  crane tag $reg/$repo@\$(crane digest $REGISTRY/$repo:<release>) latest" >&2
 			exit 1
-		}
+		fi
 		if [[ -z "$floor" ]] || below "$floor" "$v"; then
 			floor="$v"
 		fi
@@ -193,14 +229,15 @@ done
 # The release latest names failed its own check: its copies or signatures
 # changed, or the check cannot reach them. Hold latest and say so.
 if [[ -z "$target" && -n "$floor" ]]; then
-	echo "$floor, which latest names, no longer checks as complete: latest left as it is" >&2
+	echo "$floor, which latest names, no longer checks as complete (see above), and no newer release does: latest left as it is." >&2
+	echo "Restore $floor's missing tags, signatures or provenance, or publish a newer release, which moves latest past it." >&2
 	exit 1
 fi
 # A stable release reaches this step only after its own images are copied and
 # signed: if it is still not complete, something is wrong with it. (A
 # backport below the floor is not checked here; latest never names it.)
 if [[ "$VERSION" != *-* ]] && { [[ -z "$target" ]] || below "$target" "$VERSION"; }; then
-	echo "$VERSION is not a complete release: its images are not all copied and signed" >&2
+	echo "$VERSION is not a complete release: its images are not all copied, signed and attested (see above)" >&2
 	exit 1
 fi
 if [[ -z "$target" ]]; then
@@ -232,7 +269,10 @@ wrote=""
 while read -r repo digest; do
 	for reg in "${registries[@]}"; do
 		now="$(latest_of "$reg/$repo")"
-		[[ "$now" == "${before[$reg/$repo]}" ]] || again "$reg/$repo:latest moved since this run read it"
+		# Another run that already moved it where this one would is no reason
+		# to start over.
+		[[ "$now" == "${before[$reg/$repo]}" || "$now" == "$digest" ]] ||
+			again "$reg/$repo:latest moved since this run read it"
 		if [[ "$now" == "$digest" ]]; then
 			echo "$reg/$repo:latest already $digest"
 		else
@@ -243,10 +283,17 @@ while read -r repo digest; do
 			echo "$reg/$repo:latest -> $digest ($target)"
 			wrote=1
 		fi
-		[[ "$(DOCKER_CONFIG="$anon" crane digest "$reg/$repo:latest")" == "$digest" ]] || {
-			echo "$reg/$repo:latest does not pull anonymously as $digest" >&2
-			exit 1
-		}
+		# A registry may serve the old tag for a moment after a write: three
+		# tries, two seconds apart.
+		for try in 1 2 3; do
+			pulled="$(DOCKER_CONFIG="$anon" crane digest "$reg/$repo:latest" 2>/dev/null || true)"
+			[[ "$pulled" == "$digest" ]] && break
+			((try < 3)) || {
+				echo "$reg/$repo:latest does not pull anonymously as $digest (got '${pulled:-an error}')" >&2
+				exit 1
+			}
+			sleep 2
+		done
 	done
 done <"$work/plan"
 # Another run may have written between this run's last read and its write.

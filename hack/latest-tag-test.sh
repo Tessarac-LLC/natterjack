@@ -95,9 +95,19 @@ fail() {
 	printf 'FAIL: %s\n' "$*" >&2; [[ -n "${KEEP:-}" ]] && cp -R "$work" "$KEEP"
 	exit 1
 }
-sign() { # sign REF [KEY]
+echo '{"buildDefinition":{"buildType":"test"},"runDetails":{"builder":{"id":"test"}}}' >"$work/provenance.json"
+sign_only() { # sign_only REF [KEY]: a signature, no provenance
 	cosign sign --yes --key "$work/${2:-release}.key" --use-signing-config=false --tlog-upload=false \
 		--allow-http-registry --allow-insecure-registry "$1" >/dev/null 2>&1 || fail "could not sign $1"
+}
+attest() { # attest REF [KEY]: SLSA provenance, as the release workflow attaches
+	cosign attest --yes --key "$work/${2:-release}.key" --use-signing-config=false --tlog-upload=false \
+		--type https://slsa.dev/provenance/v1 --predicate "$work/provenance.json" --new-bundle-format \
+		--allow-http-registry --allow-insecure-registry "$1" >/dev/null 2>&1 || fail "could not attest $1"
+}
+sign() { # sign REF [KEY]: signed and attested, as a release publishes it
+	sign_only "$@"
+	attest "$@"
 }
 # publish VERSION [REGISTRY...]: a distinct image per repository under
 # VERSION, copied by digest to each registry and signed there. With no
@@ -191,7 +201,7 @@ echo "== a newer release not yet copied is passed over"
 publish v1.11.0 "$registry"
 run uncopied v1.9.1 || fail "uncopied: $(tail -3 "$work/uncopied.log")"
 latest_is v1.10.0 "v1.11.0 is not in the copy registry"
-grep -q "v1.11.0: $copy_registry/natterjack-controller has no v1.11.0 yet" "$work/uncopied.log" ||
+grep -q "v1.11.0: $copy_registry/natterjack-controller has no v1.11.0 tag" "$work/uncopied.log" ||
 	fail "uncopied release passed over for another reason: $(cat "$work/uncopied.log")"
 if run own-uncopied v1.11.0; then fail "v1.11.0's own run succeeded with its images not copied"; fi
 grep -q "v1.11.0 is not a complete release" "$work/own-uncopied.log" ||
@@ -243,7 +253,7 @@ crane delete "$copy_registry/natterjack-agent:v1.14.0" >/dev/null 2>&1 ||
 	crane delete "$copy_registry/natterjack-agent@$(crane digest "$copy_registry/natterjack-agent:v1.14.0")" >/dev/null 2>&1
 run partial v1.9.1 || fail "partial: $(tail -3 "$work/partial.log")"
 latest_is v1.11.0 "v1.14.0 lacks the agent in the copy"
-grep -q "v1.14.0: $copy_registry/natterjack-agent has no v1.14.0 yet" "$work/partial.log" ||
+grep -q "v1.14.0: $copy_registry/natterjack-agent has no v1.14.0 tag" "$work/partial.log" ||
 	fail "partial release passed over for another reason: $(cat "$work/partial.log")"
 
 echo "== latest moved by hand is put back"
@@ -398,6 +408,45 @@ latest_is v1.20.0 "a late write from an older run"
 grep -q "moved latest to v1.19.0; checking again from scratch" "$work/late-B.log" ||
 	fail "run B did not check again after its writes: $(cat "$work/late-B.log")"
 
+echo "== a release signed but without provenance is passed over"
+# A publish that died after signing, before its provenance steps.
+publish v1.21.0 "$registry"
+for repo in "${repos[@]}"; do
+	d="$(crane digest "$registry/$repo:v1.21.0")"
+	crane copy "$registry/$repo@$d" "$copy_registry/$repo:v1.21.0" >/dev/null 2>&1
+	sign_only "$copy_registry/$repo@$d"
+done
+run unattested v1.9.1 || fail "unattested: $(tail -3 "$work/unattested.log")"
+latest_is v1.20.0 "v1.21.0 has no provenance in the copy"
+grep -q "v1.21.0: $copy_registry/natterjack-controller@sha256:[0-9a-f]* has no build provenance from the v1.21.0 release" "$work/unattested.log" ||
+	fail "unattested release passed over for another reason: $(cat "$work/unattested.log")"
+if run own-unattested v1.21.0; then fail "v1.21.0's own run succeeded without provenance"; fi
+grep -q "v1.21.0 is not a complete release" "$work/own-unattested.log" ||
+	fail "v1.21.0's own run failed for another reason: $(tail -3 "$work/own-unattested.log")"
+for repo in "${repos[@]}"; do
+	attest "$copy_registry/$repo@$(crane digest "$registry/$repo:v1.21.0")"
+done
+run attested v1.21.0 || fail "attested: $(tail -3 "$work/attested.log")"
+latest_is v1.21.0 "v1.21.0 attested"
+
+echo "== a latest that names no release is replaced by the newest release"
+# Its release's tags deleted, or set by hand: a backport stops (above), but
+# the newest release, once complete, replaces it.
+crane append -f "$work/stray.tar" -t "$registry/natterjack-agent:latest" >/dev/null 2>&1
+publish v1.22.0
+if run stray-backport v1.9.1; then fail "a backport replaced a latest that names no release"; fi
+grep -q "crane tag $registry/natterjack-agent@" "$work/stray-backport.log" ||
+	fail "the backport did not say how to recover: $(tail -3 "$work/stray-backport.log")"
+run stray-newest v1.22.0 || fail "the newest release: $(tail -3 "$work/stray-newest.log")"
+latest_is v1.22.0 "the newest release replaces a stray latest"
+
+echo "== a run gives up after five attempts rather than loop"
+crane tag "$copy_registry/natterjack@$(crane digest "$registry/natterjack:v1.21.0")" latest >/dev/null 2>&1
+if LATEST_TAG_ATTEMPT=5 run give-up v1.9.1; then fail "a fifth attempt that wrote did not give up"; fi
+grep -q "giving up after 5 attempts" "$work/give-up.log" || fail "the run failed for another reason: $(tail -3 "$work/give-up.log")"
+run after-give-up v1.9.1 || fail "after giving up: $(tail -3 "$work/after-give-up.log")"
+latest_is v1.22.0 "after a run gave up"
+
 echo "== a copy registry that does not answer stops the run"
 down="localhost:$((port + 2))/tessarac"
 if VERSION=v1.9.1 REGISTRY="$registry" COPY_TO="$down" SIGNING_KEY="$work/release.pub" PLAIN_HTTP=1 \
@@ -422,6 +471,6 @@ for env in "VERSION=v1.9.1 SIGNER=x SIGNING_KEY=$work/release.pub" "VERSION=v1.9
 		fail "accepted: $env"
 	fi
 done
-latest_is v1.20.0 "after the refused runs"
+latest_is v1.22.0 "after the refused runs"
 
 echo "PASS"
