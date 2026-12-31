@@ -213,12 +213,16 @@ $(KO):
 	mv $(BIN)/ko $@
 
 .PHONY: release-dry-run
+.PHONY: latest-tag-test
 .PHONY: image-scan
 image-scan: chart-tools ## Build the release images locally and scan them: Trivy for vulnerabilities and secrets, ClamAV for malware (needs Docker)
 	PATH="$(CHART_PATH)" ./hack/image-scan.sh $(PLATFORMS)
 
 release-dry-run: chart-tools ## Build and push a release to a throwaway local registry and check it
 	PATH="$(CHART_PATH)" ./hack/release-dry-run.sh
+
+latest-tag-test: chart-tools ## Check hack/latest-tag.sh moves latest only to the newest complete stable release (needs cosign)
+	PATH="$(CHART_PATH)" ./hack/latest-tag-test.sh
 
 $(CRANE):
 	GOBIN=$(BIN) go install github.com/google/go-containerregistry/cmd/crane@$(CRANE_VERSION)

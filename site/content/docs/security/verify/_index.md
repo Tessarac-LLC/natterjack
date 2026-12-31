@@ -27,6 +27,15 @@ TAG=v1.2.14
 REGISTRY=ghcr.io/tessarac-llc   # or quay.io/tessarac, from v1.2.12
 ```
 
+Each image's `latest` tag names the newest stable release. The signature
+names the release's own tag, not `latest`, so verify a `latest` image as
+the release it is: check it is that release's digest, then verify that
+release below.
+
+```sh
+[ "$(crane digest "$REGISTRY/natterjack:latest")" = "$(crane digest "$REGISTRY/natterjack:$TAG")" ]
+```
+
 ## Images
 
 ```sh

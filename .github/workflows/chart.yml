@@ -153,3 +153,5 @@ jobs:
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Build and push a release to a local registry and check it
         run: make release-dry-run
+      - name: Move latest in local registries and check it
+        run: make latest-tag-test
