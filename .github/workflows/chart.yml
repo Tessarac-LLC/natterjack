@@ -175,3 +175,15 @@ jobs:
             echo "::error::a wrong signer identity was not refused for that reason (exit $rc)"
             exit 1
           fi
+          # The run above stops at the signature, so check the provenance's
+          # identity binding directly: another tag's identity must not match.
+          ref="$REGISTRY/natterjack-controller@$(crane digest "$REGISTRY/natterjack-controller:v1.2.14")"
+          rc=0
+          cosign verify-attestation --type https://slsa.dev/provenance/v1 "$ref" \
+            --certificate-identity "${SIGNER}v1.2.13" --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            >/dev/null 2>"$RUNNER_TEMP/attest.log" || rc=$?
+          if [[ $rc == 0 ]] || ! grep -q "no matching attestations" "$RUNNER_TEMP/attest.log"; then
+            cat "$RUNNER_TEMP/attest.log"
+            echo "::error::v1.2.14's provenance was not refused under v1.2.13's identity (exit $rc)"
+            exit 1
+          fi

@@ -20,8 +20,10 @@
 # leaving latest as it is, when: a registry gives any error but "not there";
 # a latest names no release tag (unless VERSION is complete and the newest
 # release, which then replaces it); the floor's release no longer checks as
-# complete and no newer release does; or VERSION, a stable release this run
-# publishes, is not complete by now. Two runs may move latest at once: each
+# complete and no newer release does; VERSION, a stable release this run
+# publishes, is not complete by now; a tag cannot be written; or a latest
+# this run wrote does not pull without credentials. Two runs may move latest
+# at once: each
 # re-reads a latest just
 # before moving it and starts over if another run moved it, and after its
 # writes checks everything again from scratch, so the last run to finish
@@ -99,7 +101,7 @@ attested() {
 	else
 		how=(--certificate-identity "$SIGNER$2" --certificate-oidc-issuer https://token.actions.githubusercontent.com)
 	fi
-	cosign verify-attestation --type https://slsa.dev/provenance/v1 --new-bundle-format "${how[@]}" "${insecure[@]}" "$1" \
+	cosign verify-attestation --type https://slsa.dev/provenance/v1 "${how[@]}" "${insecure[@]}" "$1" \
 		>/dev/null 2>"$work/verify.err" && return 0
 	# Absent, as far as cosign can tell. A fetch error can read the same way
 	# (see signed()); the floor keeps that from moving latest back.
@@ -231,6 +233,9 @@ done
 if [[ -z "$target" && -n "$floor" ]]; then
 	echo "$floor, which latest names, no longer checks as complete (see above), and no newer release does: latest left as it is." >&2
 	echo "Restore $floor's missing tags, signatures or provenance, or publish a newer release, which moves latest past it." >&2
+	if [[ "$VERSION" != *-* ]] && below "$floor" "$VERSION"; then
+		echo "$VERSION, this release, is not complete either (see above)." >&2
+	fi
 	exit 1
 fi
 # A stable release reaches this step only after its own images are copied and
@@ -288,10 +293,15 @@ while read -r repo digest; do
 		for try in 1 2 3; do
 			pulled="$(DOCKER_CONFIG="$anon" crane digest "$reg/$repo:latest" 2>/dev/null || true)"
 			[[ "$pulled" == "$digest" ]] && break
-			((try < 3)) || {
+			if ((try == 3)); then
+				# Another run may have moved it since this run wrote it: then
+				# start over. Only a tag that is ours, yet does not pull without
+				# credentials, is a failure.
+				[[ "$(latest_of "$reg/$repo")" == "$digest" ]] ||
+					again "$reg/$repo:latest moved since this run wrote it"
 				echo "$reg/$repo:latest does not pull anonymously as $digest (got '${pulled:-an error}')" >&2
 				exit 1
-			}
+			fi
 			sleep 2
 		done
 	done

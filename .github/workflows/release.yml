@@ -8,8 +8,9 @@ name: release
 # cosign (keyless, this workflow's identity), attaches SBOMs and SLSA build
 # provenance in both registries, and creates the GitHub release with the CLI
 # archives, which carry provenance too, signs every release file with
-# cosign, and lists the chart on Artifact Hub. Once its images are signed in
-# both registries, it points their latest tag at the newest stable release.
+# cosign, and lists the chart on Artifact Hub. Once its images are signed and
+# attested in both registries, it points their latest tag at the newest
+# stable release.
 on:
   push:
     tags: ["v*.*.*"]
