@@ -135,7 +135,7 @@ jobs:
   release-dry-run:
     name: release / dry-run
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -153,3 +153,37 @@ jobs:
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Build and push a release to a local registry and check it
         run: make release-dry-run
+      - name: Move latest in local registries and check it
+        run: make latest-tag-test
+      # The local test signs with a key; this checks the identity the release
+      # step verifies against, read-only, on the releases already published,
+      # and that a wrong identity is refused. The identity is the upstream
+      # repository's, which signed them, wherever this runs (a fork too).
+      - name: latest's signer identity against the published releases
+        env:
+          SIGNER: https://github.com/Tessarac-LLC/natterjack/.github/workflows/release.yml@refs/tags/
+        run: |
+          export PATH="$PWD/bin/chart-tools:$PATH" DOCKER_CONFIG="$RUNNER_TEMP/anonymous" REGISTRY=ghcr.io/tessarac-llc COPY_TO=quay.io/tessarac
+          mkdir -p "$DOCKER_CONFIG"
+          out="$(DRY_RUN=1 VERSION=v1.2.14 ./hack/latest-tag.sh)"
+          echo "$out"
+          grep -qE '^latest is v[0-9]+\.[0-9]+\.[0-9]+$' <<<"$out" || { echo "::error::no release checked as complete"; exit 1; }
+          rc=0
+          DRY_RUN=1 VERSION=v1.2.14 SIGNER="${SIGNER/natterjack/not-natterjack}" ./hack/latest-tag.sh >"$RUNNER_TEMP/wrong.log" 2>&1 || rc=$?
+          if [[ $rc != 1 ]] || ! grep -qE "is not signed by the v[0-9]+\.[0-9]+\.[0-9]+ release" "$RUNNER_TEMP/wrong.log"; then
+            cat "$RUNNER_TEMP/wrong.log"
+            echo "::error::a wrong signer identity was not refused for that reason (exit $rc)"
+            exit 1
+          fi
+          # The run above stops at the signature, so check the provenance's
+          # identity binding directly: another tag's identity must not match.
+          ref="$REGISTRY/natterjack-controller@$(crane digest "$REGISTRY/natterjack-controller:v1.2.14")"
+          rc=0
+          cosign verify-attestation --type https://slsa.dev/provenance/v1 "$ref" \
+            --certificate-identity "${SIGNER}v1.2.13" --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            >/dev/null 2>"$RUNNER_TEMP/attest.log" || rc=$?
+          if [[ $rc == 0 ]] || ! grep -q "no matching attestations" "$RUNNER_TEMP/attest.log"; then
+            cat "$RUNNER_TEMP/attest.log"
+            echo "::error::v1.2.14's provenance was not refused under v1.2.13's identity (exit $rc)"
+            exit 1
+          fi

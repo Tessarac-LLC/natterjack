@@ -9,6 +9,21 @@ but not published is listed under the release that shipped its changes.
 The release workflow publishes a version only if this file has an entry for
 it, and puts that entry at the top of the GitHub release notes.
 
+## [1.2.15] - 2026-12-31
+
+Each image carries a `latest` tag for the newest stable release.
+
+### Added
+
+- The controller, agent and CLI images, on `ghcr.io/tessarac-llc` and
+  `quay.io/tessarac`, carry a `latest` tag naming the newest stable
+  release, never a pre-release. The release workflow moves it once the
+  release's images are copied, signed and attested in both registries. A
+  backport leaves it where it is, and it never moves back to an older
+  release: if the release it names stops checking out, a backport or
+  pre-release fails and leaves it alone until a newer release moves it on.
+  The chart still pins every image by digest.
+
 ## [1.2.14] - 2026-12-28
 
 A gateway node's own pods keep their flows through other gateways.
@@ -424,6 +439,7 @@ The first release.
 - End-to-end suites on kind (kindnet, Cilium, Calico, Istio, Linkerd) and on
   EKS with no NAT gateway.
 
+[1.2.15]: https://github.com/Tessarac-LLC/natterjack/compare/v1.2.14...v1.2.15
 [1.2.14]: https://github.com/Tessarac-LLC/natterjack/compare/v1.2.13...v1.2.14
 [1.2.13]: https://github.com/Tessarac-LLC/natterjack/compare/v1.2.12...v1.2.13
 [1.2.12]: https://github.com/Tessarac-LLC/natterjack/compare/v1.2.11...v1.2.12

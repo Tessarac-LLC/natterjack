@@ -8,7 +8,9 @@ name: release
 # cosign (keyless, this workflow's identity), attaches SBOMs and SLSA build
 # provenance in both registries, and creates the GitHub release with the CLI
 # archives, which carry provenance too, signs every release file with
-# cosign, and lists the chart on Artifact Hub.
+# cosign, and lists the chart on Artifact Hub. Once its images are signed and
+# attested in both registries, it points their latest tag at the newest
+# stable release.
 on:
   push:
     tags: ["v*.*.*"]
@@ -229,6 +231,16 @@ jobs:
           name: release
           path: dist/
           if-no-files-found: error
+      # Last, so latest only ever names images that are copied, signed and
+      # attested in both registries. It moves to the newest stable release
+      # that is complete, which is this one unless this is a pre-release or a
+      # backport; a release published alongside that finishes later moves it
+      # again.
+      - name: Point latest at the newest stable release
+        env:
+          VERSION: ${{ github.ref_name }}
+          SIGNER: ${{ github.server_url }}/${{ github.repository }}/.github/workflows/release.yml@refs/tags/
+        run: ./hack/latest-tag.sh
 
   # Lists the chart on Artifact Hub, which then indexes this version.
   artifacthub:

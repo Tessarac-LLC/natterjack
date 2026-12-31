@@ -17,7 +17,9 @@ signs the images and chart in both registries with Sigstore, without a
 long-lived key, under the workflow's own identity, and records SLSA build
 provenance for every image, the chart and each CLI archive. You need
 [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) and the
-[GitHub CLI](https://cli.github.com/).
+[GitHub CLI](https://cli.github.com/), and
+[crane](https://github.com/google/go-containerregistry/tree/main/cmd/crane)
+to check a `latest` tag.
 
 The release notes list each image by digest. Set the tag you install, and
 the registry you install from:
@@ -25,6 +27,23 @@ the registry you install from:
 ```sh
 TAG=v1.2.14
 REGISTRY=ghcr.io/tessarac-llc   # or quay.io/tessarac, from v1.2.12
+```
+
+From the first release after v1.2.14, each image's `latest` tag names the
+newest stable release. The signature names the release's own tag, not
+`latest`, so verify a `latest` image as the release it is: set `TAG` to the
+newest release, check `latest` is that release's digest, verify that
+release below, then pull by the digest you checked, since `latest` moves.
+
+```sh
+for image in natterjack-controller natterjack-agent natterjack; do
+  latest="$(crane digest "$REGISTRY/$image:latest")"
+  if [ "$latest" = "$(crane digest "$REGISTRY/$image:$TAG")" ]; then
+    echo "OK: $image:latest is $TAG, $REGISTRY/$image@$latest"
+  else
+    echo "NOT $TAG: $image:latest is $latest; set TAG to the release it is"
+  fi
+done
 ```
 
 ## Images
