@@ -64,21 +64,30 @@ func TestStream(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closed := make(chan time.Time, 1)
 	go func() {
 		c, err := ln.Accept()
 		if err != nil {
 			return
 		}
 		time.Sleep(100 * time.Millisecond)
+		closed <- time.Now()
 		_ = c.Close()
 	}()
 	res := streamFlow("tcp", ln.Addr().String(), 500*time.Millisecond, 20*time.Millisecond, streamOptions{})
 	if res.Err == "" {
 		t.Fatalf("a closed stream reported no error: %+v", res)
 	}
-	// When: the server closed it after 100ms.
-	if res.ErrMs < 100 || res.ErrMs > 450 {
-		t.Fatalf("the error is dated %dms into the stream, want soon after 100ms: %+v", res.ErrMs, res)
+	// When: soon after the server closed it, about 100ms in. The server
+	// accepts before the client's dial returns and the stream starts, so the
+	// close is dated from the stream's own start, not assumed at 100ms.
+	start, err := time.Parse(time.RFC3339Nano, res.StartedAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := (<-closed).Sub(start).Milliseconds()
+	if at < 50 || res.ErrMs < at || res.ErrMs > at+350 {
+		t.Fatalf("the error is dated %dms into the stream, the close %dms, want soon after: %+v", res.ErrMs, at, res)
 	}
 }
 
