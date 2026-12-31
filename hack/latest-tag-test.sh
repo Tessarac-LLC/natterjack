@@ -508,12 +508,13 @@ for _ in $(seq 300); do
 	sleep 0.1
 done
 [[ -e "$work/held" ]] || fail "run A never wrote the copy's natterjack:latest: $(cat "$work/moved-A.log")"
-rm "$work/holdput"
 for repo in "${repos[@]}"; do
 	d="$(crane digest "$registry/$repo:v1.24.0")"
 	crane copy "$registry/$repo@$d" "$copy_registry/$repo:v1.24.0" >/dev/null 2>&1
 	sign "$copy_registry/$repo@$d"
 done
+# Only now, with v1.24.0 complete, may A's write and the other run's land.
+rm "$work/holdput"
 wait "$a" || fail "run A: $(tail -3 "$work/moved-A.log")"
 [[ ! -e "$work/flip.body" ]] || fail "the proxy never wrote v1.24.0 over run A's write"
 grep -q "natterjack:latest moved since this run wrote it; checking again from scratch" "$work/moved-A.log" ||
