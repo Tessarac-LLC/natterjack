@@ -30,6 +30,62 @@ export COSIGN_PASSWORD=""
 (cd "$work" && cosign generate-key-pair --output-key-prefix release >/dev/null 2>&1 &&
 	cosign generate-key-pair --output-key-prefix other >/dev/null 2>&1)
 
+# A proxy in front of a registry: it answers 503 to the blobs listed in
+# $work/block (a registry outage, as cosign sees one), and while
+# $work/slow exists it holds every read of a latest tag for 3 seconds (a
+# slow run, for the race between two releases).
+cat >"$work/proxy.py" <<'PY'
+import http.server, os, sys, time, urllib.error, urllib.request
+port, upstream, work = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+opener = urllib.request.build_opener(NoRedirect)
+class Proxy(http.server.BaseHTTPRequestHandler):
+    def handle_one(self):
+        if "/manifests/latest" in self.path and self.command in ("GET", "HEAD") and os.path.exists(work + "/slow"):
+            time.sleep(3)
+        blocked = open(work + "/block").read().split() if os.path.exists(work + "/block") else []
+        if "/blobs/" in self.path and any(b in self.path for b in blocked):
+            self.send_response(503)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        n = int(self.headers.get("Content-Length") or 0)
+        req = urllib.request.Request(upstream + self.path, data=self.rfile.read(n) if n else None, method=self.command,
+                                     headers={k: v for k, v in self.headers.items() if k.lower() not in ("host", "content-length")})
+        try:
+            r = opener.open(req)
+        except urllib.error.HTTPError as e:
+            r = e
+        data = r.read()
+        self.send_response(r.code)
+        for k, v in r.headers.items():
+            if k.lower() not in ("transfer-encoding", "content-length", "connection"):
+                self.send_header(k, v)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+    do_GET = do_HEAD = do_PUT = do_POST = do_PATCH = do_DELETE = handle_one
+    def log_message(self, *a):
+        pass
+http.server.ThreadingHTTPServer(("127.0.0.1", port), Proxy).serve_forever()
+PY
+proxied_registry="localhost:$((port + 3))/tessarac-llc"
+proxied_copy="localhost:$((port + 4))/tessarac"
+python3 -I "$work/proxy.py" "$((port + 3))" "http://127.0.0.1:$port" "$work" &
+proxy=$!
+python3 -I "$work/proxy.py" "$((port + 4))" "http://127.0.0.1:$copy_port" "$work" &
+copy_proxy=$!
+trap 'kill $server $copy_server $proxy $copy_proxy 2>/dev/null || true; rm -rf "$work"' EXIT
+for p in $((port + 3)) $((port + 4)); do
+	for _ in $(seq 50); do
+		curl -fsS "http://127.0.0.1:$p/v2/" >/dev/null 2>&1 && break
+		sleep 0.2
+	done
+done
+
 repos=(natterjack-controller natterjack-agent natterjack)
 fail() {
 	printf 'FAIL: %s\n' "$*" >&2; [[ -n "${KEEP:-}" ]] && cp -R "$work" "$KEEP"
@@ -59,15 +115,33 @@ publish() {
 		done
 	done
 }
+prun() { # prun LOG VERSION: run, with the copy registry behind the proxy
+	VERSION="$2" REGISTRY="$registry" COPY_TO="$proxied_copy" SIGNING_KEY="$work/release.pub" PLAIN_HTTP=1 \
+		"$root/hack/latest-tag.sh" >"$work/$1.log" 2>&1
+}
+block_signatures() { # block_signatures VERSION: the copy registry answers 503 for VERSION's signatures
+	local repo digest index m
+	: >"$work/block"
+	for repo in "${repos[@]}"; do
+		digest="$(crane digest "$registry/$repo:$1")"
+		index="$(crane manifest "$copy_registry/$repo:sha256-${digest#sha256:}")"
+		for m in $(python3 -I -c 'import json,sys; print(" ".join(x["digest"] for x in json.loads(sys.argv[1])["manifests"]))' "$index"); do
+			crane manifest "$copy_registry/$repo@$m" |
+				python3 -I -c 'import json,sys; print("\n".join(l["digest"] for l in json.load(sys.stdin)["layers"]))' >>"$work/block"
+		done
+	done
+	[[ -s "$work/block" ]] || fail "found no signature blobs to block for $1"
+}
 run() { # run LOG VERSION [KEY]: hack/latest-tag.sh against both registries, as VERSION's release
 	VERSION="$2" REGISTRY="$registry" COPY_TO="$copy_registry" SIGNING_KEY="${3:-$work/release.pub}" PLAIN_HTTP=1 \
 		"$root/hack/latest-tag.sh" >"$work/$1.log" 2>&1
 }
 latest_is() { # latest_is VERSION: every image's latest, in both registries, is VERSION's
-	local repo reg
+	local repo reg want
 	for repo in "${repos[@]}"; do
 		for reg in "$registry" "$copy_registry"; do
-			[[ "$(crane digest "$reg/$repo:latest" 2>/dev/null)" == "$(crane digest "$registry/$repo:$1")" ]] ||
+			want="$(crane digest "$registry/$repo:$1")"
+			[[ -n "$want" && "$(crane digest "$reg/$repo:latest" 2>/dev/null)" == "$want" ]] ||
 				fail "$reg/$repo:latest is not $1 ($2)"
 		done
 	done
@@ -165,6 +239,8 @@ crane delete "$copy_registry/natterjack-agent:v1.14.0" >/dev/null 2>&1 ||
 	crane delete "$copy_registry/natterjack-agent@$(crane digest "$copy_registry/natterjack-agent:v1.14.0")" >/dev/null 2>&1
 run partial v1.9.1 || fail "partial: $(tail -3 "$work/partial.log")"
 latest_is v1.11.0 "v1.14.0 lacks the agent in the copy"
+grep -q "v1.14.0: $copy_registry/natterjack-agent has no v1.14.0 yet" "$work/partial.log" ||
+	fail "partial release passed over for another reason: $(cat "$work/partial.log")"
 
 echo "== latest moved by hand is put back"
 crane tag "$registry/natterjack@$(crane digest "$registry/natterjack:v1.0.0")" latest >/dev/null 2>&1
@@ -179,19 +255,81 @@ grep -q "cannot tell whether .* is signed" "$work/nocheck.log" ||
 	fail "the run failed for another reason: $(tail -3 "$work/nocheck.log")"
 latest_is v1.11.0 "a failed signature check"
 
+echo "== an outage on a newer release's signatures holds latest"
+publish v1.15.0
+block_signatures v1.15.0
+prun outage-backport v1.9.1 || fail "backport during an outage: $(tail -3 "$work/outage-backport.log")"
+latest_is v1.11.0 "v1.15.0's signatures answer 503"
+if prun outage-own v1.15.0; then fail "v1.15.0's own run succeeded with its signatures unreadable"; fi
+grep -q "v1.15.0 is not a complete release" "$work/outage-own.log" ||
+	fail "v1.15.0's own run failed for another reason: $(tail -3 "$work/outage-own.log")"
+latest_is v1.11.0 "v1.15.0's own run during an outage"
+rm "$work/block"
+prun outage-over v1.15.0 || fail "after the outage: $(tail -3 "$work/outage-over.log")"
+latest_is v1.15.0 "after the outage"
+
+echo "== an outage on the current release's signatures never sends latest back"
+# cosign reports the 503 as "no signatures found": without the floor this
+# run would move latest back to v1.11.0 and succeed.
+block_signatures v1.15.0
+if prun outage-current v1.9.1; then fail "a backport succeeded with latest's own signatures unreadable"; fi
+grep -q "v1.15.0, which latest names, no longer checks as complete" "$work/outage-current.log" ||
+	fail "the run failed for another reason: $(tail -3 "$work/outage-current.log")"
+if prun outage-current-rc v2.0.0-rc.1; then fail "a pre-release succeeded with latest's own signatures unreadable"; fi
+rm "$work/block"
+latest_is v1.15.0 "an outage on the current release"
+
+echo "== a copy tag deleted in one registry never sends latest back"
+crane delete "$copy_registry/natterjack-agent:v1.15.0" >/dev/null 2>&1 ||
+	crane delete "$copy_registry/natterjack-agent@$(crane digest "$copy_registry/natterjack-agent:v1.15.0")" >/dev/null 2>&1
+if run deleted v2.0.0-rc.1; then fail "a run succeeded with latest's copy tag deleted"; fi
+grep -q "v1.15.0, which latest names, no longer checks as complete" "$work/deleted.log" ||
+	fail "the run failed for another reason: $(tail -3 "$work/deleted.log")"
+latest_is v1.15.0 "a deleted copy tag"
+crane copy "$registry/natterjack-agent:v1.15.0" "$copy_registry/natterjack-agent:v1.15.0" >/dev/null 2>&1
+run restored v1.15.0 || fail "restored: $(tail -3 "$work/restored.log")"
+latest_is v1.15.0 "the copy tag restored"
+
+echo "== two releases at once: the slower one does not leave latest on the older"
+# Run A publishes v1.16.0 and reads latest slowly; while it is writing,
+# v1.17.0 completes and run B moves latest to it. A must notice and start
+# over rather than finish its stale plan.
+publish v1.16.0
+publish v1.17.0 "$registry"
+: >"$work/slow"
+VERSION=v1.16.0 REGISTRY="$proxied_registry" COPY_TO="$proxied_copy" SIGNING_KEY="$work/release.pub" PLAIN_HTTP=1 \
+	"$root/hack/latest-tag.sh" >"$work/A.log" 2>&1 &
+a=$!
+for _ in $(seq 300); do
+	grep -q "latest is v1.16.0" "$work/A.log" && break
+	sleep 0.2
+done
+grep -q "latest is v1.16.0" "$work/A.log" || fail "run A did not plan v1.16.0: $(cat "$work/A.log")"
+for repo in "${repos[@]}"; do
+	d="$(crane digest "$registry/$repo:v1.17.0")"
+	crane copy "$registry/$repo@$d" "$copy_registry/$repo:v1.17.0" >/dev/null 2>&1
+	sign "$copy_registry/$repo@$d"
+done
+run B v1.17.0 || fail "run B: $(tail -3 "$work/B.log")"
+rm "$work/slow"
+wait "$a" || fail "run A: $(tail -3 "$work/A.log")"
+latest_is v1.17.0 "two releases at once"
+grep -q "moved since this run read it; starting over" "$work/A.log" || fail "run A did not start over: $(cat "$work/A.log")"
+
 echo "== a copy registry that does not answer stops the run"
 down="localhost:$((port + 2))/tessarac"
 if VERSION=v1.9.1 REGISTRY="$registry" COPY_TO="$down" SIGNING_KEY="$work/release.pub" PLAIN_HTTP=1 \
 	"$root/hack/latest-tag.sh" >"$work/down.log" 2>&1; then
 	fail "the run succeeded with $down not answering"
 fi
-grep -q "cannot tell whether $down/natterjack-controller:" "$work/down.log" ||
+grep -qE "cannot (read|tell whether) $down/natterjack-controller:" "$work/down.log" ||
 	fail "the run failed for another reason: $(tail -3 "$work/down.log")"
 
 echo "== a source registry that does not answer stops the run"
 if VERSION=v1.9.1 REGISTRY="$down" SIGNING_KEY="$work/release.pub" PLAIN_HTTP=1 "$root/hack/latest-tag.sh" >"$work/srcdown.log" 2>&1; then
 	fail "the run succeeded with the source registry not answering"
 fi
+grep -q "localhost:$((port + 2))" "$work/srcdown.log" || fail "the run failed for another reason: $(tail -3 "$work/srcdown.log")"
 
 echo "== bad settings are refused"
 for env in "VERSION=v1.9.1 SIGNER=x SIGNING_KEY=$work/release.pub" "VERSION=v1.9.1" "SIGNING_KEY=$work/release.pub" \
@@ -202,6 +340,6 @@ for env in "VERSION=v1.9.1 SIGNER=x SIGNING_KEY=$work/release.pub" "VERSION=v1.9
 		fail "accepted: $env"
 	fi
 done
-latest_is v1.11.0 "after the refused runs"
+latest_is v1.17.0 "after the refused runs"
 
 echo "PASS"
