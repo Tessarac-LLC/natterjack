@@ -19,8 +19,10 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -178,12 +180,20 @@ func (r *Reconciler) setUntracked(ctx context.Context, plan Plan, on bool, pools
 			verb = "added the untracked security group to"
 		}
 		if err := u.SetUntracked(ctx, c.Slot, c.Add, c.Remove); err != nil {
-			errs = append(errs, r.cloudError("set the security groups of "+c.Slot, err))
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				// Given up on (an addition before a takeover has a
+				// deadline, addUntrackedFirst): no access problem; the next
+				// pass reads the slot again.
+				cloudErrors.WithLabelValues("set").Inc()
+				errs = append(errs, fmt.Errorf("set the security groups of %s: not answered within %s, so the failover went on without it: %w", c.Slot, untrackedFirstTimeout, err))
+			} else {
+				errs = append(errs, r.cloudError("set the security groups of "+c.Slot, err))
+			}
 			r.event(poolsByName, plan, c.Slot, corev1.EventTypeWarning, "UntrackedGroupFailed", "SetSecurityGroups", "could not set the untracked security group %s on slot %s (on: %v): %v", strings.Join(append(slices.Clone(c.Add), c.Remove...), ", "), c.Slot, c.On, err)
 			untrackedChanges.WithLabelValues(c.Pool, "failed").Inc()
 			if c.On {
-				// Its egress address no longer waits for the group
-				// (Input.UntrackedFailed).
+				// Ranked after a slot whose addition has not failed, as a
+				// taker, and tried again first (Input.UntrackedFailed).
 				r.mu.Lock()
 				if r.untrackedFailed == nil {
 					r.untrackedFailed = map[string]time.Time{}
@@ -196,6 +206,32 @@ func (r *Reconciler) setUntracked(ctx context.Context, plan Plan, on bool, pools
 		untrackedChanges.WithLabelValues(c.Pool, onOff(c.On)).Inc()
 		r.event(poolsByName, plan, c.Slot, corev1.EventTypeNormal, "UntrackedGroupSet", "SetSecurityGroups", "%s slot %s: %s", verb, c.Slot, c.Reason)
 	}
+	return errs
+}
+
+// addUntrackedFirst applies plan's untracked group additions (those of the
+// takers in Plan.UntrackedFirst) at once, each with its own deadline of
+// untrackedFirstTimeout: one throttled call neither uses up another's time
+// nor makes the moves wait longer than one deadline.
+func (r *Reconciler) addUntrackedFirst(ctx context.Context, plan Plan, poolsByName map[string]*v1.EgressPool) []error {
+	var (
+		mu   sync.Mutex
+		wg   sync.WaitGroup
+		errs []error
+	)
+	for _, c := range plan.UntrackedChanges {
+		one := plan
+		one.UntrackedChanges = []UntrackedChange{c}
+		wg.Go(func() {
+			ctx, cancel := context.WithTimeout(ctx, untrackedFirstTimeout)
+			defer cancel()
+			e := r.setUntracked(ctx, one, true, poolsByName)
+			mu.Lock()
+			errs = append(errs, e...)
+			mu.Unlock()
+		})
+	}
+	wg.Wait()
 	return errs
 }
 

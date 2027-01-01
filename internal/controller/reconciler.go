@@ -422,6 +422,21 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 			}
 		}
 	}
+	// A taker held without its untracked group gets it before a dead
+	// gateway's addresses move to it, so they arrive on an interface EC2
+	// does not track (Plan.UntrackedFirst); every other held slot gets it
+	// last. A failure is reported and the move goes on: failover does not
+	// wait on it, nor longer than untrackedFirstTimeout (addUntrackedFirst).
+	first, last := plan, plan
+	first.UntrackedChanges, last.UntrackedChanges = nil, nil
+	for _, c := range plan.UntrackedChanges {
+		if c.On && plan.UntrackedFirst[c.Slot] {
+			first.UntrackedChanges = append(first.UntrackedChanges, c)
+		} else {
+			last.UntrackedChanges = append(last.UntrackedChanges, c)
+		}
+	}
+	untrackedErrs := r.addUntrackedFirst(ctx, first, poolsByName)
 	// Egress addresses move with the routes and targets, before their new
 	// gateways are told; their Elastic IPs follow once they are.
 	unmoved, egressErrs := r.moveEgress(ctx, plan, poolsByName)
@@ -461,7 +476,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 	// drain's deadline) and make every timed failover late while one
 	// slot's group is stuck. Its Warning and metric report it, and the
 	// pass comes back within untrackedRetry.
-	untrackedErrs := r.setUntracked(ctx, plan, false, poolsByName)
+	untrackedErrs = append(untrackedErrs, r.setUntracked(ctx, plan, false, poolsByName)...)
 	if len(plan.UntrackedChanges) > 0 {
 		// A slot whose group came off may be attached next pass.
 		changed = true
@@ -632,7 +647,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconc
 	}
 
 	// Last, a held slot gets its untracked security group.
-	untrackedErrs = append(untrackedErrs, r.setUntracked(ctx, plan, true, poolsByName)...)
+	untrackedErrs = append(untrackedErrs, r.setUntracked(ctx, last, true, poolsByName)...)
 	associated, failedAssoc = r.associateEgress(ctx, rest, poolsByName, unmoved)
 	if associated {
 		changed = true
@@ -988,6 +1003,12 @@ func nodeZones(nodes []Node) []string {
 // untrackedRetry is how soon a pass whose untracked security group change
 // failed comes back to retry it, unless the plan wants it sooner.
 const untrackedRetry = 10 * time.Second
+
+// untrackedFirstTimeout bounds each untracked group addition made before a
+// dead gateway's addresses move (Plan.UntrackedFirst), and so the wait
+// before the moves, the additions running at once: past it the move goes
+// on, to a taker still tracked.
+const untrackedFirstTimeout = 2 * time.Second
 
 // setAgent writes the desired assignment on an agent pod, or clears it when
 // want is nil. It patches only when something differs.

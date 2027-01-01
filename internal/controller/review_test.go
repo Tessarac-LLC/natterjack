@@ -144,6 +144,7 @@ func TestReviewFailedReturnKeepsTheRouteRemembered(t *testing.T) {
 // still brings it home later.
 func TestReviewMovedRouteIsRecordedBeforeItMoves(t *testing.T) {
 	sc := newEgressScene(t, "rrecord", v1.StateSyncEnabled)
+	sc.holdSlots()
 	sc.holdOwn()
 	var atMove []string
 	sc.h.cloud.onRoute = func() { atMove = append(atMove, sc.movedRoutes()) }
@@ -160,6 +161,7 @@ func TestReviewMovedRouteIsRecordedBeforeItMoves(t *testing.T) {
 // address once the takeover timeout has passed.
 func TestReviewRoutesStopWaitingForASilentTaker(t *testing.T) {
 	sc := newEgressScene(t, "rsilent", v1.StateSyncEnabled)
+	sc.holdSlots()
 	sc.holdOwn()
 	sc.kill()
 	sc.h.reconcile() // the address moves; the route waits
@@ -239,6 +241,7 @@ func TestReviewStaleReadAfterComingHome(t *testing.T) {
 // right after a takeover does not make it move the address again.
 func TestReviewReconcilerRemembersItsMoves(t *testing.T) {
 	sc := newEgressScene(t, "rremember", v1.StateSyncEnabled)
+	sc.holdSlots()
 	sc.holdOwn()
 	sc.kill()
 	sc.h.cloud.ops = nil
@@ -438,6 +441,24 @@ func (sc *egressScene) started(slot string, at time.Time) {
 	p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: v1.AgentContainer, Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(at)}}}}
 	if err := k8s.Status().Update(sc.h.ctx, p); err != nil {
 		sc.h.t.Fatal(err)
+	}
+}
+
+// holdSlots makes each slot's agent say its gateway namespace holds the
+// slot, and reconciles: each slot gets its untracked group, as a serving
+// gateway's does, so it may take the other's addresses over.
+func (sc *egressScene) holdSlots() {
+	sc.h.t.Helper()
+	boot := sc.h.now.Truncate(time.Second)
+	for _, slot := range []string{"eni-1", "eni-2"} {
+		sc.started(slot, boot)
+		sc.condition(slot, corev1.PodCondition{Type: v1.ConditionSlotHeld, Status: corev1.ConditionTrue, Reason: "InGatewayNamespace", Message: slot, LastTransitionTime: metav1.NewTime(boot)})
+	}
+	sc.h.reconcile()
+	for _, slot := range []string{"eni-1", "eni-2"} {
+		if !sc.h.cloud.slots[slot].Untracked {
+			sc.h.t.Fatalf("held slot %s has no untracked group: ops %v", slot, sc.h.cloud.ops)
+		}
 	}
 }
 
@@ -986,8 +1007,7 @@ func TestReconcilerAttachesNoSlotCarryingTheUntrackedGroup(t *testing.T) {
 // hold its address, are still looked at again within a second.
 func TestStuckUntrackedGroupKeepsThePlansRequeue(t *testing.T) {
 	sc := newEgressScene(t, "rstuck", v1.StateSyncEnabled)
-	s := sc.h.cloud.slots["eni-1"]
-	s.UntrackedOn, s.Untracked = []string{"sg-untracked"}, true
+	sc.holdSlots()
 	sc.h.cloud.failUntracked = errors.New("UnauthorizedOperation")
 	sc.kill()
 	sc.h.cloud.ops = nil
@@ -1008,9 +1028,9 @@ func TestStuckUntrackedGroupKeepsThePlansRequeue(t *testing.T) {
 	}
 }
 
-// A held slot whose untracked group cannot be added is remembered, so its
-// egress address stops waiting for the group (Input.UntrackedFailed), and
-// forgotten once the group is on.
+// A held slot whose untracked group cannot be added is remembered, so as a
+// taker it ranks after one whose addition has not failed
+// (Input.UntrackedFailed), and forgotten once the group is on.
 func TestReconcilerRemembersAFailedUntrackedAdd(t *testing.T) {
 	sc := newEgressScene(t, "rfailadd", v1.StateSyncEnabled)
 	sc.h.cloud.slots["eni-1"].UntrackedGroup = "sg-untracked"

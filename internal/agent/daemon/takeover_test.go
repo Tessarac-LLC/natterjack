@@ -173,3 +173,72 @@ func TestTakeoverCommitsBeforeTheAddressIsApplied(t *testing.T) {
 		t.Fatalf("events %v; a takeover with conflicts is a warning", evs)
 	}
 }
+
+// A gateway taking several addresses over records one StateSyncTakeover
+// event naming each address that had flows: client-go folds a pod's events
+// of one reason into a series, keeping the first note, so an event per
+// address lost all but one. It is a warning if any had conflicts or
+// failures; with no flows at all there is no event.
+func TestTakeoverRecordsOneEventForEveryAddress(t *testing.T) {
+	rec := events.NewFakeRecorder(10)
+	a := &Agent{Log: testr.New(t), Recorder: rec}
+	self := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "agent-x", Namespace: "natterjack"}}
+	drain := func() []string {
+		var evs []string
+		for len(rec.Events) > 0 {
+			evs = append(evs, <-rec.Events)
+		}
+		return evs
+	}
+	a.recordTakeovers(t.Context(), self, []TakeoverResult{
+		{Egress: netip.MustParseAddr("10.0.1.30"), Result: statesync.CommitResult{Created: 4}},
+		{Egress: netip.MustParseAddr("10.0.1.31")},
+		{Egress: netip.MustParseAddr("10.0.1.32"), Result: statesync.CommitResult{Created: 16}},
+	})
+	evs := drain()
+	if len(evs) != 1 || !strings.HasPrefix(evs[0], corev1.EventTypeNormal+" StateSyncTakeover") ||
+		!strings.Contains(evs[0], "egress address 10.0.1.30: 4 flows created") || !strings.Contains(evs[0], "egress address 10.0.1.32: 16 flows created") ||
+		strings.Contains(evs[0], "10.0.1.31") {
+		t.Fatalf("events %q; want one naming 10.0.1.30 and 10.0.1.32, not 10.0.1.31, which had no flows", evs)
+	}
+	a.recordTakeovers(t.Context(), self, []TakeoverResult{
+		{Egress: netip.MustParseAddr("10.0.1.30"), Result: statesync.CommitResult{Created: 4}},
+		{Egress: netip.MustParseAddr("10.0.1.32"), Result: statesync.CommitResult{Created: 1, Conflict: 1}},
+	})
+	if evs := drain(); len(evs) != 1 || !strings.HasPrefix(evs[0], corev1.EventTypeWarning+" StateSyncTakeover") {
+		t.Fatalf("events %q; want one warning, an address having had a conflict", evs)
+	}
+	a.recordTakeovers(t.Context(), self, []TakeoverResult{{Egress: netip.MustParseAddr("10.0.1.30")}})
+	if evs := drain(); len(evs) != 0 {
+		t.Fatalf("events %q; want none without flows", evs)
+	}
+}
+
+// A takeover of many addresses still fits the API server's 1024-character
+// limit on an event's note (a longer one is refused, the event lost): the
+// addresses that do not fit are counted, with the flows created in all.
+func TestTakeoverEventFitsTheNoteLimit(t *testing.T) {
+	rec := events.NewFakeRecorder(10)
+	a := &Agent{Log: testr.New(t), Recorder: rec}
+	self := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "agent-x", Namespace: "natterjack"}}
+	var res []TakeoverResult
+	for i := range 40 {
+		res = append(res, TakeoverResult{Egress: netip.AddrFrom4([4]byte{10, 0, 1, byte(100 + i)}), Result: statesync.CommitResult{Created: 12345, Existing: 1}, Duration: 1234 * time.Millisecond})
+	}
+	a.recordTakeovers(t.Context(), self, res)
+	if len(rec.Events) != 1 {
+		t.Fatalf("%d events; want one", len(rec.Events))
+	}
+	ev := <-rec.Events
+	note := strings.TrimPrefix(ev, corev1.EventTypeNormal+" StateSyncTakeover ")
+	if len(note) > eventNoteLimit {
+		t.Fatalf("note of %d characters; the API server refuses over %d: %q", len(note), eventNoteLimit, note)
+	}
+	if !strings.Contains(note, "egress address 10.0.1.100: 12345 flows created") || !strings.Contains(note, "more addresses; 493800 flows created in all") {
+		t.Fatalf("note %q; want the first addresses named and the rest counted", note)
+	}
+	// One that fits is left whole.
+	if got := takeoverNote([]string{"a", "b"}, 2); got != "a; b" {
+		t.Fatalf("note %q", got)
+	}
+}
