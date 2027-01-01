@@ -18,7 +18,9 @@ package daemon
 
 import (
 	"context"
+	"fmt"
 	"net/netip"
+	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -83,8 +85,15 @@ func (s *Syncer) Takeover(d *agent.Desired) []TakeoverResult {
 	return out
 }
 
-// recordTakeovers counts each takeover and records it on the pod.
+// recordTakeovers counts each takeover and records it on the pod: one
+// StateSyncTakeover event per call, naming every address whose flows it
+// committed. client-go's events API folds a pod's events of one reason and
+// action into a series for six minutes, keeping the first note
+// (tools/events getKey leaves the note out), so an event per address would
+// show only one of the addresses a gateway took over together.
 func (a *Agent) recordTakeovers(_ context.Context, self *corev1.Pod, res []TakeoverResult) {
+	var notes []string
+	kind, created := corev1.EventTypeNormal, 0
 	for _, t := range res {
 		r := t.Result
 		takeoverSeconds.Observe(t.Duration.Seconds())
@@ -100,14 +109,44 @@ func (a *Agent) recordTakeovers(_ context.Context, self *corev1.Pod, res []Takeo
 		total := r.Created + r.Existing + r.Replaced + r.Conflict + r.Refused + r.Failed
 		a.Log.Info("took over an egress address's flows", "egress", t.Egress.String(), "created", r.Created, "existing", r.Existing, "replaced", r.Replaced,
 			"conflict", r.Conflict, "refused", r.Refused, "failed", r.Failed, "errors", r.Errors, "took", t.Duration.String())
-		if a.Recorder == nil || self == nil || total == 0 {
+		if total == 0 {
 			continue
 		}
-		kind, reason := corev1.EventTypeNormal, "StateSyncTakeover"
 		if r.Failed+r.Conflict > 0 {
 			kind = corev1.EventTypeWarning
 		}
-		a.Recorder.Eventf(self, nil, kind, reason, "Commit", "egress address %s: %d flows created, %d existing, %d replaced, %d conflict, %d refused, %d failed, in %s",
-			t.Egress, r.Created, r.Existing, r.Replaced, r.Conflict, r.Refused, r.Failed, t.Duration.Round(time.Millisecond))
+		created += r.Created
+		notes = append(notes, fmt.Sprintf("egress address %s: %d flows created, %d existing, %d replaced, %d conflict, %d refused, %d failed, in %s",
+			t.Egress, r.Created, r.Existing, r.Replaced, r.Conflict, r.Refused, r.Failed, t.Duration.Round(time.Millisecond)))
 	}
+	if a.Recorder == nil || self == nil || len(notes) == 0 {
+		return
+	}
+	a.Recorder.Eventf(self, nil, kind, "StateSyncTakeover", "Commit", "%s", takeoverNote(notes, created))
+}
+
+// eventNoteLimit is the longest note the API server accepts on an event
+// (events.k8s.io/v1: 1024 characters); a longer one is refused, and the
+// event lost.
+const eventNoteLimit = 1024
+
+// takeoverNote joins notes within eventNoteLimit: the addresses that do
+// not fit are counted at the end, with the flows the takeover created in
+// all (the agent's log has each).
+func takeoverNote(notes []string, created int) string {
+	out := strings.Join(notes, "; ")
+	if len(out) <= eventNoteLimit {
+		return out
+	}
+	for n := len(notes) - 1; n >= 0; n-- {
+		tail := fmt.Sprintf("and %d more addresses; %d flows created in all (the agent's log has each)", len(notes)-n, created)
+		head := strings.Join(notes[:n], "; ")
+		if head != "" {
+			tail = head + "; " + tail
+		}
+		if len(tail) <= eventNoteLimit {
+			return tail
+		}
+	}
+	return ""
 }
