@@ -39,12 +39,16 @@ CRANE := $(BIN)/crane-$(CRANE_VERSION)
 CHART_PATH := $(BIN)/chart-tools:$(PATH)
 
 .PHONY: check
-check: verify-generated lint lint-scripts test vuln ## Everything CI runs on Go code, and the scripts' lint
+check: verify-generated lint lint-scripts eks-statesync-test test vuln ## Everything CI runs on Go code, and the scripts' lint
 
 .PHONY: lint-scripts
 lint-scripts: ## bash -n and shellcheck on every script in hack/ (install shellcheck from https://www.shellcheck.net)
 	@for f in hack/*.sh; do bash -n "$$f" || exit 1; done
 	shellcheck --severity=warning hack/*.sh
+
+.PHONY: eks-statesync-test
+eks-statesync-test: ## Check hack/eks-statesync.sh's flow bounds and EC2 readings on real runs' records, without a cluster (needs jq)
+	./hack/eks-statesync-test.sh
 
 .PHONY: generate
 generate: $(CONTROLLER_GEN) bpf ## Regenerate deepcopy code, CRDs and the eBPF object
