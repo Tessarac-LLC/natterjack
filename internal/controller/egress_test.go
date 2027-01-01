@@ -19,15 +19,18 @@ package controller
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/netip"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "github.com/Tessarac-LLC/natterjack/api/v1alpha1"
@@ -279,6 +282,124 @@ func TestDrainingHolderKeepsItsAddress(t *testing.T) {
 	}
 }
 
+// A drained slot holding an address it took over leaves its node with both
+// of its addresses, its untracked group taken off first (it must never be
+// attached carrying it), and no taken-over flow reaches an interface EC2
+// tracks: while the slot is on no node, the address it took over goes on to
+// an untracked live slot of its subnet (one held without its group gets it
+// first; one not held takes it only as the last resort),
+// and its own address comes back with it. No other gateway holds that
+// address, so no peer streams flows of it to the new gateway, whose sync
+// run starts with an empty cache (the agent keys a run by slot and node):
+// it has nothing of it to commit, and only flows it starts itself use the
+// address, which EC2 sees start. The group goes back on once the new
+// gateway holds the slot.
+func TestDrainedSlotTakesNoFlowsTracked(t *testing.T) {
+	setup := func() ([]cloud.Slot, []Node) {
+		slots, nodes := egressCluster()
+		// eni-1's node is gone; eni-2 took its address over, and drains.
+		slots[0].Instance, slots[0].SecondaryIPs, slots[0].Routes = "", nil, nil
+		slots[0].Untracked, slots[0].UntrackedOn = false, nil
+		slots[0].EgressAssociation = cloud.Association{Slot: "eni-2", PrivateIP: "10.0.1.201"}
+		slots[1].SecondaryIPs = []string{"10.0.1.201", "10.0.1.202"}
+		nodes = slices.DeleteFunc(nodes, func(n Node) bool { return n.Name == "gw1" })
+		// eni-5 serves in eni-2's subnet, untracked; w7 and w8 are free
+		// nodes of zone a.
+		s5 := attached(slot("eni-5", "a"), "i-w5")
+		s5.SubnetID, s5.EgressIP, s5.EgressAllocationID = "subnet-a", "10.0.1.205", "eipalloc-eni-5"
+		s5.SecondaryIPs = []string{"10.0.1.205"}
+		s5.EgressAssociation = cloud.Association{Slot: "eni-5", PrivateIP: "10.0.1.205"}
+		s5.Untracked, s5.UntrackedGroup, s5.UntrackedOn = true, "sg-untracked", []string{"sg-untracked"}
+		slots = append(slots, s5)
+		for i := range nodes {
+			if nodes[i].Name == "w5" {
+				nodes[i] = serving(nodes[i], s5)
+			}
+		}
+		for i, name := range []string{"w7", "w8"} {
+			n := node(name, "a", 5+i)
+			n.Addr = netip.AddrFrom4([4]byte{10, 0, 0, byte(70 + i)})
+			n.Agent.Reported, n.Agent.Probed = true, 4
+			nodes = append(nodes, n)
+		}
+		byName(nodes, "gw2").Disruption = "node gw2 is cordoned"
+		return slots, nodes
+	}
+	in := func(slots []cloud.Slot, nodes []Node) Input {
+		return Input{Pools: pool(syncSpec), Slots: slots, Nodes: nodes, Now: t0}
+	}
+
+	// The drain window is over: eni-2 leaves with both addresses, its
+	// group off before it does.
+	slots, nodes := setup()
+	byName(nodes, "gw2").Agent.DrainStarted = t0.Add(-61 * time.Second)
+	p := Compute(in(slots, nodes))
+	if !slices.ContainsFunc(p.Detaches, func(d Detach) bool { return d.Slot == "eni-2" }) {
+		t.Fatalf("detaches %+v; want eni-2 moved off its cordoned node", p.Detaches)
+	}
+	if got := egressMovesOf(p); len(got) != 0 {
+		t.Fatalf("moves %v; the drained slot's addresses leave with it", got)
+	}
+	if !slices.ContainsFunc(p.UntrackedChanges, func(c UntrackedChange) bool {
+		return c.Slot == "eni-2" && !c.On && c.Reason == "the slot leaves its node"
+	}) {
+		t.Fatalf("changes %+v; want eni-2's group off before it leaves", p.UntrackedChanges)
+	}
+
+	// Detached: on no node, tracked. The address it took over goes on to
+	// the untracked eni-5; its own stays with it.
+	slots, nodes = setup()
+	slots[1].Instance, slots[1].Untracked, slots[1].UntrackedOn = "", false, nil
+	gw2 := byName(nodes, "gw2")
+	gw2.Agent.Gateway, gw2.Agent.SlotHeld, gw2.Agent.GatewayReady = nil, "", false
+	p = Compute(in(slots, nodes))
+	if got := egressMovesOf(p); !slices.Equal(got, []string{"10.0.1.201 eni-2->eni-5"}) {
+		t.Fatalf("moves %v; want only the taken-over address, to the untracked eni-5", got)
+	}
+	// With eni-5 held but its group not on yet, it gets it before the
+	// move; not held, it takes it as the last resort, no group added.
+	slots[4].Untracked, slots[4].UntrackedOn = false, nil
+	p = Compute(in(slots, nodes))
+	if got := egressMovesOf(p); !slices.Equal(got, []string{"10.0.1.201 eni-2->eni-5"}) || !p.UntrackedFirst["eni-5"] {
+		t.Fatalf("moves %v first %v; want eni-5's group added, then the address moved", got, p.UntrackedFirst)
+	}
+	byName(nodes, "w5").Agent.SlotHeld = ""
+	p = Compute(in(slots, nodes))
+	if got := egressMovesOf(p); !slices.Equal(got, []string{"10.0.1.201 eni-2->eni-5"}) || len(p.UntrackedFirst) != 0 {
+		t.Fatalf("moves %v first %v; want the address on eni-5, no group added while it is not held", got, p.UntrackedFirst)
+	}
+
+	// Attached again, to w8, with its own address: no peer of its gateway,
+	// coming up, holds that address, and the group stays off until the
+	// gateway holds the slot.
+	slots, nodes = setup()
+	slots[1].Instance, slots[1].SecondaryIPs = "i-w8", []string{"10.0.1.202"}
+	slots[1].Untracked, slots[1].UntrackedOn = false, nil
+	slots[4].SecondaryIPs = []string{"10.0.1.205", "10.0.1.201"}
+	slots[0].EgressAssociation = cloud.Association{Slot: "eni-5", PrivateIP: "10.0.1.201"}
+	gw2 = byName(nodes, "gw2")
+	gw2.Agent.Gateway, gw2.Agent.SlotHeld, gw2.Agent.GatewayReady = nil, "", false
+	w8 := byName(nodes, "w8")
+	w8.Agent.Gateway = &v1.Gateway{Pool: "default", SlotID: "eni-2"}
+	p = Compute(in(slots, nodes))
+	if got := held(p, "agent-w8"); !slices.Equal(got, []string{"10.0.1.202"}) {
+		t.Fatalf("eni-2's new gateway holds %v; want its own address only", got)
+	}
+	for _, peer := range p.Agents["agent-w8"].Gateway.StateSync.Peers {
+		if slices.Contains(peer.EgressIPs, "10.0.1.202") {
+			t.Fatalf("peer %+v holds eni-2's address: it would stream that address's flows to the new gateway", peer)
+		}
+	}
+	if slices.ContainsFunc(p.UntrackedChanges, func(c UntrackedChange) bool { return c.Slot == "eni-2" && c.On }) {
+		t.Fatalf("changes %+v; eni-2 got its group before its gateway holds it", p.UntrackedChanges)
+	}
+	w8.Agent.SlotHeld = "eni-2"
+	p = Compute(in(slots, nodes))
+	if !slices.ContainsFunc(p.UntrackedChanges, func(c UntrackedChange) bool { return c.Slot == "eni-2" && c.On }) {
+		t.Fatalf("changes %+v; want eni-2's group on once its gateway holds it", p.UntrackedChanges)
+	}
+}
+
 // A dead gateway's slot back on a node stands by: its egress address and
 // the routes moved with it stay on the slot that took them over, which
 // carries their flows. When that slot dies too, the standby takes every
@@ -400,12 +521,15 @@ func TestRoutesStayWithASettlingHolder(t *testing.T) {
 	}
 }
 
-// A standby is a taker only once it carries its untracked group, where it
-// can: EC2 tracks connections per interface, and an address arriving on a
-// still-tracked interface has it drop the replies of every TCP connection
-// the dead gateway carried until the connection's next retransmission
-// after the group comes on (14 s on EKS). One that cannot get the group
-// (none in its VPC, an addition that failed) is a taker all the same.
+// A standby takes addresses over only on an interface carrying its
+// untracked group, where it can: EC2 tracks connections per interface, and
+// an address arriving on a still-tracked interface has it drop the replies
+// of every TCP connection the dead gateway carried until the connection's
+// next retransmission after the group comes on (14 s on EKS). A standby
+// without it gets it before the addresses move (Plan.UntrackedFirst),
+// rather than have them wait a pass on the dead slot; one whose addition
+// failed is tried again, and the move goes on whatever happens. One that
+// cannot get the group (none in its VPC) is a taker all the same.
 func TestStandbyTakesOverOnlyUntracked(t *testing.T) {
 	setup := func() ([]cloud.Slot, []Node) {
 		slots, nodes := egressCluster()
@@ -423,29 +547,262 @@ func TestStandbyTakesOverOnlyUntracked(t *testing.T) {
 	both := []string{"10.0.1.201 eni-2->eni-1", "10.0.1.202 eni-2->eni-1"}
 	slots, nodes := setup()
 	p := Compute(Input{Pools: pool(syncSpec), Slots: slots, Nodes: nodes, Now: t0})
-	if got := egressMovesOf(p); len(got) != 0 {
-		t.Fatalf("moves %v; a standby still tracked took the addresses over", got)
+	if got := egressMovesOf(p); !slices.Equal(got, both) {
+		t.Fatalf("moves %v; want both to the standby", got)
 	}
-	if !slices.ContainsFunc(p.UntrackedChanges, func(c UntrackedChange) bool { return c.Slot == "eni-1" && c.On }) {
-		t.Fatalf("changes %+v; want eni-1's group added, its gateway holding it", p.UntrackedChanges)
+	if !p.UntrackedFirst["eni-1"] || !slices.ContainsFunc(p.UntrackedChanges, func(c UntrackedChange) bool { return c.Slot == "eni-1" && c.On }) {
+		t.Fatalf("first %v changes %+v; want eni-1's group added before the move", p.UntrackedFirst, p.UntrackedChanges)
 	}
 	slots[0].Untracked, slots[0].UntrackedOn = true, []string{"sg-untracked"}
 	p = Compute(Input{Pools: pool(syncSpec), Slots: slots, Nodes: nodes, Now: t0})
-	if got := egressMovesOf(p); !slices.Equal(got, both) {
-		t.Fatalf("moves %v; want both to the untracked standby", got)
+	if got := egressMovesOf(p); !slices.Equal(got, both) || len(p.UntrackedFirst) != 0 {
+		t.Fatalf("moves %v first %v; want both to the untracked standby, no group to add", got, p.UntrackedFirst)
 	}
 	// None in its VPC: no wait.
 	slots, nodes = setup()
 	slots[0].UntrackedGroup = ""
 	p = Compute(Input{Pools: pool(syncSpec), Slots: slots, Nodes: nodes, Now: t0})
-	if got := egressMovesOf(p); !slices.Equal(got, both) {
-		t.Fatalf("moves %v; a standby that cannot be untracked waited for it", got)
+	if got := egressMovesOf(p); !slices.Equal(got, both) || len(p.UntrackedFirst) != 0 {
+		t.Fatalf("moves %v first %v; a standby that cannot be untracked waited for it", got, p.UntrackedFirst)
 	}
 	// Its addition failed: no wait.
 	slots, nodes = setup()
 	p = Compute(Input{Pools: pool(syncSpec), Slots: slots, Nodes: nodes, Now: t0, UntrackedFailed: map[string]time.Time{"eni-1": t0.Add(-time.Second)}})
-	if got := egressMovesOf(p); !slices.Equal(got, both) {
-		t.Fatalf("moves %v; want both, its slot's group failing to go on", got)
+	if got := egressMovesOf(p); !slices.Equal(got, both) || !p.UntrackedFirst["eni-1"] {
+		t.Fatalf("moves %v first %v; want both, its group tried again first", got, p.UntrackedFirst)
+	}
+}
+
+// A live slot is a taker on the same terms as a standby: an untracked one
+// first, even holding more addresses. A serving slot can be without its
+// untracked group: held, its group not on yet (it goes on last in a pass),
+// or serving while its agent comes back from a restart and has not said it
+// holds the slot, so the group comes off this pass. The first is a taker
+// when no slot is untracked, and gets its group before the addresses move
+// to it (Plan.UntrackedFirst); it is not made to wait a pass, during which
+// the addresses would sit on the dead slot, which may be detached
+// meanwhile, and its peers may drop its flows. The second is no taker at
+// all. One that cannot get the group (a group the policy does not allow
+// on it) is taken only when no slot is untracked or can be made so.
+func TestLiveTakerTakesOverOnlyUntracked(t *testing.T) {
+	// eni-1's gateway dies holding its own address and rtb-1's routes;
+	// eni-2 and eni-5 of its subnet serve, eni-2 holding nothing extra and
+	// eni-5 one address more.
+	setup := func() ([]cloud.Slot, []Node) {
+		slots, nodes := egressCluster()
+		s5 := attached(slot("eni-5", "a"), "i-w5")
+		s5.SubnetID, s5.EgressIP, s5.EgressAllocationID = "subnet-a", "10.0.1.205", "eipalloc-eni-5"
+		s5.SecondaryIPs = []string{"10.0.1.205", "10.0.1.206"}
+		s5.EgressAssociation = cloud.Association{Slot: "eni-5", PrivateIP: "10.0.1.205"}
+		s5.Untracked, s5.UntrackedGroup, s5.UntrackedOn = true, "sg-untracked", []string{"sg-untracked"}
+		slots = append(slots, s5)
+		nodes[4] = serving(nodes[4], s5)
+		sees(nodes, byName(nodes, "gw1").Addr, "w5", "w6")
+		return slots, nodes
+	}
+	tracked := func(s *cloud.Slot) { s.Untracked, s.UntrackedOn = false, nil }
+	foreign := func(s *cloud.Slot) { tracked(s); s.ForeignGroups = []string{"sg-theirs"} }
+	unheld := func(nodes []Node) {
+		gw2 := byName(nodes, "gw2")
+		gw2.LastServed = "eni-2"
+		gw2.Agent.GatewayReady, gw2.Agent.SlotHeld, gw2.Agent.Serves = false, "", "eni-2"
+	}
+	toEni2 := []string{"10.0.1.201 eni-1->eni-2"}
+	toEni5 := []string{"10.0.1.201 eni-1->eni-5"}
+	check := func(name string, slots []cloud.Slot, nodes []Node, failed map[string]time.Time, want []string, first ...string) Plan {
+		t.Helper()
+		p := Compute(Input{Pools: pool(syncSpec), Slots: slots, Nodes: nodes, Now: t0, AgentGrace: time.Minute, UntrackedFailed: failed})
+		if got := egressMovesOf(p); !slices.Equal(got, want) {
+			t.Fatalf("%s: moves %v; want %v", name, got, want)
+		}
+		if got := slices.Sorted(maps.Keys(p.UntrackedFirst)); !slices.Equal(got, first) {
+			t.Fatalf("%s: group first on %v; want %v", name, got, first)
+		}
+		for _, id := range first {
+			if !slices.ContainsFunc(p.UntrackedChanges, func(c UntrackedChange) bool { return c.Slot == id && c.On }) {
+				t.Fatalf("%s: changes %+v; want %s's group added", name, p.UntrackedChanges, id)
+			}
+		}
+		return p
+	}
+	slots, nodes := setup()
+	check("both untracked", slots, nodes, nil, toEni2)
+
+	// eni-2 is held but its group is not on yet: the untracked eni-5
+	// takes over.
+	slots, nodes = setup()
+	tracked(&slots[1])
+	check("eni-2 not untracked yet", slots, nodes, nil, toEni5)
+	// With neither untracked, eni-2 takes over, its group added first; the
+	// routes follow once it holds the address, remembered as eni-1's.
+	tracked(&slots[4])
+	p := check("both tracked", slots, nodes, nil, toEni2, "eni-2")
+	if got := movesOf(p); len(got) != 0 {
+		t.Fatalf("route moves %v before eni-2 holds the address", got)
+	}
+	slots[0].SecondaryIPs, slots[1].SecondaryIPs = nil, []string{"10.0.1.201", "10.0.1.202"}
+	slots[1].Untracked, slots[1].UntrackedOn = true, []string{"sg-untracked"}
+	holds(byName(nodes, "gw2"), "10.0.1.201", "10.0.1.202")
+	p = check("eni-2 holds it", slots, nodes, nil, nil)
+	if got := movesOf(p); !slices.Equal(got, []string{"rtb-1 0.0.0.0/0 eni-1->eni-2", "rtb-1 64:ff9b::/96 eni-1->eni-2"}) {
+		t.Fatalf("route moves %v; want rtb-1's routes with eni-1's address on eni-2", got)
+	}
+	if got := p.MovedRoutes["default"]; got["rtb-1 0.0.0.0/0"] != "eni-1" || got["rtb-1 64:ff9b::/96"] != "eni-1" {
+		t.Fatalf("moved routes %v; want rtb-1's remembered as eni-1's", got)
+	}
+
+	// eni-2 carries its group, but its agent is back from a restart and
+	// has not said it holds the slot: it serves, its group comes off this
+	// pass, and it is passed over for the untracked eni-5.
+	slots, nodes = setup()
+	unheld(nodes)
+	p = check("eni-2 losing its group", slots, nodes, nil, toEni5)
+	expect(t, state(t, p, "default", "eni-2"), v1.SlotActive, "")
+	if !slices.ContainsFunc(p.UntrackedChanges, func(c UntrackedChange) bool { return c.Slot == "eni-2" && !c.On }) {
+		t.Fatalf("changes %+v; want eni-2's group off, its slot not held", p.UntrackedChanges)
+	}
+	// With no other taker it takes over all the same, tracked, and gets
+	// no group until its gateway holds the slot (a failed addition
+	// remembered changes nothing: none is tried while it is not held):
+	// its flows then go on, the UDP ones at once, where with no taker the
+	// address would stay on the dead slot, which is detached this pass.
+	slots[4].SubnetID = "subnet-a2"
+	tracked(&slots[1])
+	p = check("not held", slots, nodes, map[string]time.Time{"eni-2": t0.Add(-time.Hour)}, toEni2)
+	if slices.ContainsFunc(p.UntrackedChanges, func(c UntrackedChange) bool { return c.Slot == "eni-2" && c.On }) {
+		t.Fatalf("changes %+v; eni-2 got its group while its gateway does not hold it", p.UntrackedChanges)
+	}
+	// A held slot with a foreign group comes before it.
+	slots[4].SubnetID = "subnet-a"
+	foreign(&slots[4])
+	check("not held, eni-5 foreign", slots, nodes, nil, toEni5)
+	// So is one carrying the group, a foreign group keeping it on: the
+	// group lets anything in while no gateway namespace holds the slot,
+	// and a held eni-5 that can get it is taken before it.
+	slots, nodes = setup()
+	unheld(nodes)
+	slots[1].ForeignGroups = []string{"sg-theirs"}
+	tracked(&slots[4])
+	check("eni-2 untracked, foreign, not held", slots, nodes, nil, toEni5, "eni-5")
+
+	// No group in the VPC: nothing better to be had.
+	slots, nodes = setup()
+	for i := range slots {
+		tracked(&slots[i])
+		slots[i].UntrackedGroup = ""
+	}
+	check("no group in the VPC", slots, nodes, nil, toEni2)
+	// A foreign group keeps eni-2 tracked: passed over for an untracked
+	// slot or one that can be made so, taken when there is neither.
+	slots, nodes = setup()
+	foreign(&slots[1])
+	check("a foreign group, eni-5 untracked", slots, nodes, nil, toEni5)
+	tracked(&slots[4])
+	check("a foreign group, eni-5 held", slots, nodes, nil, toEni5, "eni-5")
+	slots[4].SubnetID = "subnet-a2"
+	check("a foreign group", slots, nodes, nil, toEni2)
+	// A failed addition is tried again before the move, the slot ranked
+	// after one with no failure.
+	slots, nodes = setup()
+	tracked(&slots[1])
+	tracked(&slots[4])
+	failed := map[string]time.Time{"eni-2": t0.Add(-time.Second)}
+	check("its addition failed, eni-5 held", slots, nodes, failed, toEni5, "eni-5")
+	slots[4].SubnetID = "subnet-a2"
+	check("its addition failed", slots, nodes, failed, toEni2, "eni-2")
+}
+
+// Through the reconciler: a taker held without its untracked group gets
+// it before the dead gateway's address moves to it, once, while every
+// other held slot gets its group last. The address moves even when adding
+// the group fails, or does not return within untrackedFirstTimeout; the
+// failure is reported, remembered, and does not fail the pass (which would
+// trade the plan's requeue for controller-runtime's backoff). The dead slot
+// is detached in the same pass, its address no longer on it.
+func TestReconcilerAddsTheTakersGroupBeforeTheMove(t *testing.T) {
+	for _, mode := range []string{"added", "failed", "stalled"} {
+		t.Run(mode, func(t *testing.T) {
+			sc := newEgressScene(t, "rfirst"+mode, v1.StateSyncEnabled)
+			sc.holdSlots()
+			sc.holdOwn()
+			// eni-3, in zone b, comes up and is held, its group to come
+			// last.
+			sc.h.cloud.slots["eni-3"] = &cloud.Slot{
+				ID: "eni-3", Zone: "us-east-2b", SubnetID: "subnet-b", PublicIP: "203.0.113.3", MAC: "02:00:00:00:00:03", PrivateIP: "10.0.1.7", SubnetCIDR: "10.0.1.0/24",
+				EgressIP: "10.0.1.71", EgressAllocationID: "eipalloc-eni-3", SecondaryIPs: []string{"10.0.1.71"}, Tags: map[string]string{}, UntrackedGroup: "sg-untracked",
+			}
+			sc.h.reconcile()
+			sc.nodeOf["eni-3"] = strings.TrimPrefix(sc.h.cloud.instanceOf("eni-3"), "i-")
+			if sc.nodeOf["eni-3"] == "" {
+				t.Fatalf("eni-3 was not attached: ops %v", sc.h.cloud.ops)
+			}
+			boot := sc.h.now.Truncate(time.Second)
+			sc.started("eni-3", boot)
+			sc.condition("eni-3", corev1.PodCondition{Type: v1.ConditionGatewayReady, Status: corev1.ConditionTrue, Message: v1.GatewayReadyMessage("eni-3")})
+			sc.condition("eni-3", corev1.PodCondition{Type: v1.ConditionSlotHeld, Status: corev1.ConditionTrue, Reason: "InGatewayNamespace", Message: "eni-3", LastTransitionTime: metav1.NewTime(boot)})
+			// eni-2's group is not on (its addition to come).
+			e2 := sc.h.cloud.slots["eni-2"]
+			e2.Untracked, e2.UntrackedOn = false, nil
+			switch mode {
+			case "failed":
+				sc.h.cloud.failUntracked = errors.New("RequestLimitExceeded")
+			case "stalled":
+				sc.h.cloud.stallUntracked = map[string]bool{"eni-2": true}
+			}
+			n := &corev1.Node{}
+			if err := k8s.Get(sc.h.ctx, client.ObjectKey{Name: sc.nodeOf["eni-1"]}, n); err != nil {
+				t.Fatal(err)
+			}
+			n.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}}
+			if err := k8s.Status().Update(sc.h.ctx, n); err != nil {
+				t.Fatal(err)
+			}
+			sc.h.cloud.ops = nil
+			rec := events.NewFakeRecorder(1000)
+			sc.h.r.Recorder = rec
+			began := time.Now()
+			res, err := sc.h.r.Reconcile(sc.h.ctx, request)
+			took := time.Since(began)
+			if err != nil {
+				t.Fatalf("the pass failed: %v", err)
+			}
+			if res.RequeueAfter <= 0 || res.RequeueAfter > time.Second {
+				t.Fatalf("requeue %v; want the plan's, within a second, while the routes wait for the taker", res.RequeueAfter)
+			}
+			ops := sc.h.cloud.ops
+			on, move := slices.Index(ops, "untracked eni-2 on"), slices.Index(ops, "move 10.0.0.51 eni-2")
+			if move < 0 {
+				t.Fatalf("ops %v; want eni-1's address moved to eni-2", ops)
+			}
+			if det := slices.Index(ops, "detach eni-1"); det < move {
+				t.Fatalf("ops %v; want eni-1 detached after its address left it", ops)
+			}
+			switch mode {
+			case "added":
+				if on < 0 || on > move || slices.Index(ops[on+1:], "untracked eni-2 on") >= 0 {
+					t.Fatalf("ops %v; want eni-2's group on once, before the move", ops)
+				}
+				if on3 := slices.Index(ops, "untracked eni-3 on"); on3 < move {
+					t.Fatalf("ops %v; want eni-3's group on after the move, last", ops)
+				}
+			default:
+				if sc.h.cloud.slots["eni-2"].Untracked {
+					t.Fatal("eni-2 got its group though its addition failed")
+				}
+				if drainEvents(rec, "UntrackedGroupFailed") == 0 {
+					t.Fatal("no UntrackedGroupFailed Warning for eni-2's failed addition")
+				}
+				sc.h.r.mu.Lock()
+				_, remembered := sc.h.r.untrackedFailed["eni-2"]
+				sc.h.r.mu.Unlock()
+				if !remembered {
+					t.Fatal("eni-2's failed addition was not remembered")
+				}
+			}
+			if mode == "stalled" && (took < untrackedFirstTimeout || took > untrackedFirstTimeout+5*time.Second) {
+				t.Fatalf("the pass took %v; want the stalled addition given up after %v", took, untrackedFirstTimeout)
+			}
+		})
 	}
 }
 
@@ -641,10 +998,7 @@ func TestReconcilerMovesEgressInOrder(t *testing.T) {
 	for _, slot := range []string{"eni-1", "eni-2"} {
 		nodeOf[slot] = strings.TrimPrefix(h.cloud.instanceOf(slot), "i-")
 		p := h.pod("agent-" + nodeOf[slot])
-		p.Status.Conditions = append(p.Status.Conditions, corev1.PodCondition{Type: v1.ConditionGatewayReady, Status: corev1.ConditionTrue, Message: v1.GatewayReadyMessage(slot)})
-		if err := k8s.Status().Update(h.ctx, p); err != nil {
-			t.Fatal(err)
-		}
+		holdSlot(t, h, p, slot)
 	}
 	h.reconcile()
 	h.cloud.ops = nil
@@ -906,6 +1260,21 @@ func TestTakerIsALiveUsableSlotWithItsAgent(t *testing.T) {
 	}
 }
 
+// holdSlot makes the agent pod p say its gateway is ready and its gateway
+// namespace holds slot, as a serving gateway's does: the slot gets its
+// untracked group, and may take another slot's addresses over.
+func holdSlot(t *testing.T, h *harness, p *corev1.Pod, slot string) {
+	t.Helper()
+	boot := metav1.NewTime(h.now.Truncate(time.Second))
+	p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: v1.AgentContainer, Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: boot}}}}
+	p.Status.Conditions = append(p.Status.Conditions,
+		corev1.PodCondition{Type: v1.ConditionGatewayReady, Status: corev1.ConditionTrue, Message: v1.GatewayReadyMessage(slot)},
+		corev1.PodCondition{Type: v1.ConditionSlotHeld, Status: corev1.ConditionTrue, Reason: "InGatewayNamespace", Message: slot, LastTransitionTime: boot})
+	if err := k8s.Status().Update(h.ctx, p); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Behind a load balancer with state sync, a target whose gateway is gone
 // and whose egress address has nowhere to go is deregistered, as without
 // state sync; only one waiting for its taker stays registered.
@@ -968,10 +1337,7 @@ func TestTakerIsToldBeforeTheDeadSlotIsDetached(t *testing.T) {
 	for _, slot := range []string{"eni-1", "eni-2"} {
 		nodeOf[slot] = strings.TrimPrefix(h.cloud.instanceOf(slot), "i-")
 		p := h.pod("agent-" + nodeOf[slot])
-		p.Status.Conditions = append(p.Status.Conditions, corev1.PodCondition{Type: v1.ConditionGatewayReady, Status: corev1.ConditionTrue, Message: v1.GatewayReadyMessage(slot)})
-		if err := k8s.Status().Update(h.ctx, p); err != nil {
-			t.Fatal(err)
-		}
+		holdSlot(t, h, p, slot)
 	}
 	h.reconcile()
 	taker := "agent-" + nodeOf["eni-2"]
@@ -1058,5 +1424,49 @@ func TestSlowDetachDoesNotHoldThePassUp(t *testing.T) {
 	h.reconcile() // attached elsewhere
 	if to := strings.TrimPrefix(h.cloud.instanceOf("eni-1"), "i-"); to == "" || to == gw {
 		t.Fatalf("eni-1 on %q once free (ops %v); want another node", to, h.cloud.ops)
+	}
+}
+
+// The additions before the moves run at once, each with its own deadline:
+// one that stalls neither starves another (its slot gets the group) nor
+// makes the moves wait longer than one deadline. The stalled one is
+// reported as given up on, not as an access problem, and counted.
+func TestUntrackedFirstAdditionsRunAtOnce(t *testing.T) {
+	h := newHarness(t, "rfirstmany")
+	for _, id := range []string{"eni-1", "eni-2", "eni-3"} {
+		h.cloud.slots[id] = &cloud.Slot{ID: id, Zone: "us-east-2a", Tags: map[string]string{}, UntrackedGroup: "sg-untracked"}
+	}
+	h.cloud.stallUntracked = map[string]bool{"eni-1": true, "eni-2": true}
+	var p Plan
+	for _, id := range []string{"eni-1", "eni-2", "eni-3"} {
+		p.UntrackedChanges = append(p.UntrackedChanges, UntrackedChange{Pool: "rfirstmany", Slot: id, Add: []string{"sg-untracked"}, On: true})
+	}
+	before := testutil.ToFloat64(cloudErrors.WithLabelValues("set"))
+	began := time.Now()
+	errs := h.r.addUntrackedFirst(h.ctx, p, nil)
+	took := time.Since(began)
+	if took < untrackedFirstTimeout || took > untrackedFirstTimeout+time.Second {
+		t.Fatalf("took %v; want the two stalled additions given up on together, after one deadline of %v", took, untrackedFirstTimeout)
+	}
+	if !h.cloud.slots["eni-3"].Untracked {
+		t.Fatal("eni-3's addition was starved by the stalled ones")
+	}
+	if len(errs) != 2 {
+		t.Fatalf("errors %v; want the two stalled additions", errs)
+	}
+	for _, err := range errs {
+		if !strings.Contains(err.Error(), "not answered within "+untrackedFirstTimeout.String()) || strings.Contains(err.Error(), "authenticates as") {
+			t.Fatalf("error %q; want it given up on, without the access hint", err)
+		}
+	}
+	if got := testutil.ToFloat64(cloudErrors.WithLabelValues("set")) - before; got != 2 {
+		t.Fatalf("cloud errors counted %v; want 2", got)
+	}
+	h.r.mu.Lock()
+	_, one := h.r.untrackedFailed["eni-1"]
+	_, three := h.r.untrackedFailed["eni-3"]
+	h.r.mu.Unlock()
+	if !one || three {
+		t.Fatalf("failed additions remembered: eni-1 %v, eni-3 %v; want eni-1 only", one, three)
 	}
 }

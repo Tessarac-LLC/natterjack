@@ -123,6 +123,36 @@ type egressPlan struct {
 	gaveUp map[string]string
 }
 
+// takerTier ranks a slot as a taker of a dead gateway's egress addresses,
+// as far as EC2's connection tracking goes: the replies of a taken-over
+// TCP connection are dropped on an interface that tracks connections and
+// never saw it start. Lower is better.
+type takerTier int
+
+const (
+	// takerUntracked carries its untracked group and keeps it this pass,
+	// or no untracked group exists in its VPC (no slot of it can do
+	// better).
+	takerUntracked takerTier = iota
+	// takerGroupFirst is held without its group: the group goes on before
+	// the addresses move to it (Plan.UntrackedFirst).
+	takerGroupFirst
+	// takerRetry is held without its group, and the last addition failed:
+	// it is tried again before the move, which goes on whatever happens.
+	takerRetry
+	// takerTracked is held, with a group on it the controller may not
+	// touch: it stays tracked, and keeps UDP flows but not TCP ones.
+	takerTracked
+	// takerUnheld serves, but its gateway has not said it holds the slot
+	// (its agent restarted, say): its group is off or comes off this pass,
+	// and goes on only once it does. The last resort: tracked meanwhile,
+	// it keeps the UDP flows, and the TCP ones once the group is on,
+	// where no taker at all keeps none.
+	takerUnheld
+	// takerNone ranks below every taker: pick starts from it.
+	takerNone
+)
+
 // follows reports where the routes and target address of slot s go: the
 // slot its own egress address is on after this pass, once that slot's
 // gateway holds it. ok is false while they should wait where they are.
@@ -246,20 +276,42 @@ func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
 		}
 		// standby reports whether s's gateway stands by, a taker as good as
 		// a live one: on a ready node no agent sees down, its agent running
-		// and saying so of s, carrying its untracked group where it can (a
-		// taken-over TCP connection's replies are not dropped by EC2's
-		// connection tracking).
+		// and saying so of s.
 		standby := func(s cloud.Slot) bool {
 			if s.Instance == "" || draining[s.ID] || l.status[s.ID].State != v1.SlotStandby {
 				return false
 			}
 			n := byInstance[s.Instance]
-			if n == nil || !n.Ready || l.down[n.Name] != "" || n.Agent == nil || !n.Agent.Ready || n.Agent.Standby != s.ID ||
-				n.Agent.Gateway == nil || n.Agent.Gateway.SlotID != s.ID {
-				return false
-			}
+			return n != nil && n.Ready && l.down[n.Name] == "" && n.Agent != nil && n.Agent.Ready && n.Agent.Standby == s.ID &&
+				n.Agent.Gateway != nil && n.Agent.Gateway.SlotID == s.ID
+		}
+		// tier ranks s as a taker (takerTier). A live slot is ranked as a
+		// standby is: serving does not mean carrying the untracked group,
+		// which goes on last in a pass and comes off a gateway whose agent
+		// restarted until it says it holds the slot again (planUntracked,
+		// which runs on the same inputs).
+		tier := func(s cloud.Slot) takerTier {
+			held, _ := slotHeld(s, l, byInstance)
 			_, failed := in.UntrackedFailed[s.ID]
-			return s.Untracked || s.UntrackedGroup == "" || len(s.ForeignGroups) > 0 || failed
+			switch {
+			case s.UntrackedGroup == "":
+				return takerUntracked
+			case s.Untracked && held:
+				// It keeps the group this pass: planUntracked takes it only
+				// off a slot not held. One not held is the last resort even
+				// carrying it (one with a foreign group keeps it, the
+				// controller changing none): the group lets anything in,
+				// and its gateway namespace does not hold the interface.
+				return takerUntracked
+			case !held:
+				return takerUnheld
+			case len(s.ForeignGroups) > 0:
+				return takerTracked
+			case failed:
+				return takerRetry
+			default:
+				return takerGroupFirst
+			}
 		}
 		// dead reports why the slot's gateway is gone without warning: it
 		// is attached to an instance with no node, or a node that is not
@@ -335,11 +387,15 @@ func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
 			}
 			return false
 		}
-		// pick is the live or standing-by slot of subnet holding the fewest
-		// addresses, ties to the lowest ID, other than not: a standby holds
-		// none, so it is first.
-		pick := func(subnet, not string) string {
-			best := ""
+		// pick is the live or standing-by slot of subnet, other than not, of
+		// the best tier, then holding the fewest addresses, ties to the
+		// lowest ID: a standby holds none, so it is first of its tier. A
+		// taker that is held without its group gets it before the
+		// addresses move to it, rather than have them wait a pass for it:
+		// waiting, they would sit on the dead slot, which may be detached
+		// meanwhile, and its peers may drop its flows.
+		pick := func(subnet, not string) (string, takerTier) {
+			best, bestTier := "", takerNone
 			for _, s := range slots {
 				// A taker must be live or stand by, pass its safety checks
 				// (as a route target must) and have its agent running: one
@@ -351,11 +407,12 @@ func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
 				if n := byInstance[s.Instance]; n == nil || n.Agent == nil || !n.Agent.Ready {
 					continue
 				}
-				if best == "" || held[s.ID] < held[best] || held[s.ID] == held[best] && s.ID < best {
-					best = s.ID
+				t := tier(s)
+				if best == "" || t < bestTier || t == bestTier && (held[s.ID] < held[best] || held[s.ID] == held[best] && s.ID < best) {
+					best, bestTier = s.ID, t
 				}
 			}
-			return best
+			return best, bestTier
 		}
 		final := map[string]string{} // egress address -> slot holding it after this pass
 		publicOf := map[string]string{}
@@ -394,8 +451,15 @@ func planEgress(in Input, p *Plan, byInstance map[string]*Node) egressPlan {
 				}
 				t, ok := out.taker[from]
 				if !ok {
-					t = pick(h.SubnetID, from)
+					var tt takerTier
+					t, tt = pick(h.SubnetID, from)
 					out.taker[from] = t
+					if tt == takerGroupFirst || tt == takerRetry {
+						if p.UntrackedFirst == nil {
+							p.UntrackedFirst = map[string]bool{}
+						}
+						p.UntrackedFirst[t] = true
+					}
 				}
 				if t != "" {
 					to, reason = t, "the gateway holding it is gone: "+why

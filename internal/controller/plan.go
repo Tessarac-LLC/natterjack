@@ -147,8 +147,9 @@ type Input struct {
 	FollowSince     map[string]time.Time
 	TakeoverTimeout time.Duration
 	// UntrackedFailed is, by slot, when adding its untracked security
-	// group last failed (cleared once it is on): its egress address comes
-	// home without waiting for the group.
+	// group last failed (cleared once it is on): as a taker of a dead
+	// gateway's addresses it ranks after a held slot whose addition has
+	// not failed (takerRetry), and the addition is tried again first.
 	UntrackedFailed map[string]time.Time
 }
 
@@ -235,8 +236,15 @@ type Plan struct {
 	EgressMissing map[string][]string
 	// UntrackedChanges add a state sync slot's untracked security group
 	// while its gateway holds it, and take it off otherwise. Removals run
-	// first, before anything else in a pass, additions last.
+	// after the route and address moves and before any detach, additions
+	// last, but for the slots in UntrackedFirst, before the address moves.
 	UntrackedChanges []UntrackedChange
+	// UntrackedFirst are the slots taking a dead gateway's egress addresses
+	// over this pass while held without their untracked group: theirs is
+	// added before the addresses move, so they arrive on an interface EC2
+	// does not track. A failed addition is reported and does not hold the
+	// move up.
+	UntrackedFirst map[string]bool
 	// UntrackedUnheld counts, by pool, the slots that carry an untracked
 	// security group while no gateway holds them, as this pass found them:
 	// the internet reaches such a slot's address unless the host's own

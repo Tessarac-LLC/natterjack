@@ -618,10 +618,12 @@ tracked, which dropped the replies of the TCP connection it never saw
 start, and TCP's next retransmission after the group came on was 10 s
 later. (The group had also come off the home slot for 11 s just before,
 as the agents' probes saw the new gateway down while its data path came
-up; it went back on as they saw it up.) The address now comes home only
-once the slot carries the group, the pass after (within a second); a
-slot that cannot get it (none in the VPC, or a group the policy does
-not allow) does not wait (`TestEgressComesHomeOnlyToAnUntrackedSlot`).
+up; it went back on as they saw it up.) The address then came home only
+once the slot carried the group, the pass after. Since 2027-01-01 a
+taker held without the group gets it first, in the same pass as the
+move, standing by or serving: waiting a pass could strand the addresses
+on a dead slot detached meanwhile (see "The standby is the first taker"
+below, and `TestStandbyTakesOverOnlyUntracked`).
 The fake cloud records every address moved to a slot that does not
 carry the group while the cluster has one, and the kind suite fails on
 any (`trackedArrivals`). The EKS suite now reports when each flow's
@@ -1070,7 +1072,35 @@ a time, and moving it costs its connections that time.
 - **The standby is the first taker.** A taker is a live or standing-by
   slot of the subnet, the one holding the fewest addresses; a standby
   holds none. It must carry its untracked group where it can (the reason
-  the move home waited for it applies to any taker). While it tests its
+  the move home waited for it applies to any taker), and keep it that
+  pass: a live slot is held to this as a standby is, since serving does
+  not mean carrying the group (it goes on last in a pass, and comes off a
+  gateway whose agent restarted until it says it holds the slot again).
+  A taker held without its group, when no slot of the subnet carries it,
+  gets it before the addresses move to it (`Plan.UntrackedFirst`), in the
+  same pass; a failed addition, or one still unanswered after 2 s, is
+  reported and the move goes on. It is not
+  made to wait a pass for the group (as the move home once did): waiting,
+  the addresses sit on the dead slot, which the same pass may detach, and
+  a slot on no node keeps its own address there, its flows lost; and a
+  dead holder whose Node is gone is no sync peer, so its peers drop its
+  flows within a second. One that cannot get the group (a group on the slot
+  the controller may not touch) is taken only when no slot is untracked or
+  can be made so; a serving slot its gateway does not hold yet (its agent
+  restarted) is the last resort, taken tracked with no group added until
+  it is held, as having no taker would lose every flow
+  (`TestLiveTakerTakesOverOnlyUntracked`,
+  `TestReconcilerAddsTheTakersGroupBeforeTheMove`). Whether EC2 stops
+  tracking an interface's connections as soon as `ModifyNetworkInterfaceAttribute`
+  returns is for the EKS suite to settle; the kind suite's fake EC2 checks
+  that every address moved lands on a slot carrying the group.
+  A drained slot leaves its node with its addresses and without its group;
+  on no node, the addresses it took over go on to a taker under the same
+  rule, and its own comes back with it. No other gateway holds that
+  address, so no peer streams its flows to the new gateway, whose sync run
+  starts with an empty cache: it commits nothing of it, and EC2 sees every
+  connection that uses it there start (`TestDrainedSlotTakesNoFlowsTracked`).
+  While it tests its
   slot with the addresses it took (the first self-test can fail while EC2
   moves them), it is not a taker that stopped serving: it keeps them and
   their routes and target addresses (settling, now any slot holding

@@ -69,7 +69,7 @@ jobs:
         run: make chart-e2e
 
   datapath:
-    name: datapath / e2e (${{ matrix.cni }}${{ matrix.mesh && format(', {0}', matrix.mesh) || '' }}${{ matrix.family == 'ipv6' && ', ipv6' || '' }}${{ matrix.tunnel == 'wireguard' && ', wireguard' || '' }}${{ matrix.route == 'gatewayLoadBalancer' && ', gateway load balancer' || '' }})
+    name: datapath / e2e (${{ matrix.cni }}${{ matrix.mesh && format(', {0}', matrix.mesh) || '' }}${{ matrix.family == 'ipv6' && ', ipv6' || '' }}${{ matrix.tunnel == 'wireguard' && ', wireguard' || '' }}${{ matrix.route == 'gatewayLoadBalancer' && ', gateway load balancer' || '' }}${{ matrix.sync == 'true' && ', state sync' || '' }})
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     permissions:
@@ -86,6 +86,8 @@ jobs:
         # An original key, so the Gateway Load Balancer entry below is a job
         # of its own rather than merged into the base kindnet one.
         route: [direct]
+        # Also original, so each state sync entry below is a job of its own.
+        sync: ["false"]
         include:
           # Service meshes redirect pod traffic to their proxies and mark
           # their own sockets.
@@ -108,6 +110,12 @@ jobs:
           # The pool behind the fake Gateway Load Balancer: registration,
           # spreading, a dead gateway's target address moving, and back.
           - {cni: kindnet, route: gatewayLoadBalancer}
+          # A pool with stateSync Enabled, in each route mode: a gateway
+          # dies as EKS terminates an instance, its flows keep their public
+          # address and port through two takeovers, and every address moved
+          # lands on a slot carrying the untracked group.
+          - {cni: kindnet, route: direct, sync: "true"}
+          - {cni: kindnet, route: gatewayLoadBalancer, sync: "true"}
     steps:
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
@@ -130,7 +138,8 @@ jobs:
           TUNNEL: ${{ matrix.tunnel }}
           SEND_NEXT_TUNNEL_PORT: ${{ matrix.next || 'false' }}
           ROUTE_MODE: ${{ matrix.route }}
-        run: make datapath-e2e CNI="$CNI" MESH="$MESH" IPFAMILY="${IPFAMILY:-ipv4}" TUNNEL="${TUNNEL:-geneve}" ROUTE_MODE="$ROUTE_MODE"
+          STATE_SYNC: ${{ matrix.sync || 'false' }}
+        run: make datapath-e2e CNI="$CNI" MESH="$MESH" IPFAMILY="${IPFAMILY:-ipv4}" TUNNEL="${TUNNEL:-geneve}" ROUTE_MODE="$ROUTE_MODE" STATE_SYNC="$STATE_SYNC"
 
   release-dry-run:
     name: release / dry-run

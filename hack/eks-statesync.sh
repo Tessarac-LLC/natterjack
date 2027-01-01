@@ -947,12 +947,14 @@ progress() {
 # 3.4-3.7 s, and the fifth, 6.6-7.4 s) and fails the sixth. That gives up
 # the twin catching a data path that loses TCP's replies alone for under
 # 6.5 s. 21aa943's cause, an address on a slot before its untracked group,
-# is checked where it is decided only in part: a dead holder's addresses
-# go to a standby only once it carries the group
-# (TestStandbyTakesOverOnlyUntracked, in make test), but a serving taker
-# and a drained slot reattached with its addresses are not gated, and
-# hack/datapath-e2e.sh with STATE_SYNC=true, which checks moved addresses,
-# runs in no pipeline. Observed: on b03ca3b Direct
+# is checked where it is decided: every taker, standing by or serving,
+# carries the group or gets it before the addresses move to it
+# (TestStandbyTakesOverOnlyUntracked, TestLiveTakerTakesOverOnlyUntracked,
+# TestReconcilerAddsTheTakersGroupBeforeTheMove, in make test), and
+# hack/datapath-e2e.sh with STATE_SYNC=true, which fails on any address
+# moved to a slot without it, runs in the chart workflow. Whether EC2
+# stops tracking an interface's connections as soon as the group's
+# ModifyNetworkInterfaceAttribute returns is for this suite. Observed: on b03ca3b Direct
 # TCP 1.78 and 1.74 s against UDP 1.3 and 1.1 s, load balancer 27.7 s
 # against 13.9 s; on 21aa943 load balancer 9.2 s against 4.0 s. The twin's
 # gap is recorded beside each TCP one.

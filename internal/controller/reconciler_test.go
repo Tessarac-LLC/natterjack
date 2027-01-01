@@ -134,6 +134,9 @@ type fakeCloud struct {
 	onRoute func()
 	// failUntracked fails every SetUntracked.
 	failUntracked error
+	// stallUntracked holds, by slot, SetUntracked calls that do not
+	// return until their context ends, as a call retried on throttling.
+	stallUntracked map[string]bool
 	// onDetach, when set, runs at each detach, before it.
 	onDetach func(slot string)
 	// slowDetach holds, by slot, how many more Detach calls report it
@@ -175,7 +178,17 @@ func (f *fakeCloud) AssignEgressIP(_ context.Context, ip, slot string) error {
 
 // SetUntracked adds add to the slot's untracked groups and takes remove
 // off.
-func (f *fakeCloud) SetUntracked(_ context.Context, slot string, add, remove []string) error {
+func (f *fakeCloud) SetUntracked(ctx context.Context, slot string, add, remove []string) error {
+	f.mu.Lock()
+	stall := f.stallUntracked[slot]
+	f.mu.Unlock()
+	if stall {
+		<-ctx.Done()
+	}
+	if err := ctx.Err(); err != nil {
+		// As the SDK: a call on an ended context fails.
+		return err
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.failUntracked != nil {
