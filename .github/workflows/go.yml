@@ -41,6 +41,8 @@ jobs:
           version: v2.16.0
       - name: Scripts parse and pass shellcheck
         run: make lint-scripts
+      - name: The state-sync suite judges real runs' records as it should
+        run: make eks-statesync-test
 
   test:
     name: go / test

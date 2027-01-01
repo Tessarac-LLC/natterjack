@@ -17,7 +17,8 @@
 #      connection is never reset, every TCP message is answered; the
 #      longest gap between answers is measured and bounded: the UDP one,
 #      the path's, by MAX_GAP_MS, the TCP one by what TCP's retransmission
-#      backoff makes of the UDP one (survived);
+#      backoff makes of its UDP twin's, and never under 10 s, since EC2
+#      loses each flow for its own while after a move (survived);
 #   3. every egress address on the dead slot moves to the zone's other slot,
 #      its Elastic IP is re-associated there, and its route (Direct) or
 #      target address (load balancer) follows: each timed from the failure;
@@ -107,6 +108,14 @@ whole RUN_BUDGET "$budget"
 	echo "CONTROL_SECONDS must be at least 90" >&2
 	exit 2
 }
+# Each attempt of the suite's AWS calls gives up on a connection or a read
+# that hangs: the CLI waits 60 s for each, and retries, so one stuck call
+# silenced a sampler for the rest of a case (a stop case's attachment
+# samples ended 10 s after the death, and the slot's move to its new node
+# was never recorded). AWS_CONNECT_S and AWS_READ_S, set for one call,
+# shorten them, as the samplers do. (kubectl's token comes from the CLI
+# itself, through the kubeconfig, not through this.)
+aws() { command aws --cli-connect-timeout "${AWS_CONNECT_S:-10}" --cli-read-timeout "${AWS_READ_S:-20}" "$@"; }
 IFS=, read -r -a case_list <<<"$cases"
 ((${#case_list[@]} > 0)) || {
 	echo "STATESYNC_CASES names no case" >&2
@@ -295,6 +304,14 @@ all_egress_home() {
 	local s
 	for s in $(slot_ids); do egress_home "$s" || return 1; done
 }
+# all_targets_home: behind the load balancer, EC2 shows every slot holding
+# its own target address (Direct mode has none: true). The controller moves
+# a target address home after the egress address, seconds later.
+all_targets_home() {
+	$lb || return 0
+	local s
+	for s in $(slot_ids); do holder_is "$(sfield "$s" target_ip)" "$s" || return 1; done
+}
 # egress_placed SLOT: EC2 shows SLOT's egress address on a slot of the pool,
 # with its Elastic IP associated with it there: its own slot, or the one
 # that took it over.
@@ -343,9 +360,35 @@ attach_watch() {
 	set +e
 	while :; do
 		# shellcheck disable=SC2016 # JMESPath literals, not shell
-		printf '%s %s\n' "$(date -u +%H:%M:%S)" "$(aws ec2 describe-network-interfaces --network-interface-ids "$1" \
+		# A call whose connect or read hangs gives up after 3 s, untried
+		# again (a DNS lookup has no bound): the next sample is the retry.
+		printf '%s %s\n' "$(date -u +%H:%M:%S)" "$(AWS_CONNECT_S=3 AWS_READ_S=3 AWS_MAX_ATTEMPTS=1 aws ec2 describe-network-interfaces --network-interface-ids "$1" \
 			--query 'NetworkInterfaces[0].[Attachment.Status || `none`, Attachment.InstanceId || `none`, join(`,`, Groups[].GroupId)]' --output text 2>/dev/null | tr '\t' ' ')" >>"$2"
 	done
+}
+# samples_elsewhere FILE DEAD: attach_watch's samples in FILE with the slot on
+# an instance other than DEAD, in order. A sample whose call failed holds
+# the time alone, and one on no instance says "none": neither is one.
+samples_elsewhere() { awk -v dead="$2" '$3 ~ /^i-/ && $3 != dead' "$1"; }
+# sampled_elsewhere FILE DEAD: FILE has at least one.
+sampled_elsewhere() { [[ -n "$(samples_elsewhere "$1" "$2")" ]]; }
+# attach_seen FILE DEAD: "GAP SAMPLE", the first sample with the slot on an
+# instance other than DEAD, and how many seconds before it the sample that
+# read the slot before it was taken (-1 if none did). A sample whose call
+# failed read nothing. The gap says how much the samples could have missed:
+# the untracked group comes on 1 to 4 s after the attach, so a first sample
+# there carrying it is the controller attaching the slot with it, or a
+# sampler that read the slot only after the group came on.
+attach_seen() {
+	awk -v dead="$2" '
+		function secs(t, a) { split(t, a, ":"); return a[1] * 3600 + a[2] * 60 + a[3] }
+		$3 ~ /^i-/ && $3 != dead {
+			gap = -1
+			if (prev != "") { gap = secs($1) - secs(prev); if (gap < 0) gap += 86400 }
+			print gap, $0
+			exit
+		}
+		$3 != "" { prev = $1 }' "$1"
 }
 all_untracked() {
 	local s
@@ -885,28 +928,56 @@ progress() {
 # longest gap, the path's, is under MAX_GAP_MS. TCP's is longer: lost
 # segments are retransmitted after RTO, 2·RTO, 4·RTO, ... (Linux: RTO at
 # least 200 ms, and up to about 1 s on an internet path with jitter), so
-# it resumes at the first retransmission after the path is back: before
+# it resumes at the first retransmission after its path is back: before
 # twice the path's gap plus the first RTO, counted from when the first
 # lost segment left. The bound allows an RTO of up to 1 s on both ends,
 # 2 x (UDP gap + 1000) + 1000 ms, the last second covering the 100 ms
-# message spacing and the backlog flushing. Observed: on b03ca3b Direct
+# message spacing and the backlog flushing. The UDP gap is the flow's own
+# UDP twin's: a TCP flow that lags its twin by more is the data path losing
+# what TCP sends and UDP does not (on 21aa943, an address that came home
+# before its untracked group: TCP 14.3 s against UDP 3.3 s).
+# But never under tcp_floor_ms, 10 s: EC2 loses each flow for its own while
+# after a move (the stand-in sent a TCP flow's segments out of its slot for
+# 11 s and more that outside never saw, while the UDP flow beside it, from
+# the same address, came back in 1.6 s), so a twin's 200 ms said nothing of
+# its partner and made the bound 3.4 s. Retransmissions go at
+# (2^k - 1) x RTO after the first loss; the runs' RTO is 210 ms (ss), so
+# 3.15, 6.51, 13.23 s for the fourth to sixth: the floor lets a flow lost
+# for up to 6.5 s through (the fifth; the TCP gaps cluster at the fourth,
+# 3.4-3.7 s, and the fifth, 6.6-7.4 s) and fails the sixth. That gives up
+# the twin catching a data path that loses TCP's replies alone for under
+# 6.5 s. 21aa943's cause, an address on a slot before its untracked group,
+# is checked where it is decided only in part: a dead holder's addresses
+# go to a standby only once it carries the group
+# (TestStandbyTakesOverOnlyUntracked, in make test), but a serving taker
+# and a drained slot reattached with its addresses are not gated, and
+# hack/datapath-e2e.sh with STATE_SYNC=true, which checks moved addresses,
+# runs in no pipeline. Observed: on b03ca3b Direct
 # TCP 1.78 and 1.74 s against UDP 1.3 and 1.1 s, load balancer 27.7 s
-# against 13.9 s; on 21aa943 load balancer 9.2 s against 4.0 s.
+# against 13.9 s; on 21aa943 load balancer 9.2 s against 4.0 s. The twin's
+# gap is recorded beside each TCP one.
+tcp_floor_ms=10000
 survived() {
-	local p r udp_gap gap
+	local p r udp_gap gap tcp_bound
 	for p in udp tcp steered-udp steered-tcp; do
 		# Each TCP flow's bound is its own UDP twin's gap: the routed and
 		# the steered path are back at different moments.
-		[[ "$p" == *udp ]] && udp_gap="$(jq -r '.maxGapMs' "$work/$1-$p.json")"
+		if [[ "$p" == *udp ]]; then
+			udp_gap="$(jq -r '.maxGapMs' "$work/$1-$p.json")"
+			[[ "$udp_gap" =~ ^[0-9]+$ ]] || fail "$1: the $p flow's record has no longest gap: $(cat "$work/$1-$p.json")"
+		fi
 		r="$(cat "$work/$1-$p.json")"
 		gap="$max_gap_ms"
 		[[ "$p" == steered-* ]] && gap="$steered_gap_ms"
+		tcp_bound=$((2 * (udp_gap + 1000) + 1000))
+		((tcp_bound >= tcp_floor_ms)) || tcp_bound=$tcp_floor_ms
 		record "$1: $p's longest gap: $(gap_when "$r" "$start")"
-		jq -e --arg pub "$2:" --argjson end $((($3 - 3) * 1000)) --argjson gap "$gap" --argjson udpgap "$udp_gap" \
+		jq -e --arg pub "$2:" --argjson end $((($3 - 3) * 1000)) --argjson gap "$gap" --argjson tcpbound "$tcp_bound" \
 			'(.sources | length) == 1 and (.sources[0] | startswith($pub)) and .lastMs >= $end and
-				(if .proto == "udp" then .maxGapMs < $gap else .err == null and .received == .sent and .maxGapMs < 2 * ($udpgap + 1000) + 1000 end)' <<<"$r" >/dev/null ||
-			fail "$1: the $p flow did not survive its gateway's death (UDP gap bound $gap ms; TCP gap bound 2 x (UDP gap $udp_gap ms + 1000) + 1000): $r"
-		record "$1: $p kept one source, $(jq -r '.sources[0]' <<<"$r"); $(jq -r '.received' <<<"$r") of $(jq -r '.sent' <<<"$r") answered; longest gap $(jq -r '.maxGapMs' <<<"$r") ms; last answer at $(jq -r '.lastMs' <<<"$r") ms of ${3}s; error: $(jq -r '.err // "none"' <<<"$r")"
+				(.maxGapMs | type) == "number" and
+				(if .proto == "udp" then .maxGapMs < $gap else .err == null and .received == .sent and .maxGapMs < $tcpbound end)' <<<"$r" >/dev/null ||
+			fail "$1: the $p flow did not survive its gateway's death (UDP gap bound $gap ms; TCP gap bound $tcp_bound ms: 2 x (UDP gap $udp_gap ms + 1000) + 1000, at least $tcp_floor_ms): $r"
+		record "$1: $p kept one source, $(jq -r '.sources[0]' <<<"$r"); $(jq -r '.received' <<<"$r") of $(jq -r '.sent' <<<"$r") answered; longest gap $(jq -r '.maxGapMs' <<<"$r") ms$([[ "$p" == *tcp ]] && echo " (bound $tcp_bound ms, its UDP twin's $udp_gap ms)"); last answer at $(jq -r '.lastMs' <<<"$r") ms of ${3}s; error: $(jq -r '.err // "none"' <<<"$r")"
 	done
 }
 # gap_when RECORD DIED: when RECORD's longest gap began, on the wall clock
@@ -981,6 +1052,10 @@ run_case() {
 		kubectl patch egresspool default --type merge -p '{"spec":{"stateSync":"Disabled"}}' >/dev/null || fail "could not turn stateSync off"
 		# Without state sync every address goes back to its own slot.
 		eventually 300 "every slot active with its own egress address and Elastic IP (EC2)" all_egress_home
+		# The target address follows its egress address home 5 s or so
+		# later: a flow started before it came leaves from the slot's
+		# address while the slot's target address is still on the other.
+		eventually 300 "every slot's target address on its own slot (EC2)" all_targets_home
 		eventually 300 "every slot active" all_active
 		for n in $(gateways); do eventually 120 "$n stops syncing" sync_stopped "$n"; done
 		eventually 120 "no slot carries the untracked group once the pool stops syncing (EC2)" none_untracked
@@ -1130,6 +1205,9 @@ run_case() {
 		# The slot stands by on its new node: nothing comes back to it.
 		standing_by() { [[ "$(slot "$victim" state)" == Standby ]]; }
 		eventually 900 "$victim stands by on its new node" standing_by
+		# Whether the flows outlasted it, read now: the checks below wait.
+		local ended_early=false
+		flows_done && ended_early=true
 		holder_is "$eg" "$taker" || fail "$c: $eg left $taker as $victim came back to stand by"
 		path_is "$owner" "$taker" || fail "$c: $owner's $($lb && echo "target address" || echo route) left $taker as $victim came back to stand by"
 		standby_node="$(slot "$victim" node)"
@@ -1146,6 +1224,9 @@ run_case() {
 		# first sample without it, within untracked_off_s; from then on, no
 		# sample on no instance, or on the dead one (unless the slot comes
 		# back to it), shows it. Its new instance is judged below.
+		# The samples trail the pool's status by a call or two: stop them once
+		# one shows the slot on its new instance, not before.
+		eventually 120 "$aw_file shows $victim attached to another instance" sampled_elsewhere "$aw_file" "$victim_instance"
 		kill "$aw" 2>/dev/null || true
 		local ugs died off off_line bad standby_instance untracked_off_s=30
 		ugs="$(untracked_ids | paste -sd'|' -)"
@@ -1168,17 +1249,21 @@ run_case() {
 		# that instance, and every sample still attaching, carry none of the
 		# cluster's untracked groups; it comes on only once the gateway holds
 		# the slot.
-		local first_new on_new
-		first_new="$(awk -v dead="$victim_instance" '$3 != "none" && $3 != dead' "$aw_file" | head -n 1)"
+		local first_new on_new seen_gap
+		first_new="$(samples_elsewhere "$aw_file" "$victim_instance" | head -n 1)"
 		[[ -n "$first_new" ]] || fail "$c: $aw_file never shows $victim attached to another instance"
-		! grep -qE "($ugs)" <<<"$first_new" || fail "$c: $victim was attached to its new node carrying the untracked group: $first_new (see $aw_file)"
-		bad="$(awk -v dead="$victim_instance" '$3 != "none" && $3 != dead && $2 == "attaching"' "$aw_file" | grep -E "($ugs)" || true)"
+		read -r seen_gap _ < <(attach_seen "$aw_file" "$victim_instance")
+		# Without the group, the attach was clean however long the samples
+		# were quiet before it; with it, they cannot tell which it was.
+		! grep -qE "($ugs)" <<<"$first_new" ||
+			fail "$c: the first sample of $victim on its new instance carries the untracked group: $first_new; either the controller attached it with the group, or the samples, quiet for ${seen_gap}s before it, read it only after the group came on (see $aw_file)"
+		bad="$(samples_elsewhere "$aw_file" "$victim_instance" | awk '$2 == "attaching"' | grep -E "($ugs)" || true)"
 		[[ -z "$bad" ]] || fail "$c: $victim carried the untracked group while attaching: $bad (see $aw_file)"
-		on_new="$(awk -v dead="$victim_instance" '$3 != "none" && $3 != dead' "$aw_file" | grep -E "($ugs)" | head -n 1 || true)"
+		on_new="$(samples_elsewhere "$aw_file" "$victim_instance" | grep -E "($ugs)" | head -n 1 || true)"
 		record "$c: $victim attached to its new instance at ${first_new%% *} without the untracked group; the group on at ${on_new%% *} (samples in statesync-attach-$c.txt)"
 		record "$c: $victim stands by on $standby_node after $(t); $eg, $victim_pub and $owner's $($lb && echo "target address" || echo route) stay on $taker"
 		progress | tee -a "$results"
-		! flows_done || fail "$c: the flows ended before $victim stood by again: raise STREAM_SECONDS (now $secs)"
+		! $ended_early || fail "$c: the flows ended before $victim stood by again: raise STREAM_SECONDS (now $secs)"
 		if $lb; then
 			eventually 300 "$(sfield "$owner" target_ip) healthy on $taker" target_healthy "$(sfield "$owner" target_ip)"
 		fi
